@@ -24,6 +24,10 @@ const (
 	// it is connected. welcome.installed says the same at the handshake to
 	// everyone; a peer without the capability reads only that.
 	CapUpdate = "update"
+	// CapZoom: pane.zoom and Tab.Zoomed. A server without it never zooms a
+	// tab; a receiver without it ignores the field and lays out every pane
+	// of a zoomed tab, the zoomed one at the size of the whole area.
+	CapZoom = "zoom"
 )
 
 // Message types of cross.go.

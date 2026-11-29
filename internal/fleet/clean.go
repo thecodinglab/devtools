@@ -95,6 +95,7 @@ func cleanTab(t proto.Tab) (proto.Tab, bool) {
 	}
 	// a layout that does not fit the panes kept is one split of them
 	t.Layout = t.Tree()
+	t.Zoomed = t.ZoomedPane()
 	if len(t.Panes) > 0 {
 		t.Split = t.Layout.Split
 	}

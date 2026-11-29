@@ -72,6 +72,19 @@ type Tab struct {
 	Split   string   `json:"split"`   // the direction of Layout's root: SplitNone with one pane, else SplitRight or SplitDown
 	Focused string   `json:"focused"` // pane id
 	Layout  Node     `json:"layout"`  // how the panes share the tab; read it through Tree
+	// Zoomed is the pane shown alone, over the whole pane area, while the
+	// others are hidden; "" when the tab is not zoomed. Read it through
+	// ZoomedPane. Only a server with CapZoom sets it.
+	Zoomed string `json:"zoomed,omitempty"`
+}
+
+// ZoomedPane is the pane the tab shows alone: Zoomed when it is one of
+// Panes and the tab has another pane to hide, else "".
+func (t Tab) ZoomedPane() string {
+	if t.Zoomed == "" || len(t.Panes) < 2 || !slices.Contains(t.Panes, t.Zoomed) {
+		return ""
+	}
+	return t.Zoomed
 }
 
 // Node is a node of a tab's layout tree. A leaf names one pane (Pane set,

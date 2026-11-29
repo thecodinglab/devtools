@@ -918,6 +918,98 @@ func TestResizeMovesTheClosestBorder(t *testing.T) {
 	wantCode(t, err, proto.CodeNoPane)
 }
 
+func TestZoomGivesThePaneTheWholeAreaUntilItIsToggledOff(t *testing.T) {
+	s, sid, tid := grid(t)
+	// p1 | (p2 / p3) at 121 x 41: zoom p3, which is focused and fills it.
+	zoomed, r, err := s.Zoom("p3")
+	ok(t, err)
+	if tb := s.tab(t, tid); !zoomed || tb.Zoomed != "p3" || tb.Focused != "p3" {
+		t.Fatalf("zoom p3 = %v: zoomed %q focused %q", zoomed, tb.Zoomed, tb.Focused)
+	}
+	wantEffects(t, r, "resize p3 121x41") // the hidden panes keep their size
+	if err := checkInvariants(s); err != nil {
+		t.Fatal(err)
+	}
+	// The layout is kept; a new size resizes the zoomed pane to all of it.
+	if got := s.rectsOf(t, tid); got["p1"] != (Rect{0, 0, 60, 41}) {
+		t.Fatalf("the layout under the zoom changed: %v", got)
+	}
+	wantEffects(t, s.SetSize(sid, 101, 31), "resize p1 50x31; resize p2 50x15; resize p3 101x31")
+	// Toggled off, every pane is back at its place.
+	zoomed, r, err = s.Zoom("p3")
+	ok(t, err)
+	if zoomed || s.tab(t, tid).Zoomed != "" {
+		t.Fatal("the second zoom did not end it")
+	}
+	wantEffects(t, r, "resize p3 50x15")
+	if err := checkInvariants(s); err != nil {
+		t.Fatal(err)
+	}
+	// One pane does not zoom.
+	sid2 := open(t, s, "/e")
+	s.Display(sid2)
+	zoomed, r, err = s.Zoom(s.tab(t, s.sessions[sid2].Current).Panes[0])
+	ok(t, err)
+	if zoomed || len(r.Changes)+len(r.Effects) != 0 {
+		t.Fatalf("a tab of one pane zoomed: %v %s", zoomed, changes(r.Changes))
+	}
+	_, _, err = s.Zoom("p99")
+	wantCode(t, err, proto.CodeNoPane)
+}
+
+func TestTheLayoutChangingOrTheFocusLeavingEndsTheZoom(t *testing.T) {
+	steps := []struct {
+		name  string
+		do    func(s *State) error
+		ended bool
+	}{
+		{"split", func(s *State) error { _, _, err := s.Split("p2", "right", ""); return nilErr(err) }, true},
+		{"close", func(s *State) error { _, err := s.ClosePane("p1"); return nilErr(err) }, true},
+		{"resize", func(s *State) error { _, _, err := s.Resize("p2", "up", 3); return nilErr(err) }, true},
+		{"focus another", func(s *State) error { _, err := s.Focus("p1"); return nilErr(err) }, true},
+		{"focus moved", func(s *State) error { _, _, _, err := s.FocusDir("p2", "left"); return nilErr(err) }, true},
+		{"focus itself", func(s *State) error { _, err := s.Focus("p2"); return nilErr(err) }, false},
+		{"focus at the edge", func(s *State) error { _, _, _, err := s.FocusDir("p2", "up"); return nilErr(err) }, false},
+		{"new tab", func(s *State) error { _, _, _, err := s.NewTab("s1", ""); return nilErr(err) }, false},
+	}
+	for _, st := range steps {
+		t.Run(st.name, func(t *testing.T) {
+			s, _, tid := grid(t)
+			if _, _, err := s.Zoom("p2"); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.do(s); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.tab(t, tid).Zoomed; (got == "") != st.ended {
+				t.Fatalf("zoomed %q after %s, want ended %v", got, st.name, st.ended)
+			}
+			if err := checkInvariants(s); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// nilErr is err as an error, nil when it is nil.
+func nilErr(err *Error) error {
+	if err == nil {
+		return nil
+	}
+	return err
+}
+
+func TestSplitInAZoomedTabSplitsThePanesPlaceInTheLayout(t *testing.T) {
+	s, sid, tid := grid(t)
+	s.SetSize(sid, 121, 9) // p2 and p3 4 rows each: no room to split p2 down
+	s.Zoom("p2")           // 121 x 9 while zoomed
+	_, _, err := s.Split("p2", "down", "")
+	wantCode(t, err, proto.CodeLimit)
+	if s.tab(t, tid).Zoomed != "p2" {
+		t.Fatal("a refused split ended the zoom")
+	}
+}
+
 func TestResizeKeepsProportionsWhenTheWindowChanges(t *testing.T) {
 	s, sid, tid := grid(t)
 	s.Resize("p1", "right", 20) // p1 80 of 120 cells

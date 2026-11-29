@@ -259,9 +259,13 @@ func padCells(s string, w int) string {
 	return s
 }
 
-// tabs draws the tabs from b.x: "{index} {label}", the agent mark and the
-// bell flag, sep apart; the tabs the plan leaves out as "+{n}" after the
-// current one.
+// zoomFlag marks a zoomed tab, as tmux does; ASCII, so one cell in both
+// glyph sets.
+const zoomFlag = "Z"
+
+// tabs draws the tabs from b.x: "{index} {label}", the agent mark, the
+// bell flag and the zoom flag, sep apart; the tabs the plan leaves out as
+// "+{n}" after the current one.
 func tabs(b *rowLine, s State, p plan) {
 	th := s.Theme
 	hidden, first := 0, true
@@ -297,6 +301,10 @@ func tabs(b *rowLine, s State, p plan) {
 		if t.Bell {
 			b.skip(1)
 			b.add(th.Glyph(ui.GlyphBell), roleFace(th, ui.RoleWarning))
+		}
+		if t.Zoomed {
+			b.skip(1)
+			b.add(zoomFlag, roleFace(th, ui.RoleMuted))
 		}
 	}
 	if hidden > 0 && p.plus {

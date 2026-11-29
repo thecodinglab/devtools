@@ -143,6 +143,11 @@ func (m *Model) mouseRelease(mo tea.Mouse, layout panes.Layout) tea.Cmd {
 	}
 	r, ok := layout.Panes[p.pane]
 	if !ok || r.W == 0 || r.H == 0 {
+		if p.forward && m.panes.Screen(p.pane) != nil {
+			// the pane was hidden (a zoom) since the press: the program
+			// that had the press still gets its release
+			m.sendMouse(p.pane, "release", buttonName(mo.Button), p.x, p.y, mo.Mod)
+		}
 		return nil
 	}
 	px := min(max(mo.X-r.X, 0), r.W-1)

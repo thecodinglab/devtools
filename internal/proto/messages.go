@@ -35,6 +35,7 @@ const (
 	TypePaneFocus    = "pane.focus"
 	TypePaneResize   = "pane.resize"
 	TypePaneClose    = "pane.close"
+	TypePaneZoom     = "pane.zoom"
 	TypePaneText     = "pane.text"
 	TypePaneScroll   = "pane.scroll"
 
@@ -116,6 +117,7 @@ func init() {
 		func() Typed { return &PaneFocus{} },
 		func() Typed { return &PaneResize{} },
 		func() Typed { return &PaneClose{} },
+		func() Typed { return &PaneZoom{} },
 		func() Typed { return &PaneText{} },
 		func() Typed { return &PaneScroll{} },
 		func() Typed { return &Reflow{} },
@@ -421,6 +423,18 @@ type PaneClose struct {
 	Pane string `json:"pane"`
 }
 
+// PaneZoom zooms the pane's tab on the pane, which then fills the pane
+// area while the tab's other panes are hidden, or ends the zoom when the
+// tab is zoomed already. A tab of one pane does not zoom.
+type PaneZoom struct {
+	Pane string `json:"pane"`
+}
+
+// PaneZoomResult is the ok of pane.zoom: whether the tab is zoomed now.
+type PaneZoomResult struct {
+	Zoomed bool `json:"zoomed"`
+}
+
 // PaneText asks for the text between two positions.
 type PaneText struct {
 	Pane  string `json:"pane"`
@@ -468,6 +482,7 @@ func (PaneSplit) Type() string    { return TypePaneSplit }
 func (PaneFocus) Type() string    { return TypePaneFocus }
 func (PaneResize) Type() string   { return TypePaneResize }
 func (PaneClose) Type() string    { return TypePaneClose }
+func (PaneZoom) Type() string     { return TypePaneZoom }
 func (PaneText) Type() string     { return TypePaneText }
 func (PaneScroll) Type() string   { return TypePaneScroll }
 func (Reflow) Type() string       { return TypeEventReflow }

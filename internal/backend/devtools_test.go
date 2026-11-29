@@ -349,7 +349,7 @@ func TestDevtoolsEnterBuildsTheClientOptions(t *testing.T) {
 
 	t.Run("a bind line the key table refuses starts nothing", func(t *testing.T) {
 		seen := recordClient(t, nil)
-		bad := &config.Config{Binds: []config.Bind{{Chord: "prefix+y", Action: "zoom", Line: 7}}}
+		bad := &config.Config{Binds: []config.Bind{{Chord: "prefix+y", Action: "last-pane", Line: 7}}}
 		m := openDevtools(t, f, inTerminal, "", Deps{Config: bad})
 		err := m.Enter(realPass(t), mux.Entry{})
 		if err == nil || !strings.Contains(err.Error(), "line 7") || !strings.Contains(err.Error(), "prefix+y") {

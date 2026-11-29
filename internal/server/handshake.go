@@ -174,11 +174,11 @@ func (c *core) paneOfProcess(id string, ancestors []int) bool {
 	return info.Pid > 0 && contains(ancestors, info.Pid)
 }
 
-// caps are welcome.caps: stateget, tree and update, which the core
+// caps are welcome.caps: stateget, tree, update and zoom, which the core
 // implements, upgrade when the server can upgrade itself live, and what
 // the extensions add.
 func (c *core) caps() []string {
-	caps := []string{proto.CapStateGet, proto.CapTree, proto.CapUpdate}
+	caps := []string{proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom}
 	if c.s.canUpgrade() {
 		caps = append(caps, proto.CapUpgrade)
 	}

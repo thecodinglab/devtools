@@ -46,6 +46,7 @@ type Tab struct {
 	Title   string // the agent kind when the tab's focused pane runs a detected agent, else the foreground program's name; never a title set by a program
 	Current bool
 	Bell    bool
+	Zoomed  bool   // one pane of the tab is shown alone, the others hidden
 	Agent   string // most urgent agent status in the tab, "" none
 }
 

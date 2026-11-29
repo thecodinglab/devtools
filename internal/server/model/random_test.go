@@ -82,6 +82,9 @@ func checkInvariants(s *State) error {
 		if !focused {
 			return fmt.Errorf("tab %s: focused %s is not one of %v", id, t.Focused, t.Panes)
 		}
+		if t.Zoomed != "" && (t.ZoomedPane() != t.Zoomed || t.Focused != t.Zoomed) {
+			return fmt.Errorf("tab %s: zoomed on %s, focused %s, panes %v", id, t.Zoomed, t.Focused, t.Panes)
+		}
 	}
 	for id, p := range s.panes {
 		if p.ID != id || !validID(id, 'p', s.next.Pane) {
@@ -262,7 +265,7 @@ func TestRandomOperationsKeepInvariantsAndDeltasEqualSnapshots(t *testing.T) {
 		var r Result
 		var err *Error
 		var name string
-		switch op := rng.IntN(17); op {
+		switch op := rng.IntN(18); op {
 		case 0:
 			name = "open"
 			_, _, r = s.OpenSession(dir(), fmt.Sprintf("label-%d", i))
@@ -298,6 +301,9 @@ func TestRandomOperationsKeepInvariantsAndDeltasEqualSnapshots(t *testing.T) {
 		case 8:
 			name = "focus-dir"
 			_, _, r, err = s.FocusDir(pick(keys("p")), []string{"left", "right", "up", "down", "x"}[rng.IntN(5)])
+		case 17:
+			name = "zoom"
+			_, r, err = s.Zoom(pick(keys("p")))
 		case 16:
 			name = "resize"
 			_, r, err = s.Resize(pick(keys("p")), []string{"left", "right", "up", "down", "x"}[rng.IntN(5)], rng.IntN(12)-1)

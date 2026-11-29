@@ -725,9 +725,9 @@ func TestLookAnUnboundKeyEndsThePrefixWithANotice(t *testing.T) {
 	win := standard(t)
 	win.F.Reset()
 	win.Key("ctrl+space")
-	win.Key("z")
+	win.Key("y")
 	row := win.Screen().Row(23)
-	if strings.Contains(row, "prefix") || !strings.Contains(row, "No binding for z") {
+	if strings.Contains(row, "prefix") || !strings.Contains(row, "No binding for y") {
 		t.Fatalf("status row %q, want the notice and no prefix", row)
 	}
 	if in := win.F.Inputs(); len(in) != 0 {

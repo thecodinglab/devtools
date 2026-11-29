@@ -133,6 +133,7 @@ func TestEveryRequestActionSendsItsRequest(t *testing.T) {
 		{[]string{"\""}, proto.PaneSplit{Pane: "p1", Direction: "down"}},
 		{[]string{"-"}, proto.PaneSplit{Pane: "p1", Direction: "down"}},
 		{[]string{"x"}, proto.PaneClose{Pane: "p1"}},
+		{[]string{"z"}, proto.PaneZoom{Pane: "p1"}},
 		{[]string{"L"}, proto.PaneResize{Pane: "p1", Direction: "right", Cells: 5}},
 		{[]string{"H"}, proto.PaneResize{Pane: "p1", Direction: "left", Cells: 5}},
 		{[]string{"J"}, proto.PaneResize{Pane: "p1", Direction: "down", Cells: 5}},
@@ -324,15 +325,15 @@ func TestQuestionMarkShowsHintsAtOnceAndThenTheNextPage(t *testing.T) {
 func TestAnUnboundKeyAfterThePrefixLeavesTheNotice(t *testing.T) {
 	d := showOne(t, client.Options{}, proto.Pane{ID: "p1"})
 	d.Key("ctrl+space")
-	d.Key("z")
+	d.Key("y")
 	st := client.ChromeStateOf(d.M)
-	if st.Mode != "normal" || st.Notice != "No binding for z" {
+	if st.Mode != "normal" || st.Notice != "No binding for y" {
 		t.Fatalf("mode %q notice %q, want normal with the notice", st.Mode, st.Notice)
 	}
 	if in := d.F.Inputs(); len(in) != 0 {
 		t.Fatalf("the key reached the pane: %v", in)
 	}
-	if !d.Screen().Contains("No binding for z") {
+	if !d.Screen().Contains("No binding for y") {
 		t.Fatal("the status row does not show the notice")
 	}
 }

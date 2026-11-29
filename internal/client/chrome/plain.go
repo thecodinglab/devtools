@@ -218,6 +218,9 @@ func (Plain) tabsOrNotice(s State) []part {
 		if t.Bell {
 			label += " " + plainBell
 		}
+		if t.Zoomed {
+			label += " " + zoomFlag
+		}
 		st := screen.Style{}
 		if t.Current {
 			label, st = "["+label+"]", plainBold

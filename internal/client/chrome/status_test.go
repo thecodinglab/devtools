@@ -208,6 +208,20 @@ func TestStatusRowTabMarks(t *testing.T) {
 	statusGolden(t, "status-tabs-135", s, 135)
 }
 
+func TestAZoomedTabIsFlagged(t *testing.T) {
+	s := statusStandard()
+	s.Tabs = []Tab{
+		{ID: "t1", Index: 1, Title: "zsh", Bell: true, Zoomed: true, Current: true},
+		{ID: "t2", Index: 2, Title: "nvim", Zoomed: true},
+	}
+	if got := statusText(t, statusLook(), s, 135); !strings.Contains(got, "1 zsh ! Z") || !strings.Contains(got, "2 nvim Z") {
+		t.Errorf("the zoomed tabs are not flagged: %q", got)
+	}
+	if got := (Plain{}).tabsOrNotice(s); !strings.Contains(fmt.Sprint(got), "[1 zsh ! Z]") || !strings.Contains(fmt.Sprint(got), "2 nvim Z") {
+		t.Errorf("the plain look does not flag the zoomed tabs: %v", got)
+	}
+}
+
 func TestStatusRowFleetStates(t *testing.T) {
 	desktop := Machine{Name: "desktop", State: "online"}
 	notCounted := map[string]int{"blocked": 1, "working": 1}
@@ -684,7 +698,7 @@ func TestEveryHintFitsAtTwoHundredColumns(t *testing.T) {
 	s := statusStandard()
 	s.Mode, s.Hints = "prefix", true
 	// status-hints-200, an illustration of 5a.9.1
-	want := ` prefix   esc cancel   o hub   s sessions   a agents   c new tab   n next tab   p previous tab   1-9 tab   % split right   " split down   x close pane   [ copy   ( ) session   d detach`
+	want := ` prefix   esc cancel   o hub   s sessions   a agents   c new tab   n next tab   p previous tab   1-9 tab   % split right   " split down   x close pane   z zoom   [ copy   ( ) session   d detach`
 	if got := statusText(t, l, s, 200); got != want {
 		t.Errorf("at 200 columns:\n got %q\nwant %q", got, want)
 	}

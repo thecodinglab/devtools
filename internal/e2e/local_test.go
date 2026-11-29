@@ -181,6 +181,50 @@ func TestHubFirstLocalRow(t *testing.T) {
 // A tab of three panes: split right, then the right pane split down; the
 // bottom right pane grows to the left twice, the second time without the
 // prefix (the repeat), and the server restores the grid with its sizes.
+func TestPrefixZZoomsTheFocusedPaneAndBringsTheOthersBack(t *testing.T) {
+	m := StartMachine(t, "desktop")
+	project(t, m, "alpha")
+	x := openSession(t, m, plain(m, 80, 24), "alpha")
+	tabOf := func() proto.Tab {
+		s := snapshot(t, m)
+		ss, _ := sessionOf(s, "alpha")
+		for _, tb := range s.Tabs {
+			if tb.ID == ss.Current {
+				return tb
+			}
+		}
+		return proto.Tab{}
+	}
+	divided := func(rows []string) bool {
+		return strings.Contains(strings.Join(rows[:len(rows)-1], "\n"), glyph(ui.GlyphDividerV))
+	}
+	// a row this long fits only a pane of the whole width: the right pane
+	// of a split is 39 columns, the zoomed one 80 (only builtins run: the
+	// panes' PATH may have no stty)
+	wide := strings.Repeat("z", 70)
+	oneRow := func(rows []string) bool { return strings.Contains(strings.Join(rows, "\n"), wide) }
+	x.Key("prefix+%")
+	eventually(t, 10*time.Second, "two panes", func() bool { return len(tabOf().Panes) == 2 })
+	waitUntil(t, x, 10*time.Second, "the divider", divided)
+
+	x.Key("prefix+z")
+	eventually(t, 10*time.Second, "the tab zoomed on the focused pane", func() bool {
+		tb := tabOf()
+		return tb.Zoomed != "" && tb.Zoomed == tb.Focused
+	})
+	waitUntil(t, x, 10*time.Second, "the zoomed pane alone, the tab flagged", func(rows []string) bool {
+		return !divided(rows) && strings.Contains(rows[len(rows)-1], " Z ")
+	})
+	x.Type("echo " + wide + "\r")
+	waitUntil(t, x, 10*time.Second, "a row of 70 cells in the zoomed pane", oneRow)
+
+	x.Key("prefix+z")
+	eventually(t, 10*time.Second, "the zoom ended", func() bool { return tabOf().Zoomed == "" })
+	waitUntil(t, x, 10*time.Second, "both panes again, the long row wrapped", func(rows []string) bool {
+		return divided(rows) && !oneRow(rows)
+	})
+}
+
 func TestAGridOfPanesResizesAndSurvivesARestart(t *testing.T) {
 	m := StartMachine(t, "desktop")
 	project(t, m, "alpha")

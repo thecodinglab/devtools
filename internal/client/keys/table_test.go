@@ -75,6 +75,7 @@ func TestDefaultsAreTheTableOfThePlan(t *testing.T) {
 		{`prefix+"`, "split-down", ""},
 		{"prefix+-", "split-down", ""},
 		{"prefix+x", "pane-close", ""},
+		{"prefix+z", "zoom", ""},
 		{"prefix+[", "copy-mode", ""},
 		{"prefix+(", "session-prev", ""},
 		{"prefix+)", "session-next", ""},
@@ -257,7 +258,7 @@ func TestUnknownActionIsAStartErrorNamingTheChord(t *testing.T) {
 	// The DROP rows of section 2 are not in the vocabulary (R10).
 	for _, action := range []string{
 		"tab-rename", "rename-tab", "tab-close", "close-tab", "last-pane", "pane-last",
-		"resize", "pane-resize", "zoom", "pane-zoom", "workspace-rename", "settings",
+		"resize", "pane-resize", "pane-zoom", "zoom-pane", "workspace-rename", "settings",
 		"sidebar", "goto", "help", "reload", "Hub", "hub-agents", "", "focus",
 	} {
 		startError(t, binds([3]string{"prefix+g", "tab-new", ""}, [3]string{"prefix+f", action, ""}),
@@ -286,7 +287,7 @@ func TestUnknownActionIsAStartErrorNamingTheChord(t *testing.T) {
 		{"prefix+f", "hub", ""}, {"prefix+f", "hub", "sessions"}, {"prefix+f", "hub", "agents"},
 		{"prefix+f", "hub", "new"}, {"prefix+f", "tab-new", ""}, {"prefix+f", "tab-next", ""},
 		{"prefix+f", "tab-prev", ""}, {"prefix+f", "tab-select", "9"}, {"prefix+f", "split-right", ""},
-		{"prefix+f", "split-down", ""}, {"prefix+f", "pane-close", ""}, {"prefix+f", "copy-mode", ""},
+		{"prefix+f", "split-down", ""}, {"prefix+f", "pane-close", ""}, {"prefix+f", "zoom", ""}, {"prefix+f", "copy-mode", ""},
 		{"prefix+f", "session-prev", ""}, {"prefix+f", "session-next", ""}, {"prefix+f", "detach", ""},
 		{"prefix+f", "focus-left", ""}, {"prefix+f", "focus-down", "vim"}, {"prefix+f", "focus-up", ""},
 		{"prefix+f", "focus-right", "vim"},

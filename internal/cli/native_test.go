@@ -495,7 +495,7 @@ func TestServerRestartAsksUnlessYes(t *testing.T) {
 // names the line and the chord.
 func TestUnknownActionIsAStartErrorNamingTheChord(t *testing.T) {
 	w := newWorld(t)
-	w.config("# keys", "bind prefix+z zoom")
+	w.config("# keys", "bind prefix+z last-pane")
 	w.use(mux.Devtools)
 	r := runCommand("keys")
 	wantStatus(t, r, 1)
@@ -563,8 +563,8 @@ func TestKeysPrintsEveryEffectiveBinding(t *testing.T) {
 	if has("prefix+c", "tab-new") {
 		t.Errorf("the unbound prefix+c is printed:\n%s", r.stdout)
 	}
-	if n := len(lines); n != 38-1+1+len(hubKeys)+len(copyKeys) {
-		t.Errorf("%d lines, want the 38 defaults less one plus one, and the hub and copy keys", n)
+	if n := len(lines); n != 39-1+1+len(hubKeys)+len(copyKeys) {
+		t.Errorf("%d lines, want the 39 defaults less one plus one, and the hub and copy keys", n)
 	}
 	w.nothingRan()
 }

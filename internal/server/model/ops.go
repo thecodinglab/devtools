@@ -3,6 +3,7 @@ package model
 import (
 	"path/filepath"
 	"reflect"
+	"slices"
 
 	"devtools/internal/proto"
 	"devtools/internal/server/persist"
@@ -129,11 +130,12 @@ func (s *State) makeCurrent(b *batch, x *sess, tab string) {
 
 // reconcile brings the panes of the current tab of x to its layout: when x
 // is displayed every dormant pane is spawned, and every running pane whose
-// size differs from its rectangle is resized. Panes of other tabs keep
-// their size until their tab becomes current.
+// size differs from its rectangle is resized. In a zoomed tab the zoomed
+// pane's rectangle is the whole area and the hidden panes keep theirs.
+// Panes of other tabs keep their size until their tab becomes current.
 func (s *State) reconcile(b *batch, x *sess) {
 	t := s.tabs[x.Current]
-	rects := Layout(x.cols, x.rows, t.Layout)
+	rects := tabRects(x, t)
 	for i, pid := range t.Panes {
 		p, r := s.panes[pid], rects[i]
 		switch p.State {
@@ -173,16 +175,69 @@ func (s *State) spawn(b *batch, x *sess, p *pane, r Rect) {
 	b.effect(e)
 }
 
-// rectOf returns the rectangle of a pane in its tab's layout.
+// rectOf returns the rectangle of a pane in its tab: the whole area when
+// the tab is zoomed on it, else its place in the layout, also while the
+// tab is zoomed on another pane.
 func (s *State) rectOf(x *sess, p *pane) Rect {
 	t := s.tabs[p.Tab]
-	rects := Layout(x.cols, x.rows, t.Layout)
+	rects := tabRects(x, t)
 	for i, pid := range t.Panes {
 		if pid == p.ID {
 			return rects[i]
 		}
 	}
 	return rects[0]
+}
+
+// tabRects returns the rectangles of a tab's panes at the session's size,
+// in the order of its panes: Layout of its tree, with the rectangle of the
+// zoomed pane, when the tab is zoomed, the whole area.
+func tabRects(x *sess, t *proto.Tab) []Rect {
+	rects := Layout(x.cols, x.rows, t.Layout)
+	if z := t.ZoomedPane(); z != "" {
+		for i, pid := range t.Panes {
+			if pid == z {
+				rects[i] = Rect{0, 0, max(x.cols, MinPaneCols), max(x.rows, MinPaneRows)}
+			}
+		}
+	}
+	return rects
+}
+
+// unzoom ends the zoom of a tab; false when it was not zoomed.
+func unzoom(t *proto.Tab) bool {
+	if t.Zoomed == "" {
+		return false
+	}
+	t.Zoomed = ""
+	return true
+}
+
+// Zoom zooms the pane's tab on the pane, which is focused and fills the
+// session's pane area while the tab's other panes are hidden; when the tab
+// is zoomed already it ends the zoom and every pane gets its place in the
+// layout again. zoomed is whether the tab is zoomed now. A tab of one pane
+// does not zoom: zoomed is false and nothing changes. A split, a resize, a
+// closed pane and a focus that moves to another pane end the zoom too.
+func (s *State) Zoom(pane string) (zoomed bool, r Result, err *Error) {
+	p, ok := s.panes[pane]
+	if !ok {
+		return false, Result{}, errf(proto.CodeNoPane, "pane %s does not exist", pane)
+	}
+	t, x := s.tabs[p.Tab], s.sessions[p.Session]
+	b := s.batch()
+	switch {
+	case unzoom(t):
+	case len(t.Panes) < 2:
+		return false, Result{}, nil
+	default:
+		t.Zoomed, t.Focused, zoomed = pane, pane, true
+	}
+	b.touch(t.ID)
+	if x.Current == t.ID {
+		s.reconcile(b, x)
+	}
+	return zoomed, b.result(), nil
 }
 
 // SelectTab makes a tab of a session current: by id when tab is not
@@ -275,7 +330,7 @@ func (s *State) Split(pane, direction, cwd string) (id string, r Result, err *Er
 		return "", Result{}, errf(proto.CodeLimit, "tab %d already has %d panes", t.Index, proto.MaxPanes)
 	}
 	tree := t.Layout.Clone()
-	rr := s.rectOf(x, p)
+	rr := Layout(x.cols, x.rows, t.Layout)[slices.Index(t.Panes, pane)] // its place, also in a zoomed tab
 	ext, low := rr.W, MinPaneCols
 	if direction == proto.SplitDown {
 		ext, low = rr.H, MinPaneRows
@@ -301,6 +356,7 @@ func (s *State) Split(pane, direction, cwd string) (id string, r Result, err *Er
 		panic("model: split issued " + got + ", planned " + id)
 	}
 	setLayout(t, tree)
+	unzoom(t)
 	t.Focused = id
 	b.touch(t.ID)
 	if x.Current == t.ID {
@@ -316,20 +372,32 @@ func setLayout(t *proto.Tab, tree proto.Node) {
 	t.Split = tree.Split
 }
 
-// Focus makes a pane the focused pane of its tab.
+// Focus makes a pane the focused pane of its tab. A tab zoomed on another
+// pane is no longer zoomed.
 func (s *State) Focus(pane string) (Result, *Error) {
 	p, ok := s.panes[pane]
 	if !ok {
 		return Result{}, errf(proto.CodeNoPane, "pane %s does not exist", pane)
 	}
 	t := s.tabs[p.Tab]
-	if t.Focused == pane {
+	if t.Focused == pane && (t.Zoomed == "" || t.Zoomed == pane) {
 		return Result{}, nil
 	}
 	b := s.batch()
 	t.Focused = pane
+	if t.Zoomed != pane {
+		unzoom(t)
+	}
 	b.touch(t.ID)
+	s.reconcileTab(b, t)
 	return b.result(), nil
+}
+
+// reconcileTab is reconcile of the tab's session when the tab is current.
+func (s *State) reconcileTab(b *batch, t *proto.Tab) {
+	if x := s.sessions[t.Session]; x.Current == t.ID {
+		s.reconcile(b, x)
+	}
 }
 
 // FocusDir moves the focus of the pane's tab from pane in a direction (3.3):
@@ -361,6 +429,10 @@ func (s *State) FocusDir(pane, direction string) (target string, moved bool, r R
 		t.Focused = target
 		b.touch(t.ID)
 	}
+	if unzoom(t) {
+		b.touch(t.ID)
+		s.reconcileTab(b, t)
+	}
 	return target, true, b.result(), nil
 }
 
@@ -386,6 +458,12 @@ func (s *State) Resize(pane, direction string, cells int) (moved bool, r Result,
 		return false, Result{}, errf(proto.CodeNoPane, "pane %s does not exist", pane)
 	}
 	t, x := s.tabs[p.Tab], s.sessions[p.Session]
+	b := s.batch()
+	if unzoom(t) {
+		// a resize shows the layout it changes, also when no border moves
+		b.touch(t.ID)
+		s.reconcileTab(b, t)
+	}
 	tree := t.Layout.Clone()
 	pin(&tree, x.cols, x.rows)
 	path := pathTo(&tree, pane)
@@ -396,22 +474,19 @@ func (s *State) Resize(pane, direction string, cells int) (moved bool, r Result,
 	} else if split, at, next, ok = neighbour(path, a, !a.forward); ok {
 		grow, shrink = next, at // the border on the other side
 	} else {
-		return false, Result{}, nil
+		return false, b.result(), nil
 	}
 	g, sh := &split.Nodes[grow], &split.Nodes[shrink]
 	right := split.Split == proto.SplitRight
 	d := min(cells, weight(sh)-minExtent(sh, right))
 	if d <= 0 {
-		return false, Result{}, nil
+		return false, b.result(), nil
 	}
 	g.Weight += d
 	sh.Weight -= d
-	b := s.batch()
 	setLayout(t, tree)
 	b.touch(t.ID)
-	if x.Current == t.ID {
-		s.reconcile(b, x)
-	}
+	s.reconcileTab(b, t)
 	return true, b.result(), nil
 }
 
@@ -434,6 +509,7 @@ func (s *State) ClosePane(pane string) (Result, *Error) {
 	tree := t.Layout.Clone()
 	focus := removeLeaf(&tree, pane, x.cols, x.rows)
 	setLayout(t, tree)
+	unzoom(t)
 	if t.Focused == pane {
 		t.Focused = focus
 	}

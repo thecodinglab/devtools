@@ -147,6 +147,46 @@ func TestLayoutPlacesTheSecondPaneAfterTheDivider(t *testing.T) {
 	})
 }
 
+func TestAZoomedTabLaysOutItsZoomedPaneAlone(t *testing.T) {
+	s := twoPanes(t, proto.SplitRight, 9, 5, 10, 5)
+	zoomed := proto.Tab{ID: "t1", Session: "s1", Index: 1, Panes: []string{"p1", "p2"}, Split: proto.SplitRight, Focused: "p2", Zoomed: "p2"}
+	s.Retab(zoomed)
+	// The zoomed pane's frame at the size of the whole area.
+	if err := s.Apply(full("p2", 2, 20, 5, "zoomed")); err != nil {
+		t.Fatalf("the zoom restarted p2: %v", err)
+	}
+	area := screen.Rect{W: 20, H: 5}
+	l := s.Layout(area)
+	wantRect(t, "p2", l.Panes["p2"], area)
+	if _, ok := l.Panes["p1"]; ok || len(l.Dividers) != 0 {
+		t.Fatalf("the hidden pane is laid out: %+v", l)
+	}
+	if n := partition(t, l, area); n != 0 {
+		t.Fatalf("%d pad cells, want none", n)
+	}
+	if pane, _, _, ok := l.Hit(0, 0); !ok || pane != "p2" {
+		t.Fatalf("Hit(0, 0) = %q, %v; want the zoomed pane", pane, ok)
+	}
+	// The hidden pane keeps taking frames, and is back when the zoom ends.
+	if err := s.Apply(full("p1", 2, 9, 5, "hidden")); err != nil {
+		t.Fatalf("a frame of the hidden pane: %v", err)
+	}
+	zoomed.Zoomed = ""
+	s.Retab(zoomed)
+	if err := s.Apply(full("p2", 3, 10, 5, "back")); err != nil {
+		t.Fatal(err)
+	}
+	l = s.Layout(area)
+	wantRect(t, "p1", l.Panes["p1"], screen.Rect{W: 9, H: 5})
+	wantRect(t, "p2", l.Panes["p2"], screen.Rect{X: 10, W: 10, H: 5})
+	// A zoom on a pane the tab does not hold is no zoom.
+	zoomed.Zoomed = "p9"
+	s.Retab(zoomed)
+	if l := s.Layout(area); len(l.Panes) != 2 {
+		t.Fatalf("a zoom on p9 laid out %v", l.Panes)
+	}
+}
+
 func TestLayoutClipsAtTheAreaEdge(t *testing.T) {
 	s := twoPanes(t, proto.SplitRight, 15, 10, 14, 10)
 	area := screen.Rect{X: 0, Y: 0, W: 20, H: 6}

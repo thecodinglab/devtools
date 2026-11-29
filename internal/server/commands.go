@@ -11,7 +11,7 @@ import (
 
 // Requests (4.2.7) and the dispatch of everything the reader posts to the
 // loop. The core answers session.open, session.close, tab.*, pane.split,
-// pane.focus, pane.resize, pane.close and state.get here and the view messages in
+// pane.focus, pane.resize, pane.close, pane.zoom and state.get here and the view messages in
 // view.go; input, pane.scroll and pane.text never reach the loop (input.go);
 // a registered extension answers its own types; any other request is
 // answered unsupported and any other notification is ignored (4.1).
@@ -32,6 +32,7 @@ var requests = map[string]request{
 	proto.TypePaneFocus:    (*core).paneFocus,
 	proto.TypePaneResize:   (*core).paneResize,
 	proto.TypePaneClose:    (*core).paneClose,
+	proto.TypePaneZoom:     (*core).paneZoom,
 }
 
 // handle runs one message of a connection on the loop.
@@ -286,4 +287,18 @@ func (c *core) paneResize(cn *conn, m proto.Msg) (any, *model.Error) {
 	}
 	c.apply(r, true)
 	return proto.PaneResizeResult{Moved: moved}, nil
+}
+
+// paneZoom zooms the pane's tab on the pane, or ends its zoom (4.2.7).
+func (c *core) paneZoom(cn *conn, m proto.Msg) (any, *model.Error) {
+	var q proto.PaneZoom
+	if err := decode(m, &q); err != nil {
+		return nil, err
+	}
+	zoomed, r, err := c.model.Zoom(q.Pane)
+	if err != nil {
+		return nil, err
+	}
+	c.apply(r, true)
+	return proto.PaneZoomResult{Zoomed: zoomed}, nil
 }

@@ -143,6 +143,30 @@ func TestAClickFocusesAndIsForwardedWhenTheProgramReportsMouse(t *testing.T) {
 	}
 }
 
+func TestAPressInAPaneAZoomHidesStillGetsItsRelease(t *testing.T) {
+	d := clienttest.New(t, client.Options{})
+	s := snapshot(proto.SplitRight, proto.Pane{ID: "p1", Program: "zsh"}, proto.Pane{ID: "p2", Program: "zsh"})
+	d.F.SetState(s)
+	d.Update(online())
+	d.Update(shown("", s))
+	d.Update(histFrame("p1", 1, 40, 23, 0, 0, nil, proto.Modes{Mouse: "drag"}))
+	d.Update(histFrame("p2", 1, 39, 23, 0, 0, nil, proto.Modes{}))
+	d.F.Reset()
+	d.Send(press(3, 4))
+	// another window zooms p2 while the button is held
+	s.Tabs[0].Focused, s.Tabs[0].Zoomed = "p2", "p2"
+	s.Rev++
+	d.Update(fleet.Update{Kind: fleet.Frame, Frame: proto.Encode(s)})
+	d.Send(release(3, 4))
+	ms := inputsOf(d.F, proto.TypeInputMouse)
+	if len(ms) != 2 {
+		t.Fatalf("input.mouse %v, want the press and its release", ms)
+	}
+	if got, want := mouseOf(t, ms[1]), (proto.Mouse{Pane: "p1", Kind: "release", Button: "left", X: 3, Y: 4}); got != want {
+		t.Errorf("release %+v, want %+v", got, want)
+	}
+}
+
 func TestMouseCoordinatesAreRelativeToThePane(t *testing.T) {
 	cases := []struct {
 		split      string

@@ -325,6 +325,8 @@ A tab holds as many panes as fit, at least 4 columns by 2 rows each. `prefix %` 
 bind alt+H resize-left 2
 ```
 
+`prefix z` zooms the focused pane: it fills the whole tab and the other panes are hidden, still running, until `prefix z` again shows them at their places; the status row marks a zoomed tab with `Z`. Splitting, resizing, closing a pane or moving the focus to another pane ends the zoom too, and so does a restart or an upgrade of the server. The action is `zoom`. A window or a server from before zoom works with one from after it; the window then says that zooming needs a newer server, or shows the zoomed pane at its full size among the others.
+
 ### `session list`, `pane list`, `pane focus`
 
 `devtools session list --json` and `devtools pane list --json` print one object per line for each session or pane of the devtools server. `devtools pane focus --direction left|right|up|down` moves the focus to the neighbouring pane of the pane it runs in: exit 0 moved, 1 no pane that way, 2 an error; editors use it for navigation across panes.

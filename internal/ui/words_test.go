@@ -521,7 +521,7 @@ func TestWordsSayNeitherWorkspaceNorHostNorPeer(t *testing.T) {
 
 func TestHintLabelsFollowTheOrderOfTheBindings(t *testing.T) {
 	want := []string{"hub", "sessions", "agents", "new feature", "new tab", "next tab", "previous tab",
-		"tab", "split right", "split down", "close pane", "copy", "session", "detach"}
+		"tab", "split right", "split down", "close pane", "zoom", "copy", "session", "detach"}
 	order := HintOrder()
 	if len(order) != len(want) {
 		t.Fatalf("HintOrder has %d hints, 5a.11.2 has %d", len(order), len(want))

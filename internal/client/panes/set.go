@@ -47,14 +47,18 @@ func (s *Set) Reset(v proto.ViewOK) {
 // taken and nothing restarts; a tab that is unchanged, or a change of its
 // focused pane alone, changes nothing, so the client may call Retab on
 // every put of the displayed tab.
+//
+// A zoomed tab is laid out as its zoomed pane alone; the hidden panes keep
+// their screens, which their frames go on updating, and have no place in
+// the layout until the zoom ends.
 func (s *Set) Retab(t proto.Tab) {
 	if t.ID == s.tab && slices.Equal(t.Panes, s.order) {
-		s.tree = t.Tree().Clone()
+		s.tree = shown(t)
 		return
 	}
 	old := s.screens
 	s.tab = t.ID
-	s.tree = t.Tree().Clone()
+	s.tree = shown(t)
 	s.order = slices.Clone(t.Panes)
 	s.screens = make(map[string]*Screen, len(t.Panes))
 	for _, id := range t.Panes {
@@ -65,6 +69,15 @@ func (s *Set) Retab(t proto.Tab) {
 		sc.restart()
 		s.screens[id] = sc
 	}
+}
+
+// shown is the tree the client lays out for a tab: the zoomed pane alone
+// when the tab is zoomed, else the tab's layout.
+func shown(t proto.Tab) proto.Node {
+	if z := t.ZoomedPane(); z != "" {
+		return proto.Node{Pane: z}
+	}
+	return t.Tree().Clone()
 }
 
 // restart makes the screen expect seq 1 and a full frame again. The cells

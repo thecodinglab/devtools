@@ -122,6 +122,7 @@ var notForRequest = map[string]bool{
 // the words of what a server without it cannot do.
 var needs = map[string]struct{ family, what string }{
 	proto.TypePaneResize: {proto.CapTree, "resizing panes"},
+	proto.TypePaneZoom:   {proto.CapZoom, "zooming a pane"},
 }
 
 // request is Request(m): m goes to the shown server under an id of its

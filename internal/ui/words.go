@@ -393,6 +393,7 @@ var hints = [][3]string{
 	{"split-right", "", "split right"},
 	{"split-down", "", "split down"},
 	{"pane-close", "", "close pane"},
+	{"zoom", "", "zoom"},
 	{"copy-mode", "", "copy"},
 	{"session-prev", "", "session"}, // stands for session-prev and session-next, the keys shown as ( )
 	{"detach", "", "detach"},

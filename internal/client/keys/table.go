@@ -49,6 +49,7 @@ var defaults = []struct{ chord, action, arg string }{
 	{`prefix+"`, "split-down", ""},
 	{"prefix+-", "split-down", ""},
 	{"prefix+x", "pane-close", ""},
+	{"prefix+z", "zoom", ""},
 	{"prefix+[", "copy-mode", ""},
 	{"prefix+(", "session-prev", ""},
 	{"prefix+)", "session-next", ""},
@@ -70,8 +71,8 @@ var defaults = []struct{ chord, action, arg string }{
 
 // vocabulary is the closed action vocabulary: every action a chord can be
 // bound to, with the arguments it takes. An action that is not here (the
-// DROP rows of section 2 among them: rename, zoom, last pane) is a start
-// error (R10).
+// DROP rows of section 2 among them: rename, last pane) is a start error
+// (R10).
 var vocabulary = map[string]func(arg string) bool{
 	"prefix":       none,
 	"hub":          oneOf("", "sessions", "agents", "new"),
@@ -82,6 +83,7 @@ var vocabulary = map[string]func(arg string) bool{
 	"split-right":  none,
 	"split-down":   none,
 	"pane-close":   none,
+	"zoom":         none,
 	"copy-mode":    none,
 	"session-prev": none,
 	"session-next": none,

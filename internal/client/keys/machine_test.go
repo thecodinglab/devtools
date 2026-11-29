@@ -80,7 +80,7 @@ func TestPrefixTwiceSendsThePrefix(t *testing.T) {
 
 func TestUnboundKeyAfterThePrefixEndsItWithANotice(t *testing.T) {
 	m := NewMachine(Defaults())
-	for _, e := range []Event{key("f"), key("z"), key("ä"), {Name: "enter"}, {Name: "o", Mod: proto.ModAlt}, {Name: "f5"}, {Name: "space"}} {
+	for _, e := range []Event{key("f"), key("g"), key("ä"), {Name: "enter"}, {Name: "o", Mod: proto.ModAlt}, {Name: "f5"}, {Name: "space"}} {
 		m.Handle(ctrlSpace, Context{})
 		r := m.Handle(e, Context{})
 		if r.Verdict != Swallow || !r.Unbound || r.Pending || r.More {
