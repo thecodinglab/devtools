@@ -51,7 +51,10 @@ func openProbe(in *os.File) (tty io.ReadWriter, done func(), err error) {
 
 // makeRaw switches off canonical input and echo on the terminal of f, so
 // every byte the terminal answers is read at once and none is shown, and
-// returns the function that restores the attributes it found.
+// returns the function that restores the attributes it found. The switch
+// discards the unread input: an answer some earlier program asked for and
+// left behind (a DA1 above all) would otherwise be read as the answer to
+// the probe, and a DA1 without a name before it passes the guard.
 func makeRaw(f *os.File) (restore func(), err error) {
 	sc, err := f.SyscallConn()
 	if err != nil {
@@ -69,7 +72,7 @@ func makeRaw(f *os.File) (restore func(), err error) {
 		raw.Iflag &^= unix.ICRNL | unix.INLCR | unix.IGNCR | unix.IXON
 		raw.Cc[unix.VMIN] = 1
 		raw.Cc[unix.VTIME] = 0
-		serr = unix.IoctlSetTermios(int(fd), ioctlSetTermios, &raw)
+		serr = unix.IoctlSetTermios(int(fd), ioctlSetTermiosFlush, &raw)
 	}); err != nil {
 		return nil, err
 	}

@@ -17,7 +17,7 @@ import (
 // [GO]); the fixtures follow 3.4 and 3.10.5.
 const (
 	devtoolsPaneAnswer = "\x1bP>|devtools 1.0 macmini\x1b\\\x1b[?62;22c"
-	libghosttyAnswer   = "\x1bP>|libghostty\x1b\\\x1b[?62;22c"
+	screenAnswer       = "\x1b[?1;2c" // GNU screen 5.0.2: DA1, no XTVERSION
 )
 
 // backends are the three columns of the matrix and of the feature test.
@@ -160,7 +160,7 @@ func (w *world) hubInPane(t *testing.T, b mux.Backend, args ...string) {
 
 type matrixRow struct {
 	name   string
-	client bool // a client start is allowed: rows 1, 1a and 1b
+	client bool // a client start is allowed: rows 1, 1a, 1b, 10 and 11
 	cells  map[mux.Backend]func(t *testing.T, w *world)
 }
 
@@ -187,7 +187,7 @@ func other(b mux.Backend) mux.Backend {
 // TestR3Matrix is the table of 10.2.1: eighteen contexts on three
 // backends. Each cell sets up the context, runs the command through
 // newRootCommand and asserts the cell and the three records. Over the whole
-// table a client start is recorded in the rows 1, 1a and 1b only.
+// table a client start is recorded in the rows 1, 1a, 1b, 10 and 11 only.
 func TestR3Matrix(t *testing.T) {
 	rows := []matrixRow{
 		{"1 plain terminal, attach", true, every(func(t *testing.T, w *world, b mux.Backend) {
@@ -276,14 +276,10 @@ func TestR3Matrix(t *testing.T) {
 			w.wantOpenedOnly(t, b, r, ui.Message("nested", string(b), "macmini"))
 			w.noClient()
 		})},
-		{"4 the terminal answers tmux or libghostty, attach", false, every(func(t *testing.T, w *world, b mux.Backend) {
+		{"4 the terminal answers tmux, attach", false, every(func(t *testing.T, w *world, b mux.Backend) {
 			w.use(b)
 			scriptedTerminal(t, tmuxPane)
 			wantResult(t, runCommand("attach"), 1, ui.Message("othermux", string(b), "tmux"))
-			// the guard does not name a libghostty host (P1-11): the words
-			// are those of a terminal it cannot tell
-			scriptedTerminal(t, libghosttyAnswer)
-			wantResult(t, runCommand("attach"), 1, ui.Message("unknown"))
 			w.nothingRan()
 		})},
 		{"5 inside this backend's pane, attach", false, every(func(t *testing.T, w *world, b mux.Backend) {
@@ -323,21 +319,27 @@ func TestR3Matrix(t *testing.T) {
 				w.noClient()
 			},
 		}},
-		{"10 inside screen or zellij, attach", false, every(func(t *testing.T, w *world, b mux.Backend) {
+		{"10 inside screen or zellij, attach", true, every(func(t *testing.T, w *world, b mux.Backend) {
 			w.use(b)
-			for _, f := range []struct{ name, variable string }{{"screen", "STY"}, {"zellij", "ZELLIJ"}} {
-				t.Setenv(f.variable, "1")
-				wantResult(t, runCommand("attach"), 1, ui.Message("othermux", string(b), f.name))
-				t.Setenv(f.variable, "")
+			for _, variable := range []string{"STY", "ZELLIJ"} {
+				t.Setenv(variable, "1")
+				scriptedTerminal(t, screenAnswer)
+				wantStatus(t, runCommand("attach"), 0)
+				if !w.started() {
+					t.Fatalf("attach with %s set started no client", variable)
+				}
+				t.Setenv(variable, "")
 				unsetEmptyMarks(t)
 			}
-			w.nothingRan()
 		})},
-		{"11 inside screen or zellij, switch", false, every(func(t *testing.T, w *world, b mux.Backend) {
+		{"11 inside screen or zellij, switch", true, every(func(t *testing.T, w *world, b mux.Backend) {
 			w.use(b)
 			t.Setenv("STY", "1234.pts-0.host")
-			w.wantOpenedOnly(t, b, runCommand("switch", "small"), ui.Message("othermux", string(b), "screen"))
-			w.noClient()
+			scriptedTerminal(t, screenAnswer)
+			wantStatus(t, runCommand("switch", "small"), 0)
+			if !w.started() {
+				t.Fatal("switch inside screen started no client")
+			}
 		})},
 		{"12 a clean environment in a tmux pane, switch", false, every(func(t *testing.T, w *world, b mux.Backend) {
 			w.use(b)

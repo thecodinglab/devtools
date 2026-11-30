@@ -1,7 +1,7 @@
 package e2e
 
-// The guard of R3 with the real binary (10.2.1): N1, N3, N5, N16 and the
-// plain terminal that passes.
+// The guard of R3 with the real binary (10.2.1): the client is kept out of
+// a devtools pane and of tmux, and starts in every other terminal.
 
 import (
 	"strings"
@@ -65,26 +65,30 @@ func TestGuardOpensHubInsidePane(t *testing.T) {
 	}
 }
 
-func TestGuardRefusesUnderScreenEnv(t *testing.T) {
+// attached starts `devtools attach` in a terminal of o on m, waits for the
+// client, and detaches it.
+func attached(t *testing.T, m *Machine, o TermOptions) {
+	t.Helper()
+	x := Attach(t, m, o)
+	eventually(t, 10*time.Second, "the client starts", func() bool {
+		return strings.Contains(rawOutput(x), altScreen) && m.Clients() == 1
+	})
+	x.Key("prefix+d")
+	if code, out := x.Exit(); code != 0 {
+		t.Errorf("detach: exit %d; output:\n%s", code, out)
+	}
+}
+
+func TestGuardAcceptsScreenAndZellij(t *testing.T) {
 	m := StartMachine(t, "desktop")
 	screen := In(m, Screen).Env
-	for _, mark := range []struct{ kv, where string }{
-		{screen[0], "screen"},
-		{"ZELLIJ=0", "zellij"},
-		{"ZELLIJ_SESSION_NAME=e2e", "zellij"},
-	} {
-		for _, cmd := range []string{"attach", "pick", "sessions", "agents"} {
-			name, _, _ := strings.Cut(mark.kv, "=")
-			t.Run(name+"/"+cmd, func(t *testing.T) {
-				// The terminal itself is plain (it answers as ghostty); the
-				// mark says screen or zellij runs around it.
-				o := TermOptions{Env: []string{mark.kv}, Identity: ghosttyIdentity}
-				refused(t, m, o, ui.Message("othermux", devtools, mark.where), cmd)
-			})
-		}
-	}
-	if st, ok := m.ServerStatus(); !ok || st.Clients != 0 {
-		t.Errorf("server status %+v (%v): an interactive connection was made", st, ok)
+	for _, kv := range []string{screen[0], "ZELLIJ=0", "ZELLIJ_SESSION_NAME=e2e"} {
+		name, _, _ := strings.Cut(kv, "=")
+		t.Run(name, func(t *testing.T) {
+			// The terminal answers as ghostty; the mark says screen or
+			// zellij runs around it, which the guard lets through.
+			attached(t, m, TermOptions{Env: []string{kv}, Identity: ghosttyIdentity})
+		})
 	}
 }
 
@@ -103,50 +107,31 @@ func TestGuardRefusesByProbeName(t *testing.T) {
 	}
 }
 
-func TestGuardRefusesSilentTerminal(t *testing.T) {
+func TestGuardAcceptsSilentTerminal(t *testing.T) {
 	m := StartMachine(t, "desktop")
 	o := overSSH("")
 	o.Silent = true
-	took := refused(t, m, o, ui.Message("unknown"), "attach")
-	// The probe waits 2 s for DA1 (3.4); a refusal long after that would be
-	// a hang, one before it did not wait.
-	if took < 1500*time.Millisecond || took > 6*time.Second {
-		t.Errorf("the refusal came after %v, want about 2 s", took)
+	start := time.Now()
+	attached(t, m, o)
+	// The probe waits 2 s for DA1 (3.4) and then lets the terminal in.
+	if took := time.Since(start); took < 1500*time.Millisecond {
+		t.Errorf("the client started after %v, before the probe's 2 s", took)
 	}
-	t.Logf("a silent terminal was refused after %v", took)
 }
 
 func TestGuardAcceptsPlainTerminal(t *testing.T) {
 	m := StartMachine(t, "desktop")
-	attached := func(t *testing.T, o TermOptions) {
-		t.Helper()
-		x := Attach(t, m, o)
-		eventually(t, 10*time.Second, "the client starts", func() bool {
-			return strings.Contains(rawOutput(x), altScreen) && m.Clients() == 1
-		})
-		x.Key("prefix+d")
-		if code, out := x.Exit(); code != 0 {
-			t.Errorf("detach: exit %d; output:\n%s", code, out)
-		}
-	}
 	t.Run("ghostty", func(t *testing.T) {
 		if id := In(m, Plain).Identity; !strings.HasPrefix(id, "ghostty ") {
 			t.Fatalf("the plain identity is %q", id)
 		}
-		attached(t, In(m, Plain))
+		attached(t, m, In(m, Plain))
 	})
-	t.Run("DA1 without XTVERSION is refused", func(t *testing.T) {
-		refused(t, m, overSSH(""), ui.Message("unknown"), "attach")
+	// The Linux console answers DA1 and not XTVERSION.
+	t.Run("DA1 without XTVERSION", func(t *testing.T) {
+		attached(t, m, overSSH(""))
 	})
-	t.Run("DA1 without XTVERSION with DEVTOOLS_TRUST_TERMINAL=1", func(t *testing.T) {
-		o := overSSH("")
-		o.Env = append(o.Env, "DEVTOOLS_TRUST_TERMINAL=1")
-		attached(t, o)
-	})
-	t.Run("DEVTOOLS_TRUST_TERMINAL=1 lets nothing else in", func(t *testing.T) {
-		o := overSSH(In(m, DevtoolsPaneOverSSH).Identity)
-		o.Env = append(o.Env, "DEVTOOLS_TRUST_TERMINAL=1")
-		host := o.Identity[strings.LastIndexByte(o.Identity, ' ')+1:]
-		refused(t, m, o, ui.Message("nested", devtools, host), "attach")
+	t.Run("a relay that names itself libghostty", func(t *testing.T) {
+		attached(t, m, overSSH(herdrIdentity))
 	})
 }

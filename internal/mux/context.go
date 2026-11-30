@@ -9,17 +9,15 @@ const (
 	InDevtools Where = iota
 	InTmux
 	InHerdr
-	InForeign  // screen or zellij
 	Ambiguous  // several live marks, none matching this terminal
 	InTerminal // no live mark; stdin and stdout are terminals
 	NoTerminal // no live mark; not a terminal
 )
 
 type Context struct {
-	Where   Where
-	Foreign string    // "screen" or "zellij" when InForeign
-	Marks   []Backend // the live marks when Ambiguous
-	Dead    []string  // marker variables that are set but dead
+	Where Where
+	Marks []Backend // the live marks when Ambiguous
+	Dead  []string  // marker variables that are set but dead
 }
 
 // Inside reports the backend whose pane this is: a backend and true for
@@ -66,26 +64,21 @@ const (
 	envTmuxPane       = "TMUX_PANE"
 	envHerdr          = "HERDR_ENV"
 	envHerdrSocket    = "HERDR_SOCKET_PATH"
-	envScreen         = "STY"
-	envZellij         = "ZELLIJ"
-	envZellijSession  = "ZELLIJ_SESSION_NAME"
 )
 
 // mark is one multiplexer whose trace is in the environment and whose
 // check did not answer Dead.
 type mark struct {
 	where   Where
-	backend Backend // "" for a foreign mark
-	foreign string  // "screen" or "zellij" for a foreign mark
-	matches bool    // this terminal is the mark's pane
+	backend Backend
+	matches bool // this terminal is the mark's pane
 }
 
 // Detect finds where a command runs. It is pure: it reads the environment
 // and the machine only through f.
 //
 // It decides in four steps: (1) with f.HasTTY, a live mark whose pane is
-// this terminal; (2) otherwise exactly one live mark, or InForeign for a
-// foreign one; (3) with no live mark InTerminal or NoTerminal; (4) several
+// this terminal; (2) otherwise exactly one live mark; (3) with no live mark InTerminal or NoTerminal; (4) several
 // live marks and none matching is Ambiguous. A mark is live unless its
 // check answered Dead: Unknown, a check that did not finish, counts as
 // live, so a slow or hung multiplexer is never treated as gone (N18). In
@@ -155,14 +148,8 @@ func Detect(f Facts) Context {
 		}
 	}
 
-	// screen and zellij: always live, never match. The two variables of
-	// zellij are one mark.
-	if getenv(envScreen) != "" {
-		live = append(live, mark{where: InForeign, foreign: "screen"})
-	}
-	if getenv(envZellij) != "" || getenv(envZellijSession) != "" {
-		live = append(live, mark{where: InForeign, foreign: "zellij"})
-	}
+	// screen, zellij and every other multiplexer leave no mark: a command
+	// in one of their panes runs as in a plain terminal.
 
 	// Step 1: the mark whose pane is this terminal. A terminal device
 	// belongs to one pane, so at most one matches; should the facts say
@@ -184,13 +171,11 @@ func Detect(f Facts) Context {
 	// Step 4: several live marks, none matching.
 	var marks []Backend
 	for _, m := range live {
-		if m.backend != "" {
-			marks = append(marks, m.backend)
-		}
+		marks = append(marks, m.backend)
 	}
 	return Context{Where: Ambiguous, Marks: marks, Dead: dead}
 }
 
 func (m mark) context(dead []string) Context {
-	return Context{Where: m.where, Foreign: m.foreign, Dead: dead}
+	return Context{Where: m.where, Dead: dead}
 }

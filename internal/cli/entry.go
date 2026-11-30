@@ -27,11 +27,6 @@ var checkGuard = guard.Check
 // probe (3.4 c: 2 s).
 const probeTimeout = 2 * time.Second
 
-// unknownTerminal is the guard's Where for a refusal that cannot name the
-// multiplexer: a silent terminal, DA1 without XTVERSION, a relay of an
-// unknown name (guard.Nested, 5.3.7).
-const unknownTerminal = "unknown terminal"
-
 // show is the one routine behind every command that shows a session: new,
 // clone, migrate, work <branch>, switch <name>, session-open and a pick of
 // the legacy hub. By context, with m the selected backend:
@@ -40,8 +35,7 @@ const unknownTerminal = "unknown terminal"
 //   - InTerminal: guard.Check with Context.Dead as dead; passed, m.Enter
 //     with the session as the target; refused, m.Show (which needs
 //     detached-open) and then the nested or othermux words, status 0;
-//   - NoTerminal: m.Show;
-//   - InForeign: m.Show, then the othermux words.
+//   - NoTerminal: m.Show.
 //
 // An *mux.ErrUnsupported of m.Show (the backend cannot open a session where
 // no window shows the caller) becomes the unsupported words, which say that
@@ -77,10 +71,6 @@ func (a *app) show(dir, name string) (mux.Shown, error) {
 		return shown, err
 	case mux.NoTerminal:
 		return showWords(m.Show(dir, name))
-	case mux.InForeign:
-		shown, err := showWords(m.Show(dir, name))
-		a.say(ui.Message("othermux", string(m.Name()), c.Foreign))
-		return shown, err
 	}
 	// Ambiguous never gets here: Select ends it with *mux.ErrAmbiguous.
 	return 0, fmt.Errorf("devtools: no routine for the context %d", c.Where)
@@ -90,8 +80,8 @@ func (a *app) show(dir, name string) (mux.Shown, error) {
 // outside a multiplexer. Inside the selected backend it opens that
 // backend's hub in the caller's window (an entry without Hub: the hub in
 // mode all); in a plain terminal it runs the guard and, when it passed,
-// m.Enter; without a terminal and inside screen or zellij it refuses with
-// status 1 and calls nothing on the multiplexer.
+// m.Enter; without a terminal it refuses with status 1 and calls nothing on
+// the multiplexer.
 func (a *app) enter(e mux.Entry) error {
 	m, c, err := a.multiplexer()
 	if err != nil {
@@ -113,8 +103,6 @@ func (a *app) enter(e mux.Entry) error {
 		return enterWords(m.Enter(pass, e))
 	case mux.NoTerminal:
 		return words(ui.Message("notty"))
-	case mux.InForeign:
-		return words(ui.Message("othermux", string(m.Name()), c.Foreign))
 	}
 	return fmt.Errorf("devtools: no routine for the context %d", c.Where)
 }
@@ -128,17 +116,15 @@ func (a *app) checkTerminal(c mux.Context) (*guard.Pass, *guard.Nested, error) {
 		return nil, nil, err
 	}
 	defer done()
-	trust := os.Getenv("DEVTOOLS_TRUST_TERMINAL") == "1"
-	return checkGuard(tty, os.Environ(), c.Dead, probeTimeout, trust)
+	return checkGuard(tty, os.Environ(), c.Dead, probeTimeout)
 }
 
 // refusalWords is what a person reads when the guard refused, or could not
-// ask the terminal: the nested words for a devtools pane, the unknown words
-// for a terminal that did not say what it is, and the othermux words for
-// the multiplexer it named.
+// ask the terminal: the nested words for a devtools pane, the othermux words
+// for tmux, and the unknown words for a terminal that could not be asked.
 func refusalWords(b mux.Backend, n *guard.Nested, err error) string {
 	switch {
-	case err != nil || n == nil || n.Where == unknownTerminal:
+	case err != nil || n == nil:
 		return ui.Message("unknown")
 	case n.Where == "devtools":
 		return ui.Message("nested", string(b), n.Host)

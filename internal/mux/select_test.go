@@ -13,7 +13,6 @@ var everyContext = []Context{
 	{Where: InDevtools},
 	{Where: InTmux},
 	{Where: InHerdr},
-	{Where: InForeign, Foreign: "screen"},
 	{Where: Ambiguous, Marks: []Backend{Devtools, Tmux}},
 	{Where: InTerminal, Dead: []string{"TMUX"}},
 	{Where: NoTerminal},
@@ -131,7 +130,7 @@ func TestSelectNamesTheSourceOfARejectedName(t *testing.T) {
 		{Context{Where: InTerminal}, Choice{Env: "screen"}, `DEVTOOLS_MULTIPLEXER: unknown multiplexer "screen", want devtools, tmux or herdr`},
 		{Context{Where: InTerminal}, Choice{Env: "screen", Config: "tmux"}, `DEVTOOLS_MULTIPLEXER: unknown multiplexer "screen", want devtools, tmux or herdr`},
 		{Context{Where: NoTerminal}, Choice{Config: "zellij"}, `config multiplexer: unknown multiplexer "zellij", want devtools, tmux or herdr`},
-		{Context{Where: InForeign, Foreign: "screen"}, Choice{Config: "Tmux"}, `config multiplexer: unknown multiplexer "Tmux", want devtools, tmux or herdr`},
+		{Context{Where: InTerminal, Dead: []string{"TMUX"}}, Choice{Config: "Tmux"}, `config multiplexer: unknown multiplexer "Tmux", want devtools, tmux or herdr`},
 		{Context{Where: InTmux}, Choice{Env: "screen"}, `DEVTOOLS_MULTIPLEXER: unknown multiplexer "screen", want devtools, tmux or herdr`},
 	} {
 		b, err := Select(tt.c, tt.ch, all)
@@ -148,7 +147,7 @@ func TestSelectNamesTheSourceOfARejectedName(t *testing.T) {
 
 func TestSelectInATerminalTakesTheVariableThenTheConfig(t *testing.T) {
 	all := func(Backend) error { return nil }
-	for _, c := range []Context{{Where: InTerminal}, {Where: NoTerminal}, {Where: InForeign, Foreign: "zellij"}} {
+	for _, c := range []Context{{Where: InTerminal}, {Where: NoTerminal}} {
 		for _, tt := range []struct {
 			ch   Choice
 			want Backend
@@ -249,7 +248,7 @@ func TestAnUnavailableBackendIsAnErrorNotAFallback(t *testing.T) {
 			{"by the variable in a terminal", Context{Where: InTerminal}, Choice{Env: string(named)}},
 			{"by the variable without a terminal", Context{Where: NoTerminal}, Choice{Env: string(named), Config: "tmux"}},
 			{"by the config in a terminal", Context{Where: InTerminal}, Choice{Config: string(named)}},
-			{"by the config in screen", Context{Where: InForeign, Foreign: "screen"}, Choice{Config: string(named)}},
+			{"by the config behind a dead mark", Context{Where: InTerminal, Dead: []string{"TMUX"}}, Choice{Config: string(named)}},
 		}
 		inside := map[Backend]Where{Devtools: InDevtools, Tmux: InTmux, Herdr: InHerdr}[named]
 		for _, e := range []string{"", string(named)} {

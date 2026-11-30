@@ -177,7 +177,7 @@ func (o *ordinaryTerminal) Read(p []byte) (int, error) {
 func realPass(t *testing.T) *guard.Pass {
 	t.Helper()
 	term := &ordinaryTerminal{pending: []byte("\x1bP>|ghostty 1.2.3\x1b\\\x1b[?62;22c"), ready: make(chan struct{})}
-	pass, nested, err := guard.Check(term, []string{"TERM=xterm-ghostty", "HOME=/nonexistent"}, nil, 2*time.Second, false)
+	pass, nested, err := guard.Check(term, []string{"TERM=xterm-ghostty", "HOME=/nonexistent"}, nil, 2*time.Second)
 	if err != nil || nested != nil || !pass.Valid() {
 		t.Fatalf("guard.Check = %v, %+v, %v; want a valid pass", pass.Valid(), nested, err)
 	}

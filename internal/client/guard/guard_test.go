@@ -12,10 +12,6 @@ func TestEnvRefusesEachMultiplexerVariable(t *testing.T) {
 	cases := []struct{ name, where string }{
 		{"DEVTOOLS_PANE", "devtools"},
 		{"TMUX", "tmux"},
-		{"STY", "screen"},
-		{"ZELLIJ", "zellij"},
-		{"ZELLIJ_SESSION_NAME", "zellij"},
-		{"HERDR_ENV", "herdr"},
 	}
 	for _, c := range cases {
 		for _, value := range []string{"1", "/tmp/x,1,0", ""} {
@@ -35,8 +31,8 @@ func TestEnvRefusesEachMultiplexerVariable(t *testing.T) {
 		t.Error("Env with TMUX listed twice passed")
 	}
 	// Several markers: the first of the fixed order is named.
-	if n := Env([]string{"HERDR_ENV=1", "TMUX=x", "DEVTOOLS_PANE=p1"}, nil); n == nil || n.Where != "devtools" {
-		t.Errorf("Env with three markers = %+v, want devtools", n)
+	if n := Env([]string{"TMUX=x", "DEVTOOLS_PANE=p1"}, nil); n == nil || n.Where != "devtools" {
+		t.Errorf("Env with both markers = %+v, want devtools", n)
 	}
 }
 
@@ -49,8 +45,10 @@ func TestEnvPassesACleanEnvironment(t *testing.T) {
 		testkit.CleanEnv("/tmp/home",
 			"TMUX_PANE=%0", "TMUX_TMPDIR=/tmp/t", "TERM=tmux-256color", "TERM_PROGRAM=tmux",
 			"HERDR_SOCKET_PATH=/tmp/h.sock", "HERDR_PANE_ID=3", "DEVTOOLS_SOCKET=/tmp/d.sock",
-			"DEVTOOLS_TTY=/dev/pts/3", "WINDOW=0", "NVIM=/tmp/nvim.sock", "DEVTOOLS_TRUST_TERMINAL=1",
+			"DEVTOOLS_TTY=/dev/pts/3", "WINDOW=0", "NVIM=/tmp/nvim.sock",
 			"MYTMUX=1", "tmux=1", "XTMUX=1"),
+		// Every other multiplexer gets a client.
+		testkit.CleanEnv("/tmp/home", "STY=1.x", "ZELLIJ=0", "ZELLIJ_SESSION_NAME=main", "HERDR_ENV=1"),
 	}
 	for _, env := range envs {
 		if n := Env(env, nil); n != nil {
@@ -120,7 +118,6 @@ func TestCheckGivesAPassOnlyWhenNothingRefused(t *testing.T) {
 		dead    []string
 		tty     func(t *testing.T) *fakeTerm
 		failing bool
-		trust   bool
 		want    string // "pass", "nested" or "error"
 		where   string
 		probed  bool // the terminal was asked
@@ -128,9 +125,9 @@ func TestCheckGivesAPassOnlyWhenNothingRefused(t *testing.T) {
 		{name: "a refusing environment", env: testkit.CleanEnv("/tmp/home", "TMUX=/tmp/s,1,0"),
 			tty:  func(t *testing.T) *fakeTerm { return newFakeTerm(t, nil, []string{answerTerminal}) },
 			want: "nested", where: "tmux"},
-		{name: "a refusing environment with trust", env: testkit.CleanEnv("/tmp/home", "STY=1.x"), trust: true,
-			tty:  func(t *testing.T) *fakeTerm { return newFakeTerm(t, nil, []string{answerTerminal}) },
-			want: "nested", where: "screen"},
+		{name: "inside screen", env: testkit.CleanEnv("/tmp/home", "STY=1.x"),
+			tty:  func(t *testing.T) *fakeTerm { return newFakeTerm(t, nil, []string{answerScreen}) },
+			want: "pass", probed: true},
 		{name: "a refusing answer", env: clean,
 			tty:  func(t *testing.T) *fakeTerm { return newFakeTerm(t, nil, []string{answerDevtools}) },
 			want: "nested", where: "devtools", probed: true},
@@ -138,11 +135,10 @@ func TestCheckGivesAPassOnlyWhenNothingRefused(t *testing.T) {
 			dead: []string{"DEVTOOLS_PANE"},
 			tty:  func(t *testing.T) *fakeTerm { return newFakeTerm(t, nil, []string{answerDevtools}) },
 			want: "nested", where: "devtools", probed: true},
-		{name: "a silent terminal", env: clean, trust: true,
+		{name: "a silent terminal", env: clean,
 			tty:  func(t *testing.T) *fakeTerm { return newFakeTerm(t, nil, nil) },
-			want: "nested", where: "unknown terminal", probed: true},
+			want: "pass", probed: true},
 		{name: "a probe error", env: clean, failing: true, want: "error"},
-		{name: "a probe error with trust", env: clean, failing: true, trust: true, want: "error"},
 		{name: "a terminal that hangs up", env: clean,
 			tty: func(t *testing.T) *fakeTerm {
 				f := newFakeTerm(t, nil, []string{"\x1bP>|ghos"})
@@ -157,8 +153,8 @@ func TestCheckGivesAPassOnlyWhenNothingRefused(t *testing.T) {
 			dead: []string{"TMUX"},
 			tty:  func(t *testing.T) *fakeTerm { return newFakeTerm(t, nil, []string{answerTerminal}) },
 			want: "pass", probed: true},
-		{name: "a DA1-only terminal with trust", env: clean, trust: true,
-			tty:  func(t *testing.T) *fakeTerm { return newFakeTerm(t, nil, []string{answerScreen}) },
+		{name: "the Linux console", env: testkit.CleanEnv("/tmp/home", "TERM=linux"),
+			tty:  func(t *testing.T) *fakeTerm { return newFakeTerm(t, nil, []string{answerLinux}) },
 			want: "pass", probed: true},
 	}
 	for _, c := range cases {
@@ -168,10 +164,10 @@ func TestCheckGivesAPassOnlyWhenNothingRefused(t *testing.T) {
 			var nested *Nested
 			var err error
 			if c.failing {
-				pass, nested, err = Check(failingTerm{}, c.env, c.dead, 200*time.Millisecond, c.trust)
+				pass, nested, err = Check(failingTerm{}, c.env, c.dead, 200*time.Millisecond)
 			} else {
 				tty = c.tty(t)
-				pass, nested, err = Check(tty, c.env, c.dead, 200*time.Millisecond, c.trust)
+				pass, nested, err = Check(tty, c.env, c.dead, 200*time.Millisecond)
 			}
 			set := 0
 			if pass != nil {
@@ -215,11 +211,11 @@ func TestCheckGivesAPassOnlyWhenNothingRefused(t *testing.T) {
 
 func TestEveryPassOfCheckIsValidAndNew(t *testing.T) {
 	env := testkit.CleanEnv("/tmp/home")
-	p1, _, err := Check(newFakeTerm(t, nil, []string{answerTerminal}), env, nil, time.Second, false)
+	p1, _, err := Check(newFakeTerm(t, nil, []string{answerTerminal}), env, nil, time.Second)
 	if err != nil || !p1.Valid() {
 		t.Fatalf("first Check: %v, %v", p1, err)
 	}
-	p2, _, err := Check(newFakeTerm(t, nil, []string{answerTerminal}), env, nil, time.Second, false)
+	p2, _, err := Check(newFakeTerm(t, nil, []string{answerTerminal}), env, nil, time.Second)
 	if err != nil || !p2.Valid() {
 		t.Fatalf("second Check: %v, %v", p2, err)
 	}

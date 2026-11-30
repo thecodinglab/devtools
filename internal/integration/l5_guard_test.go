@@ -50,25 +50,38 @@ func TestTheClientRefusesInsideAPane(t *testing.T) {
 	}
 }
 
-func TestTheClientRefusesWithTmuxOrHerdrInTheEnvironment(t *testing.T) {
+func TestTheClientRefusesWithTmuxInTheEnvironment(t *testing.T) {
 	// No server runs: the guard refuses before anything is dialled, and it
 	// does not detect contexts, so a live or dead TMUX is the same to it.
-	for _, c := range []struct{ env, where string }{
-		{"TMUX=/tmp/tmux-1000/default,1234,0", "tmux"},
-		{"TMUX=", "tmux"},
-		{"HERDR_ENV=1", "herdr"},
-		{"STY=1234.pts-0.host", "screen"},
-		{"ZELLIJ=0", "zellij"},
-	} {
-		t.Run(c.env, func(t *testing.T) {
+	for _, env := range []string{"TMUX=/tmp/tmux-1000/default,1234,0", "TMUX="} {
+		t.Run(env, func(t *testing.T) {
 			s := newL5(t, "")
-			x := s.attachWith(termtest.Options{}, c.env)
-			line := refusedWith(t, x, refusedPrefix+c.where+": ")
-			if !strings.Contains(line, oneLine(ui.Message("othermux", "devtools", c.where))) {
+			x := s.attachWith(termtest.Options{}, env)
+			line := refusedWith(t, x, refusedPrefix+"tmux: ")
+			if !strings.Contains(line, oneLine(ui.Message("othermux", "devtools", "tmux"))) {
 				t.Fatalf("the refusal %q does not carry the othermux words", line)
 			}
 		})
 	}
+}
+
+func TestTheClientStartsInsideAnyOtherMultiplexer(t *testing.T) {
+	// No server runs: a client the guard let through says so in one line.
+	for _, env := range []string{"HERDR_ENV=1", "STY=1234.pts-0.host", "ZELLIJ=0"} {
+		t.Run(env, func(t *testing.T) {
+			s := newL5(t, "")
+			x := s.attachWith(termtest.Options{Cols: 200}, env)
+			refusedWith(t, x, noServerPrefix)
+		})
+	}
+}
+
+func TestTheClientRefusesATerminalThatAnswersAsTmux(t *testing.T) {
+	// A tmux pane reached over ssh: no variable survives, the terminal
+	// answers XTVERSION as tmux.
+	s := newL5(t, "")
+	x := s.attachWith(termtest.Options{Name: "tmux 3.8"})
+	refusedWith(t, x, refusedPrefix+"tmux: ")
 }
 
 func TestTheClientRefusesATerminalThatAnswersAsDevtools(t *testing.T) {
@@ -85,17 +98,15 @@ func TestTheClientRefusesATerminalThatAnswersAsDevtools(t *testing.T) {
 	}
 }
 
-func TestTheClientFailsClosedOnASilentTerminal(t *testing.T) {
-	s := newL5(t, "hex")
+func TestTheClientStartsOnASilentTerminal(t *testing.T) {
+	// A terminal that answers nothing is not one the guard refuses: once the
+	// probe's time is up the client goes on, here to find no server.
+	s := newL5(t, "")
 	start := time.Now()
-	x := s.attachWith(termtest.Options{Silent: true})
-	refusedWith(t, x, refusedPrefix+"unknown terminal: ")
+	x := s.attachWith(termtest.Options{Cols: 200, Silent: true})
+	refusedWith(t, x, noServerPrefix)
 	if d := time.Since(start); d < attachProbeTimeout {
-		t.Fatalf("the refusal came after %v, before the probe's %v", d, attachProbeTimeout)
-	}
-	// The refused client dialled nothing.
-	if snap := stateGet(t, oneshot(t, s.srv.socket())); len(snap.Sessions) != 0 {
-		t.Fatalf("the refused client opened sessions: %+v", snap.Sessions)
+		t.Fatalf("the client went on after %v, before the probe's %v", d, attachProbeTimeout)
 	}
 }
 

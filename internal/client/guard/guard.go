@@ -14,19 +14,18 @@ import (
 // multiplexer, and what Nested.Where then names.
 type marker struct{ name, where string }
 
-// markers are the variables of 3.4 c and 5.3.7, in the order Env tests them.
-// The order decides which one Env names when several are set.
+// markers are the variables of the two multiplexers a client never starts
+// inside, in the order Env tests them: devtools itself, whose window would
+// show itself, and tmux, whose key table claims the same chords. Every
+// other terminal, another multiplexer included, gets a client. The order
+// decides which one Env names when both are set.
 var markers = []marker{
 	{"DEVTOOLS_PANE", "devtools"},
 	{"TMUX", "tmux"},
-	{"STY", "screen"},
-	{"ZELLIJ", "zellij"},
-	{"ZELLIJ_SESSION_NAME", "zellij"},
-	{"HERDR_ENV", "herdr"},
 }
 
 // Env refuses when a marker variable is set and not listed in dead.
-// Markers: DEVTOOLS_PANE, TMUX, STY, ZELLIJ, ZELLIJ_SESSION_NAME, HERDR_ENV.
+// Markers: DEVTOOLS_PANE, TMUX.
 //
 // env is a list in the form of os.Environ. A marker counts as set when it
 // is present at all, also with an empty value, and when any of several
@@ -58,32 +57,16 @@ func listed(names []string, name string) bool {
 	return false
 }
 
-// unknownTerminal is the Where of every refusal that cannot name the
-// multiplexer: a silent terminal, DA1 without XTVERSION, and the names of a
-// relay that is not one of the three backends.
-const unknownTerminal = "unknown terminal"
-
 // refused is the list of XTVERSION names Answer.Nested refuses, matched as
 // a prefix of the name, without regard to case and after leading blanks.
+// The answer reaches through ssh, where the environment does not.
 //
 // devtools: a devtools pane, which answers "devtools <version> <host>".
 // tmux: a tmux pane or popup; tmux 3.8 answers "tmux 3.8" itself whether a
 // client is attached or not (E6, report 10 T14).
-// libghostty: the answer of libghostty-vt when its host set no XTVERSION
-// callback (E6), so some multiplexer or embedder that did not name itself.
-// It names no backend, because which program it is cannot be told.
-// libvterm: neovim's :terminal, which answered "libvterm(0.3)" (E6, the one
-// relay that answered with a name of its own).
-//
-// provisional E6: the rows of E6 that need the user (a real ghostty window,
-// ssh localhost, a herdr pane and popup, the Macs) are pending [GO]. That
-// an unpatched herdr pane answers "libghostty" is UNVERIFIED (report 10,
-// Hd8); if herdr answers with a name of its own, that name is added here.
 var refused = []struct{ prefix, where string }{
 	{"devtools", "devtools"},
 	{"tmux", "tmux"},
-	{"libghostty", unknownTerminal},
-	{"libvterm", unknownTerminal},
 }
 
 // refusedName returns the Where of a name on the list, and false for a name
@@ -98,27 +81,17 @@ func refusedName(name string) (string, bool) {
 	return "", false
 }
 
-// Nested is nil only for an XTVERSION name that is not on the list, or, with
-// trust (DEVTOOLS_TRUST_TERMINAL=1), for DA1 without XTVERSION.
-//
-// A name that is empty or blank counts as no XTVERSION answer. Without any
-// answer the terminal is refused whatever trust says (fail closed), and
-// trust never admits a name on the list.
-func (a Answer) Nested(trust bool) *Nested {
-	name := strings.TrimLeft(a.XTVersion, " \t")
-	if strings.TrimSpace(name) == "" {
-		if a.DA1 && trust {
-			return nil
-		}
-		return &Nested{Where: unknownTerminal}
-	}
-	where, ok := refusedName(name)
+// Nested is nil unless the XTVERSION name is on the list. A terminal that
+// does not name itself (the Linux console answers DA1 only, some answer
+// nothing) gets a client: what the guard keeps out are the two it knows.
+func (a Answer) Nested() *Nested {
+	where, ok := refusedName(a.XTVersion)
 	if !ok {
 		return nil
 	}
 	n := &Nested{Where: where}
 	if where == "devtools" {
-		n.Host = devtoolsHost(name)
+		n.Host = devtoolsHost(a.XTVersion)
 	}
 	return n
 }
@@ -149,7 +122,7 @@ func devtoolsHost(name string) string {
 // When Env refuses, the terminal is not touched. tty must be the terminal
 // the client would draw on, in raw mode (without it the answers wait in the
 // line discipline and are echoed); see Probe for the read deadline.
-func Check(tty io.ReadWriter, env, dead []string, timeout time.Duration, trust bool) (*Pass, *Nested, error) {
+func Check(tty io.ReadWriter, env, dead []string, timeout time.Duration) (*Pass, *Nested, error) {
 	if n := Env(env, dead); n != nil {
 		return nil, n, nil
 	}
@@ -157,7 +130,7 @@ func Check(tty io.ReadWriter, env, dead []string, timeout time.Duration, trust b
 	if err != nil {
 		return nil, nil, err
 	}
-	if n := a.Nested(trust); n != nil {
+	if n := a.Nested(); n != nil {
 		return nil, n, nil
 	}
 	// The only place in the tree that makes a valid Pass

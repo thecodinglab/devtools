@@ -83,7 +83,7 @@ func TestTmuxShowInsideSwitchesTheClient(t *testing.T) {
 }
 
 func TestTmuxShowOutsideCreatesDetached(t *testing.T) {
-	for _, c := range []mux.Context{inTerminal, {Where: mux.NoTerminal}, {Where: mux.InForeign, Foreign: "screen"}} {
+	for _, c := range []mux.Context{inTerminal, {Where: mux.NoTerminal}} {
 		t.Run("where="+whereName(c.Where), func(t *testing.T) {
 			log := installFakeTmux(t)
 			shown, err := openTmux(t, c).Show("/work/proj/feat", "proj-feat")
@@ -109,7 +109,7 @@ func TestTmuxShowOutsideCreatesDetached(t *testing.T) {
 }
 
 func whereName(w mux.Where) string {
-	return [...]string{"devtools", "tmux", "herdr", "foreign", "ambiguous", "terminal", "no-terminal"}[w]
+	return [...]string{"devtools", "tmux", "herdr", "ambiguous", "terminal", "no-terminal"}[w]
 }
 
 func TestTmuxLeaveClosesForRemoval(t *testing.T) {

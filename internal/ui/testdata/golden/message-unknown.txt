@@ -1,1 +1,1 @@
-devtools could not tell what this terminal is, so it did not start.
+devtools could not ask this terminal what it is, so it did not start.

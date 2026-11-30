@@ -1046,18 +1046,11 @@ func selectionWords(err error) error {
 }
 
 // ambiguousNames are the two names the ambiguous words give: the live
-// backends of the context, then screen or zellij when their mark is set
-// (they are live whenever set, and Context.Marks lists backends only).
+// backends of the context.
 func ambiguousNames(marks []mux.Backend) []string {
 	var names []string
 	for _, b := range marks {
 		names = append(names, string(b))
-	}
-	if os.Getenv("STY") != "" {
-		names = append(names, "screen")
-	}
-	if os.Getenv("ZELLIJ") != "" || os.Getenv("ZELLIJ_SESSION_NAME") != "" {
-		names = append(names, "zellij")
 	}
 	// Detect makes a context ambiguous only with two live marks, so this
 	// only keeps the words from failing on a context built by hand.

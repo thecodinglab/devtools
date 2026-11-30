@@ -112,7 +112,7 @@ func TestDevtoolsShowSwitchesTheWindowOfThePane(t *testing.T) {
 }
 
 func TestDevtoolsShowWithoutAPaneOpensOnly(t *testing.T) {
-	for _, c := range []mux.Context{inTerminal, {Where: mux.NoTerminal}, {Where: mux.InForeign, Foreign: "screen"}} {
+	for _, c := range []mux.Context{inTerminal, {Where: mux.NoTerminal}} {
 		t.Run(whereName(c.Where), func(t *testing.T) {
 			f := newFakeServer(t, paneSnapshot)
 			// a pane variable that is set decides nothing outside a pane

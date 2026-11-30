@@ -97,7 +97,7 @@ func oneLine(s string) string {
 //
 // The guard runs as in internal/cli/entry.go: the environment check with no
 // dead marks, then the probe of the terminal through a descriptor of its
-// own in raw mode, DEVTOOLS_TRUST_TERMINAL as the trust switch. A refusal is
+// own in raw mode. A refusal is
 // one line, "refused: <where>[ <host>]: <words>", and exit 1. No server is
 // "noserver: <words>" and exit 1. Detach is exit 0.
 func helperAttach(args []string) int {
@@ -185,8 +185,7 @@ func attachGuard() (*guard.Pass, *guard.Nested, error) {
 		return nil, nil, rerr
 	}
 	defer sc.Control(func(fd uintptr) { term.Restore(fd, st) })
-	trust := os.Getenv("DEVTOOLS_TRUST_TERMINAL") == "1"
-	return guard.Check(tty, os.Environ(), nil, attachProbeTimeout, trust)
+	return guard.Check(tty, os.Environ(), nil, attachProbeTimeout)
 }
 
 // refusalLine names where the guard found the terminal and the words a
@@ -201,8 +200,6 @@ func refusalLine(n *guard.Nested) string {
 	}
 	var words string
 	switch n.Where {
-	case "unknown terminal":
-		words = ui.Message("unknown")
 	case "devtools":
 		host := n.Host
 		if host == "" {

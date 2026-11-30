@@ -27,7 +27,7 @@ var fakes = map[string]func(args []string) int{
 // can reach a multiplexer of the developer.
 var markVars = []string{
 	"DEVTOOLS_PANE", "DEVTOOLS_SOCKET", "DEVTOOLS_TTY", envMultiplexer, "DEVTOOLS_CONFIG",
-	"DEVTOOLS_ROOT", "DEVTOOLS_TRUST_TERMINAL", "DEVTOOLS_PASS_ENV",
+	"DEVTOOLS_ROOT", "DEVTOOLS_PASS_ENV",
 	"TMUX", "TMUX_PANE", "TMUX_TMPDIR", "STY", "WINDOW",
 }
 

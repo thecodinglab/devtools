@@ -29,7 +29,7 @@ type deadliner interface {
 //
 // It writes the two queries in one write and reads until the DA1 answer
 // arrives or the timeout ends; a terminal that is silent is not an error,
-// it is an Answer without anything in it, which Answer.Nested refuses.
+// it is an Answer without anything in it, which Answer.Nested passes.
 // Every byte that is not one of the two answers (keys typed meanwhile,
 // other answers) is read and discarded, also what follows the DA1 answer in
 // the same read. The error is for a terminal that could not be asked: a

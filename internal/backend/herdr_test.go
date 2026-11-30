@@ -28,7 +28,7 @@ func wantHerdrCalls(t *testing.T, log string, want ...string) {
 }
 
 func TestHerdrShowOutsideIsUnsupported(t *testing.T) {
-	for _, c := range []mux.Context{inTerminal, {Where: mux.NoTerminal}, {Where: mux.InForeign, Foreign: "zellij"}} {
+	for _, c := range []mux.Context{inTerminal, {Where: mux.NoTerminal}} {
 		t.Run("where="+whereName(c.Where), func(t *testing.T) {
 			log := installFakeHerdr(t, "", "", true)
 			_, err := openHerdr(t, c).Show("/work/proj/feat", "proj-feat")

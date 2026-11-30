@@ -94,7 +94,7 @@ func env(parts ...map[string]string) map[string]string {
 }
 
 func equalContext(a, b Context) bool {
-	return a.Where == b.Where && a.Foreign == b.Foreign &&
+	return a.Where == b.Where &&
 		slices.Equal(a.Marks, b.Marks) && slices.Equal(a.Dead, b.Dead)
 }
 
@@ -169,29 +169,9 @@ func TestDetect(t *testing.T) {
 			want:  Context{Where: InTmux},
 		},
 		{
-			name:  "STY alone is InForeign with its name",
-			world: world{env: map[string]string{"STY": "1234.pts-1.host"}, terminal: true, hasTTY: true},
-			want:  Context{Where: InForeign, Foreign: "screen"},
-		},
-		{
-			name:  "ZELLIJ alone is InForeign zellij",
-			world: world{env: map[string]string{"ZELLIJ": "0"}, terminal: true, hasTTY: true},
-			want:  Context{Where: InForeign, Foreign: "zellij"},
-		},
-		{
-			name:  "ZELLIJ_SESSION_NAME alone is InForeign zellij",
-			world: world{env: map[string]string{"ZELLIJ_SESSION_NAME": "main"}, terminal: true, hasTTY: true},
-			want:  Context{Where: InForeign, Foreign: "zellij"},
-		},
-		{
-			name:  "the two variables of zellij are one mark",
-			world: world{env: map[string]string{"ZELLIJ": "0", "ZELLIJ_SESSION_NAME": "main"}, terminal: true, hasTTY: true},
-			want:  Context{Where: InForeign, Foreign: "zellij"},
-		},
-		{
-			name:  "screen beside a dead tmux mark is screen",
-			world: world{env: env(tmuxEnv, map[string]string{"STY": "1234.pts-1.host"}), terminal: true, hasTTY: true, tmuxPane: Dead},
-			want:  Context{Where: InForeign, Foreign: "screen", Dead: []string{"TMUX"}},
+			name:  "a herdr pane inside screen is herdr: screen leaves no mark",
+			world: world{env: env(herdrEnv, map[string]string{"STY": "1234.pts-1.host"}), terminal: true, hasTTY: true, herdr: Live},
+			want:  Context{Where: InHerdr},
 		},
 
 		// Step 3: no live mark.
@@ -211,6 +191,16 @@ func TestDetect(t *testing.T) {
 			want:  Context{Where: NoTerminal, Dead: []string{"DEVTOOLS_PANE", "TMUX", "HERDR_ENV"}},
 		},
 		{
+			name:  "screen and zellij are plain terminals",
+			world: world{env: map[string]string{"STY": "1234.pts-1.host", "ZELLIJ": "0", "ZELLIJ_SESSION_NAME": "main"}, terminal: true, hasTTY: true},
+			want:  Context{Where: InTerminal},
+		},
+		{
+			name:  "screen beside a dead tmux mark is a plain terminal",
+			world: world{env: env(tmuxEnv, map[string]string{"STY": "1234.pts-1.host"}), terminal: true, hasTTY: true, tmuxPane: Dead},
+			want:  Context{Where: InTerminal, Dead: []string{"TMUX"}},
+		},
+		{
 			name:  "a plain terminal is InTerminal",
 			world: world{env: map[string]string{}, terminal: true, hasTTY: true},
 			want:  Context{Where: InTerminal},
@@ -227,7 +217,7 @@ func TestDetect(t *testing.T) {
 		},
 		{
 			name:  "an empty variable is not a mark",
-			world: world{env: map[string]string{"DEVTOOLS_PANE": "", "TMUX": "", "HERDR_ENV": "", "STY": "", "ZELLIJ": "", "ZELLIJ_SESSION_NAME": ""}, terminal: true, hasTTY: true, devtools: Live, tmuxPane: Live, tmuxAlive: Live, herdr: Live},
+			world: world{env: map[string]string{"DEVTOOLS_PANE": "", "TMUX": "", "HERDR_ENV": ""}, terminal: true, hasTTY: true, devtools: Live, tmuxPane: Live, tmuxAlive: Live, herdr: Live},
 			want:  Context{Where: InTerminal},
 		},
 
@@ -241,11 +231,6 @@ func TestDetect(t *testing.T) {
 			name:  "three live marks and no match are Ambiguous with all three",
 			world: world{env: env(devtoolsEnv, tmuxPopupEnv, herdrEnv), terminal: true, hasTTY: true, devtools: Live, tmuxAlive: Live, herdr: Live},
 			want:  Context{Where: Ambiguous, Marks: []Backend{Devtools, Tmux, Herdr}},
-		},
-		{
-			name:  "a live herdr mark beside screen is Ambiguous and lists the backend",
-			world: world{env: env(herdrEnv, map[string]string{"STY": "1234.pts-1.host"}), terminal: true, hasTTY: true, herdr: Live},
-			want:  Context{Where: Ambiguous, Marks: []Backend{Herdr}},
 		},
 		{
 			name:  "a dead mark is listed beside an ambiguous pair",

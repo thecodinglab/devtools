@@ -14,11 +14,8 @@ func TestProbeRefusesDevtoolsAndNamesTheHost(t *testing.T) {
 	if a.XTVersion != "devtools 0.0.0-e6 florian-nixos" || !a.DA1 {
 		t.Fatalf("Probe = %+v", a)
 	}
-	for _, trust := range []bool{false, true} {
-		n := a.Nested(trust)
-		if n == nil || n.Where != "devtools" || n.Host != "florian-nixos" {
-			t.Errorf("Nested(%v) = %+v, want devtools on florian-nixos", trust, n)
-		}
+	if n := a.Nested(); n == nil || n.Where != "devtools" || n.Host != "florian-nixos" {
+		t.Errorf("Nested = %+v, want devtools on florian-nixos", n)
 	}
 	// A name that only starts with devtools, or carries no host, or a host
 	// with bytes outside [A-Za-z0-9._-], is refused all the same; the host
@@ -33,7 +30,7 @@ func TestProbeRefusesDevtoolsAndNamesTheHost(t *testing.T) {
 		"devtools 1.0 hé":                          "",
 		"devtools 1.0 " + strings.Repeat("a", 300): "",
 	} {
-		n := Answer{XTVersion: name, DA1: true}.Nested(true)
+		n := Answer{XTVersion: name, DA1: true}.Nested()
 		if n == nil || n.Where != "devtools" || n.Host != host {
 			t.Errorf("Nested of %q = %+v, want devtools with host %q", name, n, host)
 		}
@@ -45,49 +42,33 @@ func TestProbeRefusesATmuxPane(t *testing.T) {
 	if a.XTVersion != "tmux 3.8" || !a.DA1 {
 		t.Fatalf("Probe = %+v", a)
 	}
-	for _, trust := range []bool{false, true} {
-		if n := a.Nested(trust); n == nil || n.Where != "tmux" || n.Host != "" {
-			t.Errorf("Nested(%v) = %+v, want tmux", trust, n)
-		}
+	if n := a.Nested(); n == nil || n.Where != "tmux" || n.Host != "" {
+		t.Errorf("Nested = %+v, want tmux", n)
 	}
-	if n := (Answer{XTVersion: "TMUX next-3.9"}).Nested(true); n == nil || n.Where != "tmux" {
+	if n := (Answer{XTVersion: "TMUX next-3.9"}).Nested(); n == nil || n.Where != "tmux" {
 		t.Errorf("Nested of another tmux version = %+v", n)
 	}
 }
 
-func TestProbeRefusesAnUnnamedLibghosttyHost(t *testing.T) {
-	// The answer of libghostty-vt 1.0.1 without the XTVERSION callback (E6);
-	// that a herdr pane answers so is UNVERIFIED, provisional E6.
-	a := probe(t, answerLibghostty)
-	if a.XTVersion != "libghostty" || !a.DA1 {
-		t.Fatalf("Probe = %+v", a)
-	}
-	for _, trust := range []bool{false, true} {
-		if n := a.Nested(trust); n == nil || n.Where != "unknown terminal" {
-			t.Errorf("Nested(%v) = %+v, want a refusal", trust, n)
+// TestProbePassesEveryOtherName: only devtools and tmux are refused. The
+// relays E6 recorded with names of their own, libghostty-vt without its
+// XTVERSION callback and neovim's :terminal (libvterm), get a client.
+func TestProbePassesEveryOtherName(t *testing.T) {
+	for reply, name := range map[string]string{answerLibghostty: "libghostty", answerNvim: "libvterm(0.3)"} {
+		a := probe(t, reply)
+		if a.XTVersion != name || !a.DA1 {
+			t.Fatalf("Probe = %+v", a)
 		}
-	}
-}
-
-// TestProbeRefusesTheNamesE6Recorded: E6 finished its automatable rows and
-// added one name to devtools, tmux and libghostty: neovim's :terminal
-// answers libvterm(0.3) (docs/replace-herdr/experiments/e6-probe.md).
-func TestProbeRefusesTheNamesE6Recorded(t *testing.T) {
-	a := probe(t, answerNvim)
-	if a.XTVersion != "libvterm(0.3)" || !a.DA1 {
-		t.Fatalf("Probe = %+v", a)
-	}
-	for _, trust := range []bool{false, true} {
-		if n := a.Nested(trust); n == nil || n.Where != "unknown terminal" {
-			t.Errorf("Nested(%v) = %+v, want a refusal", trust, n)
+		if n := a.Nested(); n != nil {
+			t.Errorf("Nested of %q = %+v, want nil", name, *n)
 		}
 	}
 	var prefixes []string
 	for _, r := range refused {
 		prefixes = append(prefixes, r.prefix)
 	}
-	if got := strings.Join(prefixes, " "); got != "devtools tmux libghostty libvterm" {
-		t.Errorf("the refused names are %q, want devtools, tmux, libghostty and E6's libvterm", got)
+	if got := strings.Join(prefixes, " "); got != "devtools tmux" {
+		t.Errorf("the refused names are %q, want devtools and tmux", got)
 	}
 }
 
@@ -105,7 +86,7 @@ func TestProbePassesAnOrdinaryTerminal(t *testing.T) {
 			t.Errorf("Probe of %q = %+v", reply, a)
 			continue
 		}
-		if n := a.Nested(false); n != nil {
+		if n := a.Nested(); n != nil {
 			t.Errorf("Nested of %q = %+v, want nil", a.XTVersion, *n)
 		}
 	}
@@ -115,14 +96,18 @@ func TestProbePassesAnOrdinaryTerminal(t *testing.T) {
 	if err != nil || a.XTVersion != "ghostty 1.3.1" || a.DA1 {
 		t.Fatalf("Probe without DA1 = %+v, %v", a, err)
 	}
-	if n := a.Nested(false); n != nil {
+	if n := a.Nested(); n != nil {
 		t.Errorf("Nested without DA1 = %+v", *n)
 	}
 }
 
-func TestProbeRefusesATerminalWithoutXTVERSIONButWithDA1(t *testing.T) {
+// TestProbePassesATerminalWithoutAName: the Linux console answers DA1 and
+// not XTVERSION, and a terminal that does not name itself is not one of the
+// two the guard refuses.
+func TestProbePassesATerminalWithoutAName(t *testing.T) {
 	for _, reply := range []string{
 		answerScreen,
+		answerLinux,
 		"\x1b[?62;22c",
 		// An empty or blank name is no name.
 		"\x1bP>|\x1b\\\x1b[?62;22c",
@@ -135,37 +120,18 @@ func TestProbeRefusesATerminalWithoutXTVERSIONButWithDA1(t *testing.T) {
 			t.Errorf("Probe of %q = %+v, want DA1 and no name", reply, a)
 			continue
 		}
-		if n := a.Nested(false); n == nil || n.Where != "unknown terminal" {
-			t.Errorf("Nested of %q = %+v, want a refusal", reply, n)
+		if n := a.Nested(); n != nil {
+			t.Errorf("Nested of %q = %+v, want nil", reply, *n)
 		}
+	}
+	// The environment still refuses whatever the terminal answered.
+	_, n, err := Check(newFakeTerm(t, nil, []string{answerLinux}), []string{"TMUX=/tmp/s,1,0"}, nil, time.Second)
+	if err != nil || n == nil || n.Where != "tmux" {
+		t.Errorf("Check with TMUX = %+v, %v; want tmux", n, err)
 	}
 }
 
-func TestTrustTerminalAcceptsADA1OnlyTerminal(t *testing.T) {
-	a := probe(t, answerScreen)
-	if n := a.Nested(true); n != nil {
-		t.Errorf("Nested(true) of a DA1-only terminal = %+v, want nil", *n)
-	}
-	// Trust never overrides a refused name.
-	for _, name := range []string{"devtools 1 h", "tmux 3.8", "libghostty", "libvterm(0.3)"} {
-		for _, da1 := range []bool{false, true} {
-			if n := (Answer{XTVersion: name, DA1: da1}).Nested(true); n == nil {
-				t.Errorf("Nested(true) of %q admitted it", name)
-			}
-		}
-	}
-	// Trust never admits a terminal that did not answer at all.
-	if (Answer{}).Nested(true) == nil {
-		t.Error("Nested(true) of no answer admitted it")
-	}
-	// Trust never overrides the environment check.
-	_, n, err := Check(newFakeTerm(t, nil, []string{answerScreen}), []string{"ZELLIJ=0"}, nil, time.Second, true)
-	if err != nil || n == nil || n.Where != "zellij" {
-		t.Errorf("Check with ZELLIJ and trust = %+v, %v; want zellij", n, err)
-	}
-}
-
-func TestProbeFailsClosedWithoutAnyAnswer(t *testing.T) {
+func TestProbePassesASilentTerminal(t *testing.T) {
 	check := func(t *testing.T, a Answer, err error, elapsed, timeout time.Duration) {
 		t.Helper()
 		if err != nil {
@@ -174,10 +140,8 @@ func TestProbeFailsClosedWithoutAnyAnswer(t *testing.T) {
 		if a != (Answer{}) {
 			t.Errorf("Probe of a silent terminal = %+v", a)
 		}
-		for _, trust := range []bool{false, true} {
-			if n := a.Nested(trust); n == nil || n.Where != "unknown terminal" {
-				t.Errorf("Nested(%v) of no answer = %+v, want a refusal", trust, n)
-			}
+		if n := a.Nested(); n != nil {
+			t.Errorf("Nested of no answer = %+v, want nil", *n)
 		}
 		if elapsed < timeout || elapsed > timeout+time.Second {
 			t.Errorf("Probe returned after %v, want the timeout %v", elapsed, timeout)
@@ -283,13 +247,13 @@ func TestProbeDiscardsTypedBytes(t *testing.T) {
 	if err != nil || a.XTVersion != "tmux 3.8" || !a.DA1 {
 		t.Fatalf("Probe with typed bytes before the answer = %+v, %v", a, err)
 	}
-	if n := a.Nested(false); n == nil || n.Where != "tmux" {
+	if n := a.Nested(); n == nil || n.Where != "tmux" {
 		t.Errorf("Nested = %+v", n)
 	}
 	// Typed bytes inside the answer's gap, and a typed ESC [ ? that never
 	// becomes a DA1 answer.
 	a = probe(t, "x\x1b[?1", "\x1bP>|ghostty 1.3.1\x1b\\", "q\x1b[?62;22c", "rest")
-	if a.XTVersion != "ghostty 1.3.1" || !a.DA1 || a.Nested(false) != nil {
+	if a.XTVersion != "ghostty 1.3.1" || !a.DA1 || a.Nested() != nil {
 		t.Errorf("Probe with typed bytes between the answers = %+v", a)
 	}
 	// A second, pasted XTVERSION answer can only make the verdict a refusal.
@@ -297,14 +261,14 @@ func TestProbeDiscardsTypedBytes(t *testing.T) {
 		"\x1bP>|ghostty 1.3.1\x1b\\\x1bP>|tmux 3.8\x1b\\\x1b[?62c",
 		"\x1bP>|tmux 3.8\x1b\\\x1bP>|ghostty 1.3.1\x1b\\\x1b[?62c",
 	} {
-		if a := probe(t, reply); a.Nested(true) == nil {
+		if a := probe(t, reply); a.Nested() == nil {
 			t.Errorf("Probe of two names %q = %+v passed", reply, a)
 		}
 	}
 	// A very long name is cut and keeps its verdict.
 	a = probe(t, "\x1bP>|tmux "+strings.Repeat("9", 10000)+"\x1b\\\x1b[?1;2;4c")
-	if len(a.XTVersion) != maxName || a.Nested(true) == nil {
-		t.Errorf("Probe of a long name kept %d bytes, Nested %+v", len(a.XTVersion), a.Nested(true))
+	if len(a.XTVersion) != maxName || a.Nested() == nil {
+		t.Errorf("Probe of a long name kept %d bytes, Nested %+v", len(a.XTVersion), a.Nested())
 	}
 }
 
@@ -348,12 +312,12 @@ func TestProbeWritesExactlyTheTwoQueries(t *testing.T) {
 
 // FuzzProbeAnswer feeds arbitrary bytes as the terminal's reply. Probe never
 // panics, does not depend on how the bytes are split into reads, keeps a
-// bounded name that it really read, and its verdict obeys the rules of 3.4
-// c: trust only ever admits more for a DA1 answer without a name, and a
-// tmux answer after typed bytes without ESC is always found and refused.
+// bounded name that it really read, and its verdict obeys the guard: a
+// refusal exactly for a name on the list, and a tmux answer after typed
+// bytes without ESC is always found and refused.
 func FuzzProbeAnswer(f *testing.F) {
 	for _, s := range []string{
-		answerDevtools, answerLibghostty, answerTmux, answerScreen, answerNvim, answerTerminal,
+		answerDevtools, answerLibghostty, answerTmux, answerScreen, answerLinux, answerNvim, answerTerminal,
 		"", "\x1b", "\x1bP>|", "\x1bP>|x\x1b", "\x1b[?", "\x1b[?c", "\x1b[?1;2c",
 		"typed\x1b[A\x1bP>|tmux 3.8\x1b\\\x1b[?62c",
 		"\x1bP>|ghostty\x1b\\\x1bP>|tmux\x1b\\",
@@ -380,18 +344,9 @@ func FuzzProbeAnswer(f *testing.F) {
 		if whole.DA1 && errWhole != nil {
 			t.Fatalf("DA1 found and an error: %v", errWhole)
 		}
-		strict, trusted := whole.Nested(false), whole.Nested(true)
-		if strict == nil && trusted != nil {
-			t.Fatalf("trust refused what the strict check passed: %+v", whole)
-		}
-		if strict != nil && trusted == nil && (strings.TrimSpace(whole.XTVersion) != "" || !whole.DA1) {
-			t.Fatalf("trust admitted %+v", whole)
-		}
-		if (whole == Answer{}) && trusted == nil {
-			t.Fatal("no answer was admitted")
-		}
-		if _, on := refusedName(whole.XTVersion); on && (strict == nil || trusted == nil) {
-			t.Fatalf("a refused name passed: %q", whole.XTVersion)
+		_, on := refusedName(whole.XTVersion)
+		if n := whole.Nested(); (n != nil) != on {
+			t.Fatalf("Nested of %+v = %+v, want a refusal %v", whole, n, on)
 		}
 		if !bytes.ContainsRune(data, 0x1b) {
 			withTmux := append(append([]byte(nil), data...), answerTmux...)
@@ -399,7 +354,7 @@ func FuzzProbeAnswer(f *testing.F) {
 			if err != nil || a.XTVersion != "tmux 3.8" || !a.DA1 {
 				t.Fatalf("tmux after %q: %+v, %v", data, a, err)
 			}
-			if n := a.Nested(true); n == nil || n.Where != "tmux" {
+			if n := a.Nested(); n == nil || n.Where != "tmux" {
 				t.Fatalf("tmux after %q passed", data)
 			}
 		}

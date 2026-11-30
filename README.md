@@ -20,7 +20,7 @@ Each backend does what its multiplexer does natively and nothing more. A command
 | `layout`: `devtools session list --json`, `devtools pane list --json` | yes | no | no |
 | `detached-open`: open a session that no window shows | yes | yes | no |
 
-Which backend a command uses: inside a devtools, tmux or herdr pane, that multiplexer; a `DEVTOOLS_MULTIPLEXER` that names another one is refused. Elsewhere `DEVTOOLS_MULTIPLEXER` (`devtools`, `tmux` or `herdr`), then the `multiplexer` line of the config, then devtools. A backend that is not available is an error that says so; devtools never falls back to another one on its own. No multiplexer is ever started inside another.
+Which backend a command uses: inside a devtools, tmux or herdr pane, that multiplexer; a `DEVTOOLS_MULTIPLEXER` that names another one is refused. Elsewhere `DEVTOOLS_MULTIPLEXER` (`devtools`, `tmux` or `herdr`), then the `multiplexer` line of the config, then devtools. A backend that is not available is an error that says so; devtools never falls back to another one on its own. A devtools window is not started inside a devtools pane or inside tmux, told by `DEVTOOLS_PANE` or `TMUX` or by the terminal answering XTVERSION with that name (which also reaches through ssh); a relay that answers with a name of its own, such as neovim's terminal inside tmux, hides what is around it. Inside screen, zellij or any other terminal it starts as in a plain one.
 
 By default it uses `~/dev` as the workspace root. Multiple roots can be configured; projects are discovered across all of them. Roots come from, in order of precedence:
 
@@ -289,7 +289,7 @@ devtools pick
 
 ### `attach`
 
-Turns this terminal into a window of the multiplexer. From a plain terminal it shows the session shown last, or the switcher; inside a window it opens the switcher instead and says that you are already inside. A terminal that is itself inside a multiplexer, also over ssh, is refused rather than nesting one multiplexer in another.
+Turns this terminal into a window of the multiplexer. From a plain terminal it shows the session shown last, or the switcher; inside a window it opens the switcher instead and says that you are already inside. A terminal that is a devtools pane or a tmux pane, also over ssh (the terminal answers XTVERSION with its name), is refused; every other terminal, the Linux console, screen and zellij among them, gets a window.
 
 ```sh
 devtools attach

@@ -589,8 +589,8 @@ var unsupportedPhrases = map[string]string{
 //
 //	noserver     none, or "tmux" when tmux is installed (a third line names it)
 //	nested       backend, host, and optionally the chord of "hub" (default "ctrl+space o")
-//	othermux     backend, where (screen, zellij, tmux, herdr)
-//	unknown      none
+//	othermux     backend, where (tmux)
+//	unknown      none (the terminal could not be asked)
 //	notty        optionally the command ("attach" gives "devtools attach needs a terminal.")
 //	generation   the number of panes the restart ends
 //	drift        the server's version, the installed version ("unknown" when not known)
@@ -631,7 +631,7 @@ func Message(kind string, args ...string) string {
 		backend, where := arg(0), arg(1)
 		return backend + " does not start inside " + where + ". Detach from " + where + " first."
 	case "unknown":
-		return "devtools could not tell what this terminal is, so it did not start."
+		return "devtools could not ask this terminal what it is, so it did not start."
 	case "notty":
 		if len(args) > 0 && args[0] != "" {
 			return "devtools " + args[0] + " needs a terminal."

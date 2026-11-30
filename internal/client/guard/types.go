@@ -9,9 +9,8 @@ package guard
 
 import "errors"
 
-// Nested says what the terminal is inside. Where is one of "devtools",
-// "tmux", "screen", "zellij", "herdr", "unknown terminal"; Host comes from
-// the XTVERSION answer when it carries one.
+// Nested says what the terminal is inside. Where is "devtools" or "tmux";
+// Host comes from the XTVERSION answer when it carries one.
 type Nested struct{ Where, Host string }
 
 // Answer is what the outer terminal answered to the probe.
@@ -20,9 +19,10 @@ type Answer struct {
 	DA1       bool   // a DA1 answer arrived
 }
 
-// Pass proves that Check ran and found no multiplexer around this
-// terminal. Only Check returns a valid one: the field is unexported and
-// there is no constructor, so &Pass{} and nil are both invalid.
+// Pass proves that Check ran and found neither a devtools pane nor tmux
+// around this terminal. Only Check returns a valid one: the field is
+// unexported and there is no constructor, so &Pass{} and nil are both
+// invalid.
 type Pass struct{ ok bool }
 
 // Valid is false for nil and for the zero value.

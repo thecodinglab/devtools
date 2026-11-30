@@ -98,9 +98,10 @@ func TestAttachInsideTmuxOpensTheTmuxHub(t *testing.T) {
 	}
 }
 
-// N3: inside screen or zellij a UI command refuses and touches nothing; a
-// command that shows a session opens it without a window and says why.
-func TestUICommandsInsideAForeignMultiplexerRefuse(t *testing.T) {
+// Inside screen or zellij a UI command runs as in a plain terminal: the
+// guard lets the client start there, and only tmux and devtools are kept
+// out.
+func TestUICommandsInsideScreenOrZellijStartAClient(t *testing.T) {
 	for _, tt := range []struct{ name, variable, value string }{
 		{"screen", "STY", "1234.pts-0.host"},
 		{"zellij", "ZELLIJ", "0"},
@@ -110,27 +111,17 @@ func TestUICommandsInsideAForeignMultiplexerRefuse(t *testing.T) {
 			// the backend today's default chose here, named since the cutover
 			// made devtools the default (P2-09)
 			t.Setenv("DEVTOOLS_MULTIPLEXER", "tmux")
-			othermux := ui.Message("othermux", "tmux", tt.name)
-
+			answeringTerminal(t, "\x1b[?1;2c") // DA1 and no XTVERSION, as screen answers
 			r := &recordingMux{name: mux.Tmux}
 			useRecording(t, r)
 			code, stderr := runApp(func(a *app) error { return a.enter(mux.Entry{}) })
-			if code != 1 || strings.TrimSpace(stderr) != othermux {
-				t.Fatalf("enter = %d, %q; want 1 and %q", code, stderr, othermux)
+			if code != 0 {
+				t.Fatalf("enter returned %d, stderr=%s", code, stderr)
 			}
-			wantCalls(t, r)
-
-			r = &recordingMux{name: mux.Tmux, showShown: mux.OpenedOnly}
-			useRecording(t, r)
-			dir := t.TempDir()
-			code, stderr = runApp(func(a *app) error {
-				_, err := a.show(dir, "small-main")
-				return err
-			})
-			if code != 0 || strings.TrimSpace(stderr) != othermux {
-				t.Fatalf("show = %d, %q; want 0 and %q", code, stderr, othermux)
+			if r.ctx.Where != mux.InTerminal {
+				t.Fatalf("context = %+v, want InTerminal", r.ctx)
 			}
-			wantCalls(t, r, "Show "+dir+" small-main")
+			wantCalls(t, r, "Enter valid=true last")
 		})
 	}
 }

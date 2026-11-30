@@ -58,7 +58,7 @@ func (o *ordinaryTerminal) Read(p []byte) (int, error) {
 // test (6.5, P2-14).
 func realPass(t *testing.T) *guard.Pass {
 	t.Helper()
-	pass, nested, err := guard.Check(newOrdinaryTerminal(), []string{"TERM=xterm-ghostty", "HOME=/nonexistent"}, nil, 2*time.Second, false)
+	pass, nested, err := guard.Check(newOrdinaryTerminal(), []string{"TERM=xterm-ghostty", "HOME=/nonexistent"}, nil, 2*time.Second)
 	if err != nil || nested != nil || !pass.Valid() {
 		t.Fatalf("guard.Check on an ordinary terminal = %v, %+v, %v; want a valid pass", pass.Valid(), nested, err)
 	}

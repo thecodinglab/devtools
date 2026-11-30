@@ -23,6 +23,7 @@ const (
 	answerLibghostty = "\x1bP>|libghostty\x1b\\\x1b[?62;22c"
 	answerTmux       = "\x1bP>|tmux 3.8\x1b\\\x1b[?1;2;4c"
 	answerScreen     = "\x1b[?1;2c" // GNU screen 5.0.2: DA1, no XTVERSION
+	answerLinux      = "\x1b[?6c"   // the Linux console: DA1 (VT102), no XTVERSION
 	answerNvim       = "\x1bP>|libvterm(0.3)\x1b\\\x1b[?61;22;52c"
 	// answerTerminal stands in for a plain terminal that names itself. That
 	// ghostty answers XTVERSION is UNVERIFIED; provisional E6 (row 1 of its
