@@ -564,6 +564,7 @@ func (m *Model) rebuildTheme() error {
 		Known:  m.colors.known,
 		Colors: m.colors.profile,
 		UTF8:   m.utf8,
+		Font:   m.o.Font,
 	})
 	if err != nil {
 		return err

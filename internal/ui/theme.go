@@ -65,6 +65,10 @@ type ThemeOptions struct {
 	Known  bool    // the terminal answered the background query
 	Colors int     // 16, 256 or 1<<24: the colour profile of the terminal
 	UTF8   bool    // the locale is UTF-8; false selects the ASCII glyph set
+	// Font reports whether the terminal's font draws r; a glyph of the
+	// UTF-8 set it lacks is drawn as a stand-in. nil: the font draws every
+	// glyph of the set. ASCII is always drawn.
+	Font func(r rune) bool
 }
 
 // The tokens in the order of TokenNames; the index into Theme.rgb and
@@ -86,6 +90,7 @@ var tokenNames = [tokenCount]string{"strong", "muted", "raised", "selection", "w
 // with UTF-8 glyphs, which is complete on any terminal (5a.7.1).
 type Theme struct {
 	ascii     bool               // the ASCII glyph set (ThemeOptions.UTF8 false)
+	alt       [glyphCount]uint8  // per glyph of the UTF-8 set: 0 itself, i its stand-in i-1, altASCII the ASCII one
 	truecolor bool               // the truecolor tier: Known, 24-bit colour and at least one token (5a.16.1)
 	rgb       [tokenCount]uint32 // per token, its value for the terminal's appearance
 	has       [tokenCount]bool   // per token, whether the config set it
@@ -109,13 +114,49 @@ func tokenIndex(name string) int {
 	return -1
 }
 
+// altASCII is the Theme.alt of a glyph drawn from the ASCII set.
+const altASCII = 0xff
+
 // Glyph returns the glyph g in the theme's set: UTF-8, or ASCII when the
-// locale is not UTF-8 (5a.7.2).
+// locale is not UTF-8 (5a.7.2). In the UTF-8 set a glyph the terminal's
+// font lacks is its first stand-in the font has, else the ASCII glyph.
 func (t Theme) Glyph(g Glyph) string {
 	if t.ascii {
 		return asciiGlyphs[g]
 	}
-	return utf8Glyphs[g]
+	switch a := t.alt[g]; a {
+	case 0:
+		return utf8Glyphs[g]
+	case altASCII:
+		return asciiGlyphs[g]
+	default:
+		return glyphStandIns[g][a-1]
+	}
+}
+
+// pickGlyphs sets t.alt for a font that draws what has reports.
+func (t *Theme) pickGlyphs(has func(r rune) bool) {
+	draws := func(s string) bool {
+		for _, r := range s {
+			if r >= 0x80 && !has(r) {
+				return false
+			}
+		}
+		return true
+	}
+	for g := Glyph(0); g < glyphCount; g++ {
+		t.alt[g] = altASCII
+		if draws(utf8Glyphs[g]) {
+			t.alt[g] = 0
+			continue
+		}
+		for i, s := range glyphStandIns[g] {
+			if draws(s) {
+				t.alt[g] = uint8(i + 1)
+				break
+			}
+		}
+	}
 }
 
 // ThemeMsg tells an open overlay that the theme changed.

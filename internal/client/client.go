@@ -67,6 +67,9 @@ func run(o Options, cfg runConfig) error {
 	if o.Env == nil {
 		o.Env = os.Environ()
 	}
+	if o.Font == nil {
+		o.Font = consoleFont(o.Env, o.Out)
+	}
 	if cfg.isTerminal == nil {
 		cfg.isTerminal = func(f *os.File) bool { return term.IsTerminal(f.Fd()) }
 	}

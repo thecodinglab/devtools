@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -191,5 +192,127 @@ func TestEveryTokenNameIsKnown(t *testing.T) {
 	got[0] = "changed"
 	if TokenNames()[0] != "strong" {
 		t.Error("TokenNames returns the table itself; a caller can change it")
+	}
+}
+
+func TestEveryStandInIsOneCellWide(t *testing.T) {
+	for g := Glyph(0); g < glyphCount; g++ {
+		for _, s := range glyphStandIns[g] {
+			if w := Width(s); w != 1 {
+				t.Errorf("stand-in %q of glyph %s is %d cells wide, want 1", s, glyphNames[g], w)
+			}
+			if n := len([]rune(s)); n != 1 {
+				t.Errorf("stand-in %q of glyph %s is %d code points, want 1", s, glyphNames[g], n)
+			}
+		}
+	}
+}
+
+// spleenGlyphs is what Spleen 2.3.0 (8x16, 12x24, 16x32) has of the glyphs
+// and stand-ins outside ASCII, read from the Unicode table of its PSF files.
+const spleenGlyphs = "▌▐│─◂←▸→▴▲↑▾▼↓◆♦√●•○✗×…›»·├└"
+
+func fontOf(s string) func(rune) bool {
+	return func(r rune) bool { return strings.ContainsRune(s, r) }
+}
+
+func TestAGlyphTheFontLacksIsDrawnAsAStandIn(t *testing.T) {
+	theme := func(font func(rune) bool) Theme {
+		th, err := NewTheme(ThemeOptions{UTF8: true, Font: font})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return th
+	}
+	check := func(t *testing.T, th Theme, want map[Glyph]string) {
+		t.Helper()
+		for g := Glyph(0); g < glyphCount; g++ {
+			w, ok := want[g]
+			if !ok {
+				w = utf8Glyphs[g]
+			}
+			if got := th.Glyph(g); got != w {
+				t.Errorf("glyph %s = %q, want %q", glyphNames[g], got, w)
+			}
+		}
+	}
+	t.Run("a font with every glyph", func(t *testing.T) {
+		check(t, theme(func(rune) bool { return true }), nil)
+		check(t, theme(nil), nil)
+	})
+	t.Run("Spleen", func(t *testing.T) {
+		check(t, theme(fontOf(spleenGlyphs)), map[Glyph]string{
+			GlyphHere: "▌", GlyphDone: "√", GlyphEnter: "enter", GlyphControl: "^",
+		})
+	})
+	t.Run("the console baseline", func(t *testing.T) {
+		check(t, theme(ConsoleBaseline), map[Glyph]string{
+			GlyphHere: "|", GlyphLeft: "←", GlyphRight: "→", GlyphUp: "↑", GlyphDown: "↓",
+			GlyphBlocked: "?", GlyphDone: "+", GlyphWorking: "*", GlyphIdle: "-", GlyphFailed: "x",
+			GlyphEllipsis: "...", GlyphPrompt: "»", GlyphEnter: "enter", GlyphControl: "^",
+			GlyphSelected: ">",
+		})
+	})
+	t.Run("a font without anything outside ASCII", func(t *testing.T) {
+		want := map[Glyph]string{}
+		for g := Glyph(0); g < glyphCount; g++ {
+			want[g] = asciiGlyphs[g]
+		}
+		want[GlyphControl] = "^"
+		check(t, theme(func(rune) bool { return false }), want)
+	})
+	t.Run("the ASCII locale ignores the font", func(t *testing.T) {
+		th, err := NewTheme(ThemeOptions{Font: fontOf(spleenGlyphs)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for g := Glyph(0); g < glyphCount; g++ {
+			if got := th.Glyph(g); got != asciiGlyphs[g] {
+				t.Errorf("glyph %s = %q, want the ASCII %q", glyphNames[g], got, asciiGlyphs[g])
+			}
+		}
+	})
+	// A theme stays a value: two built from the same font are equal.
+	if theme(fontOf(spleenGlyphs)) != theme(fontOf(spleenGlyphs)) {
+		t.Error("two themes of the same font differ")
+	}
+}
+
+// consoleFonts is what console fonts of kbd 2.9.0 and nixpkgs have of the
+// glyphs and stand-ins outside ASCII, read from the Unicode tables of their
+// PSF files.
+var consoleFonts = map[string]string{
+	"Lat2-Terminus16": "│─←→▲↑▼↓♦●•×…›»·├└",
+	"default8x16":     "▌▐│─◄←►→▲↑▼↓♦√•○»·├└",
+	"eurlatgr":        "▌▐│─←→↑↓✓√●•✗×…›»·├└",
+	"LatGrkCyr-8x16":  "▌▐│─←→↑▾▼↓•×…›»·├└",
+	"lat9w-16":        "▌▐│─←→↑↓◆×»↵·├└",
+	"ter-v16n":        "│─◄←►→▲↑▼↓◆♦√•×…›»·├└",
+	"gohufont-uni-14": "▌▐│─◂←▸→▴▲↑▾▼↓◆♦√●•○✗×…›»↵·├└",
+	"spleen-12x24":    spleenGlyphs,
+}
+
+// Every stand-in is in some console font, so that it can stand in; the
+// baseline is in all of them.
+func TestEveryStandInIsInAConsoleFont(t *testing.T) {
+	for g := Glyph(0); g < glyphCount; g++ {
+		for _, s := range glyphStandIns[g] {
+			for _, r := range s {
+				found := r < 0x80
+				for _, font := range consoleFonts {
+					found = found || strings.ContainsRune(font, r)
+				}
+				if !found {
+					t.Errorf("stand-in %q of glyph %s is in no console font", s, glyphNames[g])
+				}
+			}
+		}
+	}
+	for _, r := range consoleBaseline {
+		for name, font := range consoleFonts {
+			if !strings.ContainsRune(font, r) {
+				t.Errorf("the baseline's %q is not in %s", r, name)
+			}
+		}
 	}
 }

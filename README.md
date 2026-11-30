@@ -291,6 +291,8 @@ devtools pick
 
 Turns this terminal into a window of the multiplexer. From a plain terminal it shows the session shown last, or the switcher; inside a window it opens the switcher instead and says that you are already inside. A terminal that is a devtools pane or a tmux pane, also over ssh (the terminal answers XTVERSION with its name), is refused; every other terminal, the Linux console, screen and zellij among them, gets a window.
 
+On the Linux console (`TERM=linux`) the window reads which characters the console font has and draws each symbol the font lacks with one it has (`▌` for `▎`, `√` for `✓`, `◄` for `◂`, `^` for `⌃`), else with its ASCII form. A console reached over ssh, whose font cannot be read, gets only the symbols every console font has. Spleen (`console.font = "${pkgs.spleen}/share/consolefonts/spleen-12x24.psfu"` on NixOS) has all but four of them.
+
 ```sh
 devtools attach
 DEVTOOLS_MULTIPLEXER=tmux devtools attach

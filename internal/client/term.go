@@ -2,18 +2,42 @@ package client
 
 // What the client learns of the outer terminal (3.2.4, 5a.16.1): its focus,
 // its foreground and background colours, asked at start and on every focus
-// gain, and its colour profile. A changed colour answer goes to the fleet
-// as view.colors and sets the light or dark tier of the theme.
+// gain, its colour profile, and on a Linux console the glyphs its font
+// has. A changed colour answer goes to the fleet as view.colors and sets the
+// light or dark tier of the theme.
 
 import (
 	"fmt"
 	"image/color"
+	"os"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
+	"devtools/internal/platform"
 	"devtools/internal/proto"
 	"devtools/internal/ui"
 )
+
+// consoleFont is the Font of the theme for the terminal on out when env's
+// TERM is linux: the map of the console's font, or ui.ConsoleBaseline when
+// it cannot be read (a console reached over ssh). nil for every other
+// terminal, whose font is taken to draw the whole UTF-8 set.
+func consoleFont(env []string, out *os.File) func(r rune) bool {
+	term := ""
+	for _, kv := range env {
+		if v, ok := strings.CutPrefix(kv, "TERM="); ok {
+			term = v
+		}
+	}
+	if term != "linux" {
+		return nil
+	}
+	if f, err := platform.ConsoleFont(out); err == nil {
+		return f
+	}
+	return ui.ConsoleBaseline
+}
 
 // colors is what the terminal answered.
 type colors struct {

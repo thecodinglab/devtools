@@ -54,6 +54,10 @@ type Options struct {
 	Version string
 	In, Out *os.File // nil: os.Stdin, os.Stdout
 	Env     []string // nil: os.Environ()
+	// Font reports which code points the outer terminal's font draws
+	// (ui.ThemeOptions.Font). nil: Run reads the font of a Linux console
+	// (consoleFont); NewModel takes nil as a font that draws everything.
+	Font func(r rune) bool
 }
 
 var ErrNotTerminal = errors.New("devtools: not a terminal")

@@ -24,6 +24,9 @@ const trueColour = 1 << 24
 // given twice the last line wins, as later config lines do.
 func NewTheme(o ThemeOptions) (Theme, error) {
 	t := Theme{ascii: !o.UTF8}
+	if o.UTF8 && o.Font != nil {
+		t.pickGlyphs(o.Font)
+	}
 	var rgb [tokenCount]uint32
 	var has [tokenCount]bool
 	for _, tok := range o.Tokens {

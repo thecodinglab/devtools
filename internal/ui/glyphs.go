@@ -2,13 +2,16 @@ package ui
 
 // The glyphs of the look (5a.7.2), both sets. Every glyph of the UTF-8 set
 // is one cell wide and from a standard Unicode block; the ASCII set is used
-// when the locale is not UTF-8.
+// when the locale is not UTF-8. A glyph the font of the terminal lacks is
+// drawn as a stand-in of one cell (glyphStandIns), else from the ASCII set.
 //
 // provisional E9: the table is the one E9 measured one cell wide in the
 // engine, in x/ansi and in the outer terminal's cursor reports
 // (experiments/e3-client.md, "widths.txt"). Whether ghostty draws each one
 // inside its cell with the user's font, on Linux and on a Mac, is pending
 // [GO]; a glyph that fails there is replaced here by its fallback.
+
+import "strings"
 
 // Glyph names one glyph of the table.
 type Glyph uint8
@@ -67,6 +70,40 @@ var utf8Glyphs = [glyphCount]string{
 	GlyphSelected: "▌", // U+258C
 	GlyphTee:      "├", // U+251C
 	GlyphElbow:    "└", // U+2514
+}
+
+// glyphStandIns are, by glyph, the one-cell glyphs drawn in place of one of
+// the UTF-8 set that the terminal's font lacks, best first. A glyph none of
+// whose stand-ins the font has either is drawn from the ASCII set. Each is
+// ASCII or in some font of the Linux console: with Spleen the four glyphs
+// it lacks are drawn as ▌, √, the ASCII "enter" and ^.
+var glyphStandIns = [glyphCount][]string{
+	GlyphHere:     {"▌"},      // U+258C
+	GlyphLeft:     {"◄", "←"}, // U+25C4, U+2190
+	GlyphRight:    {"►", "→"}, // U+25BA, U+2192
+	GlyphUp:       {"▲", "↑"}, // U+25B2, U+2191
+	GlyphDown:     {"▼", "↓"}, // U+25BC, U+2193
+	GlyphBlocked:  {"♦"},      // U+2666
+	GlyphDone:     {"√"},      // U+221A
+	GlyphWorking:  {"•"},      // U+2022
+	GlyphFailed:   {"×"},      // U+00D7
+	GlyphPrompt:   {"»"},      // U+00BB
+	GlyphEnter:    {"↵"},      // U+21B5
+	GlyphControl:  {"^"},
+	GlyphSelected: {"▐"}, // U+2590
+}
+
+// consoleBaseline is what ConsoleBaseline admits beyond ASCII: the glyphs
+// of the two sets that every console font of kbd and nixpkgs measured has
+// (Lat2-Terminus16, default8x16, eurlatgr, LatGrkCyr-8x16, lat9w-16, the
+// Terminus and Spleen fonts).
+const consoleBaseline = "│─←→↑↓»·├└"
+
+// ConsoleBaseline reports whether r is drawn by any font of the Linux
+// console: the Font of a terminal whose TERM is linux when its font cannot
+// be read, as over ssh.
+func ConsoleBaseline(r rune) bool {
+	return r < 0x80 || strings.ContainsRune(consoleBaseline, r)
 }
 
 // asciiGlyphs is the ASCII set, by Glyph.
