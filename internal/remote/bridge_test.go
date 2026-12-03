@@ -3,6 +3,7 @@ package remote
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"io"
 	"net"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"devtools/internal/proto"
 	"devtools/internal/testkit"
 )
 
@@ -52,15 +54,21 @@ type bridgeRun struct {
 	stdin  *io.PipeWriter
 	stdout *bufio.Reader
 	done   chan int
+	agent  string // the agent of the login
 }
 
 func startBridge(t *testing.T, socket string) *bridgeRun {
 	t.Helper()
+	return startBridgeAgent(t, socket, "")
+}
+
+func startBridgeAgent(t *testing.T, socket, agent string) *bridgeRun {
+	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	b := &bridgeRun{stdin: inW, stdout: bufio.NewReader(outR), done: make(chan int, 1)}
+	b := &bridgeRun{stdin: inW, stdout: bufio.NewReader(outR), done: make(chan int, 1), agent: agent}
 	go func() {
-		code := Bridge(inR, outW, socket, false)
+		code := Bridge(inR, outW, socket, false, b.agent)
 		outW.Close()
 		b.done <- code
 	}()
@@ -88,6 +96,23 @@ func (b *bridgeRun) exit(t *testing.T) int {
 	}
 }
 
+// hello sends body as the first message, framed, and returns what the
+// server got for it.
+func (b *bridgeRun) hello(t *testing.T, conn net.Conn, body string) map[string]any {
+	t.Helper()
+	go proto.WriteMsg(b.stdin, proto.Msg{T: proto.TypeHello, Body: []byte(body)})
+	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	m, err := proto.ReadMsg(conn)
+	if err != nil {
+		t.Fatalf("the server got no hello: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(m.Body, &got); err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
 func useBridgeClock(t *testing.T) *fakeClock {
 	clk := newFakeClock()
 	old := bridgeClock
@@ -103,7 +128,7 @@ func TestBridgeRefusesATerminal(t *testing.T) {
 	bridgeStderr = &stderr
 	defer func() { bridgeStderr = old }()
 	var stdout bytes.Buffer
-	if code := Bridge(strings.NewReader("hello"), &stdout, socket, true); code != 2 {
+	if code := Bridge(strings.NewReader("hello"), &stdout, socket, true, ""); code != 2 {
 		t.Fatalf("exit %d, want 2", code)
 	}
 	if got := stderr.String(); got != "devtools bridge is run by devtools over ssh, not by hand\n" {
@@ -128,7 +153,7 @@ func TestBridgeReportsNoServer(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var stdout bytes.Buffer
-			if code := Bridge(strings.NewReader(""), &stdout, socket, false); code != 1 {
+			if code := Bridge(strings.NewReader(""), &stdout, socket, false, ""); code != 1 {
 				t.Fatalf("exit %d, want 1", code)
 			}
 			out := stdout.String()
@@ -147,6 +172,7 @@ func TestBridgeCopiesBytesUntouched(t *testing.T) {
 	b := startBridge(t, socket)
 	conn := accept(t, ln)
 	b.ready(t)
+	b.hello(t, conn, `{"t":"hello","kind":"interactive"}`)
 
 	var all []byte
 	for i := 0; i < 4096; i++ {
@@ -211,6 +237,7 @@ func TestBridgeExitsWhenItsClientGoesAway(t *testing.T) {
 		b := startBridge(t, socket)
 		conn := accept(t, ln)
 		b.ready(t)
+		b.hello(t, conn, `{"t":"hello","kind":"interactive"}`)
 		clk.waitCalls(t, 1)
 		clk.Advance(30 * time.Second)
 		// A byte at 30 s: the silence starts again.
@@ -243,7 +270,10 @@ func TestBridgeConnectsOnlyToTheStateSocket(t *testing.T) {
 	b := startBridge(t, socket)
 	conn := accept(t, state)
 	b.ready(t)
-	msg := []byte(`{"t":"hello","socket":"` + otherPath + `"}` + "\n" + otherPath + "\n")
+	if got := b.hello(t, conn, `{"t":"hello","socket":"`+otherPath+`"}`); got["socket"] != otherPath {
+		t.Fatalf("the hello reached the server as %v", got)
+	}
+	msg := []byte(otherPath + "\n")
 	go b.stdin.Write(msg)
 	got := make([]byte, len(msg))
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
@@ -255,5 +285,78 @@ func TestBridgeConnectsOnlyToTheStateSocket(t *testing.T) {
 	b.stdin.Close()
 	if code := b.exit(t); code != 0 {
 		t.Fatalf("exit %d", code)
+	}
+}
+
+// The agent of the hello is the one of the bridge's login, whatever the
+// client wrote there; every other field reaches the server as it was, also
+// one this build does not know.
+func TestBridgePutsTheAgentOfItsLoginInTheHello(t *testing.T) {
+	const client = `{"t":"hello","gen":1,"kind":"interactive","remote":true,"agent":"/over/there.sock","idle":1500,"later":{"x":[1,2]}}`
+	t.Run("a login that forwards an agent", func(t *testing.T) {
+		ln, socket := listen(t)
+		b := startBridgeAgent(t, socket, "/tmp/ssh-abc/agent.42")
+		conn := accept(t, ln)
+		b.ready(t)
+		got := b.hello(t, conn, client)
+		if got["agent"] != "/tmp/ssh-abc/agent.42" {
+			t.Errorf("agent %v, want the login's", got["agent"])
+		}
+		if got["t"] != "hello" || got["kind"] != "interactive" || got["remote"] != true || got["idle"] != 1500.0 {
+			t.Errorf("the hello reached the server as %v", got)
+		}
+		if later, _ := json.Marshal(got["later"]); string(later) != `{"x":[1,2]}` {
+			t.Errorf("an unknown field reached the server as %s", later)
+		}
+		// after the hello, bytes pass untouched
+		go b.stdin.Write([]byte("\x00\x00\x00\x0c{\"t\":\"ping\"}"))
+		raw := make([]byte, 16)
+		if _, err := io.ReadFull(conn, raw); err != nil || string(raw) != "\x00\x00\x00\x0c{\"t\":\"ping\"}" {
+			t.Fatalf("after the hello the server got %q (%v)", raw, err)
+		}
+	})
+	t.Run("a login without an agent", func(t *testing.T) {
+		ln, socket := listen(t)
+		b := startBridge(t, socket)
+		conn := accept(t, ln)
+		b.ready(t)
+		if got := b.hello(t, conn, client); got["agent"] != nil {
+			t.Errorf("agent %v, want none: the client's path names nothing here", got["agent"])
+		}
+	})
+}
+
+func TestBridgeAgent(t *testing.T) {
+	for _, c := range []struct{ sock, conn, want string }{
+		{"/tmp/ssh-abc/agent.42", "192.168.48.11 51234 192.168.48.10 22", "/tmp/ssh-abc/agent.42"},
+		{"/tmp/ssh-abc/agent.42", "", "/tmp/ssh-abc/agent.42"},
+		{"", "192.168.48.11 51234 192.168.48.10 22", ""},
+		{"agent.42", "192.168.48.11 51234 192.168.48.10 22", ""},
+		// a login from this machine to itself forwards the agent devtools
+		// hands out here
+		{"/tmp/ssh-abc/agent.42", "192.168.48.10 51234 192.168.48.10 22", ""},
+		{"/tmp/ssh-abc/agent.42", "::1 51234 ::1 22", ""},
+	} {
+		if got := BridgeAgent(c.sock, c.conn); got != c.want {
+			t.Errorf("BridgeAgent(%q, %q) = %q, want %q", c.sock, c.conn, got, c.want)
+		}
+	}
+}
+
+// The decoder takes "Agent" or "AGENT" for the agent too: no spelling of
+// it from the client survives the bridge.
+func TestBridgeDropsEverySpellingOfTheAgent(t *testing.T) {
+	m := withAgent(proto.Msg{T: proto.TypeHello, Body: []byte(`{"t":"hello","Agent":"/a","AGENT":"/b","aGeNt":"/c","kind":"interactive"}`)}, "/login")
+	var h proto.Hello
+	if err := m.Decode(&h); err != nil {
+		t.Fatal(err)
+	}
+	if h.Agent != "/login" || h.Kind != "interactive" {
+		t.Fatalf("hello decodes as %+v, want the login's agent only", h)
+	}
+	m = withAgent(proto.Msg{T: proto.TypeHello, Body: []byte(`{"t":"hello","Agent":"/a"}`)}, "")
+	var none proto.Hello
+	if err := m.Decode(&none); err != nil || none.Agent != "" {
+		t.Fatalf("hello decodes as %+v (%v), want no agent", none, err)
 	}
 }

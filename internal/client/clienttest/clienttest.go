@@ -45,6 +45,7 @@ type Fleet struct {
 	pending map[uint64]chan proto.Msg
 	hub     chan hub.Event
 	runs    bool
+	active  int // calls of Active, which are not among the calls
 }
 
 // NewFleet returns a fake fleet whose updates channel holds 256 updates,
@@ -155,6 +156,21 @@ func (f *Fleet) Colors(m proto.Msg)      { f.record(Call{Name: "Colors", Msg: m}
 func (f *Fleet) HubClosed()              { f.record(Call{Name: "HubClosed"}) }
 func (f *Fleet) Step(delta int)          { f.record(Call{Name: "Step", Delta: delta}) }
 func (f *Fleet) Drop(t session.Target)   { f.record(Call{Name: "Drop", Target: t}) }
+
+// Active counts; it is not recorded among the calls, since every key makes
+// one.
+func (f *Fleet) Active() {
+	f.mu.Lock()
+	f.active++
+	f.mu.Unlock()
+}
+
+// Actives is the number of calls of Active so far.
+func (f *Fleet) Actives() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.active
+}
 
 // Request records m. A state.get is answered at once from the state set
 // with SetState; any other request waits for Answer.

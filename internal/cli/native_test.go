@@ -611,7 +611,7 @@ func TestServerCommandsOpenNoBackend(t *testing.T) {
 	var ran []string
 	restartService = func() error { ran = append(ran, "restart"); return nil }
 	runServer = func(v string) int { ran = append(ran, "server "+v); return 0 }
-	runBridge = func(in io.Reader, out io.Writer, socket string, tty bool) int {
+	runBridge = func(in io.Reader, out io.Writer, socket string, tty bool, agent string) int {
 		ran = append(ran, "bridge "+socket)
 		return 0
 	}

@@ -230,6 +230,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.quitting {
 		return m, nil
 	}
+	switch msg.(type) {
+	case tea.KeyPressMsg, tea.PasteMsg, tea.FocusMsg, tea.MouseMsg:
+		m.fleet.Active()
+	}
 	var cmd tea.Cmd
 	switch msg := msg.(type) {
 	case UpdatesMsg:

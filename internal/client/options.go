@@ -39,6 +39,10 @@ type Fleet interface {
 	// the link is supervised as after any loss (3.5.2, 3.5.5). Contract
 	// change 14.
 	Drop(t session.Target)
+	// Active: the user had input in the window (a key, a click, a paste,
+	// the focus gained), wherever it went; for the ssh agent of this
+	// machine's server (fleet/activity.go).
+	Active()
 }
 
 // Options configure Run.

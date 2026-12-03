@@ -161,6 +161,23 @@ The ssh logins to a machine are shared: the first one becomes an OpenSSH shared 
 
 Nothing received from another machine adds, renames or removes a machine, and everything it sends is drawn without its control characters. Only the devtools backend has other machines; tmux and herdr show this machine only.
 
+## The ssh agent
+
+The programs in the panes run under the server, not under the terminal you type in, so they have no ssh agent of their own. With an `ssh-agent` line in the [config](#configuration), the server hands one out: a socket at that path which passes every connection on to the ssh agent of the window you worked in last. Point the panes' `SSH_AUTH_SOCK` there (the home-manager module does it, `programs.devtools.sshAgent`), and a `git push` in a pane asks the agent of the machine in front of you, wherever the window runs:
+
+```text
+ssh-agent ~/.ssh/agent.sock
+ssh-agent-fallback ~/.1password/agent.sock
+```
+
+A window's agent is its `SSH_AUTH_SOCK`; for a window of another machine, which reaches this one over `ssh <machine> devtools bridge`, it is the agent that ssh forwards (`ForwardAgent`), and a login from this machine to itself forwards none. A window of this machine without an agent, or whose `SSH_AUTH_SOCK` is the socket of the `ssh-agent` line itself (a terminal here that uses it), gets the `ssh-agent-fallback`, this machine's own agent; a window of another machine that forwards no agent is passed over.
+
+The window you worked in last is the one with the latest key, click, paste or focus gained, also when that input went to a session of another machine or to the hub: a window tells its own machine's server about it (once a second at most). A window that connects again, after a lost link or a live upgrade, keeps its place, and a new window counts as worked in when it starts. Each connection to the socket tries the agents in that order and takes the first that answers, then the fallback; when none answers, the connection is closed. Every program that connects gets an agent of the user's own windows, so the socket is mode 0600 and only the user's own processes are let through.
+
+A machine whose agent socket is forwarded to another machine running devtools passes its windows on: from the desktop, a window that shows a session of the mini signs on the mini with the desktop's agent, which is the agent of whichever window you worked in last there. Two machines must not forward their sockets to each other: each would hand the connection to the other.
+
+The server reads both lines when it starts, a live upgrade included; a path that cannot be listened on (something else answers there) is logged and the server runs without the agent.
+
 ## Commands
 
 ### `new`
@@ -362,7 +379,7 @@ The server notices an update itself: every 10 seconds it looks where the devtool
 
 `devtools server restart --cold` is the restart of before: it ends every program, after asking when programs are running (`--yes` does not ask). A session survives it as its directory and layout; the programs in it start again. Both restart the service only when the server that answered is the one the service manager runs.
 
-What a live upgrade does not carry: the connections of the windows (they reconnect), the environment of the service (an environment change in `programs.devtools.server.environment` needs `--cold`), a bell or a clipboard write of the moment of the handover, and, on macOS, the last output of a program that ends in the fraction of a second the new build takes to start. The first upgrade from a build without the live upgrade restarts the programs. A libghostty update that changes its snapshot format cannot be taken over live; restart says so and offers `--cold`.
+What a live upgrade does not carry: the connections of the windows (they reconnect), a connection to the [ssh agent](#the-ssh-agent) of that moment (the socket is listened on again by the new build, and one made in the half second between is refused), the environment of the service (an environment change in `programs.devtools.server.environment` needs `--cold`), a bell or a clipboard write of the moment of the handover, and, on macOS, the last output of a program that ends in the fraction of a second the new build takes to start. The first upgrade from a build without the live upgrade restarts the programs. A libghostty update that changes its snapshot format cannot be taken over live; restart says so and offers `--cold`.
 
 The server also upgrades itself, live, once the watch above sees a new devtools installed, so a `home-manager switch` is all an update needs: the build must be in the Nix store and stay the same file for 30 seconds, and the server waits for a moment in which no window had input for 3 seconds (at most an hour), at most once in 10 minutes, and never tries a build again whose last attempt failed. It upgrades to exactly the file the watch saw, and not at all when the profile moved on meanwhile. This is on by default; to turn it off, and upgrade only with `devtools server restart`, set it in the service's environment and restart the service once (`devtools server restart --cold`), since a live upgrade keeps the old environment:
 
@@ -427,9 +444,13 @@ unbind prefix+q
 
 # one of the colour tokens strong, muted, raised, selection, warning: light, dark
 color selection #d0e0ff #304060
+
+# the ssh agent of the window you worked in last, and this machine's own
+ssh-agent ~/.ssh/agent.sock
+ssh-agent-fallback ~/.1password/agent.sock
 ```
 
-`root` lines are used only when neither `--root` nor `DEVTOOLS_ROOT` is set. `bookmark` lines are managed by `devtools bookmark add` and `devtools bookmark remove`, but can also be edited by hand. `multiplexer` is overridden by `DEVTOOLS_MULTIPLEXER` and is not read inside a multiplexer. A line a backend has no use for (`machine` on tmux, `bind` on herdr) is read and ignored, so one config serves every backend.
+`root` lines are used only when neither `--root` nor `DEVTOOLS_ROOT` is set. `ssh-agent` and `ssh-agent-fallback` are read by the server, see [the ssh agent](#the-ssh-agent). `bookmark` lines are managed by `devtools bookmark add` and `devtools bookmark remove`, but can also be edited by hand. `multiplexer` is overridden by `DEVTOOLS_MULTIPLEXER` and is not read inside a multiplexer. A line a backend has no use for (`machine` on tmux, `bind` on herdr) is read and ignored, so one config serves every backend.
 
 ## Development
 

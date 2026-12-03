@@ -1,0 +1,1 @@
+{"t":"hello","gen":1,"version":"0.9.0","caps":["catalog","agents","route","stateget","tree","update","zoom","activity"],"kind":"interactive","remote":false,"tty":"/dev/pts/7","ancestors":[4121,4100,1],"agent":"/tmp/ssh-XXXXa1b2c3/agent.4100","idle":1500}

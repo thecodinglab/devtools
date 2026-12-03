@@ -488,3 +488,34 @@ func TestMultiplexerValueIsKeptAsWritten(t *testing.T) {
 		}
 	}
 }
+
+// ssh-agent and ssh-agent-fallback take the rest of the line as the path,
+// spaces included, and a line of the local file replaces the main file's.
+func TestSSHAgentLines(t *testing.T) {
+	path := writeConfig(t, "ssh-agent ~/.ssh/agent.sock\nssh-agent-fallback ~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SSHAgent != "~/.ssh/agent.sock" {
+		t.Errorf("SSHAgent = %q", cfg.SSHAgent)
+	}
+	if want := "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"; cfg.SSHAgentFallback != want {
+		t.Errorf("SSHAgentFallback = %q, want %q", cfg.SSHAgentFallback, want)
+	}
+
+	write(t, LocalPath(path), "ssh-agent /run/agent.sock\n")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.SSHAgent != "/run/agent.sock" {
+		t.Errorf("SSHAgent with a local line = %q, want the local one", cfg.SSHAgent)
+	}
+
+	for _, line := range []string{"ssh-agent\n", "ssh-agent-fallback   \n"} {
+		if _, err := Load(writeConfig(t, line)); err == nil || !strings.Contains(err.Error(), "requires a path") {
+			t.Errorf("%q: err = %v, want requires a path", line, err)
+		}
+	}
+}

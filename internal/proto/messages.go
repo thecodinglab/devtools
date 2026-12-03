@@ -148,6 +148,17 @@ type Hello struct {
 	Pane   string            `json:"pane,omitempty"`
 	Env    map[string]string `json:"env,omitempty"`    // local interactive only
 	Colors *Colors           `json:"colors,omitempty"` // absent: #d0d0d0 on #000000, dark
+	// Agent is the ssh agent of an interactive window, a socket on the
+	// server's machine (server/sshagent.go): a local window's
+	// SSH_AUTH_SOCK; for a window of another machine the agent its ssh
+	// login forwards, which devtools bridge puts in. What a remote window
+	// says there itself is replaced by the bridge: a path of its own
+	// machine means nothing here. "" for none.
+	Agent string `json:"agent,omitempty"`
+	// Idle is how long ago the window last had input, in milliseconds;
+	// absent from a client before CapActivity. A window that connects
+	// again (a lost link, a live upgrade) keeps its place among the others.
+	Idle *int64 `json:"idle,omitempty"`
 }
 
 // Colors are the colours of the outer terminal.

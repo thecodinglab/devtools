@@ -449,6 +449,9 @@ var noMultiplexer = [][]string{
 var directiveRows = map[string]string{
 	"multiplexer": "cfg.multiplexer", "root": "cfg.root", "bookmark": "cfg.root", "color": "cfg.root",
 	"machine": "cfg.machine", "bind": "cfg.bind", "unbind": "cfg.bind",
+	// read by the server only (server/sshagent.go); a command loads them
+	// and goes on, on every backend
+	"ssh-agent": "cfg.root", "ssh-agent-fallback": "cfg.root",
 }
 
 func TestFeatureTableCoversEveryCommand(t *testing.T) {

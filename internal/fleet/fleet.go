@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"devtools/internal/hub"
@@ -44,6 +45,7 @@ type Fleet struct {
 	linkCh  chan linkMsg
 	stop    chan struct{} // closed when Run ends
 	started bool          // under mu: Run was called
+	inputAt atomic.Int64  // the window's last input, unix nanoseconds (activity.go)
 
 	// owned by the loop
 	ctx      context.Context
@@ -57,6 +59,7 @@ type Fleet struct {
 	colors   *proto.Msg
 	sum      summaryState
 	bell     bellState
+	activity activityState
 	dirty    bool // something the summary shows may have changed
 }
 
@@ -130,6 +133,7 @@ func New(o Options) *Fleet {
 		byName:  map[string]*machine{},
 		focused: true,
 	}
+	f.inputAt.Store(o.Clock.Now().UnixNano()) // the user just started the window
 	f.cols, f.rows = proto.ClampSize(o.Cols, o.Rows)
 	f.add(&machine{name: "", local: true})
 	for _, m := range o.Machines {

@@ -26,9 +26,14 @@ type conn struct {
 
 	view      string    // the displayed session, "" without a view
 	lastInput time.Time // the last interaction (3.2.3)
-	interact  uint64    // the order of the last interaction, for the size owner
-	focused   bool      // the window has focus: from the hello until input.focus says otherwise
-	gone      bool      // dropped from the registry
+	// active is when the user last worked in the window, wherever the input
+	// went, for the ssh agent (sshagent.go): the hello, less its idle, the
+	// input the window sends here and input.activity, less its age. Not
+	// view.set or input.focus: a window sends both when it only reconnects.
+	active   time.Time
+	interact uint64 // the order of the last interaction, for the size owner
+	focused  bool   // the window has focus: from the hello until input.focus says otherwise
+	gone     bool   // dropped from the registry
 
 	pending    bool               // view.set is between its steps 3 and 4 (view.go)
 	shownTab   string             // the tab of the lane's displayed set

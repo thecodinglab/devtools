@@ -21,6 +21,7 @@ import (
 
 	"devtools/internal/platform"
 	"devtools/internal/proto"
+	"devtools/internal/remote"
 	"devtools/internal/server"
 	"devtools/internal/server/boot"
 	"devtools/internal/ui"
@@ -452,7 +453,8 @@ func bridgeCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			code := runBridge(terminalIn, terminalOut, socket, isTerminalFile(terminalIn))
+			agent := remote.BridgeAgent(os.Getenv("SSH_AUTH_SOCK"), os.Getenv("SSH_CONNECTION"))
+			code := runBridge(terminalIn, terminalOut, socket, isTerminalFile(terminalIn), agent)
 			if code != 0 {
 				return &exit{code: code}
 			}

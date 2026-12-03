@@ -324,12 +324,16 @@ func (m *DevtoolsMultiplexer) clientOptions(p *guard.Pass, e mux.Entry) (client.
 	if dir, err := proto.StateDir(); err == nil {
 		controlDir = filepath.Join(dir, "ssh")
 	}
-	f := newFleet(fleet.Options{
+	// Every dial says how long ago the window last had input, which the
+	// fleet knows once it exists; it dials nothing before Run.
+	var f *fleet.Fleet
+	f = newFleet(fleet.Options{
 		Machines: cfg.Machines,
 		Dialer: remote.NewDialer(remote.DialOptions{
 			SSH:        "ssh",
 			Socket:     m.socket,
 			Hello:      m.interactiveHello(version),
+			Idle:       func() time.Duration { return f.Idle() },
 			ControlDir: controlDir,
 		}),
 		Cols: cols,
@@ -423,14 +427,16 @@ func (m *DevtoolsMultiplexer) openHub() func(req fleet.HubRequest, events <-chan
 
 // interactiveHello is the hello of the client's local link (4.2.1): the
 // terminal and the parent chain for the nesting check of the server, and
-// the display variables of the allow-list (3.2.1).
+// the display variables of the allow-list (3.2.1), and the ssh agent of
+// the window, its SSH_AUTH_SOCK (server/sshagent.go).
 func (m *DevtoolsMultiplexer) interactiveHello(version string) proto.Hello {
 	h := proto.Hello{
 		Gen:       proto.Gen,
 		Version:   version,
-		Caps:      []string{proto.CapCatalog, proto.CapAgents, proto.CapRoute, proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom},
+		Caps:      []string{proto.CapCatalog, proto.CapAgents, proto.CapRoute, proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom, proto.CapActivity},
 		Kind:      proto.KindInteractive,
 		Ancestors: ancestors(),
+		Agent:     m.env["SSH_AUTH_SOCK"],
 	}
 	if m.deps.In != nil {
 		if tty, err := platform.TTYName(m.deps.In); err == nil {

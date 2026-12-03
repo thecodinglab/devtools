@@ -8,6 +8,7 @@ package server
 import (
 	"context"
 	"log/slog"
+	"net"
 	"time"
 
 	"devtools/internal/handover"
@@ -82,6 +83,15 @@ type Options struct {
 	// error that rolls it back (the context ended). Only the e2e tests set
 	// it, to stop the service at that moment.
 	UpgradeDelay func(ctx context.Context, phase string) error
+
+	// The ssh agent (sshagent.go). SSHAgent is the listener boot opened at
+	// SSHAgentPath for the `ssh-agent` line of the config; nil: the server
+	// hands out no agent. SSHAgentFallback is the agent of this machine,
+	// for a window here without one of its own and when no window's agent
+	// answers; "" for none. Serve accepts on SSHAgent; the stop closes it.
+	SSHAgent         net.Listener
+	SSHAgentPath     string
+	SSHAgentFallback string
 }
 
 // Defaults returns the production values of 5.3.6. StateDir, Shell, Env,

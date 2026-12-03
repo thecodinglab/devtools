@@ -382,3 +382,24 @@ func TestClassifyKeepsTheTextOneLineAndBounded(t *testing.T) {
 		t.Fatalf("Text has %d runes, more than 400", n)
 	}
 }
+
+// Every dial says how long ago the window last had input; the agent goes
+// to the local server only.
+func TestTheHelloCarriesTheAgentAndTheIdleTime(t *testing.T) {
+	h := localHello()
+	h.Agent = "/tmp/ssh-abc/agent.42"
+	srv := prototest.NewServer(t)
+	d := NewDialer(DialOptions{Socket: srv.Socket(), Hello: h, Idle: func() time.Duration { return 1500 * time.Millisecond }}).(*dialer)
+	ch := dialAsync(d, "")
+	p := srv.Accept()
+	if p.Hello.Agent != "/tmp/ssh-abc/agent.42" || p.Hello.Idle == nil || *p.Hello.Idle != 1500 {
+		t.Fatalf("hello = %+v, want the agent and an idle of 1500 ms", p.Hello)
+	}
+	p.Welcome(snapshot())
+	online(t, ch).Close()
+
+	r := remoteHello(d.hello())
+	if !r.Remote || r.Agent != "" || r.TTY != "" || r.Env != nil || r.Ancestors != nil || r.Idle == nil || *r.Idle != 1500 {
+		t.Fatalf("remote hello = %+v, want the idle time and nothing of this machine", r)
+	}
+}

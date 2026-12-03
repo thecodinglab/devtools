@@ -1,6 +1,7 @@
 package server
 
 import (
+	"time"
 	"unicode/utf8"
 
 	"devtools/internal/proto"
@@ -43,6 +44,23 @@ func (s *Server) inReader(cn *conn, m proto.Msg) bool {
 		if m.ID != 0 {
 			s.paneText(cn, m)
 		}
+		return true
+	case proto.TypeInputActivity:
+		// input the window sent elsewhere: it counts for the ssh agent
+		// only (sshagent.go), not for the size or the upgrade's idle wait
+		if m.ID != 0 {
+			return false // a request nobody knows: the loop answers it
+		}
+		var a proto.Activity
+		if m.Decode(&a) != nil {
+			return true
+		}
+		at := time.Now().Add(-ageOf(a.Ago))
+		s.post(func(c *core) {
+			if !cn.gone {
+				cn.activeAt(at)
+			}
+		})
 		return true
 	}
 	return false
@@ -102,9 +120,11 @@ func (s *Server) input(cn *conn, m proto.Msg) {
 	if err != nil || h == nil {
 		return
 	}
+	now := time.Now()
 	s.post(func(c *core) {
 		if !cn.gone {
 			c.interacted(cn)
+			cn.activeAt(now) // typed by the user, unlike a view.set or input.focus of a resume
 		}
 	})
 	switch m.T {

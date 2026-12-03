@@ -28,6 +28,13 @@ const (
 	// tab; a receiver without it ignores the field and lays out every pane
 	// of a zoomed tab, the zoomed one at the size of the whole area.
 	CapZoom = "zoom"
+	// CapActivity: input.activity, which a window sends its own machine's
+	// server for input that server does not see, so that the ssh agent it
+	// hands out is the one of the window the user works in
+	// (server/sshagent.go). A window sends it only to a server that claims
+	// it. hello.agent and hello.idle need no capability: a server without
+	// the agent ignores them.
+	CapActivity = "activity"
 )
 
 // Message types of cross.go.
@@ -45,6 +52,8 @@ const (
 	TypeEventAgent = "event.agent"
 
 	TypeEventUpdate = "event.update"
+
+	TypeInputActivity = "input.activity"
 )
 
 // Values of ui.hub mode (4.2.10). The field has no "unknown": any other
@@ -76,6 +85,7 @@ func init() {
 		func() Typed { return &CatalogStop{} },
 		func() Typed { return &AgentEvent{} },
 		func() Typed { return &UpdateEvent{} },
+		func() Typed { return &Activity{} },
 	} {
 		register(f)
 	}
@@ -219,3 +229,20 @@ type UpdateEvent struct {
 }
 
 func (UpdateEvent) Type() string { return TypeEventUpdate }
+
+// --- input.activity (capability activity) ---
+
+// Activity is input.activity: the window had input (a key, a click, a
+// paste, the focus) that its own machine's server does not see, because it
+// went to a session of another machine or to the hub. A window sends it on
+// the link to that server only, at most about once a second, and gets no
+// reply. The server counts it as input of the connection for the ssh agent
+// and for nothing else: not for the size, not for the idle wait of the
+// automatic upgrade.
+type Activity struct {
+	// Ago is how long before the message the input was, in milliseconds:
+	// the report of the end of a burst comes up to a second late.
+	Ago int64 `json:"ago,omitempty"`
+}
+
+func (Activity) Type() string { return TypeInputActivity }

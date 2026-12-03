@@ -10,6 +10,7 @@ package remote
 
 import (
 	"context"
+	"time"
 
 	"devtools/internal/proto"
 )
@@ -68,6 +69,10 @@ type DialOptions struct {
 	SSH    string // the ssh program, "ssh"
 	Socket string // the local socket, proto.SocketPath()
 	Hello  proto.Hello
+	// Idle, when set, is how long ago the window last had input; every
+	// dial puts it in hello.idle, so the server ranks a window that
+	// connects again by its input, not by its connect (the ssh agent).
+	Idle func() time.Duration
 	// ControlDir holds the control sockets of the shared ssh connections,
 	// <proto.StateDir()>/ssh; "" shares nothing.
 	ControlDir string

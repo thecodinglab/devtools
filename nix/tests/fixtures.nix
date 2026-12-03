@@ -46,6 +46,9 @@ in
       "prefix+q" = null;
     };
     multiplexer = "devtools";
+    # the agent of 1Password on macOS: a path with a space
+    sshAgent = "~/.ssh/agent.sock";
+    sshAgentFallback = "~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock";
   };
 
   # The desktop as 8.4.5 sets it: no multiplexer (F38), no roots, no

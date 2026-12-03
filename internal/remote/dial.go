@@ -101,7 +101,7 @@ func (d *dialer) dialLocal(ctx context.Context) (Link, *Failure) {
 		}
 		return failure(NoServer, "the devtools server closed the connection", "")
 	}
-	w, first, f := handshake(conn, conn, d.opts.Hello, lost)
+	w, first, f := handshake(conn, conn, d.hello(), lost)
 	if f = a.settle(f); f != nil {
 		conn.Close()
 		return nil, f
@@ -155,12 +155,7 @@ func (d *dialer) dialSSH(ctx context.Context, machine string, login bool) (Link,
 		}
 		return failure(Unreachable, "the connection to "+machine+" ended", "")
 	}
-	hello := d.opts.Hello
-	hello.Remote = true
-	// The server ignores these on a remote hello (4.2.1); they describe
-	// this machine and do not leave it.
-	hello.TTY, hello.Ancestors, hello.Env, hello.Pane = "", nil, nil, ""
-	w, first, f := handshake(r, p.stdin, hello, lost)
+	w, first, f := handshake(r, p.stdin, remoteHello(d.hello()), lost)
 	if f = a.settle(f); f != nil {
 		p.kill()
 		return nil, f
@@ -222,6 +217,27 @@ func (d *dialer) checkShared(ctx context.Context, machine, path string) bool {
 		}
 	}()
 	return sharedUp(ctx, d.opts.SSH, machine, path)
+}
+
+// hello is the hello of a dial: the one of the options, with how long ago
+// the window last had input when the options say it.
+func (d *dialer) hello() proto.Hello {
+	h := d.opts.Hello
+	if d.opts.Idle != nil {
+		ms := max(d.opts.Idle().Milliseconds(), 0)
+		h.Idle = &ms
+	}
+	return h
+}
+
+// remoteHello is h as it goes to another machine. The server ignores TTY,
+// Ancestors, Env and Pane on a remote hello (4.2.1); they describe this
+// machine and do not leave it. Nor does the agent: a remote window's is
+// the one its ssh forwards, which the bridge puts in.
+func remoteHello(h proto.Hello) proto.Hello {
+	h.Remote = true
+	h.TTY, h.Ancestors, h.Env, h.Pane, h.Agent = "", nil, nil, "", ""
+	return h
 }
 
 // handshake sends hello and reads welcome and, for an interactive hello,

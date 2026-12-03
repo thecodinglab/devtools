@@ -130,6 +130,35 @@ in
       };
     };
 
+    sshAgent = {
+      enable = lib.mkEnableOption ''
+        the ssh agent of the devtools server: a socket that hands every
+        connection to the ssh agent of the window you worked in last, the
+        agent its ssh login forwards for a window of another machine, so the
+        programs of the panes sign with the keys of the machine in front of
+        you. It becomes the panes' SSH_AUTH_SOCK. Written as the lines
+        `ssh-agent` and `ssh-agent-fallback`; the server reads them when it
+        starts, a live upgrade included
+      '';
+      socket = mkOption {
+        type = types.str;
+        default = "${config.xdg.stateHome}/devtools/agent.sock";
+        defaultText = lib.literalExpression ''"''${config.xdg.stateHome}/devtools/agent.sock"'';
+        example = "/home/me/.ssh/agent.sock";
+        description = "The socket the server hands the agent out on, an absolute path.";
+      };
+      fallback = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/home/me/.1password/agent.sock";
+        description = ''
+          The agent of this machine: for a window of this machine that has no
+          agent of its own (or has the socket above as its SSH_AUTH_SOCK), and
+          when no window's agent answers. null: none.
+        '';
+      };
+    };
+
     multiplexer = mkOption {
       type = types.nullOr (types.enum backends);
       default = null;
@@ -170,6 +199,15 @@ in
             message = "programs.devtools: roots and bindings must not contain a newline";
           }
           {
+            assertion =
+              !cfg.sshAgent.enable
+              || (
+                lib.hasPrefix "/" cfg.sshAgent.socket
+                && !(lib.any hasNewline ([ cfg.sshAgent.socket ] ++ lib.optional (cfg.sshAgent.fallback != null) cfg.sshAgent.fallback))
+              );
+            message = "programs.devtools.sshAgent: socket must be an absolute path, and neither it nor fallback may contain a newline";
+          }
+          {
             assertion = lib.all validVariable (builtins.attrNames cfg.server.environment);
             message = "programs.devtools.server.environment: every name must be a variable name of letters, digits and '_'";
           }
@@ -199,8 +237,16 @@ in
             colors
             multiplexer
             ;
+          sshAgent = if cfg.sshAgent.enable then cfg.sshAgent.socket else null;
+          sshAgentFallback = if cfg.sshAgent.enable then cfg.sshAgent.fallback else null;
         };
       }
+
+      # The panes take their keys from the server's agent; a default, so a
+      # value set by hand wins.
+      (lib.mkIf cfg.sshAgent.enable {
+        programs.devtools.server.environment.SSH_AUTH_SOCK = lib.mkDefault cfg.sshAgent.socket;
+      })
 
       (lib.mkIf (cfg.server.enable && pkgs.stdenv.hostPlatform.isLinux) {
         systemd.user.services.devtools-server = service.systemd;

@@ -39,6 +39,8 @@ func crossSamples() []struct {
 		{0, &AgentEvent{Session: "s4", Tab: "t18", Pane: "p53", Kind: AgentCodex, Status: StatusDone}},
 		{0, &UpdateEvent{Installed: "0.1.0+04c5fef"}},
 		{0, &UpdateEvent{}},
+		{0, &Activity{}},
+		{0, &Activity{Ago: 640}},
 	}
 }
 

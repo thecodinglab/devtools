@@ -64,6 +64,8 @@ type Server struct {
 	paused  atomic.Bool   // Accept is paused for a handover
 	resumed chan struct{} // closed when the pause ends (guarded by mu)
 
+	agent agentState // the relays of the ssh agent (sshagent.go)
+
 	wg sync.WaitGroup // the loop, the saver, the scan's ticker, the watch of the installed build, every connection's goroutines
 }
 
@@ -186,6 +188,9 @@ func (s *Server) Serve(l net.Listener) error {
 	}
 	s.ln = l
 	s.mu.Unlock()
+	if s.o.SSHAgent != nil {
+		go s.serveAgent(s.o.SSHAgent)
+	}
 	if a, ok := l.Addr().(*net.UnixAddr); ok && a.Name != "" {
 		path := a.Name
 		if abs, err := filepath.Abs(path); err == nil {
@@ -250,6 +255,7 @@ func (s *Server) halt() {
 			s.ln.Close()
 		}
 		s.mu.Unlock()
+		s.stopAgent()
 		done := make(chan struct{})
 		s.mail <- func(c *core) {
 			c.final = true

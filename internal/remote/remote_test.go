@@ -99,7 +99,7 @@ func fakeSSH(args []string) int {
 	socket := os.Getenv("FAKE_SSH_SOCKET")
 	switch mode := os.Getenv("FAKE_SSH_MODE"); mode {
 	case "ok":
-		return Bridge(os.Stdin, os.Stdout, socket, false)
+		return Bridge(os.Stdin, os.Stdout, socket, false, "")
 	case "hang":
 		time.Sleep(time.Hour)
 		return 0
@@ -113,9 +113,9 @@ func fakeSSH(args []string) int {
 	case "garbage":
 		n, _ := strconv.Atoi(os.Getenv("FAKE_SSH_GARBAGE"))
 		os.Stdout.Write(garbage(n, os.Getenv("FAKE_SSH_NOLINE") == "1"))
-		return Bridge(os.Stdin, os.Stdout, socket, false)
+		return Bridge(os.Stdin, os.Stdout, socket, false, "")
 	case "slow-marker":
-		return Bridge(os.Stdin, &slowWriter{w: os.Stdout, slow: len(readyLine) + 1}, socket, false)
+		return Bridge(os.Stdin, &slowWriter{w: os.Stdout, slow: len(readyLine) + 1}, socket, false, "")
 	case "no-bridge":
 		fmt.Fprint(os.Stderr, "Error: unknown command \"bridge\" for \"devtools\"\nRun 'devtools --help' for usage.\n")
 		return 1

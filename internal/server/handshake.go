@@ -120,6 +120,7 @@ func (c *core) admit(nc net.Conn, h proto.Hello) (*conn, string, string) {
 			PingInterval:  c.s.o.PingInterval,
 		}),
 		focused: h.Kind == proto.KindInteractive,
+		active:  activeAt(h, time.Now()),
 		colors:  helloColors(h),
 		pasting: map[string]bool{},
 	}
@@ -175,12 +176,16 @@ func (c *core) paneOfProcess(id string, ancestors []int) bool {
 }
 
 // caps are welcome.caps: stateget, tree, update and zoom, which the core
-// implements, upgrade when the server can upgrade itself live, and what
-// the extensions add.
+// implements, upgrade when the server can upgrade itself live, activity
+// when it hands out the ssh agent (sshagent.go), and what the extensions
+// add.
 func (c *core) caps() []string {
 	caps := []string{proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom}
 	if c.s.canUpgrade() {
 		caps = append(caps, proto.CapUpgrade)
+	}
+	if c.s.o.SSHAgent != nil {
+		caps = append(caps, proto.CapActivity)
 	}
 	for _, x := range extensionCaps() {
 		if !slices.Contains(caps, x) {

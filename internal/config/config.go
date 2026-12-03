@@ -50,6 +50,14 @@ type Config struct {
 	Bookmarks []Bookmark
 	// Multiplexer is the value of the `multiplexer` directive as written.
 	Multiplexer string
+	// SSHAgent is the path of `ssh-agent <path>`, as written: the socket on
+	// which the devtools server hands out the ssh agent of the window the
+	// user last worked in. SSHAgentFallback, of `ssh-agent-fallback
+	// <path>`, is the agent it hands out when no window has one of its own
+	// (a window of this machine without an agent of its own gets it too).
+	// A line of the local file replaces one of the main file.
+	SSHAgent         string
+	SSHAgentFallback string
 
 	// The directives of 4.6, in file order, the main file before the local
 	// one. Line is the line number inside the file the line came from.
@@ -151,6 +159,18 @@ func (p *parser) parse(path, content string) error {
 				return fmt.Errorf("%s:%d: multiplexer requires one name", path, n)
 			}
 			cfg.Multiplexer = fields[0]
+		case "ssh-agent", "ssh-agent-fallback":
+			// The rest of the line is the path, as for root and bookmark:
+			// the agent of 1Password on macOS lives under "Group
+			// Containers".
+			if rest == "" {
+				return fmt.Errorf("%s:%d: %s requires a path", path, n, directive)
+			}
+			if directive == "ssh-agent" {
+				cfg.SSHAgent = rest
+			} else {
+				cfg.SSHAgentFallback = rest
+			}
 		case "machine":
 			if err := p.machine(path, n, fields); err != nil {
 				return err

@@ -1,14 +1,17 @@
 package remote
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
+	"devtools/internal/proto"
 	"devtools/internal/session"
 )
 
@@ -28,7 +31,7 @@ var (
 //   - socket cannot be reached: "devtools-bridge-error no-server <text>", 1;
 //   - end of stdin or of the socket: 0;
 //   - 60 s without a byte on stdin (the client pings every 5 s): 1.
-func Bridge(stdin io.Reader, stdout io.Writer, socket string, stdinIsTerminal bool) int {
+func Bridge(stdin io.Reader, stdout io.Writer, socket string, stdinIsTerminal bool, agent string) int {
 	if stdinIsTerminal {
 		fmt.Fprintln(bridgeStderr, "devtools bridge is run by devtools over ssh, not by hand")
 		return 2
@@ -51,6 +54,17 @@ func Bridge(stdin io.Reader, stdout io.Writer, socket string, stdinIsTerminal bo
 	result := make(chan int, 2)
 
 	go func() { // the client to the server
+		// The first message is the hello: its agent becomes this login's.
+		hello, err := proto.ReadMsg(stdin)
+		if err != nil {
+			result <- 0 // the client is gone, or sent no hello the server would take
+			return
+		}
+		lastIn.Store(clk.Now().UnixNano())
+		if proto.WriteMsg(conn, withAgent(hello, agent)) != nil {
+			result <- 0 // the socket closed
+			return
+		}
 		buf := make([]byte, 32<<10)
 		for {
 			n, err := stdin.Read(buf)
@@ -101,4 +115,52 @@ func Bridge(stdin io.Reader, stdout io.Writer, socket string, stdinIsTerminal bo
 func bridgeError(stdout io.Writer, text string) int {
 	fmt.Fprintf(stdout, "%s%s %s\n", errorPrefix, NoServer, session.Sanitize(text, session.MaxText))
 	return 1
+}
+
+// withAgent is the hello m with agent as its agent, or without one for "";
+// every other field stays as the client wrote it, also one this build does
+// not know. A message that is not a hello, or not an object, stays as it
+// is: the server refuses it.
+func withAgent(m proto.Msg, agent string) proto.Msg {
+	if m.T != proto.TypeHello {
+		return m
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(m.Body, &fields) != nil || fields == nil {
+		return m
+	}
+	// every spelling the decoder would take for it (encoding/json matches
+	// field names regardless of case)
+	for k := range fields {
+		if strings.EqualFold(k, "agent") {
+			delete(fields, k)
+		}
+	}
+	if agent != "" {
+		v, err := json.Marshal(agent)
+		if err != nil {
+			return m
+		}
+		fields["agent"] = v
+	}
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return m
+	}
+	return proto.Msg{T: m.T, ID: m.ID, Body: body}
+}
+
+// BridgeAgent is the agent devtools bridge puts in the hello it passes on:
+// sock, the SSH_AUTH_SOCK of its ssh login, when that is an absolute path.
+// None for a login from this machine to itself (conn, SSH_CONNECTION,
+// names the same address twice): the agent it forwards would lead back to
+// the one the server hands out, round and round.
+func BridgeAgent(sock, conn string) string {
+	if !filepath.IsAbs(sock) {
+		return ""
+	}
+	if f := strings.Fields(conn); len(f) == 4 && f[0] == f[2] {
+		return ""
+	}
+	return sock
 }

@@ -4,7 +4,8 @@
 #
 # Lines are written in this order, attribute sets sorted by name (the order
 # of builtins.attrNames): `multiplexer` (when set), `root` (in list order),
-# `machine`, `bind` and `unbind`, `color`. Every line ends with a newline;
+# `machine`, `bind` and `unbind`, `color`, `ssh-agent` and
+# `ssh-agent-fallback` (each when set). Every line ends with a newline;
 # no option set gives the empty text. The grammar is the one of
 # internal/config (4.6); the values are checked by the module's assertions
 # (nix/home-module.nix), not here.
@@ -13,6 +14,8 @@
 , bindings ? { }
 , colors ? { }
 , multiplexer ? null
+, sshAgent ? null
+, sshAgentFallback ? null
 }:
 let
   sortedLines = set: f: map (name: f name set.${name}) (builtins.attrNames set);
@@ -33,6 +36,10 @@ let
 
   colorLines = sortedLines colors (token: value: "color ${token} ${value.light} ${value.dark}");
 
-  lines = multiplexerLines ++ rootLines ++ machineLines ++ bindingLines ++ colorLines;
+  sshAgentLines =
+    (if sshAgent == null then [ ] else [ "ssh-agent ${sshAgent}" ])
+    ++ (if sshAgentFallback == null then [ ] else [ "ssh-agent-fallback ${sshAgentFallback}" ]);
+
+  lines = multiplexerLines ++ rootLines ++ machineLines ++ bindingLines ++ colorLines ++ sshAgentLines;
 in
 builtins.concatStringsSep "" (map (line: line + "\n") lines)

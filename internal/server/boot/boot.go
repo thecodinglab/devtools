@@ -95,11 +95,13 @@ func Run(version string) int {
 // run holds what the start steps acquired, so that the stop steps can give
 // it back.
 type run struct {
-	version  string
-	stateDir string
-	socket   string
-	lock     *os.File
-	log      *slog.Logger
+	version     string
+	stateDir    string
+	socket      string
+	agentSocket string       // the socket of the ssh agent, "" without one (sshagent.go)
+	agentLn     net.Listener // its listener, closed by a second start in this process
+	lock        *os.File
+	log         *slog.Logger
 
 	// The live upgrade (upgrade.go).
 	argv0     string            // the path this process was started as, made absolute
@@ -300,6 +302,7 @@ func (r *run) options(host string) server.Options {
 	}
 	o.Log = r.log
 	r.upgradeOptions(&o)
+	r.agentOptions(&o)
 	return o
 }
 
@@ -393,6 +396,9 @@ func (r *run) startWatchdog() *time.Timer {
 		r.log.Error("shutdown did not finish; killing the remaining panes", "after", watchdogAfter.String())
 		killPaneGroups()
 		os.Remove(r.socket)
+		if r.agentSocket != "" {
+			os.Remove(r.agentSocket)
+		}
 		exit(1)
 	})
 }

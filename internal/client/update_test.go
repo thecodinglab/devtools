@@ -151,6 +151,25 @@ func TestFocusAndBlurReachTheFleet(t *testing.T) {
 	}
 }
 
+// Every key, paste, click and focus gained is activity of the window, for
+// the ssh agent (fleet/activity.go); a blur and a key released are not.
+func TestTheUsersInputIsActivity(t *testing.T) {
+	d := showOne(t, client.Options{}, proto.Pane{ID: "p1"})
+	before := d.F.Actives()
+	d.Send(tea.BlurMsg{})
+	d.Send(tea.KeyReleaseMsg{Code: 'a', Text: "a"})
+	if got := d.F.Actives() - before; got != 0 {
+		t.Fatalf("a blur and a release made %d activities, want none", got)
+	}
+	d.Type("a")
+	d.Send(tea.PasteMsg{Content: "x"})
+	d.Send(tea.MouseClickMsg{Button: tea.MouseLeft, X: 1, Y: 1})
+	d.Send(tea.FocusMsg{})
+	if got := d.F.Actives() - before; got != 4 {
+		t.Fatalf("a key, a paste, a click and the focus made %d activities, want 4", got)
+	}
+}
+
 func TestAColourAnswerReachesTheFleetAndSetsDark(t *testing.T) {
 	d := showOne(t, client.Options{}, proto.Pane{ID: "p1"})
 	d.Send(tea.ForegroundColorMsg{Color: color.RGBA{0x1a, 0x1b, 0x26, 0xff}})

@@ -116,6 +116,7 @@ var notForRequest = map[string]bool{
 	proto.TypeViewColors: true, proto.TypeInputKey: true, proto.TypeInputMouse: true, proto.TypeInputPaste: true,
 	proto.TypeInputFocus: true, proto.TypePaneScroll: true, proto.TypeUIHub: true, proto.TypeUISwitch: true,
 	proto.TypeCatalogWatch: true, proto.TypeCatalogStop: true, proto.TypePing: true, proto.TypePong: true,
+	proto.TypeInputActivity: true,
 }
 
 // needs are the requests of the client that belong to a wire family, with

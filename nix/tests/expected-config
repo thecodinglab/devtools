@@ -10,3 +10,5 @@ color raised #e3e4e8 #30323a
 color selection #d6dde9 #3a4150
 color strong #111214 #e6e7eb
 color warning #b04a00 #ec8a3f
+ssh-agent ~/.ssh/agent.sock
+ssh-agent-fallback ~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock
