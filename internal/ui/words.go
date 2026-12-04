@@ -437,7 +437,8 @@ func HintLabel(action, arg string) string {
 // reason, and for the reason protocol the text), refused (machine, the
 // server's text), keys-dropped, restarted (machine), upgraded (machine,
 // version), closed-idle (machine),
-// self (machine), older-server, bad-frame (machine).
+// self (machine), older-server, bad-frame (machine), not-pasted (the
+// reason), sending (the size, machine).
 func Notice(kind string, args ...string) string {
 	arg := func(i int) string { return need("Notice", kind, args, i) }
 	switch kind {
@@ -472,6 +473,10 @@ func Notice(kind string, args ...string) string {
 		return "Server is older. Run devtools server restart."
 	case "bad-frame":
 		return arg(0) + " sent an unreadable frame. Reconnecting."
+	case "not-pasted":
+		return "Not pasted: " + oneLine(arg(0))
+	case "sending":
+		return "Sending " + arg(0) + " to " + arg(1) + "…"
 	}
 	panic("ui.Notice: unknown kind " + strconv.Quote(kind))
 }

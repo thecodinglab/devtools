@@ -187,6 +187,18 @@ func (f *Fleet) Request(m proto.Msg) <-chan proto.Msg {
 	return ch
 }
 
+// RequestIn is Request with the target recorded.
+func (f *Fleet) RequestIn(t session.Target, m proto.Msg) <-chan proto.Msg {
+	f.record(Call{Name: "RequestIn", Msg: m, Target: t})
+	return f.Request(m)
+}
+
+// InputIn is Input with the target recorded.
+func (f *Fleet) InputIn(t session.Target, m proto.Msg) {
+	f.record(Call{Name: "InputIn", Msg: m, Target: t})
+	f.Input(m)
+}
+
 // HubOpened records the call and returns a channel of hub events that
 // HubEvent feeds.
 func (f *Fleet) HubOpened() <-chan hub.Event {

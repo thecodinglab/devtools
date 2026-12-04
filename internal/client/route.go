@@ -492,6 +492,8 @@ func (m *Model) act(a keys.Action) tea.Cmd {
 		return m.request(proto.PaneClose{Pane: pane})
 	case "zoom":
 		return m.request(proto.PaneZoom{Pane: pane})
+	case "paste-file":
+		return m.pasteFile()
 	case "focus-left", "focus-right", "focus-up", "focus-down":
 		return m.request(proto.PaneFocus{Pane: pane, Direction: a.Name[len("focus-"):]})
 	case "resize-left", "resize-right", "resize-up", "resize-down":

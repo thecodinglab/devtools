@@ -13,9 +13,10 @@ import (
 // input.key, input.mouse and input.paste to the pane itself, looked up in
 // the connection's current view: typing does not wait for the loop, and a
 // program that does not read holds only the connection that types into it.
-// pane.scroll and pane.text are answered in the reader too. Each of these is
-// an interaction for the size owner, which the reader posts to the loop in
-// the order of the messages.
+// pane.scroll and pane.text are answered in the reader too, and so are
+// drop.put and drop.paste (drop.go). Each of these but drop.put is an
+// interaction for the size owner, which the reader posts to the loop in the
+// order of the messages.
 
 // inReader handles the messages the reader answers itself (3.2.3) and the
 // rule for one-shots (4.2.1 rule 4); true when m needs nothing more.
@@ -40,6 +41,8 @@ func (s *Server) inReader(cn *conn, m proto.Msg) bool {
 		}
 		s.input(cn, m)
 		return true
+	case proto.TypeDropPut, proto.TypeDropPaste:
+		return s.inDrop(cn, m)
 	case proto.TypePaneText:
 		if m.ID != 0 {
 			s.paneText(cn, m)

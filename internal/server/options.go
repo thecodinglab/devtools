@@ -92,6 +92,17 @@ type Options struct {
 	SSHAgent         net.Listener
 	SSHAgentPath     string
 	SSHAgentFallback string
+
+	// PasteDir is where the files of drop.put go (drop.go): a directory of
+	// this user, made with mode 0700 when it is missing; boot names one under
+	// XDG_RUNTIME_DIR, else under the state directory. "": the server takes
+	// no drops and does not announce CapDrop.
+	PasteDir string
+	// DropIdle is how long a drop that was not pasted waits for its next
+	// drop.put (1 min): a window that gave up on it (a switch, a lost
+	// reply) sends nothing more, and its files would stay until the
+	// connection ends.
+	DropIdle time.Duration
 }
 
 // Defaults returns the production values of 5.3.6. StateDir, Shell, Env,
@@ -110,6 +121,7 @@ func Defaults() Options {
 		KillGrace:     250 * time.Millisecond,
 		ProcInterval:  time.Second,
 		FgInterval:    100 * time.Millisecond,
+		DropIdle:      time.Minute,
 
 		UpdateInterval: 10 * time.Second,
 		UpgradeSettle:  30 * time.Second,

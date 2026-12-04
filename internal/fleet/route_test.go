@@ -154,6 +154,13 @@ func TestARequestOfAFamilyTheServerLacksIsAnsweredLocally(t *testing.T) {
 	if n := len(r.M("M").SentOf(proto.TypePaneResize)); n != 0 {
 		t.Fatalf("pane.resize reached a server without the tree family %d times", n)
 	}
+	rep, ok = proto.AsReply(<-r.F.Request(proto.Request(7, proto.DropPut{Name: "clipboard.png", Data: []byte("x")})))
+	if !ok || rep.OK || rep.Code != proto.CodeUnsupported || rep.Text != "pasting the clipboard as a file needs a newer devtools server" {
+		t.Fatalf("drop.put: reply %+v, want err unsupported", rep)
+	}
+	if n := len(r.M("M").SentOf(proto.TypeDropPut)); n != 0 {
+		t.Fatalf("drop.put reached a server without the drop family %d times", n)
+	}
 	r.F.Request(proto.Request(6, proto.PaneSplit{Pane: "p2", Direction: proto.SplitRight}))
 	r.Eventually("pane.split on M", func() bool { return len(r.M("M").SentOf(proto.TypePaneSplit)) == 1 })
 }
@@ -253,5 +260,29 @@ func TestSteppingWithOneSessionDoesNothing(t *testing.T) {
 	r.None(fleet.Notice)
 	if viewSets(r, "") != 1 {
 		t.Fatal("a step with one session sent a view.set")
+	}
+}
+
+// RequestIn and InputIn reach the server of their view only: another view
+// gets nothing, and the reply says the view changed.
+func TestRequestInAndInputInStayInTheirView(t *testing.T) {
+	r := startShowing(t, "M connect")
+	online(t, r, "M", fleettest.Snapshot(ss(2), ss(3)))
+	show(t, r, "M", 2)
+	rep, ok := proto.AsReply(<-r.F.RequestIn(target("M", 3), proto.Request(8, proto.DropPut{Name: "a", Data: []byte("x")})))
+	if !ok || rep.OK || rep.Code != proto.CodeLost || rep.Msg.ID != 8 {
+		t.Fatalf("reply %+v, want err lost", rep)
+	}
+	r.F.InputIn(target("", 2), proto.Encode(proto.Paste{Pane: "p2", Text: "elsewhere"}))
+	r.F.InputIn(target("M", 2), proto.Encode(proto.Paste{Pane: "p2", Text: "here"}))
+	r.F.RequestIn(target("M", 2), proto.Request(9, proto.DropPut{Name: "a", Data: []byte("x")}))
+	r.Eventually("drop.put on M", func() bool { return len(r.M("M").SentOf(proto.TypeDropPut)) == 1 })
+	pastes := r.M("M").SentOf(proto.TypeInputPaste)
+	if len(pastes) != 1 {
+		t.Fatalf("%d pastes reached M, want the one of its view", len(pastes))
+	}
+	var p proto.Paste
+	if pastes[0].Decode(&p); p.Text != "here" {
+		t.Fatalf("the paste of another view reached M: %q", p.Text)
 	}
 }

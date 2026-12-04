@@ -136,6 +136,8 @@ type Model struct {
 	lastKey   string // the chord of the last key, for the notice of an unbound key
 	noticeAt  time.Time
 	noticeGen int
+	upload    *upload // a paste-file in progress (drop.go)
+	uploadGen int
 	now       time.Time
 
 	// the typeahead gate (gate.go)
@@ -182,6 +184,9 @@ func NewModel(o Options, h Hooks) (*Model, error) {
 		if h.Await == nil {
 			h.Await = rh.Await
 		}
+	}
+	if o.Clipboard == nil {
+		o.Clipboard = SystemClipboard(o.Env)
 	}
 	tokens, err := themeTokens(o.Colors)
 	if err != nil {
@@ -264,6 +269,10 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = m.reply(msg)
 	case stateReply:
 		cmd = m.stateRead(msg)
+	case clipRead:
+		cmd = m.clipboardRead(msg)
+	case dropReply:
+		cmd = m.dropReplied(msg)
 	case repeatDue:
 		if msg.gen == m.repeatGen {
 			m.keys.EndRepeat()

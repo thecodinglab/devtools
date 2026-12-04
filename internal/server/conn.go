@@ -46,6 +46,8 @@ type conn struct {
 	// pasteOpen is len(pasting) > 0, published by the reader for the
 	// upgrade's gate and idle watch, which must not read the map.
 	pasteOpen atomic.Bool
+	// drop is the drop the window has not pasted yet (drop.go), the reader's.
+	drop *dropState
 }
 
 var _ Conn = (*conn)(nil)
@@ -92,6 +94,7 @@ func (s *Server) run(cn *conn) {
 		cn.nc.Close()
 	}()
 	s.read(cn)
+	s.endDrops(cn)
 	cn.nc.Close()
 	s.post(func(c *core) { c.drop(cn) })
 }
@@ -108,6 +111,7 @@ func (s *Server) read(cn *conn) {
 		if err != nil {
 			return
 		}
+		s.idleDrop(cn)
 		if m.T == proto.TypeServerUpgradeAck {
 			s.upgradeAcked(cn, m) // the loop may be holding for the handover
 			continue

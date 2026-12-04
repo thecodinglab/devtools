@@ -181,6 +181,8 @@ func notices() map[string][]string {
 		"self":             {machine},
 		"older-server":     nil,
 		"bad-frame":        {machine},
+		"not-pasted":       {"the clipboard is empty"},
+		"sending":          {"12 MiB", machine},
 	}
 	for _, r := range reasons {
 		args := []string{machine, r}
@@ -225,6 +227,8 @@ func TestEveryNoticeFitsFiftyCells(t *testing.T) {
 		"self":             "macmini is this machine and is left out",
 		"older-server":     "Server is older. Run devtools server restart.",
 		"bad-frame":        "macmini sent an unreadable frame. Reconnecting.",
+		"not-pasted":       "Not pasted: the clipboard is empty",
+		"sending":          "Sending 12 MiB to macmini…",
 	} {
 		if got := notice(kind, notices()[kind]); got != want {
 			t.Errorf("notice %s = %q, want %q", kind, got, want)

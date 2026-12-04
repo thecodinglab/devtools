@@ -6,12 +6,14 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"os"
 
 	"devtools/internal/client/chrome"
 	"devtools/internal/client/guard"
 	"devtools/internal/client/keys"
+	"devtools/internal/clipboard"
 	"devtools/internal/config"
 	"devtools/internal/fleet"
 	"devtools/internal/hub"
@@ -27,6 +29,10 @@ type Fleet interface {
 	Cancel()
 	Input(m proto.Msg)
 	Request(m proto.Msg) <-chan proto.Msg
+	// RequestIn and InputIn are Request and Input for the view of t only:
+	// another view, or a switch, gets nothing (fleet.RequestIn).
+	RequestIn(t session.Target, m proto.Msg) <-chan proto.Msg
+	InputIn(t session.Target, m proto.Msg)
 	Resize(cols, rows int)
 	Focus(focused bool)
 	Colors(m proto.Msg) // a view.colors message
@@ -62,6 +68,9 @@ type Options struct {
 	// (ui.ThemeOptions.Font). nil: Run reads the font of a Linux console
 	// (consoleFont); NewModel takes nil as a font that draws everything.
 	Font func(r rune) bool
+	// Clipboard reads the clipboard of this machine for paste-file
+	// (drop.go). nil: SystemClipboard of Env.
+	Clipboard func(ctx context.Context) (clipboard.Content, error)
 }
 
 var ErrNotTerminal = errors.New("devtools: not a terminal")

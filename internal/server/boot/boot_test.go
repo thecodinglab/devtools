@@ -556,3 +556,28 @@ func TestKillsReachEveryGroupBelowTheServer(t *testing.T) {
 		}
 	}
 }
+
+func TestThePasteDirectoryIsInAPrivateRuntimeDirectoryOnly(t *testing.T) {
+	state := t.TempDir()
+	run := filepath.Join(t.TempDir(), "run")
+	if err := os.Mkdir(run, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", run)
+	if got := pasteDir(state); got != filepath.Join(run, "devtools", "paste") {
+		t.Fatalf("pasteDir = %s, want it in the runtime directory", got)
+	}
+	os.Chmod(run, 0o755)
+	if got := pasteDir(state); got != filepath.Join(state, "paste") {
+		t.Fatalf("pasteDir with a runtime directory others can read = %s", got)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	os.Chmod(run, 0o700)
+	os.Symlink(run, link)
+	for _, x := range []string{link, "relative/run", "", filepath.Join(run, "missing")} {
+		t.Setenv("XDG_RUNTIME_DIR", x)
+		if got := pasteDir(state); got != filepath.Join(state, "paste") {
+			t.Errorf("XDG_RUNTIME_DIR=%q: pasteDir = %s, want the state directory", x, got)
+		}
+	}
+}

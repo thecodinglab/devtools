@@ -303,6 +303,7 @@ func (r *run) options(host string) server.Options {
 	o.Log = r.log
 	r.upgradeOptions(&o)
 	r.agentOptions(&o)
+	o.PasteDir = pasteDir(r.stateDir)
 	return o
 }
 
@@ -607,4 +608,18 @@ func oneLine(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// pasteDir is where the server writes the files pasted from a window's
+// clipboard (server/drop.go): $XDG_RUNTIME_DIR/devtools/paste, which lives
+// in memory on most Linux machines and goes with the login, else paste
+// under the state directory. A runtime directory is taken only when it is
+// what the specification asks for: a directory of this user, mode 0700.
+func pasteDir(stateDir string) string {
+	if x := os.Getenv("XDG_RUNTIME_DIR"); x != "" && filepath.IsAbs(x) {
+		if fi, err := os.Lstat(x); err == nil && ownedDir(x, fi) == nil && fi.Mode().Perm() == 0o700 {
+			return filepath.Join(x, "devtools", "paste")
+		}
+	}
+	return filepath.Join(stateDir, "paste")
 }

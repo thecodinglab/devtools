@@ -31,6 +31,7 @@ type fakePane struct {
 	mu          sync.Mutex
 	info        pane.Info
 	closed      bool
+	noInput     bool // Paste reports the input as not taken (an ended program)
 	resizes     [][2]int
 	cols, rows  int
 	lines       []string
@@ -81,8 +82,22 @@ func (f *fakePane) Mouse(e vt.Mouse) bool {
 }
 
 func (f *fakePane) Paste(text string, first, last bool) bool {
+	f.mu.Lock()
+	refused := f.noInput
+	f.mu.Unlock()
+	if refused {
+		return false
+	}
 	f.record(fmt.Sprintf("paste %q first=%t last=%t", text, first, last))
 	return true
+}
+
+// closeInput makes the pane take no more input, as a pane whose program
+// ended.
+func (f *fakePane) closeInput() {
+	f.mu.Lock()
+	f.noInput = true
+	f.mu.Unlock()
 }
 
 func (f *fakePane) Focus(focused bool) bool {

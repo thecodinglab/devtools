@@ -13,6 +13,9 @@ func TestLimitsAreTheValuesOfSectionFour(t *testing.T) {
 		{"MaxPaste", MaxPaste, 256 * 1024},
 		{"MaxClip", MaxClip, 1 << 20},
 		{"MaxText", MaxText, 1 << 20},
+		{"MaxDropChunk", MaxDropChunk, 1 << 20},
+		{"MaxDrop", MaxDrop, 32 << 20},
+		{"MaxDropFiles", MaxDropFiles, 32},
 	} {
 		if c.got != c.want {
 			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)

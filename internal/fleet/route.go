@@ -124,6 +124,8 @@ var notForRequest = map[string]bool{
 var needs = map[string]struct{ family, what string }{
 	proto.TypePaneResize: {proto.CapTree, "resizing panes"},
 	proto.TypePaneZoom:   {proto.CapZoom, "zooming a pane"},
+	proto.TypeDropPut:    {proto.CapDrop, "pasting the clipboard as a file"},
+	proto.TypeDropPaste:  {proto.CapDrop, "pasting the clipboard as a file"},
 }
 
 // request is Request(m): m goes to the shown server under an id of its
@@ -213,4 +215,13 @@ func withID(m proto.Msg, id uint64) (proto.Msg, bool) {
 	}
 	body = append(body, '}')
 	return proto.Msg{T: m.T, ID: id, Body: body}, true
+}
+
+// inView reports whether the committed view is the session of t (Machine
+// and Session) and no switch runs: what was started in a view goes to that
+// view's server only.
+func (s *switcher) inView(t session.Target) bool {
+	c := s.cur
+	return c != nil && !c.stale && (s.pend == nil || s.pend.kind == kindResume) &&
+		c.target.Machine == t.Machine && c.target.Session == t.Session
 }

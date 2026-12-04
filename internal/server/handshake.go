@@ -176,11 +176,14 @@ func (c *core) paneOfProcess(id string, ancestors []int) bool {
 }
 
 // caps are welcome.caps: stateget, tree, update and zoom, which the core
-// implements, upgrade when the server can upgrade itself live, activity
+// implements, drop when it has a paste directory, upgrade when the server can upgrade itself live, activity
 // when it hands out the ssh agent (sshagent.go), and what the extensions
 // add.
 func (c *core) caps() []string {
 	caps := []string{proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom}
+	if c.s.o.PasteDir != "" {
+		caps = append(caps, proto.CapDrop)
+	}
 	if c.s.canUpgrade() {
 		caps = append(caps, proto.CapUpgrade)
 	}

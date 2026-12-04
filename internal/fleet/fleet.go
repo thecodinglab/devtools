@@ -413,6 +413,32 @@ func (f *Fleet) Request(m proto.Msg) <-chan proto.Msg {
 	return reply
 }
 
+// RequestIn is Request for the view of t only (Machine, Session): when
+// another view is committed, or a switch runs, nothing is sent and the
+// reply is err{code:"lost"}. Pasting the clipboard as files uses it, so
+// that a switch never sends the clipboard to another server.
+func (f *Fleet) RequestIn(t session.Target, m proto.Msg) <-chan proto.Msg {
+	reply := make(chan proto.Msg, 1)
+	f.post(func() {
+		if s := switcherOf(f); s != nil && s.inView(t) {
+			s.request(m, reply)
+			return
+		}
+		reply <- proto.ErrReply(m.ID, proto.CodeLost, "the view changed")
+	})
+	return reply
+}
+
+// InputIn is Input for the view of t only: in another view, or during a
+// switch, m is dropped instead of held or retargeted.
+func (f *Fleet) InputIn(t session.Target, m proto.Msg) {
+	f.post(func() {
+		if s := switcherOf(f); s != nil && s.inView(t) {
+			s.input(m)
+		}
+	})
+}
+
 // Step steps through the sessions of the displayed machine
 // (session-next, session-prev).
 func (f *Fleet) Step(delta int) {

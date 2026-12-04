@@ -191,6 +191,9 @@ func (s *Server) Serve(l net.Listener) error {
 	if s.o.SSHAgent != nil {
 		go s.serveAgent(s.o.SSHAgent)
 	}
+	if s.o.PasteDir != "" {
+		go s.sweepDrops()
+	}
 	if a, ok := l.Addr().(*net.UnixAddr); ok && a.Name != "" {
 		path := a.Name
 		if abs, err := filepath.Abs(path); err == nil {
