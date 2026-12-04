@@ -98,6 +98,7 @@ func (testObserver) Report(Core, string, vt.AgentReport)      {}
 func (testObserver) Foreground(Core, string, []platform.Proc) {}
 func (testObserver) Seen(Core, string)                        {}
 func (testObserver) Gone(Core, string)                        {}
+func (testObserver) Watching(Core, string) bool               { return false }
 
 func TestObserveTakesOneObserver(t *testing.T) {
 	mustPanic(t, "Observe(nil)", func() { Observe(nil) })

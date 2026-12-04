@@ -519,7 +519,7 @@ func TestRepairDropsAMalformedResume(t *testing.T) {
 		"a uuid":       {persist.Resume{Kind: "claude", ID: "2ef64223-3735-4270-b86b-9f035f7e32e0"}, true},
 		"a name":       {persist.Resume{Kind: "codex", ID: "my_session.2"}, true},
 		"no kind":      {persist.Resume{ID: "x"}, false},
-		"no id":        {persist.Resume{Kind: "claude"}, false},
+		"no id":        {persist.Resume{Kind: "nvim"}, true}, // whether the kind has ids is for the server to check
 		"a space":      {persist.Resume{Kind: "claude", ID: "a b"}, false},
 		"a quote":      {persist.Resume{Kind: "claude", ID: "a'b"}, false},
 		"a semicolon":  {persist.Resume{Kind: "claude", ID: "a;rm"}, false},

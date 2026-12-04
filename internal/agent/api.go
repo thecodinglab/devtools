@@ -27,11 +27,12 @@ const (
 	Unknown Status = "unknown"
 )
 
-// Proc is one process of a pane's foreground group. Pid is 0 when it is not
-// known; the trackers do not read it, the lookup of an agent's conversation
-// (internal/agent/resume) does.
+// Proc is one process of a pane's foreground group. Pid and Pgid are 0 when
+// they are not known; the trackers do not read them, internal/agent/resume
+// does (the lookup of an agent's conversation, the leader of the group).
 type Proc struct {
 	Pid  int
+	Pgid int
 	Name string
 	Args []string
 }

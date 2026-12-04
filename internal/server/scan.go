@@ -119,18 +119,21 @@ func (c *core) foreground(id string, ref paneRef, info pane.Info) {
 }
 
 // scanDue reports whether the periodic scan runs: while a running pane's
-// foreground group is not its shell's, or a running pane is still an agent.
-// The second keeps the polls coming after an agent hands the foreground
-// back to the shell, until the tracker has seen it gone (3.6.1 counts the
-// polls without it): else the pane would stay an agent, and its
-// conversation would be resumed after a restart (resume.go).
+// foreground group is not its shell's, a running pane is still an agent,
+// or the observer is watching it. The second keeps the polls coming after
+// an agent hands the foreground back to the shell, until the tracker has
+// seen it gone (3.6.1 counts the polls without it): else the pane would
+// stay an agent, and its conversation would be resumed after a restart
+// (resume.go). The third does the same for Neovim, which is no agent: the
+// poll at the change to the shell can fall within ProcInterval of the one
+// before and not reach the observer.
 func (c *core) scanDue() bool {
 	for id := range c.panes {
 		p, ok := c.known.Panes[id]
 		if !ok || p.State != proto.PaneRunning {
 			continue
 		}
-		if _, agent := c.known.Agents[id]; p.Busy || agent {
+		if _, agent := c.known.Agents[id]; p.Busy || agent || c.observer != nil && c.observer.Watching(c, id) {
 			return true
 		}
 	}
@@ -176,10 +179,13 @@ func (c *core) scanned(procs []platform.Proc, err error) {
 				}
 				p.Busy, p.Editor = busy, editor
 			}), false)
-			// An empty group is handed over only for an agent: its polls without
-			// the agent end it, also when its group can no longer be read.
+			// An empty group is handed over only for an agent or a pane the
+			// observer watches: its polls without the agent, or Neovim, end
+			// it, also when its group can no longer be read (else a watched
+			// pane would keep the scan going).
 			_, isAgent := c.known.Agents[id]
-			if c.observer != nil && (len(group) > 0 || isAgent) && now.Sub(c.lastObserved[id]) >= c.s.o.ProcInterval {
+			watched := c.observer != nil && c.observer.Watching(c, id)
+			if c.observer != nil && (len(group) > 0 || isAgent || watched) && now.Sub(c.lastObserved[id]) >= c.s.o.ProcInterval {
 				c.lastObserved[id] = now
 				c.observer.Foreground(c, id, group)
 			}

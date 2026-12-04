@@ -181,8 +181,9 @@ func (r *recordingObserver) Report(_ Core, pane string, a vt.AgentReport) {
 func (r *recordingObserver) Foreground(_ Core, pane string, _ []platform.Proc) {
 	r.add("foreground " + pane)
 }
-func (r *recordingObserver) Seen(_ Core, pane string) { r.add("seen " + pane) }
-func (r *recordingObserver) Gone(_ Core, pane string) { r.add("gone " + pane) }
+func (r *recordingObserver) Seen(_ Core, pane string)   { r.add("seen " + pane) }
+func (r *recordingObserver) Gone(_ Core, pane string)   { r.add("gone " + pane) }
+func (r *recordingObserver) Watching(Core, string) bool { return false }
 
 func TestTheObserverSeesTitleReportAndGone(t *testing.T) {
 	ts := newTestServer(t)

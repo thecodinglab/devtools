@@ -13,8 +13,9 @@ import (
 	"devtools/internal/server/persist"
 )
 
-// Resuming an agent after a restart (3.9; internal/agent/resume). A pane
-// whose saved record names an agent conversation starts its shell as
+// Resuming an agent after a restart (3.9; internal/agent/resume), or
+// starting Neovim again. A pane whose saved record names an agent
+// conversation, or Neovim, starts its shell as
 //
 //	<shell> -i -c '<prelude><agent command> || true; exec <shell> -l'
 //
@@ -44,7 +45,7 @@ func resumeArgv(shell string, r *persist.Resume) ([]string, bool) {
 	if shell == "" || r == nil {
 		return nil, false
 	}
-	res, ok := resumeFor(agent.Kind(r.Kind))
+	res, ok := resumeFor(resume.Kind(r.Kind))
 	if !ok || !res.Valid(r.ID) {
 		return nil, false
 	}
@@ -142,28 +143,30 @@ func (c *core) startResumed(po *pane.Options, e model.Effect) {
 	})
 }
 
-// resumeWatch is what the server knows of the conversation of one agent
-// pane. It belongs to the loop.
+// resumeWatch is what the server knows of what one pane runs that a
+// restart brings back: an agent's conversation, or Neovim. It belongs to
+// the loop.
 type resumeWatch struct {
-	kind    agent.Kind
-	seen    []int     // the agent processes of the latest poll
-	pid     int       // the agent process id is of; 0 while none was found
-	id      string    // the conversation recorded with SetResume; "" none
-	at      time.Time // when the last lookup started; zero: look up at the next poll
-	running bool      // a lookup runs on its goroutine
+	kind     resume.Kind
+	seen     []int     // the processes of the latest poll
+	pid      int       // the process id is of; 0 while none was found
+	id       string    // what was recorded with SetResume ("" for a kind without ids)
+	recorded bool      // id was recorded
+	at       time.Time // when the last lookup started; zero: look up at the next poll
+	running  bool      // a lookup runs on its goroutine
 }
 
-// lookUpConversation keeps the saved conversation of a pane's agent up to
-// date, from one poll of its foreground group: when the pane runs an agent
-// that can be resumed, its conversation is looked up off the loop at most
-// once per resumeRefresh, and at once when the agent process changed. A
-// conversation found is recorded with Core.SetResume; an agent process
-// that holds none known has the record of an earlier process cleared, and
-// so has a pane whose agent became another kind. A lookup whose processes
-// are no longer the pane's when it ends counts for nothing; the next poll
-// looks again.
+// lookUpConversation keeps the saved record of what a pane runs up to date,
+// from one poll of its foreground group: when the pane runs something that
+// can be brought back (resume.Of), what it holds is looked up off the loop
+// at most once per resumeRefresh, and at once when its process changed.
+// What was found is recorded with Core.SetResume; a process that holds
+// nothing known has the record of an earlier process cleared, and so has a
+// pane that runs something else now, or nothing (Neovim quit; an agent
+// that ends is cleared by apply). A lookup whose processes are no longer
+// the pane's when it ends counts for nothing; the next poll looks again.
 func (st *crossState) lookUpConversation(core Core, pane string, group []agent.Proc) {
-	kind := st.agents.Kind(pane)
+	kind, found := resume.Of(st.agents.Kind(pane), group)
 	if w := st.resumes[pane]; w != nil && w.kind != kind {
 		st.forgetConversation(core, pane)
 	}
@@ -173,7 +176,7 @@ func (st *crossState) lookUpConversation(core Core, pane string, group []agent.P
 	}
 	var procs []resume.Process
 	var pids []int
-	for _, p := range agent.Processes(kind, group) {
+	for _, p := range found {
 		if p.Pid > 0 {
 			procs = append(procs, resume.Process{Pid: p.Pid, Args: p.Args})
 			pids = append(pids, p.Pid)
@@ -199,33 +202,30 @@ func (st *crossState) lookUpConversation(core Core, pane string, group []agent.P
 	}
 	w.running, w.at = true, now
 	go func() {
-		id, pid := "", 0
-		for _, p := range procs {
-			if got, ok := res.Lookup(p); ok {
-				id, pid = got, p.Pid
-				break
-			}
-		}
+		id, pid, ok := resume.Find(res, procs)
 		core.Post(func(core Core) {
 			w.running = false
 			if st.resumes[pane] != w {
-				return // the pane went, or its agent ended or changed, meanwhile
+				return // the pane went, or what it runs ended or changed, meanwhile
 			}
 			if !slices.Equal(w.seen, pids) {
 				w.at = time.Time{} // about processes that are not the pane's now
 				return
 			}
 			switch {
-			case id != "":
-				w.pid = pid
-				if id != w.id {
-					w.id = id
+			case ok:
+				// Recorded again for a new process even when it holds the
+				// same: a record handed to its start (the pane started
+				// again) is its own then, and the grace does not drop it.
+				if !w.recorded || id != w.id || pid != w.pid {
+					w.id, w.recorded = id, true
 					core.SetResume(pane, string(kind), id)
 				}
+				w.pid = pid
 			case w.pid != 0 && !slices.Contains(pids, w.pid):
-				// Another process now: the conversation of the one before
-				// is not this agent's.
-				w.pid, w.id = 0, ""
+				// Another process now: what the one before held is not
+				// this one's.
+				w.pid, w.id, w.recorded = 0, "", false
 				core.SetResume(pane, "", "")
 			}
 		})
@@ -242,8 +242,8 @@ func paneCwd(core Core, pane string) string {
 	return ""
 }
 
-// forgetConversation clears the saved conversation of a pane that is no
-// longer an agent, or another one: its shell is plain again after a restart.
+// forgetConversation clears the saved record of a pane that no longer runs
+// what it was of: its shell is plain again after a restart.
 func (st *crossState) forgetConversation(core Core, pane string) {
 	delete(st.resumes, pane)
 	core.SetResume(pane, "", "")

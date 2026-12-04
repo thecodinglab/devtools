@@ -419,7 +419,7 @@ func (c *core) DelAgent(paneID string) {
 
 func (c *core) SetResume(paneID, kind, id string) {
 	var r *persist.Resume
-	if id != "" {
+	if kind != "" {
 		r = &persist.Resume{Kind: kind, ID: id}
 	}
 	if c.model.SetResume(paneID, r) {

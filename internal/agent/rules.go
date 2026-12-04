@@ -78,10 +78,10 @@ func isClaude(p Proc) bool {
 	return false
 }
 
-// isCodex is the codex row of the identity table of 3.6.1. The names
-// ".codex-wrapped" and an argv[0] whose base name is "codex" are provisional
-// (E4): inferred from the Nix wrapper of Codex 0.167.0, no Codex process was
-// observed.
+// isCodex is the codex row of the identity table of 3.6.1. The name
+// ".codex-wrapped" with an argv[0] whose base name is "codex" is how the
+// Nix wrapper runs it (inferred by E4 from Codex 0.167.0, seen with Codex
+// 0.172.0 on NixOS); the other shapes are provisional (E4).
 func isCodex(p Proc) bool {
 	name := base(p.Name)
 	if name == "codex" || name == ".codex-wrapped" || strings.HasPrefix(name, "codex-") {

@@ -78,7 +78,8 @@ type PaneExit struct {
 	Text   string `json:"text"`
 }
 
-// Resume is the agent conversation a pane's next start resumes.
+// Resume is what a pane's next start brings back: an agent conversation,
+// or a program of a kind without ids (ID "").
 type Resume struct {
 	Kind string `json:"kind"`
 	ID   string `json:"id"`

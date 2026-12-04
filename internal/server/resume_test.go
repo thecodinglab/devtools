@@ -15,6 +15,7 @@ import (
 	"devtools/internal/agent"
 	"devtools/internal/agent/resume"
 	"devtools/internal/proto"
+	"devtools/internal/proto/prototest"
 	"devtools/internal/server/persist"
 	"devtools/internal/testkit"
 )
@@ -65,13 +66,25 @@ func TestResumeArgvRunsTheAgentThenTheShellAgain(t *testing.T) {
 		t.Fatalf("sh has no prelude: %q", argv)
 	}
 
+	const thread = "01a24032-2c9d-7321-9e75-38c2f8073638"
+	argv, ok = resumeArgv("/bin/sh", &persist.Resume{Kind: "codex", ID: thread})
+	if !ok || argv[3] != "codex resume "+thread+" || true; exec /bin/sh -l" {
+		t.Fatalf("codex: %q, %v", argv, ok)
+	}
+	argv, ok = resumeArgv("/bin/sh", &persist.Resume{Kind: "nvim"})
+	if !ok || argv[3] != "nvim || true; exec /bin/sh -l" {
+		t.Fatalf("nvim: %q, %v", argv, ok)
+	}
+
 	for name, c := range map[string]struct {
 		shell string
 		r     *persist.Resume
 	}{
 		"no record":        {"/bin/zsh", nil},
 		"no shell":         {"", claude},
-		"codex":            {"/bin/zsh", &persist.Resume{Kind: "codex", ID: convID}},
+		"not a codex id":   {"/bin/zsh", &persist.Resume{Kind: "codex", ID: "latest"}},
+		"nvim with an id":  {"/bin/zsh", &persist.Resume{Kind: "nvim", ID: "main.go"}},
+		"claude no id":     {"/bin/zsh", &persist.Resume{Kind: "claude"}},
 		"unknown kind":     {"/bin/zsh", &persist.Resume{Kind: "aider", ID: convID}},
 		"not a claude id":  {"/bin/zsh", &persist.Resume{Kind: "claude", ID: "latest"}},
 		"unquotable shell": {"/home/o'brien/zsh", claude},
@@ -127,7 +140,9 @@ func TestTheResumeCommandRunsInRealShells(t *testing.T) {
 				}
 			}
 			old := resumeFor
-			resumeFor = func(k agent.Kind) (resume.Resumer, bool) { return recordingResumer{agentPath}, k == agent.Claude }
+			resumeFor = func(k resume.Kind) (resume.Resumer, bool) {
+				return recordingResumer{agentPath}, k == resume.Kind(agent.Claude)
+			}
 			t.Cleanup(func() { resumeFor = old })
 
 			argv, ok := resumeArgv(path, &persist.Resume{Kind: "claude", ID: convID})
@@ -371,4 +386,140 @@ func TestAnAgentWhoseGroupCannotBeReadEnds(t *testing.T) {
 	f.setFg(pgid + 77)
 	a.WaitState("the agent is gone", func(st proto.State) bool { _, ok := st.Agents[p]; return !ok })
 	waitSavedResume(t, ts, p, "")
+}
+
+// waitSavedKind waits until state.json brings back kind (with no id) in
+// pane p, or nothing when kind is "".
+func waitSavedKind(t *testing.T, ts *testServer, p, kind string) {
+	t.Helper()
+	testkit.Eventually(t, 5*time.Second, "state.json brings back "+strconv.Quote(kind)+" in "+p, func() bool {
+		r := savedResume(t, ts, p)
+		if kind == "" {
+			return r == nil
+		}
+		return r != nil && r.Kind == kind && r.ID == ""
+	})
+}
+
+// runNvim puts Neovim into the foreground of pane p, as the leader of
+// process group pgid with a language server beside it, and waits until the
+// pane is busy.
+func runNvim(t *testing.T, ts *testServer, w *prototest.Client, p string, pgid int) *fakePane {
+	t.Helper()
+	f := ts.pane(p)
+	setProcs(t, append(group(pgid, "nvim", "gopls"), group(f.Info().Shell, "zsh")...)...)
+	f.setFg(pgid)
+	w.WaitState("the pane runs nvim", func(st proto.State) bool { return st.Panes[p].Busy })
+	return f
+}
+
+func TestNeovimIsSavedWhileItRunsAndStartedAfterARestart(t *testing.T) {
+	ts := agentServer(t)
+	c := ts.oneshot()
+	s, _, p := ts.open(c)
+	a := ts.interactive()
+	ts.view(a, s, 80, 24)
+	runNvim(t, ts, a, p, fakePidBase+9500)
+	waitSavedKind(t, ts, p, "nvim")
+	if st := a.State(); len(st.Agents) != 0 {
+		t.Fatalf("Neovim is an agent: %+v", st.Agents)
+	}
+
+	ts.s.Shutdown() // the stop saves the state; Neovim is still running
+	next := newTestServer(t, func(o *Options) { o.StateDir = ts.state; o.ProcInterval = 50 * time.Millisecond })
+	next.state = ts.state
+	b := next.interactive()
+	next.view(b, s, 80, 24)
+	f := next.pane(p)
+	want := []string{"/bin/sh", "-i", "-c", "nvim || true; exec /bin/sh -l"}
+	if !slices.Equal(f.o.Argv, want) {
+		t.Fatalf("the restored pane runs %q, want %q", f.o.Argv, want)
+	}
+	// Found again, the record is the new Neovim's.
+	runNvim(t, next, b, p, fakePidBase+9600)
+	waitSavedKind(t, next, p, "nvim")
+}
+
+func TestNeovimThatQuitIsNotStartedAgain(t *testing.T) {
+	// The intervals of a real server (the scan at the change to the shell
+	// falls within ProcInterval of the poll before, which then does not
+	// reach the observer), but shorter.
+	ts := newTestServer(t, func(o *Options) { o.FgInterval = 10 * time.Millisecond; o.ProcInterval = 400 * time.Millisecond })
+	c := ts.oneshot()
+	s, _, p := ts.open(c)
+	a := ts.interactive()
+	ts.view(a, s, 80, 24)
+	f := runNvim(t, ts, a, p, fakePidBase+9700)
+	waitSavedKind(t, ts, p, "nvim")
+
+	// The pane is its shell's again, and no other pane is busy: the scan
+	// goes on until the record is cleared.
+	setProcs(t, group(f.Info().Shell, "zsh")...)
+	f.setFg(f.Info().Shell)
+	a.WaitState("the pane is idle", func(st proto.State) bool { return !st.Panes[p].Busy })
+	waitSavedKind(t, ts, p, "")
+}
+
+func TestNeovimStartedByAnotherProgramIsNotSaved(t *testing.T) {
+	ts := agentServer(t)
+	c := ts.oneshot()
+	s, _, p := ts.open(c)
+	a := ts.interactive()
+	ts.view(a, s, 80, 24)
+	f := ts.pane(p)
+	pgid := fakePidBase + 9800
+	setProcs(t, append(group(pgid, "git", "nvim"), group(f.Info().Shell, "zsh")...)...)
+	f.setFg(pgid)
+	a.WaitState("the pane runs git", func(st proto.State) bool { return st.Panes[p].Program == "git" })
+	time.Sleep(300 * time.Millisecond)
+	ts.do(func(c *core) {})
+	if r := savedResume(t, ts, p); r != nil {
+		t.Fatalf("git's editor is saved: %+v", r)
+	}
+}
+
+func TestAnAgentThatStartsInANeovimPaneReplacesIt(t *testing.T) {
+	writeSession := claudeConfig(t)
+	ts := agentServer(t)
+	c := ts.oneshot()
+	s, _, p := ts.open(c)
+	a := ts.interactive()
+	ts.view(a, s, 80, 24)
+	runNvim(t, ts, a, p, fakePidBase+9900)
+	waitSavedKind(t, ts, p, "nvim")
+
+	pgid := fakePidBase + 9950
+	writeSession(pgid, convID)
+	runClaude(t, ts, a, p, pgid)
+	waitSavedResume(t, ts, p, convID)
+}
+
+func TestARespawnedPaneKeepsTheNeovimItStartedAgain(t *testing.T) {
+	shortGrace(t, 300*time.Millisecond)
+	ts := agentServer(t)
+	c := ts.oneshot()
+	s, _, p := ts.open(c)
+	a := ts.interactive()
+	ts.view(a, s, 80, 24)
+	f := runNvim(t, ts, a, p, fakePidBase+10000)
+	waitSavedKind(t, ts, p, "nvim")
+
+	// The shell is killed under Neovim; Enter starts the pane again, which
+	// starts Neovim again from the record it is handed.
+	f.exit(0, "SIGKILL")
+	a.WaitState("the pane is exited", func(st proto.State) bool { return st.Panes[p].State == proto.PaneExited })
+	a.Key(p, "enter", 0, "")
+	var g *fakePane
+	testkit.Eventually(t, 5*time.Second, "the new pane object", func() bool { g = ts.panes.get(p); return g != nil && g != f })
+	if !slices.Contains(g.o.Argv, "-c") {
+		t.Fatalf("the respawned pane does not start nvim: %q", g.o.Argv)
+	}
+	// The new Neovim is found: the record is its own, and the grace does
+	// not drop it.
+	runNvim(t, ts, a, p, fakePidBase+10100)
+	time.Sleep(resumeGrace + 500*time.Millisecond)
+	ts.do(func(c *core) {})
+	if r := savedResume(t, ts, p); r == nil || r.Kind != "nvim" {
+		t.Fatalf("after the grace state.json brings back %+v", r)
+	}
 }

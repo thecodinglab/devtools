@@ -70,9 +70,10 @@ func isDir(path string) bool {
 //     the first); current is one of the session's tabs (else the first);
 //   - the size is clamped to the limits of 4.1, a size of zero is the
 //     default 120 by 40; the label is sanitised; a pane without a directory
-//     starts in the session directory; a resume whose kind or id is empty,
-//     longer than MaxResume or holds anything but ASCII letters, digits,
-//     "-", "_" and "." is dropped;
+//     starts in the session directory; a resume whose kind is empty, whose
+//     kind or id is longer than MaxResume or holds anything but ASCII
+//     letters, digits, "-", "_" and "." is dropped (an empty id is the
+//     id of a kind without ids);
 //   - each counter is at least the largest id of its kind in the file,
 //     dropped objects included.
 //
@@ -206,7 +207,7 @@ func idNumber(id string) uint64 {
 // repairResume returns a copy of r when its kind and id have the form of
 // Repair, else nil.
 func repairResume(r *Resume) *Resume {
-	if r == nil || !resumeToken(r.Kind) || !resumeToken(r.ID) {
+	if r == nil || !resumeToken(r.Kind) || r.ID != "" && !resumeToken(r.ID) {
 		return nil
 	}
 	c := *r

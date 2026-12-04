@@ -283,3 +283,36 @@ func TestAGridOfPanesResizesAndSurvivesARestart(t *testing.T) {
 	}
 	waitUntil(t, x, 10*time.Second, "the grid is shown again", func(rows []string) bool { return runeCol(rows) == 30 })
 }
+
+// TestServerRestartStartsNeovimAgain: a pane that ran Neovim runs it again
+// after a restart, without the files it had open, and a pane whose Neovim
+// quit does not. The nvim on the PATH is a script: the process is named
+// after it, as Neovim's is, and leads its process group.
+func TestServerRestartStartsNeovimAgain(t *testing.T) {
+	m := StartMachine(t, "desktop")
+	project(t, m, "alpha")
+	nvim := "#!/bin/sh\necho \"fake-nvim args=[$*]\"\nwhile read -r line; do :; done\n"
+	if err := os.WriteFile(m.Bin("nvim"), []byte(nvim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(m.StateDir, "state.json")
+	saved := func() bool {
+		b, err := os.ReadFile(state)
+		return err == nil && strings.Contains(string(b), `"kind": "nvim"`)
+	}
+
+	x := openSession(t, m, plain(m, 80, 24), "alpha")
+	x.Type("nvim main.go\r")
+	waitText(t, x, 10*time.Second, "fake-nvim args=[main.go]")
+	eventually(t, 15*time.Second, "state.json starts nvim", saved)
+
+	host := m.Welcome().Host
+	m.Stop()
+	m.Start()
+	waitText(t, x, 20*time.Second, ui.Notice("restarted", host))
+	waitText(t, x, 20*time.Second, "fake-nvim args=[]")
+	eventually(t, 15*time.Second, "state.json starts nvim again", saved)
+
+	x.Key("ctrl+c")
+	eventually(t, 15*time.Second, "state.json no longer starts nvim", func() bool { return !saved() })
+}

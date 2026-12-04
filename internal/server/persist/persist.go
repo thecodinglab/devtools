@@ -1,9 +1,10 @@
 // Package persist is state.json, the structure of a server that survives a
 // restart (3.9 of the plan): the id counters, and per session its id,
 // directory, label, current tab, last-shown time and size, and per tab its
-// layout, its focused pane and each pane's id, directory and the agent
-// conversation its shell resumes (Resume). Screen contents, history, titles,
-// agent state and anything per client are not saved.
+// layout, its focused pane and each pane's id, directory and what its
+// shell brings back (Resume: an agent conversation, Neovim). Screen
+// contents, history, titles, agent state and anything per client are not
+// saved.
 //
 // Save writes atomically: a temp file in the same directory, fsynced,
 // renamed over the old file, the directory fsynced; the file has mode 0600.
@@ -85,14 +86,15 @@ type Pane struct {
 	Resume *Resume `json:"resume,omitempty"`
 }
 
-// Resume is the conversation of the agent a pane ran: its kind ("claude")
-// and the agent's id of the conversation. When the pane starts again its
-// shell resumes it (internal/agent/resume). This package checks the form
-// only; whether the kind can be resumed and the id is one of its ids is
-// for the server to check.
+// Resume is what a pane ran that its next start brings back: the
+// conversation of an agent, its kind ("claude", "codex") and the agent's id
+// of it, or a program of a kind without ids ("nvim", ID ""). When the pane
+// starts again its shell resumes it (internal/agent/resume). This package
+// checks the form only; whether the kind can be resumed and the id is one
+// of its ids is for the server to check.
 type Resume struct {
 	Kind string `json:"kind"`
-	ID   string `json:"id"`
+	ID   string `json:"id,omitempty"`
 }
 
 // MaxResume is the longest kind or id of a Resume.

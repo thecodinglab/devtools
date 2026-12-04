@@ -406,7 +406,7 @@ func (agentObserver) Report(core Core, pane string, r vt.AgentReport) {
 func (agentObserver) Foreground(core Core, pane string, group []platform.Proc) {
 	procs := make([]agent.Proc, len(group))
 	for i, p := range group {
-		procs[i] = agent.Proc{Pid: p.Pid, Name: p.Name, Args: p.Args}
+		procs[i] = agent.Proc{Pid: p.Pid, Pgid: p.Pgid, Name: p.Name, Args: p.Args}
 	}
 	st := stateOf(core)
 	st.agentChanges(core, st.agents.Procs(pane, procs))
@@ -422,6 +422,12 @@ func (agentObserver) Gone(core Core, pane string) {
 	st := stateOf(core)
 	delete(st.resumes, pane)
 	st.agentChanges(core, st.agents.Gone(pane))
+}
+
+// Watching keeps the polls of a pane coming while its record is saved, so
+// the poll that sees what it is of gone (Neovim quit) clears it.
+func (agentObserver) Watching(core Core, pane string) bool {
+	return stateOf(core).resumes[pane] != nil
 }
 
 // agentChanges applies the changes of one input, then lets the trackers'

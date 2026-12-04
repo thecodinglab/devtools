@@ -38,9 +38,10 @@ type Core interface {
 	CloseSession(session string) (closed bool)
 	PutAgent(pane string, a proto.Agent) // goes into the state and the next delta
 	DelAgent(pane string)
-	// SetResume records the agent conversation (kind, id) the pane's shell
-	// resumes when the pane starts after a restart; id "" clears it. It goes
-	// into state.json, not into the state of the wire.
+	// SetResume records what the pane's shell brings back when the pane
+	// starts after a restart: the agent conversation (kind, id), or a program
+	// of a kind without ids (id ""); kind "" clears it. It goes into
+	// state.json, not into the state of the wire.
 	SetResume(pane, kind, id string)
 	After(d time.Duration, f func(Core)) // a timer on the loop
 	Post(f func(Core))                   // from any goroutine
@@ -56,6 +57,10 @@ type Observer interface {
 	Foreground(core Core, pane string, group []platform.Proc) // at most once per ProcInterval per pane
 	Seen(core Core, pane string)                              // the pane's tab is displayed by a connection with focus
 	Gone(core Core, pane string)
+	// Watching reports whether the observer needs the pane's foreground
+	// group handed to it also while that is the shell's: the scan goes on
+	// until it says no.
+	Watching(core Core, pane string) bool
 }
 
 var extensions struct {

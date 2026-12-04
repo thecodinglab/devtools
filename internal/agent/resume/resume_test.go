@@ -31,15 +31,16 @@ func writeSession(t *testing.T, dir string, pid int, body string) {
 	}
 }
 
-func TestClaudeIsResumableAndCodexIsNot(t *testing.T) {
-	if _, ok := For(agent.Claude); !ok {
-		t.Fatal("claude has no resumer")
+func TestClaudeCodexAndNeovimCanBeBroughtBack(t *testing.T) {
+	for _, k := range []Kind{Kind(agent.Claude), Kind(agent.Codex), KindNeovim} {
+		if _, ok := For(k); !ok {
+			t.Errorf("%s has no resumer", k)
+		}
 	}
-	if _, ok := For(agent.Codex); ok {
-		t.Fatal("codex has a resumer")
-	}
-	if _, ok := For(""); ok {
-		t.Fatal("no agent has a resumer")
+	for _, k := range []Kind{"", "aider", "vim"} {
+		if _, ok := For(k); ok {
+			t.Errorf("%q has a resumer", k)
+		}
 	}
 }
 
