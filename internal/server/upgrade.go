@@ -319,12 +319,17 @@ func (s *Server) upgrade(ctx context.Context, req upgradeReq) {
 			s.log.Info("upgrade: the requester did not acknowledge", "attempt", id)
 		}
 	}
+	// The helper that holds the machine's sleep is a child the new image
+	// would not reap: it ends before the exec, and the new image takes the
+	// hold again for the agents it adopts.
+	s.sleep.pause()
 	err = s.o.Exec(h)
 	if errors.Is(err, ErrHandedOver) {
 		s.abandon()
 		return
 	}
 	rollback()
+	s.sleep.resume()
 	var changed *upgradeError
 	if errors.As(err, &changed) && !replied {
 		// Verify before Accept: the attempt did not begin.

@@ -331,6 +331,8 @@ func machineEnv(root string) []string {
 		// at its exit (the race runtime's atexit_sleep_ms); a fake answers
 		// at once, as the program it stands for does.
 		"GORACE=atexit_sleep_ms=0",
+		// The servers of the tests keep no machine awake (server/sleep.go).
+		"DEVTOOLS_INHIBIT_SLEEP=0",
 	)
 }
 

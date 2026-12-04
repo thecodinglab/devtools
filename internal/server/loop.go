@@ -209,6 +209,12 @@ func (c *core) apply(r model.Result, now bool) {
 	if len(r.Changes) > 0 {
 		c.publish(r.Changes, now)
 		c.changed(r.Changes)
+		for _, ch := range r.Changes {
+			if ch.Kind == proto.KindAgent {
+				c.s.sleep.set(c.model.Working())
+				break
+			}
+		}
 	}
 	for _, e := range r.Effects {
 		if e.Kind == model.Ended {

@@ -303,6 +303,7 @@ func (r *run) options(host string) server.Options {
 	o.Log = r.log
 	r.upgradeOptions(&o)
 	r.agentOptions(&o)
+	sleepOptions(&o)
 	o.PasteDir = pasteDir(r.stateDir)
 	return o
 }

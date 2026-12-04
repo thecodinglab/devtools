@@ -55,6 +55,7 @@ func init() {
 	// login shell ($SHELL), which then becomes the helper "pane".
 	testkit.RegisterHelper("bootserver", func([]string) int {
 		os.Setenv(testkit.HelperVar, "pane")
+		os.Setenv("DEVTOOLS_INHIBIT_SLEEP", "0") // its agents keep no machine awake
 		return boot.Run(bootVersion)
 	})
 	testkit.RegisterHelper("pane", helperPane)

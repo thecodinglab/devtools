@@ -49,6 +49,7 @@ func (s *Server) shutdown() {
 	}
 	s.mu.Unlock()
 	s.stopAgent()
+	s.sleep.stop()
 
 	// Take the state and save it before any pane is closed.
 	got := make(chan persist.State, 1)

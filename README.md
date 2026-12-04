@@ -178,6 +178,16 @@ A machine whose agent socket is forwarded to another machine running devtools pa
 
 The server reads both lines when it starts, a live upgrade included; a path that cannot be listened on (something else answers there) is logged and the server runs without the agent.
 
+## Sleep while an agent works
+
+While a coding agent in a pane of this machine is working (`● working` in [the switcher](#the-switcher)), the server keeps the machine from going to sleep on its own, so an idle desktop does not suspend in the middle of a long run of Claude Code or Codex. The screen still locks and the display still turns off: on Linux the server holds a logind block lock on `sleep` only (`systemd-inhibit --what=sleep`, listed by `systemd-inhibit --list` as `devtools`), and no `idle` lock, so an idle daemon such as hypridle or swayidle still locks and blanks, and only its suspend is refused. On macOS it runs `caffeinate -i`, which lets the display sleep. The lock is released as soon as no agent works: idle, blocked on a question, done, or gone. Each machine's server holds its own machine only, so an agent on another machine keeps that machine awake, not the one whose window shows it. A suspend you ask for is refused too while the lock is held (`systemctl suspend` says what inhibits it; `systemctl suspend -i` overrides it), but closing the lid of a laptop still suspends it unless logind's `LidSwitchIgnoreInhibited` is set to `no`.
+
+The lock is held by a helper that ends with the server, also when it crashes, and is taken again by the new build after a live upgrade. A machine without systemd-inhibit (no logind) logs it and runs without. To turn it off, set it in the service's environment and restart the service once (`devtools server restart --cold`):
+
+```nix
+programs.devtools.server.environment.DEVTOOLS_INHIBIT_SLEEP = "0";
+```
+
 ## Commands
 
 ### `new`

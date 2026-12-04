@@ -65,6 +65,7 @@ type Server struct {
 	resumed chan struct{} // closed when the pause ends (guarded by mu)
 
 	agent agentState // the relays of the ssh agent (sshagent.go)
+	sleep sleepGuard // the hold on the machine's sleep while an agent works (sleep.go)
 
 	wg sync.WaitGroup // the loop, the saver, the scan's ticker, the watch of the installed build, every connection's goroutines
 }
@@ -109,12 +110,15 @@ func newServer(o Options, boot string) *Server {
 		stopped: make(chan struct{}),
 	}
 	s.socket.Store("")
+	s.sleep.start = o.InhibitSleep
+	s.sleep.log = o.Log
 	return s
 }
 
 // start runs the loop, the saver, the scan's ticker and the watch of the
 // installed build.
 func (s *Server) start() {
+	s.sleep.set(s.core.model.Working()) // the loop does not run yet
 	s.wg.Add(4)
 	go s.loop()
 	go s.saver()
@@ -259,6 +263,7 @@ func (s *Server) halt() {
 		}
 		s.mu.Unlock()
 		s.stopAgent()
+		s.sleep.stop()
 		done := make(chan struct{})
 		s.mail <- func(c *core) {
 			c.final = true

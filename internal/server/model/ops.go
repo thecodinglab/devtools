@@ -656,6 +656,16 @@ func (s *State) DelAgent(pane string) Result {
 	return b.result()
 }
 
+// Working reports whether an agent of a pane is working.
+func (s *State) Working() bool {
+	for _, a := range s.agents {
+		if a.Status == proto.StatusWorking {
+			return true
+		}
+	}
+	return false
+}
+
 // SetResume sets the agent conversation the pane's shell resumes when the
 // pane starts next (3.9); nil clears it. It is what the running agent holds,
 // so the next start resumes it even when the same record was handed to a

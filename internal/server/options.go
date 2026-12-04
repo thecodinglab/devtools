@@ -103,6 +103,11 @@ type Options struct {
 	// reply) sends nothing more, and its files would stay until the
 	// connection ends.
 	DropIdle time.Duration
+
+	// InhibitSleep takes a hold on the machine's sleep while an agent works
+	// (sleep.go): boot's is platform.InhibitSleep unless
+	// DEVTOOLS_INHIBIT_SLEEP=0. nil: the server never holds it.
+	InhibitSleep func(who, why string) (SleepHold, error)
 }
 
 // Defaults returns the production values of 5.3.6. StateDir, Shell, Env,

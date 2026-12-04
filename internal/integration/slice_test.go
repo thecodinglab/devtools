@@ -29,7 +29,10 @@ import (
 // process. Every such process gets an environment from testkit.CleanEnv in
 // a ShortTempDir: its socket and state directory are the test's.
 func TestMain(m *testing.M) {
-	testkit.RegisterHelper("server", func([]string) int { return boot.Run("0.0.0-slice") })
+	testkit.RegisterHelper("server", func([]string) int {
+		os.Setenv("DEVTOOLS_INHIBIT_SLEEP", "0") // its agents keep no machine awake
+		return boot.Run("0.0.0-slice")
+	})
 	testkit.RunHelper()
 
 	home, err := os.MkdirTemp("", "devtools-integration-test")
