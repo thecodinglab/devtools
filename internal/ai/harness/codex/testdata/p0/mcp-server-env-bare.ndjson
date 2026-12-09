@@ -1,0 +1,6 @@
+# An MCP server configured without env_vars gets only the fixed allowlist of variables.
+# {"event":"start","pid":4000,"ppid":4010,"argv":["/tmp/ai-impl/p0/codex/scripts/fake_mcp.py","/tmp/ai-impl/p0/codex/samples/mcp_bare.log"],"env_keys":["CPATH","HOME","LANG","LIBRARY_PATH","LOGNAME","MANPATH","PATH","SDKROOT","SHELL","TERM","TMPDIR","USER","__CF_USER_TEXT_ENCODING"],"DEVTOOLS_AI_CRED":null,"DEVTOOLS_UNLISTED":null,"DEVTOOLS_VIA_ENV":null}
+> {"id":0,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"codex-mcp-client","title":"Codex","version":"0.174.0"},"io.modelcontextprotocol/clientCapabilities":{"experimental":{"codex/auth-change":{}},"extensions":{"codex/connection-lease":{}},"elicitation":{"form":{},"url":{}}}}}}
+> {"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
+> {"method":"notifications/initialized"}
+> {"id":2,"method":"tools/list","params":{"_meta":{"progressToken":0}}}

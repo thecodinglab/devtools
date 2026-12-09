@@ -1,0 +1,18 @@
+# What the stdio MCP server received from Claude Code 2.1.336 in mcp-first and mcp-resumed: server/discover, then initialize, tools/list and tools/call.
+# > lines are requests from claude to the server; the server answered server/discover with -32601.
+# pid=4000 ppid=4010 start argv ['/tmp/ai-impl/p0/claude/mcp/server.py'] P0_CRED cred-from-config-env P0_INHERIT inherited-from-claude-env PATH? True HOME? True
+# pid=4000 ppid=4010 recv {"jsonrpc": "2.0", "id": "server-discover-probe-1", "method": "server/discover", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "title": "Claude Code", "version": "2.1.336", "description": "Anthropic's agentic coding tool", "websiteUrl": "https://claude.com/claude-code"}, "io.modelcontextprotocol/clientCap
+> {"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true},"elicitation":{"form":{},"url":{}}},"clientInfo":{"name":"claude-code","title":"Claude Code","version":"2.1.336","description":"Anthropic's agentic coding tool","websiteUrl":"https://claude.com/claude-code"}},"jsonrpc":"2.0","id":0}
+> {"jsonrpc":"2.0","method":"notifications/initialized"}
+> {"method":"tools/list","jsonrpc":"2.0","id":1}
+> {"method":"tools/call","params":{"name":"probe","arguments":{},"_meta":{"claudecode/toolUseId":"toolu_0001","progressToken":2}},"jsonrpc":"2.0","id":2}
+# pid=4000 ppid=4010 call start sleep 0.0
+# pid=4000 ppid=4010 call end after 0.0
+# pid=4020 ppid=4030 start argv ['/tmp/ai-impl/p0/claude/mcp/server.py'] P0_CRED cred-from-config-env P0_INHERIT inherited-from-claude-env PATH? True HOME? True
+# pid=4020 ppid=4030 recv {"jsonrpc": "2.0", "id": "server-discover-probe-1", "method": "server/discover", "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "title": "Claude Code", "version": "2.1.336", "description": "Anthropic's agentic coding tool", "websiteUrl": "https://claude.com/claude-code"}, "io.modelcontextprotocol/clientCap
+> {"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true},"elicitation":{"form":{},"url":{}}},"clientInfo":{"name":"claude-code","title":"Claude Code","version":"2.1.336","description":"Anthropic's agentic coding tool","websiteUrl":"https://claude.com/claude-code"}},"jsonrpc":"2.0","id":0}
+> {"jsonrpc":"2.0","method":"notifications/initialized"}
+> {"method":"tools/list","jsonrpc":"2.0","id":1}
+> {"method":"tools/call","params":{"name":"probe","arguments":{},"_meta":{"claudecode/toolUseId":"toolu_0002","progressToken":2}},"jsonrpc":"2.0","id":2}
+# pid=4020 ppid=4030 call start sleep 0.0
+# pid=4020 ppid=4030 call end after 0.0

@@ -1,0 +1,9 @@
+# The MCP server side of a timed-out call: notifications/cancelled after tool_timeout_sec.
+# {"event":"start","pid":4000,"ppid":4010,"argv":["/tmp/ai-impl/p0/codex/scripts/fake_mcp.py","/tmp/ai-impl/p0/codex/samples/mcp_timeout_short.log"],"env_keys":["CPATH","HOME","LANG","LIBRARY_PATH","LOGNAME","MANPATH","PATH","SDKROOT","SHELL","TERM","TMPDIR","USER","__CF_USER_TEXT_ENCODING"],"DEVTOOLS_AI_CRED":null,"DEVTOOLS_UNLISTED":null,"DEVTOOLS_VIA_ENV":null}
+> {"id":0,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"codex-mcp-client","title":"Codex","version":"0.174.0"},"io.modelcontextprotocol/clientCapabilities":{"experimental":{"codex/auth-change":{}},"extensions":{"codex/connection-lease":{}},"elicitation":{"form":{},"url":{}}}}}}
+> {"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
+> {"method":"notifications/initialized"}
+> {"id":2,"method":"tools/list","params":{"_meta":{"progressToken":0}}}
+> {"id":3,"method":"tools/call","params":{"_meta":{"callId":"exec-00000000-0000-4000-8000-000000000001","x-codex-turn-metadata":{"session_id":"00000000-0000-4000-8000-000000000002","thread_id":"00000000-0000-4000-8000-000000000002","reasoning_effort":"low","turn_id":"00000000-0000-4000-8000-000000000003","model":"gpt-6-luna","sandbox":"none","sandbox_mode":"danger-full-access","auto_review_enabled":false,"node_repl_auto_review_required":false,"node_repl_disabled":false,"turn_started_at_unix_ms":1796833895480,"codex_version":"0.174.0"},"threadId":"00000000-0000-4000-8000-000000000002","sessionId":"00000000-0000-4000-8000-000000000002","windowId":"00000000-0000-4000-8000-000000000002:0","itemId":"ctc_0004","progressToken":1},"name":"sleep","arguments":{"seconds":30}}}
+# {"event":"result","id":3,"text":"slept 30.0"}
+> {"method":"notifications/cancelled","params":{"requestId":3,"reason":"MCP request cancelled by caller"}}

@@ -1,0 +1,34 @@
+# thread/delete of the spike threads; a thread without a turn has no rollout and cannot be deleted.
+# Recorded in P0 with Codex 0.174.0 app-server (model gpt-6-luna, effort low); ids, paths and timestamps normalized, account data redacted.
+# Strings longer than 400 characters were trimmed by the recorder.
+> {"id":1,"method":"initialize","params":{"clientInfo":{"name":"p0probe","version":"0"},"capabilities":{"experimentalApi":true}}}
+< {"id":1,"result":{"userAgent":"p0probe/0.174.0 (Mac OS 27.2.1; arm64) xterm-256color (p0probe; 0)","codexHome":"/Users/user/.codex","platformFamily":"unix","platformOs":"macos"}}
+> {"method":"initialized"}
+< {"method":"remoteControl/status/changed","params":{"status":"disabled","serverName":"<redacted>","installationId":"<redacted>","environmentId":null},"emittedAtMs":1767225600000}
+> {"id":2,"method":"thread/list","params":{"cwd":"/tmp/p0cx.w1","limit":50}}
+< {"id":2,"result":{"data":[{"id":"00000000-0000-4000-8000-000000000001","environments":null,"extra":null,"sessionId":"00000000-0000-4000-8000-000000000001","forkedFromId":null,"attachedToThreadId":null,"parentThreadId":null,"preview":"Do these steps in order, without asking anything: 1) run the shell command: rm -f gone.txt; echo hello > shell.txt; ls 2) create the file patch.txt containing the word patched, using your file editing tool (apply_patch) 3) call the probe_env tool of the devtools MCP server 4) reply with only the tool's text output.","ephemeral":false,"section":null,"sectionEnteredAt":null,"projectId":null,"historyMode":"paginated","modelProvider":"openai","model":"gpt-6-luna","reasoningEffort":"low","createdAt":1767225600,"updatedAt":1767225600,"recencyAt":1767225600,"status":{"type":"notLoaded"},"path":"/Users/user/.codex/sessions/2026/12/09/rollout-2026-12-09T17-30-16-00000000-0000-4000-8000-000000000001.jsonl","cwd":"/tmp/p0cx.w1","cliVersion":"0.174.0","originator":"p0probe","source":"vscode","canAcceptDirectInput":null,"threadSource":null,"agentNickname":null,"agentRole":null,"gitInfo":null,"name":null,"daybreakEnabled":null,"daybreakProgramPropagationEnrolled":null,"turns":[]}],"readStates":{"00000000-0000-4000-8000-000000000001":{"firstUnread":{"type":"turn","turnId":"00000000-0000-4000-8000-000000000002"},"revision":"00000000-0000-4000-8000-000000000003"}},"nextCursor":null,"backwardsCursor":"2026-01-01T00:00:00.000Z"}}
+> {"id":3,"method":"thread/list","params":{"cwd":"/private/tmp/p0cx.w1","limit":50}}
+< {"id":3,"result":{"data":[],"readStates":{},"nextCursor":null,"backwardsCursor":null}}
+> {"id":4,"method":"thread/delete","params":{"threadId":"00000000-0000-4000-8000-000000000004"}}
+< {"error":{"code":-32600,"message":"no rollout found for thread id 00000000-0000-4000-8000-000000000004"},"id":4}
+> {"id":5,"method":"thread/delete","params":{"threadId":"00000000-0000-4000-8000-000000000001"}}
+< {"id":5,"result":{}}
+> {"id":6,"method":"thread/delete","params":{"threadId":"00000000-0000-4000-8000-000000000005"}}
+< {"method":"thread/deleted","params":{"threadId":"00000000-0000-4000-8000-000000000001"},"emittedAtMs":1767225600000}
+< {"id":6,"result":{}}
+> {"id":7,"method":"thread/delete","params":{"threadId":"00000000-0000-4000-8000-000000000006"}}
+< {"method":"thread/deleted","params":{"threadId":"00000000-0000-4000-8000-000000000005"},"emittedAtMs":1767225600000}
+< {"id":7,"result":{}}
+> {"id":8,"method":"thread/delete","params":{"threadId":"00000000-0000-4000-8000-000000000007"}}
+< {"method":"thread/deleted","params":{"threadId":"00000000-0000-4000-8000-000000000006"},"emittedAtMs":1767225600000}
+< {"id":8,"result":{}}
+> {"id":9,"method":"thread/delete","params":{"threadId":"00000000-0000-4000-8000-000000000008"}}
+< {"method":"thread/deleted","params":{"threadId":"00000000-0000-4000-8000-000000000007"},"emittedAtMs":1767225600000}
+< {"id":9,"result":{}}
+> {"id":10,"method":"thread/delete","params":{"threadId":"00000000-0000-4000-8000-000000000009"}}
+< {"method":"thread/deleted","params":{"threadId":"00000000-0000-4000-8000-000000000008"},"emittedAtMs":1767225600000}
+< {"id":10,"result":{}}
+> {"id":11,"method":"thread/delete","params":{"threadId":"00000000-0000-4000-8000-000000000010"}}
+< {"method":"thread/deleted","params":{"threadId":"00000000-0000-4000-8000-000000000009"},"emittedAtMs":1767225600000}
+< {"id":11,"result":{}}
+< {"method":"thread/deleted","params":{"threadId":"00000000-0000-4000-8000-000000000010"},"emittedAtMs":1767225600000}

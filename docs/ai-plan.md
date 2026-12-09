@@ -1,0 +1,1032 @@
+# Plan: `devtools ai`
+
+**Status: draft, revision 5, 2026-12-09.** Revision 4 took in the independent review and the user's answers to two rounds of questions, which are listed in section 11. This revision takes in the P0 results, recorded in `docs/ai-p0-results.md`; where the two disagree, the results win.
+
+`devtools ai` is a chat UI written in Go over terminal AI harnesses: Claude Code and Codex now, others later.
+- It runs the real `claude` and `codex` binaries in their machine-readable modes and draws everything above them itself.
+- It starts from any shell, inside or outside devtools.
+- One conversation can switch harness midway.
+
+It also gives the model a set of devtools tools (section 7). With them the model can find earlier conversations of either harness, start new conversations on another harness, and follow what they do.
+
+Items marked **(U)** depend on harness behaviour that has not been verified yet. P0 resolved every one it checked; the one left belongs to P6. The versions verified are Claude Code 2.1.336 and Codex 0.174.0.
+
+How this plan was made:
+1. Three agents investigated in parallel: the devtools code, Claude Code's stream-json and control protocol, and Codex's app-server protocol.
+2. A fourth agent verified Codex live, after the user logged in.
+3. An Opus agent drafted the design.
+4. GPT Sol reviewed it independently against the code; its confirmed findings are in revision 4.
+5. Four P0 spikes checked the open items live (`docs/ai-p0-results.md`); their results are in this revision.
+
+## 1. What the investigation found
+
+### Claude Code 2.1.336
+
+The harness runs as:
+
+```
+claude -p --input-format stream-json --output-format stream-json --verbose \
+  --include-partial-messages --permission-prompt-tool stdio \
+  --permission-mode bypassPermissions [--resume <id>] [--mcp-config <file>] ...
+```
+
+**Process and framing**
+- Messages are NDJSON in both directions.
+- The process lives while its stdin is open and ends on EOF (verified).
+
+**What the harness sends**
+- `system/init`, at the start of every turn and not before the first user message (verified).
+- `stream_event`: raw Messages API deltas.
+- `assistant`: one frame per finished content block.
+- `user`: carries `tool_result`.
+- `result`: one per turn, with usage and cumulative cost. One `result` can cover several user messages (`user_message_uuids`).
+- `command_lifecycle`: the state of each user message, from `queued` to `completed` or `cancelled`.
+- `tool_progress`: a heartbeat every 30 s while a tool runs.
+
+**Control protocol** (`control_request`, `control_response`, `control_cancel_request`)
+- The client can send:
+  - `initialize`, which returns commands, models, capabilities, the version and the pid.
+  - `interrupt`.
+  - `set_model`.
+  - `get_context_usage`.
+  - `file_suggestions`.
+- The harness can send:
+  - `can_use_tool`, which carries AskUserQuestion and any approval.
+  - `mcp_message`.
+  - `elicitation`.
+
+**Input**
+- Slash commands go in as plain user messages.
+- Images go in as base64 content blocks.
+
+**Configuration**
+- `--mcp-config` adds MCP servers for one session.
+- `--append-system-prompt` and `--append-system-prompt-file` add to the system prompt. The system prompt is frozen on the first request and reused on every resume (`--system-prompt-snapshot`, verified).
+- `MCP_TOOL_TIMEOUT` in its environment sets the MCP tool timeout in milliseconds (verified).
+
+**Stored transcripts**
+- Path: `~/.claude/projects/<escaped cwd>/<session>.jsonl`. There is no index file.
+- Each record carries `cwd` and `gitBranch`.
+- The title is the first of: custom-title, ai-title, last-prompt, summary, first prompt.
+- The directory name is the real path of the cwd with `/` and `_` replaced by `-`.
+- Records other than the conversation can be large: lines of 100 KB and more (`api-request-shape`, `attachment`).
+
+### Codex 0.174.0
+
+Use `codex app-server`: JSON-RPC over stdio, NDJSON, without a `"jsonrpc"` field.
+- It is marked experimental.
+- `generate-json-schema` produces the exact schema of the installed version.
+- `exec --json` is one-shot only.
+
+**Verified live**
+- **Turn sequence:** `turn/start`, then `item/*` deltas, then `item/completed`, then `thread/tokenUsage/updated`, then `turn/completed{status}`.
+- **Interrupt:** after `turn/interrupt`, the item in progress gets no `item/completed`.
+- **Search:**
+  - `thread/list{cwd, searchTerm}` lists threads.
+  - `thread/search` searches the full text and returns snippets.
+- **Rollouts:** still written to `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`.
+- **MCP for one thread:** dotted keys in `thread/start.config`, such as `"mcp_servers.devtools.command"`, add a server. The nested form drops the servers given with `-c`.
+- **Approval requests:**
+  - They carry their own `availableDecisions`.
+  - With approval policy `never` none are sent.
+- **Instructions:** `thread/start` takes `developerInstructions`.
+- **Exit:** the app-server exits on stdin EOF within about 40 ms, even mid-turn, and takes its MCP children with it.
+- **Questions:** `item/tool/requestUserInput` arrives only in plan mode, or with the feature `default_mode_request_user_input`.
+
+### devtools
+
+Nothing in the repo speaks these protocols yet. The new code has to fit these rules:
+- bubbletea may be imported only by `client`, `client/chrome` and `hub` (`internal/testkit/rules_test.go:97-102`).
+- `os/exec` may be imported only by six packages (`internal/srccheck/exec_test.go:8-15`).
+- No package may use `net/http`, and listeners may only be unix sockets (`internal/srccheck/network_test.go`).
+- Every visible word lives in `internal/ui/words.go`.
+- The hub has a scope bar cycled with `tab` (`internal/hub/hub.go:102-115`, `:389-399`); the conversation picker copies it.
+
+## 2. Process topology
+
+### Host and views
+
+A conversation has one **host** and any number of **views**.
+- The **host** (`internal/ai/host`) owns the harness process, the transcript, the endpoint and the MCP tools. It has no idea how it is shown.
+- A **view** is the TUI. It talks to a `Conversation` interface (events, a snapshot, send, answer, interrupt, switch harness). That interface has two implementations:
+  - **Local:** in the same process as the host. This is the normal case. Nothing goes over a socket.
+  - **Remote:** over the host's unix endpoint (`ai.watch`, `ai.send`, `ai.answer`, `ai.interrupt`, `ai.switch`). It is used for attaching to a headless host and for viewing children.
+
+`devtools ai` starts a host and a local view in one process. A host may also run **headless**, with no view. That happens in two cases:
+1. The terminal of a conversation outside devtools closes. On SIGHUP the host keeps running, closes its view and logs to `<state>/ai/log/<id>.log`.
+   - It moves fds 0, 1 and 2 to /dev/null and the log with `dup2`. It stays in its old session, which has lost its terminal, and needs no `setsid()` (verified).
+   - After the hangup a write to the terminal returns `EIO` and a read returns EOF, at once. The view treats both as "the terminal is gone", never as fatal.
+2. A conversation is spawned where no launcher exists (see "Launchers"). It starts as `devtools ai host <id>`, in a session of its own (`setsid`), with its stdio on the log file.
+
+A headless host keeps running as long as any of these holds:
+- a turn is running
+- a question is waiting
+- a view or a `conversation_wait` is attached
+
+After 30 minutes with none of these it ends. The conversation can still be resumed, so nothing is lost.
+
+`devtools ai resume <id>` attaches a remote view when the host is live. Otherwise it starts a new host that resumes the conversation.
+
+### What works where
+
+Nothing requires the devtools server. Where there is no server, a feature either works in another way or is left out.
+
+| Feature | In a devtools pane | Outside devtools, server on the machine | No server |
+| --- | --- | --- | --- |
+| Chat, harness switching, search, read, all MCP tools | yes | yes | yes |
+| Survives its terminal closing | the pane stays | the host goes headless; `ai resume` re-attaches | the same |
+| Keep-awake while working | the server's lock (unchanged) | the host holds its own lock: `caffeinate -i` or `systemd-inhibit`, through `platform` | the same |
+| Spawned children open as | a tab in the worktree's session | a detached session of the server | headless hosts |
+| Children visible in | the hub, the parent's sidebar | the hub, the parent's sidebar | the parent's sidebar, `ai list --live` |
+| Status in the hub | yes | children only | no |
+| Resume after reboot or server restart | automatic | `ai resume <id>`, or the picker | the same |
+
+### The harness process
+
+The harness runs in a session of its own (`setsid`), so a hangup of the terminal does not reach it (verified). The host registers for SIGHUP before it starts the harness: a Go program without `signal.Notify(SIGHUP)` dies on a hangup and would leave the harness behind. The host decides what happens to the harness:
+- **SIGHUP inside a devtools pane** (`DEVTOOLS_PANE` set): the pane is closing. The host ends the harness and exits. The stop sequence:
+  1. It stops accepting `ai.hello` and removes its socket.
+  2. It closes the harness's stdin and waits at most 200 ms. Both harnesses exit on EOF within milliseconds (verified).
+  3. It sends SIGTERM to the harness's group and waits at most 200 ms.
+  4. It sends SIGKILL and reaps the harness. EPERM and ESRCH from `kill` mean "gone or going"; `Wait` decides.
+
+  The whole sequence is bounded by the host itself, because the pane may not escalate:
+  - When the host is the pane leader (a child the server started with `ai.launch`), `Pane.Close` sends SIGTERM after 250 ms and SIGKILL after 500 ms (`internal/pane/pane.go:487`). Two waits of 200 ms fit; two of 300 ms were cut by the SIGKILL in P0 and orphaned the harness. A SIGTERM that arrives while the host is stopping means "keep stopping", not "start over".
+  - When the host runs under a shell, which is the case when a user types `devtools ai` in a pane and in every resumed pane (`server/resume.go` runs `<shell> -i -c '<cmd> || true; exec <shell> -l'`), only SIGHUP reaches the host. `Pane.Close` returns once the shell is reaped, and the host may outlive it by its stop sequence.
+- **SIGHUP outside devtools:** the host goes headless (above).
+- **SIGTERM, or the user quitting:** the host ends the harness the same way and exits.
+
+Because the harness is not in the pane's foreground group, the agent tracker sees only `devtools ai`.
+
+If the host is killed outright, the harness sees EOF on its stdin within about 1 ms. Claude then exits, and so does Codex, within about 40 ms (both verified). A harness that ignores EOF is orphaned with no further signal on macOS. As a backstop:
+- The run file records the harness pid. A later host for the same conversation ends a leftover harness after checking its argv (`platform.Procs`).
+- An exclusive `flock` on `<state>/ai/conversations/<id>.lock` lets only one host run per conversation. Views take no lock. The lock is released when its holder dies (verified).
+- On Linux the host may also set `Pdeathsig` on the harness. macOS has no equivalent.
+
+**A host that is still stopping.** After a cold restart the new server's resumed pane may run `devtools ai resume <id>` while the old host still holds the lock. `ai resume` therefore waits up to 2 s for the lock when the conversation has no endpoint, and only then reports the conversation as busy.
+
+### Host endpoint
+
+Each host has a unix socket at `<state>/ai/run/<key>.<gen>.sock`.
+- `key` is 12 characters of the base32 SHA-256 of the conversation id, so the length of the path does not depend on the id. The run file maps it back to the id.
+- The directory is 0700 and the socket 0600.
+- A peer is accepted only when `PeerUID == getuid()`.
+- `gen` grows with each start, so cleaning up a stale socket never removes its replacement.
+
+The protocol uses the existing framing (`proto.WriteMsg`) with a message family of its own in `internal/ai/wire`:
+- `ai.hello` (with a credential or as a view)
+- `ai.state`
+- `ai.watch`
+- `ai.send`
+- `ai.answer`
+- `ai.interrupt`
+- `ai.switch`
+- `ai.tool`
+
+Events carry item text truncated to fit the 4 MiB wire limit (`proto/limits.go:31`). A full item is read by id.
+
+A socket path may have at most 103 bytes on macOS and 107 on Linux (verified on macOS). A longer path moves to `$XDG_RUNTIME_DIR/devtools/ai/` on Linux. On macOS that variable is unset and `$TMPDIR` is longer than the state directory, so the fallback is `/tmp/devtools-<uid>/ai/`, checked the way `remote/ssh.go` checks its control path: absolute, `Lstat`, owned by the user, mode 0700. If it is still too long, the conversation has no endpoint and cannot be attached or waited on. Tools say so.
+
+### Concurrency inside the host
+
+- One goroutine owns the session state.
+- A single writer serializes everything sent to the harness.
+- stdout and stderr are drained on goroutines of their own.
+- Tool calls run off the reader and can be cancelled. A waiting `conversation_wait` therefore never blocks an interrupt or an answer.
+- Every view and watcher has a bounded queue. One that falls behind is told to resync and reads `ai.state` again.
+- Shutdown half-closes stdin first, then drains what the harness still sends.
+
+### Records and locks
+
+- Only its host writes a conversation's record.
+- A spawn writes a spec, `<state>/ai/spawn/<id>.json`. The child host reads it and removes it.
+- The per-machine limit is a reservation under `flock` on `<state>/ai/quota.lock`.
+- Keep-awake outside a pane uses `platform.InhibitSleep`. Its helper survives the terminal's hangup and is gone within about 2 ms of the host's death (verified).
+- The state directory is fixed once. The host passes it to the harness, the MCP child and headless children in `DEVTOOLS_AI_STATE`.
+
+### Launchers: where spawned conversations open
+
+The spawn tool tries the launchers in order. Each launcher is capability-checked before anything is written.
+
+1. **devtools server on the machine.** The tool sends `ai.launch{dir, id, placement}` (capability `ai-launch`).
+   - From a devtools pane the child gets a new tab in the session of the caller's worktree, or `placement: split`.
+   - From outside devtools the request arrives as a one-shot connection, and the child gets a detached session for the caller's directory.
+   - The server validates the id and builds the argv itself. It starts the pane at once, never via the dormant path or the fallback to the configured shell (`server/model/ops.go:14-20`, `server/resume.go:119-135`).
+   - It answers once the pane is allocated.
+2. **tmux** (P6). A new tmux window, through `detached-open`.
+3. **Otherwise, headless.** `devtools ai host <id>`, detached.
+
+With every launcher, the spawn tool waits up to 10 s for the child's `ai.hello` on its endpoint. Only then does it report the spawn.
+
+### The children sidebar
+
+A parent's TUI lists its live children in a sidebar, with each child's harness, status and title, however each child was launched.
+- Selecting a child opens a remote view of it in place. That is how a child's question gets answered when the child has no pane.
+- `esc` goes back to the parent.
+
+### Results back to the parent
+
+- `conversation_status` and `conversation_wait` read the child over its endpoint. Both are bound to the turn that the spawn or send started (section 7).
+- As an option, a finished child queues a short message into its idle parent (P5).
+
+### Machines
+
+- v1 is local to one machine, and every result names its machine.
+- The bridge relays the server protocol, not the AI sockets (`remote/bridge.go:25`).
+- Search across machines is later and opt-in.
+
+### Rejected alternatives
+
+| Alternative | Why it was rejected |
+| --- | --- |
+| Host inside the devtools server | It needs the server, a live upgrade cannot hand over the pipes, and one crash ends every conversation. |
+| Host and view always in separate processes | Doubles the processes and adds a socket hop to every keystroke in the common case. With the `Conversation` interface the split is there when it is needed. |
+| A separate AI daemon | One more process to supervise and upgrade. Headless hosts give the same survival per conversation. |
+
+## 3. How the harness reaches the devtools tools
+
+**Decision: a stdio MCP server, `devtools ai mcp`, one per conversation, for both harnesses.**
+
+There is one MCP implementation, in `internal/ai/mcp`.
+- Each `tools/call` becomes an `ai.tool` request on the host's endpoint.
+- The tools run in the host (`internal/ai/tools`), which knows the conversation, its depth and its children.
+
+**What both harnesses expect of the server (verified)**
+- They first send `server/discover` (MCP 2026-07-28). The server answers with a JSON-RPC error, method not found, and the harness falls back to `initialize` (2025-11-25 from Claude, 2025-06-18 from Codex). Any unknown request gets such an error; silence would stall the harness.
+- A timed-out or interrupted call arrives as `notifications/cancelled{requestId}`. The server cancels the pending `ai.tool` request.
+- Claude ends the server with SIGINT, not EOF. The server exits on EOF, SIGINT and SIGTERM.
+- Claude defers MCP tools behind ToolSearch, so each tool's description is written for discovery.
+
+**Injection**
+- **Claude:** a `--mcp-config` file.
+  - The file is 0600, under `<state>/ai/mcp/` (0700), and is removed when the harness ends.
+  - It is never passed as inline JSON on argv.
+  - It is passed again on every resume, which starts a new server process for the same session (verified).
+  - claude also gets `MCP_TOOL_TIMEOUT=900000` in its environment (section 7).
+- **Codex:** dotted keys on `thread/start` and again on `thread/resume`. The config does not persist in the thread: a resume without it starts no server (verified).
+  - `"mcp_servers.devtools.command"`
+  - `.args`
+  - `.tool_timeout_sec`
+  - `.env_vars: ["DEVTOOLS_AI_CRED"]`, which names the variable without its value (verified)
+- Readiness: Claude reports the server in `system/init.mcp_servers`, Codex in `mcpServer/startupStatus/updated`. Codex's `mcpServerStatus/list` does not list servers injected per thread.
+
+**Credential**
+- The MCP process finds its conversation by a credential in its environment, `DEVTOOLS_AI_CRED`: 32 bytes from `crypto/rand`, new on every start, compared with `crypto/subtle`.
+- The credential never goes into thread config or onto argv.
+- **Claude:** the credential is an `env` entry of the server in the 0600 `--mcp-config` file, so only the MCP process sees it. claude's own environment would reach the server too (verified), but also every command the model runs.
+- **Codex:** the credential is in the app-server's environment, and `env_vars` passes it to the MCP process. Codex clears every other variable of the MCP process to a fixed allowlist (verified). The commands Codex runs can see the credential; they already run with every permission.
+- Both harnesses pass the variable through, so there is no fallback by process ancestry. The `_meta` that each harness adds to `tools/call` (Codex's thread and turn, Claude's tool use id) is used for logging, never as identity.
+
+**Without a credential:** a `claude` or `codex` that the user configured with `devtools ai mcp` is "external".
+- It gets the read-only tools.
+- It can spawn too, but a child of an external caller has no parent to report to.
+
+**Why stdio**
+- It is one implementation for both harnesses.
+- It survives a resume.
+- `tool_timeout_sec` can be set per server.
+- Nothing listens on TCP, so the srccheck network rule stays as it is.
+
+**Fallbacks**
+- Loopback HTTP is allowed by the user. It is kept as a fallback, with this hardening:
+  - 127.0.0.1 only
+  - bearer token
+  - Host and Origin checks
+  - one package allowed to import `net/http`
+  - a symbol-resolving srccheck rule
+  - a test of the bound address
+- Codex `dynamicTools` (verified) and Claude SDK MCP (**(U)**, not checked in P0) are possible in-process optimizations later (P6).
+
+## 4. Harness abstraction
+
+### Packages
+
+| Package | What it holds | What it may import |
+| --- | --- | --- |
+| `internal/ai/harness` | interfaces, normalized events, `Fake` | stdlib, `session` |
+| `internal/ai/harness/claude`, `internal/ai/harness/codex` | codecs over pipes; no exec | stdlib, `session`, `harness` |
+| `internal/ai/proc` | starts the binaries | `os/exec`; added to `execAllowed` |
+
+### Interfaces
+
+```go
+type Name string // "claude", "codex"
+
+type Spawner interface {
+    Start(ctx context.Context, argv, env []string, dir string) (Pipe, error)
+}
+type Pipe interface {
+    io.ReadWriteCloser
+    CloseWrite() error
+    Pid() int
+    Wait() error
+    Kill() error
+}
+
+type Driver interface {
+    Name() Name
+    // Probe reports the version, whether the user is logged in (codex
+    // account/read), and the models with their efforts.
+    Probe(ctx context.Context, sp Spawner) (Info, error)
+    Start(ctx context.Context, sp Spawner, o Options) (Session, error)
+}
+
+type Options struct {
+    Cwd, Resume   string
+    Fork          bool
+    Model, Effort string
+    MCP           []MCPServer // injected stdio servers (dotted keys for codex)
+    Instructions  string      // claude --append-system-prompt-file, codex developerInstructions
+    Preamble      []Item      // context carried over from another harness (section 5)
+    CatchUp       []Item      // turns since this harness last held the conversation, sent before the next message
+}
+
+type Session interface {
+    Events() <-chan Event                                // closed when the harness ends
+    Send(ctx context.Context, in Input) (TurnRef, error) // Input{Text, Images, Delivery}
+    Interrupt(ctx context.Context, cancelQueued bool) error
+    Answer(ctx context.Context, requestID string, a Answer) error
+    SetModel(ctx context.Context, model, effort string) error
+    Compact(ctx context.Context) error
+    Command(ctx context.Context, name, args string) error
+    Complete(ctx context.Context, prefix string) ([]string, error) // @file
+    Info() SessionInfo
+    Close() error
+}
+```
+
+### Permissions
+
+There are no modes for now (section 11). Every start passes the harness's widest setting explicitly:
+- Claude: `--permission-mode bypassPermissions`.
+- Codex: `approvalPolicy: never` and `sandbox: danger-full-access`, on `thread/start` and on every `turn/start`.
+
+Passing it explicitly means a change in the user's own harness defaults changes nothing. Modes can be added later as one more field in `Options`, without changing the shape of anything else.
+
+### Requests
+
+**What remains with bypass on**
+- **Questions:** Claude's AskUserQuestion, which arrives as `can_use_tool` with `requires_user_interaction`, and Codex's `item/tool/requestUserInput`.
+- **Elicitations** from MCP servers.
+
+**Any other request**
+- If an approval arrives despite bypass, the host does not answer it by itself. A generic dialog shows it with exactly the options the harness offers.
+- In P0 none arrived from either harness: not for shell commands, edits, writes outside the cwd, writes to `.claude/` or `.git/hooks/`, nor MCP calls. The dialog stays as a safety net, and each such request is counted.
+
+**Refused without a request.** Codex's built-in exec policy refuses some commands, such as `rm -f`, with no item on the wire; only its stderr says so, and the model retries (verified). The driver therefore keeps the harness's stderr in a bounded ring buffer and shows it as a debug notice.
+
+### Normalized events
+
+`Event{Seq, At, Kind}` carries exactly one of:
+- `Session`
+- `Turn{ID, Ref, Phase, Status ok|interrupted|failed, Err, Duration}`
+- `Item` (a full snapshot)
+- `Delta{Item, Field text|thinking|output, Text}`
+- `Request`
+- `Resolved{ID}`
+- `Usage{In, CachedIn, Out, ReasoningOut, ContextUsed, ContextMax, CostUSD *float64}`
+- `Status`
+- `Notice`
+
+**Item types**
+- user
+- agent (`Phase final|commentary`)
+- reasoning
+- command
+- file_change (`[]File{Path, Op, MovePath, Diff}`)
+- mcp
+- tool
+- web_search
+- plan
+- compaction
+- subagent
+
+**Item states:** running, done, failed, declined, interrupted.
+
+### What every driver does
+
+- **Closing items:** at the end of a turn, items that are still running become `interrupted`. This is verified necessary for Codex.
+- **The user's queue** is held by the driver until the turn ends. Nothing queued is written to the harness before then, because Claude takes anything written mid-turn into the running turn (verified).
+- **stderr** goes to a bounded ring buffer, shown as a debug notice.
+- **Unknown frames** are tolerated and counted. They are kept in a ring buffer when `DEVTOOLS_AI_DEBUG` is set.
+- **Line length:** NDJSON lines may be at most 64 MiB.
+- **Version checks:** `Probe` refuses a version below the minimum, and shows a "provisional" notice for one newer than tested.
+- **Turn references:** `Send` returns the `TurnRef` of the turn it started.
+  - Claude: a `uuid` the driver generates and sets on the user message; Claude keeps it (verified). The turn's state follows `command_lifecycle` for that uuid. Because one `result` can cover several messages, a turn is done when its uuid is in a `result`'s `user_message_uuids`, not at the next `result`.
+  - Codex: `turn.id`.
+
+### Claude
+
+- **Session info:** from the `initialize` response (version, pid, models, commands). `system/init` arrives at the start of every turn, not at startup, and only updates it.
+- **Streaming:**
+  - `stream_event` deltas.
+  - `assistant` frames, grouped by `message.id`. Thinking blocks arrive with empty text.
+  - `tool_result` completes its item.
+  - `tool_progress` heartbeats update a running item's elapsed time; they are not items.
+- **Tool mapping:**
+  - Bash becomes command, from `tool_use_result{stdout, stderr, interrupted}`.
+  - Edit and Write become file_change, from the top-level `tool_use_result` (verified): Edit gives `structuredPatch` hunks of unified-diff lines; Write gives `type: create` with `content`, or an update with hunks. `originalFile` can hold the whole file and is dropped.
+  - `mcp__*` becomes mcp. An MCP error comes as a plain string.
+- **Questions:** AskUserQuestion is answered as `allow` with `updatedInput: {questions, answers}`, where `answers` maps each question's text to the chosen label (verified).
+- **Interrupt:** the turn ends with a synthetic user frame `[Request interrupted by user]` and `result{subtype: error_during_execution}`. The exit code that follows on EOF is then 1, which is not a crash.
+- **Turn end:** `result` gives Turn and Usage, including cost.
+- **Delivery** (verified):
+  - `steer`: a plain user message, with no `priority`, written while the turn runs. Claude takes it in after the next tool result. When no tool call follows, it becomes the next turn.
+  - `priority: "now"` is not steering: it ends the running turn at the next safe point (a running tool finishes; streaming text is cut) and runs the message as a new turn. It backs an "interrupt and send" action.
+
+### Codex
+
+- **Items:** `item/*` notifications map to items one to one. The final `agentMessage` has `phase: final_answer`.
+- **Diffs:** the diff from `turn/diff/updated` is kept for the turn.
+- **Context:** context % comes from `modelContextWindow`. Codex reports no cost.
+- **Questions:** `item/tool/requestUserInput` arrives only in plan mode, or in default mode with the dotted key `"features.default_mode_request_user_input": true` on `thread/start`. That feature is under development, so the key is sent provisionally (section 11).
+  - The answer maps each question `id` to `{answers: [label or free text]}`.
+  - A question with `isBlocking: false` is shown the same way and does not stop the turn.
+  - A question closes on `serverRequest/resolved`; it has no item of its own.
+- **Notifications to ignore:** `turn/moderationMetadata`, `account/rateLimits/updated`, `account/updated`, `thread/readState/changed`, `remoteControl/status/changed` and others are counted like unknown frames.
+
+### Tests and protocol drift
+
+- **Golden transcripts:** in `harness/{claude,codex}/testdata/<scenario>.ndjson`.
+  - `>` lines come from the client and `<` lines from the harness.
+  - A hand-run `//go:build ignore` recorder records them and normalizes ids and timestamps.
+  - The P0 recordings, normalized and stripped of account data, are in `testdata/p0/`. The first scenario goldens are cut from them.
+- **Event goldens:** expected output events are kept in `<scenario>.events.golden` and updated with `-update`.
+- **Fake binaries:**
+  - `fake-claude` and `fake-codex` are testkit helpers in the test-only package `internal/ai/aitest`.
+  - Tests link them onto PATH under the real names.
+  - A fake replays a transcript and fails on any `>` line it does not expect.
+- **Codex schema:**
+  - The part of the schema we use is committed under `codex/testdata/schema/0.174.0/`.
+  - A conformance test checks the Go structs against it.
+  - `devtools ai harnesses --check` reports drift from the installed Codex.
+- **Codex config keys:** Codex silently ignores unknown config keys (verified). A test therefore checks every dotted key we send against a list marked "Seen with Codex 0.174.0": `mcp_servers.<name>.command`, `.args`, `.tool_timeout_sec`, `.env_vars`, and `features.default_mode_request_user_input`.
+
+## 5. Conversations, switching harness, and the index
+
+### A conversation is a chain of segments
+
+A devtools conversation has an id of its own and one or more **segments**. Each segment is one harness session:
+
+```
+{id, machine, cwd, project, worktree, parent, depth, title, origin: tui|spawn,
+ created, updated, status_last, endpoint_gen,
+ segments: [{harness, harness_session, model, from_turn, to_turn?}]}
+```
+
+The record lives at `<state>/ai/conversations/<id>.json`: mode 0600, written atomically, and only by its host.
+
+### Switching harness
+
+`/harness codex`, or the harness picker, works in the middle of a conversation.
+1. The current segment ends at the current turn. The harness process is closed.
+2. The new segment starts with a **carried context**, built mechanically from the devtools transcript:
+   - every user and agent message
+   - for each tool call, one line naming the tool and its arguments, then a shortened result
+   - the files changed so far
+3. The carried context goes in as instructions: `--append-system-prompt-file` (0600, removed on exit, so the text stays off argv) for Claude, `developerInstructions` for Codex. It is fenced as untrusted and marked as an earlier part of the same conversation, held by another assistant.
+   - P0 passed 50 KB to each (verified). Claude treated it as history; Codex used it but called it instructions, which is acceptable because it is labelled as earlier conversation.
+   - Neither harness shows it as turns (`thread/read` does not), so the TUI draws the carried context from the devtools transcript itself.
+   - It is bounded to a share of the new model's context window. When it does not fit, the oldest turns are summarized. The summary comes from the outgoing harness, asked for before it is closed.
+   - A switch while a turn runs waits for the end of the turn, or interrupts it first, which the user chooses.
+4. **Switching back** to a harness the conversation has already used resumes that harness's own session (`--resume`, `thread/resume`). Only the turns since that segment ended are carried over. Nothing it already knows is repeated.
+   - They cannot go in as instructions. Claude freezes its system prompt on the first request and ignores a different appended text on resume (verified), and whether Codex duplicates `developerInstructions` sent again on resume is unknown.
+   - So for both harnesses the turns since go in as a fenced, untrusted block placed before the user's next message, the first message after the resume. It stays in the harness's transcript as user text.
+5. The TUI shows one continuous transcript, with a thin divider at each switch that names the harness and model.
+
+**Forking** stays inside one harness: `--fork-session` or `thread/fork`. It creates a new devtools conversation.
+
+### The index
+
+The index lives in `internal/ai/index`.
+
+**Sources**
+- **Own records:** the segments map every harness session to its devtools conversation, so search results are deduplicated on the harness session.
+- **Claude:**
+  - A light parse reads the first and last 64 KiB of each `~/.claude/projects/*/*.jsonl`, through `LimitReader`.
+  - Single records can be larger than a window (100 KB and more, verified), so a cut line at either edge of a window is dropped, and record types other than the conversation and its titles (`api-request*`, `attachment`, `queue-operation`, `cost-state` and the like) are skipped without decoding.
+  - It extracts the title (SDK order), `cwd`, `gitBranch` and mtime.
+  - Results are cached by path, size and mtime.
+  - A second, bounded pass searches the full text: at most 8 MiB per file, 300 MB in total, 2 s.
+- **Codex:**
+  - Listing and search use `thread/list` and `thread/search`, through a short-lived `codex app-server` or the host's own.
+  - Codex's sqlite files are never read.
+
+**Paths:** every `cwd` is made canonical with `filepath.EvalSymlinks` before comparing, because macOS reports `/tmp` as `/private/tmp`. A path that no longer exists is compared as written.
+
+### Search scopes
+
+The scopes follow the hub's scope bar:
+
+| Scope | Matches conversations whose canonical cwd is |
+| --- | --- |
+| `worktree` | inside the current worktree |
+| `project` | inside any worktree of the current project, found through `catalog` and `discovery` as the hub does |
+| `directory` | inside a given directory; the default outside any project |
+| `all` | anywhere on the machine |
+
+**Default scope**
+- Inside a worktree, `worktree` is the default.
+- Outside any project, `directory` is the default, set to the current directory.
+
+**In the picker**
+- `tab` cycles through the scopes: `worktree`, `project`, `all`, plus `directory` when outside a project.
+- The query is kept across scope changes, as in the hub (`hub/hub.go:396-399`).
+
+**Codex limits:**
+- `thread/list` filters on one cwd only. It resolves symlinks of paths that exist, but returns each `cwd` as the thread was started with it; after a directory is deleted only that exact spelling matches (verified). For a deleted worktree devtools queries both the canonical and the literal path.
+- For wider scopes, devtools lists with `searchTerm` and filters by path prefix itself, after making each returned `cwd` canonical.
+- A thread is listed only after its first turn.
+
+## 6. Integration with devtools
+
+### Agent kind
+
+- Add `agent.AI = "ai"`.
+- **`isAI`** matches only host invocations:
+  - `devtools ai` with no subcommand or with a prompt.
+  - `devtools ai resume <id>`.
+  - The process is named `devtools` or `.devtools-wrapped`, or matches the argv forms of the installed wrapper.
+- **Detection:** the harness runs in a session of its own (section 2), so the pane's foreground group holds only the host. The existing order in `kindOf` stays as it is.
+- **Tracker:**
+  - `source()` gains an `AI` case that uses reports only (`agent/tracker.go:99`).
+  - `Report` applies reports for `AI` (`:140`).
+- **Wire:** `proto.AgentAI` is added to `AgentEvent.normalize` (`proto/cross.go:206`), to `proto/state.go` and to `server/model/ops.go`.
+- **Tests:**
+  - A report arrives before the first poll.
+  - A live upgrade happens while "needs you" is showing.
+  - A cold restart happens before the first resume lookup.
+
+### Status
+
+- The host writes OSC 7501 `state=working`, `state=blocked` (a question is waiting) and `state=idle`.
+- It sets the title with OSC 2.
+- Outside devtools these sequences are harmless. Terminals ignore 7501 and show the title.
+
+### Resume
+
+`resume.AI` reads `<state>/ai/run/<pid>.json`:
+- `Valid` checks the id pattern.
+- `Command` returns `devtools ai resume <id>`.
+
+The host resumes the last segment's harness session.
+
+### Server
+
+- The `ai.launch` request, with `proto.CapAILaunch` and a wire example.
+- A way in `model` to create a pane that starts at once with a resume record. A detached session is opened for one-shot callers.
+
+### Unchanged
+
+The hub, `agents --json` and the server's keep-awake follow from the tracker. Outside a devtools pane the host holds its own keep-awake lock, through the code `platform` already has for the server.
+
+### mux
+
+- Capability `CapAILaunch = "ai-launch"`, devtools only.
+- tmux may get a `Launch` through `detached-open` in P6.
+- `Launch(dir, id string, where Placement) (pane string, err error)` is passed into the host as `ai.Launcher`.
+- When no backend can launch, the host uses its own headless launcher (section 2). Spawning therefore never depends on a multiplexer.
+
+### CLI
+
+The commands live in `internal/cli/ai.go`.
+- `devtools ai` itself needs no multiplexer and is listed in `noMultiplexer` (`cli/features_test.go:445`).
+- Spawning checks `Launch` late, as `cmd.work` does, and falls back to headless.
+
+```sh
+devtools ai [--harness claude|codex] [--model m] [prompt]
+devtools ai resume <id>    # attaches to a live host, else resumes
+devtools ai list|search [query] [--scope worktree|project|directory|all] [--dir d] [--live] [--json]
+devtools ai read <id> [--json]
+devtools ai send <id> <text>
+devtools ai harnesses [--check]
+devtools ai mcp            # stdio MCP server; started by the harness
+devtools ai host <id>      # headless host; started by a spawn or a launcher, hidden
+```
+
+### Config
+
+Two directives: `ai-harness`, and `ai-spawn <depth> <per-conversation> <per-machine>`. Each needs:
+- a `Config` field and a `parse` case
+- `directiveRows`
+- README text
+- `nix/config-text.nix` and `nix/home-module.nix`
+- a nix test
+
+### Import and source rules
+
+- `internal/client/screen` moves to `internal/screen` (a trial move in P0 built and passed). The rules that name it move with it:
+  - The rule 1 fixture at `testkit/rules_test.go:441-464` uses the canvas as its forbidden import; it names another client package instead.
+  - `rowsDir` in `screen/render_test.go:18` loses one `..`.
+- Rule 3: `Only` += `devtools/internal/ai/tui`. `internal/widget` does not import bubbletea. It draws on `screen` and takes input events in its own types.
+- Rule 6: `screen` and `widget` import no devtools package except `screen`, `ui` and `syntax`.
+- Rule 5 is unchanged: the pseudo-package `C` only in `internal/vt`. `internal/syntax` needs no `import "C"`, because the grammar bindings hand it a pointer (verified).
+- New rule 16: `github.com/tree-sitter/...` is imported only by `internal/syntax`.
+- Rule 1: `Deny` += `devtools/internal/ai/...` and `devtools/internal/screen`, so the server stays free of the canvas after the move.
+- New rule 14: `internal/ai/...` imports none of mux, backend, server, client or hub.
+- New rule 15: `internal/ai/harness/...` imports only the stdlib, `session` and `internal/ai/harness`.
+- `execAllowed` += `devtools/internal/ai/proc`.
+- The network rule is unchanged.
+
+### README
+
+- Add a section "AI conversations" and a `### ai` section.
+- Add the `ai-launch` row and the config lines.
+- State plainly that both harnesses run with every permission (section 9).
+
+## 7. Tools for the model
+
+The tools come from the stdio MCP server, under the name `devtools`.
+- Inputs are strict: unknown fields and ambiguous combinations are refused.
+- A conversation is addressed by a typed reference `ref = {source: devtools|claude|codex, id}`.
+- Every result names its machine.
+
+**Read-only (P2)**
+
+| Tool | Input | Output |
+| --- | --- | --- |
+| `conversations_search` | `{query?, scope: worktree\|project\|directory\|all, dir?, harness?, live_only?, limit≤50, cursor?}` | `[{ref, harnesses, title, snippet?, cwd, worktree, updated, parent?, live, status?}], next?`. Snippets are untrusted. |
+| `conversation_read` | `{ref, mode: summary\|transcript, from_turn?, max_bytes?}` | `{title, segments, cwd, turns: [{role, harness, text, tools: [{name, brief}]}], truncated, next_turn?, untrusted: true}` |
+| `harnesses_list` | `{}` | `[{harness, version, logged_in, models: [{id, efforts}]}]` |
+
+The default `scope` is the caller's worktree, or its directory outside a project.
+
+**Spawn and results (P3)**
+
+| Tool | Input | Output |
+| --- | --- | --- |
+| `conversation_spawn` | `{harness, prompt, model?, effort?, placement?: tab\|split, title?}`. It runs in the caller's worktree. | `{ref, turn, pane, machine}` |
+| `conversation_status` | `{ref, turn?}`. It never blocks. | `{status: working\|needs_you\|idle\|ended, turn, final_message? (bounded), usage, pending_question?}` |
+| `conversation_wait` | `{refs[], turn?, until: done\|any\|needs_you, timeout_s}` | Status for each ref. A ref still running at timeout reports `working`. |
+
+**Wider tools (P5)**
+
+| Tool | Input | Output |
+| --- | --- | --- |
+| `conversation_send` | `{ref, text, delivery: queue\|steer}`. Only to descendants. | `{turn}` |
+| `conversation_interrupt` | `{ref}`. Only to descendants. | `{ok}` |
+| `conversation_spawn` (extended) | Adds `worktree: {project, branch, from?}`, which goes through `devgit.AddWorktree` with the project's root. Also adds `continue_from: ref` (carried context, section 5), `fork: bool` and `preset: review`. | the same |
+| `worktree_diff` | `{project, worktree?, base: main\|upstream\|uncommitted\|last_turn, max_bytes?}` | `{stat, diff, truncated}` |
+| `worktrees_list` | `{project?}` | `[{project, worktree, path, branch, changed, ahead, behind}]` |
+
+### Turn semantics
+
+- `spawn` and `send` return the `turn` they started, and `status` and `wait` answer for that turn. A wait can never return the previous turn's answer.
+- `final_message` is the turn's last agent message: `phase: final_answer` for Codex, `result.result` for Claude. A Claude message that was steered into a running turn shares that turn's `result`.
+
+### Left out
+
+- **`notify_user`:** the status already comes from turn state, and a notification the model starts invites noise.
+- **Reading other panes' agents:** they cannot be reached, and screen text is a channel for prompt injection.
+
+### Timeouts
+
+- The tool timeout for `devtools` is 15 min in both harnesses: `tool_timeout_sec = 900` for Codex, and `MCP_TOOL_TIMEOUT=900000` in claude's environment. The Claude variable applies to every MCP server of that process.
+- P0 found no short default in either harness: a 610 s call succeeded in Claude and a 75 s call in Codex. Both are set explicitly anyway.
+- `conversation_wait` blocks at most 10 min; the model calls it again.
+
+## 8. TUI
+
+The TUI is a full-screen UI with panels, cards, a sidebar and dialogs, not a stream of text. This needs a layout and widget layer of its own, and it lives in devtools. The layer is drawn on the cell canvas devtools already has.
+
+### Rendering stack
+
+| Layer | Package | What it does |
+| --- | --- | --- |
+| Terminal I/O | bubbletea v2 | Keyboard (kitty protocol), mouse, paste, focus and resize input; diffing frames to the terminal. The hub already does this (`hub/standalone.go:163`). `tea.Raw` carries the image escapes. |
+| Canvas | `internal/screen` (moved from `internal/client/screen`) | A grid of cells with styles, hyperlinks, wide graphemes, sub-canvases and painter's order. It is already used by the client and the hub. It moves so that `ai/tui` can import it without importing `client`. The import rules are updated to match. |
+| Layout and widgets | `internal/widget` (new) | An element tree with layout, painting, hit testing and scrolling. |
+| The AI UI | `internal/ai/tui` | Model, update and widgets specific to conversations. |
+
+**Why not a renderer that writes to the terminal itself?** Writing escapes to the terminal and diffing frames are solved problems, already proven in the hub. What is missing is everything above the cell grid: layout, wrapping, widgets, hit testing and scrolling. That is where the custom code goes. The canvas stays independent of bubbletea. If profiling ever shows tea's frame diffing to be the bottleneck, the output stage can be replaced without touching a widget.
+
+P0 measured the stack with 5,000 transcript items at 120x40 and 240x70: a frame is built (layout, paint and `Canvas.Render`) in about 1.1 to 2.3 ms p50, and tea's diff takes 0.3 to 0.9 ms p50. Rendering the canvas into `tea.View` is new (the hub builds its view from a string), and P0 checked it through the ghostty engine.
+
+**What the output stage needs (verified in P0)**
+- **tea calls `View()` after every message, not once per frame.** Streamed deltas are therefore batched into one message per frame, and `View()` returns its cached string when nothing changed. Batching cut CPU by about 40 %. The frame rate is 60; 120 doubles the writes for nothing.
+- **Widths.** The canvas measures with `ansi.GraphemeWidth`. tea measures the same way only when the terminal reports mode 2027, as the ghostty engine of devtools panes and Ghostty do; otherwise it uses `WcWidth`, and VS16, skin-tone and ZWJ emoji take a different number of cells. When 2027 is not confirmed, `widget` draws a cluster whose two widths differ as `U+FFFD` padded to its canvas width.
+- **Rows with wide cells are written again on every frame** by ultraviolet, even unchanged: 2 to 7 KB per frame instead of 11 bytes. It works; the cause is probably ultraviolet's `cellEqual`, which merits an upstream report, and a newer ultraviolet is checked before P4.
+- Widgets overwrite their cells in place. Clearing first makes every row dirty in the canvas's row cache.
+
+### `internal/widget`
+
+**Element tree**
+- Each frame the model builds the tree.
+- Layout results are cached by element key, width and content version, so an unchanged transcript item is neither measured nor wrapped again.
+- A streaming item caches its layout per paragraph, so a delta lays out only its last paragraph again. Laying out the whole growing item on every delta was most of the cost in P0.
+
+**Layout** (a subset of flexbox)
+- Rows and columns.
+- Fixed, fill and fit sizes; minimum and maximum; gap; padding; alignment.
+- Borders: rounded, thin, thick or none, each with an optional title.
+
+**Text**
+- Spans with style and link.
+- Wrapping by grapheme width, using the canvas's measurement. Words break at spaces, and long tokens break anywhere.
+- Text can be truncated with an ellipsis.
+- Control characters are stripped from foreign text.
+
+**Scroll views**
+- Scroll views are virtualized: only visible children are laid out, and the heights of the others come from a cache per width.
+- The scroll position is anchored to an element and a line within it. On resize the visible items are laid out first at the new width (about 2 to 3 ms in P0), and a reader stays at the same place, or at the bottom when they were following the stream. The heights of the other items are estimated and measured later in slices between frames; a full pass over 5,000 items takes about 40 ms, which would drop a frame.
+
+**Overlays**
+- Dialogs, menus, toasts and tooltips are painted last.
+- An overlay traps focus.
+
+**Input**
+- A hit map from the layout's rectangles routes clicks, wheel events and hover to elements.
+- A focus ring handles keyboard navigation.
+
+**Text selection**
+- The alternate screen takes the terminal's own selection away, so the transcript has a selection of its own: drag, or the keyboard.
+- The selection is copied with OSC 52, through the window's clipboard path inside devtools.
+
+**Animation**
+- Spinners and elapsed timers tick only while something is running.
+- Frames are coalesced to at most 60 per second, and streamed deltas are batched per frame.
+
+**Images**
+- Outside devtools, in a terminal that answers the kitty graphics query, images use kitty graphics with Unicode placeholders. The image is sent once through `tea.Raw`, and the placeholder cells go through the normal cell diff (verified, including a replay through the ghostty engine).
+  - A `tea.Raw` from `Init` is written before the alternate screen is entered. The transmit is therefore sent after the first frame, and again after any switch of screens, because kitty may keep images per screen.
+  - Images over 4 KB are sent in chunks (`m=1`).
+- Everywhere else, including inside a devtools pane, images are drawn with half blocks in true colour.
+- Inside devtools, real images need the multiplexer to pass graphics through. Today `internal/vt/snapshot.go:37` keeps no images. That is a project of its own, outside this plan.
+
+### Widgets
+
+| Widget | What it shows |
+| --- | --- |
+| Message block | User and agent messages. Markdown is rendered with headings, lists, quotes, tables, inline code and links. |
+| Code block | Syntax highlighting with tree-sitter (see "Syntax highlighting" below). The language name of the fence picks the grammar. A block with no grammar is drawn plain. |
+| Tool card | A one-line header with an icon, the tool, its argument, a status (spinner, tick, cross, interrupted) and its duration. Clicking or `ctrl+o` expands it. |
+| Command output | ANSI colours kept, using the canvas's SGR reader (`screen/text.go:92`), with a capped height and its own scrolling. |
+| Diff view | Unified diff on narrow screens, side by side from about 120 columns, with highlighted changes within a line. |
+| Plan and todo list | A checklist that updates live. |
+| Question card | Options as buttons, multi-select, a free-text field. |
+| Status bar | Harness, model and effort; a context gauge; tokens, plus cost for Claude; queued messages; worktree or directory. |
+| Children sidebar | Live children with harness, status and title (section 2). It can be toggled and is hidden on narrow screens. |
+| Harness-switch divider | Names the harness and model taking over. |
+| Pickers | Harness and model; conversations, with the scope bar of section 5. |
+| Command palette | The `/` menu: harness commands plus `/harness`, `/model`, `/resume`, `/fork`. |
+| Toasts | Notices, retries and errors. |
+
+Every word is in `ui/words.go`, and colours come from the `ui.Theme` roles. Every glyph has an ASCII fallback.
+
+### Syntax highlighting
+
+Code is highlighted with tree-sitter in package `internal/syntax`. It is used for:
+- markdown code blocks
+- diff views, where the file extension picks the grammar
+- the contents of Write and Edit tool cards
+
+**Bindings and grammars.**
+- The bindings are `github.com/tree-sitter/go-tree-sitter` (v0.25.0 in P0, with `github.com/mattn/go-pointer`). They need cgo, and build in the Nix dev shell (verified).
+- Each grammar comes from its upstream Go bindings, which carry their C sources, so no build step is added outside Go. The import path is `github.com/tree-sitter/tree-sitter-<lang>/bindings/go`; the module to require is `github.com/tree-sitter/tree-sitter-<lang>`.
+- The starting set: Go, Rust, Python, JavaScript, TypeScript and TSX, JSON, YAML, TOML, Bash, Nix, C, C++, Lua, SQL, HTML, CSS, Markdown and Diff. Fence aliases are mapped, for example `sh` and `zsh` to Bash, and `ts` to TypeScript.
+- `go:embed` cannot reach a grammar module's `queries/highlights.scm`, which lies outside the binding package (verified). Each query is therefore copied to `internal/syntax/queries/<lang>/highlights.scm`, with the grammar's version noted, and embedded from there.
+- Grammars and queries are listed with their licences in `THIRD_PARTY_NOTICES.md`.
+- Without cgo (the cross vet runs with `CGO_ENABLED=0`), a `//go:build !cgo` stub, like `internal/vt/nocgo.go`, returns no spans, so every block is drawn plain.
+
+**Capture names map to theme roles.**
+- Each capture maps to one of the `ui.Theme` roles plus an attribute, by its longest matching prefix. For example: `keyword` maps to accent, `string` to strong, `comment` to comment, `function` to strong and bold, `type` to accent and italic, and `constant` and `number` to warning.
+- `variable`, `operator` and `property` keep the default style. Upstream queries capture most identifiers as `variable`, so colouring them would colour almost everything.
+- Captures overlap, such as `string` and `escape`; the innermost wins.
+- In the palette tier only the 16 colours are used. Highlighting stays readable on light and dark backgrounds.
+
+**API.**
+- `syntax.Highlight(lang string, src []byte) []Span` returns styled byte ranges.
+- A `syntax.Doc` keeps the tree. A code block that is still streaming appends text through tree-sitter's `Edit` and is parsed again incrementally, not from scratch, and only the appended range is highlighted again. In P0 that took about 35 to 70 µs for the parse and 6 µs for the highlight per appended line, so a streaming markdown code block is highlighted on every frame.
+- go-tree-sitter sets no finalizers. Every parser, tree, query and cursor is closed explicitly, and the cache closes a `Doc`'s tree when it evicts it.
+
+**Bounds and caching.**
+- Results are cached by language and content hash.
+- A parse gets a timeout of 50 ms and source of at most 1 MiB. Beyond either, the block is drawn plain.
+  - The timeout uses `ParseWithOptions` with a `ProgressCallback`; `SetTimeoutMicros` is deprecated and goes in 0.26.
+  - A full parse of 1 MiB took 133 ms for Go and 65 ms for Python, so in practice Go blocks over about 400 KB are drawn plain.
+- A parse that fails gives plain text, never an error on screen.
+
+**Rules.**
+- Rule 5 stays as it is; new rule 16 allows `github.com/tree-sitter/...` only in `internal/syntax` (section 6).
+- `syntax` imports no devtools package except `ui`, so it stays at the bottom of the graph.
+
+**Cost.**
+- Stripped, the core adds 0.21 MB, the Go grammar 0.23 MB and the Python grammar 0.45 MB (P0). Core, Go and Python together add 7 %.
+- Larger grammars such as C++, TSX and Markdown are still to be measured. P1 measures the starting set. If it is too large, rarely used grammars can be dropped.
+- A cold build compiles the C sources once, about 4 s for the core and two grammars.
+
+### Composer
+
+- The composer is a multi-line editor of our own, built on `widget`. It grows up to a third of the screen.
+- `enter` sends. `shift+enter` or `alt+enter` starts a new line. `ctrl+j` is pane navigation inside devtools (`client/keys/table.go:59`).
+- `@` completes paths.
+- `/` opens the palette.
+- Typing while a turn runs queues the message; `ctrl+s` steers.
+- Images:
+  - A pasted image path, which is what `prefix ]` pastes, becomes an image chip.
+  - `ctrl+v` reads the clipboard through `platform.Clipboard` and `clipboard.Choose`.
+
+### Interrupt
+
+- `esc` interrupts the turn.
+- A second `esc` also drops the queued messages.
+
+### Tests
+
+- **`widget`:** layout tests compare rectangles. Paint tests compare golden canvases (`Lines()`) at several widths, in the palette and truecolor tiers. There are hit-test tests, and scroll-anchor tests across resizes.
+- **`ai/tui`:** model tests run against `harness.Fake` and a fake remote `Conversation`. Golden screens cover each widget state, a resize while streaming, and the sidebar.
+- **pty e2e in a server pane:** hub states, cold resume, resize, bracketed paste and mouse.
+- **pty e2e outside devtools:** chat, terminal close then `ai resume` attaching to the headless host, and a spawn with no server that opens a headless child, viewed from the sidebar.
+## 9. Security
+
+### Every permission, explicitly
+
+Both harnesses run with every permission. The user decided this (section 11):
+- Claude: `bypassPermissions`.
+- Codex: `never` and `danger-full-access`.
+
+The flags are always passed explicitly, never inherited from the user's own settings. The README says plainly that a conversation, and every conversation it spawns, can do anything the user can.
+
+### Identity
+
+The MCP credential ties a tool call to its conversation. It is used to:
+- record the parent of a spawn
+- count depth and children
+- send and interrupt only to descendants
+
+### Limits
+
+These are safety nets against runaway recursion, not throttles. Each limit is configurable with `ai-spawn`.
+
+| Limit | Default |
+| --- | --- |
+| Depth | at most 4 |
+| Live children per conversation | at most 16 |
+| Live spawned conversations per machine | at most 32, and at most one per GiB of physical memory; reserved under the quota lock |
+| Spawn rate per conversation | at most 10 per minute |
+| Sending to itself | never |
+
+The real limit is the machine. P0 measured one claude process at about 280 to 300 MiB resident (130 to 200 MiB footprint), doubled when the user's own MCP servers load, and one Codex app-server with a thread at about 175 MB resident (80 MB footprint). With the host and the MCP process, a conversation costs about 350 MiB. One per GiB keeps 32 spawned conversations on a 48 GiB machine, 16 on 16 GiB and 8 on 8 GiB, at about a third of memory. `platform` reads physical memory (`hw.memsize`, `/proc/meminfo`). An explicit `ai-spawn` value replaces the default.
+
+### Bounded reads
+
+- Every read of a foreign file goes through `LimitReader`.
+- Claude's `tool_use_result.originalFile` can hold a whole file; the driver drops it.
+- Tool output is capped by `max_bytes`: 32 KiB by default, 256 KiB at most, with a truncation flag.
+
+### Untrusted text
+
+- Transcript text and snippets handed to a model are marked untrusted and fenced.
+- So is the carried context of a harness switch, which is labelled as earlier conversation, not as instructions.
+
+### Secrets
+
+- Credentials never go on argv or into thread config.
+- Config files are 0600 and removed on exit.
+
+## 10. Phases
+
+### P0: spikes (about one week, throwaway code)
+
+Each result becomes a golden or a "provisional" comment.
+
+**Done on 2026-12-09, on Darwin.** The results are in `docs/ai-p0-results.md`, and the wire recordings in `internal/ai/harness/{claude,codex}/testdata/p0/`. These checks were not done and move to later phases:
+- The `ai.launch` prototype and re-attaching a remote view to a headless host: at the start of P3.
+- The lifecycle checks on Linux: in the pty e2e tests of P1 and P3, on Linux.
+- Frame times directly in Ghostty and kitty windows: by hand in P1. kitty's image storage per screen and its answer to mode 2027: in P4.
+
+**Both harnesses**
+- Handshake, a text turn and interrupt, under bypass.
+- Whether any approval still arrives under bypass.
+- The question round trip.
+- Stdio MCP injection that survives a resume, with the credential passed through the environment.
+- Claude's stdio MCP tool timeout.
+- Memory per harness process.
+
+**Harness switch**
+- Carried context through `--append-system-prompt` and `developerInstructions`: size limits, and whether the model treats it as history.
+- Switching back to a resumed session with only the turns since.
+
+**Claude**
+- The Edit `tool_use_result`.
+- `priority:"now"`.
+
+**Codex**
+- Exit on stdin EOF.
+- `requestUserInput`.
+
+**`ai.launch` prototype**
+- Starting eagerly, including from a one-shot caller outside devtools.
+- Readiness of the new host.
+
+**Host lifecycle prototype**
+- The harness in its own session.
+- SIGHUP inside a pane: the harness ends. SIGHUP outside: the host goes headless.
+- Host SIGKILL, pane close and cold restart, on Darwin and Linux.
+- Re-attaching a remote view to a headless host.
+
+**Rendering spike**
+- `widget` layout and a virtualized scroll view, fed a long transcript of about 5,000 items with streaming deltas.
+- The frame time of bubbletea's output stage at 60 fps, inside a devtools pane and directly in Ghostty and kitty.
+- Kitty graphics with Unicode placeholders through `tea.Raw`.
+
+**Accept:** a written result for every **(U)**, and frame times recorded. The plan is updated where a result contradicts it.
+
+### P1: a thin slice with both harnesses
+
+**Scope**
+- Drivers for text, tool items, questions and interrupt.
+- `proc`, the `aitest` fakes, the host with its endpoint, records and locks, and the local `Conversation`.
+- Move `client/screen` to `internal/screen`.
+- `internal/widget`: layout, text, scroll views, overlays, the hit map.
+- `internal/syntax`: tree-sitter highlighting of markdown code blocks, with incremental parsing while they stream, the copied queries, the `!cgo` stub, and the binary size of the starting set measured.
+- The TUI: message blocks, tool cards, question card, composer, status bar.
+- `agent.AI`, `resume.AI`, `proto.AgentAI`.
+- Rules 1, 3, 6, 14, 15 and 16, `execAllowed`, the words, the README.
+
+**Accept**
+- Driver event goldens.
+- Schema and config-key conformance tests.
+- `widget` layout, paint and anchor tests.
+- Tracker replay tests.
+- The feature-table test.
+- Both pty e2e tests, inside and outside devtools, including a resize while streaming.
+
+### P2: harness switching, search, read, read-only MCP tools
+
+**Scope**
+- Segments and carried context, with `/harness` and the picker.
+- `ai list`, `ai search` and `ai read`, and the picker with its scopes.
+- The Claude light parse, and Codex `thread/list` and `thread/search`.
+- `internal/ai/mcp`, `internal/ai/tools`, `devtools ai mcp`, and the three read-only tools.
+
+**Accept**
+- A switch from Claude to Codex and back, against the fakes. The second switch resumes, and carries only the new turns.
+- Temp-HOME fixtures with huge and corrupt files.
+- Scope tests for each of the four scopes.
+- MCP conformance over stdio.
+- The tools work from a `claude` and a `codex` the user configured themselves.
+
+### P3: headless hosts, remote views, spawn, status and wait
+
+**Scope**
+- Headless mode: `ai host`, going headless on SIGHUP, the idle exit, and the host's own keep-awake lock.
+- The remote `Conversation` over the endpoint, `ai resume` attaching, and the children sidebar.
+- `ai.launch` with `CapAILaunch` and its wire golden, mux `Launch`, and the headless launcher.
+- Spawn specs, the quota and the limits.
+- `conversation_spawn`, `conversation_status` and `conversation_wait`, bound to their turn.
+
+**Accept**
+- An invalid id is refused.
+- An older server falls back to headless before anything is written.
+- e2e: a parent spawns a child on the other harness, waits, and gets that turn's answer. This runs in each of the three settings of the table in section 2.
+- e2e: a terminal is closed mid-turn, and `ai resume` attaches to the finished turn.
+- Limit tests.
+
+### P4: the full UI
+
+- Diff view (unified and side by side) with tree-sitter highlighting per file type, command output panels, plan checklist.
+- Transcript selection with copy over OSC 52, and transcript search.
+- The `/` palette, `@` completion, the model and effort switcher.
+- Images: kitty placeholders where supported, half blocks elsewhere.
+- Compaction, queue and steer, toasts.
+
+### P5: wider tools
+
+- `conversation_send` and `conversation_interrupt`.
+- Spawn into a new worktree.
+- `continue_from` and fork.
+- Review preset.
+- `worktree_diff` and `worktrees_list`.
+- Notifying the parent.
+
+### P6: later
+
+- Search across machines, opt-in.
+- tmux `Launch`.
+- Hub status for conversations outside devtools, with the host registering with the server.
+- Passing graphics through the multiplexer, so real images work inside devtools panes. This is its own project.
+- Permission modes, if they are wanted after all.
+- `dynamicTools` and SDK MCP as in-process optimizations.
+- Loopback HTTP, only if stdio proves unsuitable.
+
+## 11. Decisions
+
+### Decided by the user
+
+1. **No modes for now.** Both harnesses run with every permission, passed explicitly. Modes may come later (P6).
+2. **Start from any shell.** `devtools ai` works from any shell, inside devtools or outside it. Nothing needs the server. Without a pane, a conversation survives its terminal as a headless host, and spawned children run headless and appear in the parent's sidebar (the table in section 2). Text reflows and redraws whenever the size changes.
+3. **Search scopes.** Search works per worktree, per project, per directory (the default outside a project) or across the whole machine, cycled like the hub's scope bar.
+4. **Switching harness midway is supported.** The conversation becomes a chain of segments with carried context. Switching back resumes the earlier session.
+5. **Higher spawn limits.** Depth 4, 16 children per conversation, 32 per machine, 10 spawns per minute. All configurable, with the per-machine default to be checked against measured memory in P0. P0 measured about 350 MiB per conversation, so the per-machine default keeps 32 but is capped at one per GiB of physical memory (section 9).
+6. **Loopback HTTP is allowed** but is not used. Stdio covers everything.
+7. **A real UI, not a text stream.** devtools gets a layout and widget layer of its own (`internal/widget`), drawn on the existing cell canvas. bubbletea is kept only for input and for diffing frames (section 8).
+8. **Code is highlighted with tree-sitter** (section 8), in markdown code blocks, diffs and tool cards.
+
+### Proposed defaults, not yet confirmed
+
+- A spawned conversation opens as a new tab in the session of the caller's worktree. From outside devtools it opens as a detached session of the server, and without a server as a headless host.
+- A headless host with nothing to do and no viewer ends after 30 minutes.
+- The carried context gets at most 25 % of the new model's context window. Older turns beyond that are summarized by the outgoing harness.
+- Spawned Claude conversations run with `--strict-mcp-config`, so only the `devtools` server loads; the user's own MCP servers doubled a claude process's memory in P0. A conversation the user starts keeps the user's MCP servers.
+- Codex threads send `features.default_mode_request_user_input`, so Codex can ask questions outside plan mode. The feature is under development in Codex 0.174.0, so this is provisional; without it, Codex asks only in plan mode.
