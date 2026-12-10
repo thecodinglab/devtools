@@ -24,6 +24,10 @@ const (
 	methodTurnSteer     = "turn/steer"
 	methodTurnInterrupt = "turn/interrupt"
 	methodCompact       = "thread/compact/start"
+	methodThreadList    = "thread/list"
+	methodThreadSearch  = "thread/search"
+	methodThreadRead    = "thread/read"
+	methodThreadTurns   = "thread/turns/list"
 
 	noteThreadStarted      = "thread/started"
 	noteThreadStatus       = "thread/status/changed"
@@ -41,6 +45,7 @@ const (
 	noteTokenUsage         = "thread/tokenUsage/updated"
 	noteRequestResolved    = "serverRequest/resolved"
 	noteError              = "error"
+	noteMCPStatus          = "mcpServer/startupStatus/updated"
 	requestUserInput       = "item/tool/requestUserInput"
 	requestCommandApproval = "item/commandExecution/requestApproval"
 	requestFileApproval    = "item/fileChange/requestApproval"
@@ -51,9 +56,8 @@ const (
 )
 
 // ignoredNotes are the notifications P0 saw that the driver has no use for
-// in P1 (section 4 of the plan, "Notifications to ignore"). They are
-// counted like unknown frames and never fatal. mcpServer/startupStatus/
-// updated is among them until P2 shows the devtools server's state.
+// (section 4 of the plan, "Notifications to ignore"). They are counted
+// like unknown frames and never fatal.
 var ignoredNotes = []string{
 	"turn/moderationMetadata",
 	"account/rateLimits/updated",
@@ -64,7 +68,6 @@ var ignoredNotes = []string{
 	"thread/goal/cleared",
 	"deprecationNotice",
 	"warning",
-	"mcpServer/startupStatus/updated",
 }
 
 // The values every thread/start, thread/resume and turn/start passes
@@ -159,12 +162,19 @@ type accountEntry struct {
 // thread/start and thread/resume. Config holds dotted config keys only,
 // each one in SeenConfigKeys (configkeys.go). Thread/start takes no effort
 // in 0.174.0; the effort goes on every turn/start.
+//
+// DeveloperInstructions are the session's instructions and its rendered
+// preamble (section 5, step 3). Codex stores them in the rollout as a
+// developer message, not as turns (P0, 50 KB accepted). They go on
+// thread/start only: threadResumeParams has no such field, since whether
+// Codex duplicates them when they are sent again on resume is unknown.
 type threadStartParams struct {
-	Cwd            string         `json:"cwd,omitempty"`
-	Model          string         `json:"model,omitempty"`
-	Config         map[string]any `json:"config,omitempty"`
-	ApprovalPolicy string         `json:"approvalPolicy"`
-	Sandbox        string         `json:"sandbox"`
+	Cwd                   string         `json:"cwd,omitempty"`
+	Model                 string         `json:"model,omitempty"`
+	Config                map[string]any `json:"config,omitempty"`
+	ApprovalPolicy        string         `json:"approvalPolicy"`
+	Sandbox               string         `json:"sandbox"`
+	DeveloperInstructions string         `json:"developerInstructions,omitempty"`
 }
 
 // threadResumeParams resumes a thread. ExcludeTurns keeps the thread's
@@ -266,6 +276,112 @@ const (
 	turnInterrupted = "interrupted"
 	turnFailed      = "failed"
 )
+
+// thread/list, thread/search, thread/read and thread/turns/list, which
+// the lister of threads.go calls on an app-server of its own.
+
+// threadListParams lists the threads of one cwd, or of every cwd when Cwd
+// is empty. Codex resolves the symlinks of a cwd that exists and, once it
+// is deleted, matches only the spelling the thread was started with (P0).
+// SearchTerm filters on the title only; thread/search searches the text.
+type threadListParams struct {
+	Cwd        string  `json:"cwd,omitempty"`
+	SearchTerm string  `json:"searchTerm,omitempty"`
+	Limit      int     `json:"limit,omitempty"`
+	Cursor     *string `json:"cursor,omitempty"`
+}
+
+type threadListResponse struct {
+	Data       []threadInfo `json:"data"`
+	NextCursor *string      `json:"nextCursor"`
+}
+
+// threadSearchParams searches the full text of every thread. SearchTerm is
+// required.
+type threadSearchParams struct {
+	SearchTerm string  `json:"searchTerm"`
+	Limit      int     `json:"limit,omitempty"`
+	Cursor     *string `json:"cursor,omitempty"`
+}
+
+type threadSearchResponse struct {
+	Data       []searchResult `json:"data"`
+	NextCursor *string        `json:"nextCursor"`
+}
+
+type searchResult struct {
+	Snippet string     `json:"snippet"`
+	Thread  threadInfo `json:"thread"`
+}
+
+// threadReadParams reads a thread. IncludeTurns is always false: the
+// whole history in one answer grows with the thread, past the line bound
+// of a long one (0.174.0 answered a 144-turn thread of 512 KiB items
+// with one line of 75.6 MB), and 0.174.0 calls it deprecated; the lister
+// pages the turns with thread/turns/list instead.
+type threadReadParams struct {
+	ThreadID     string `json:"threadId"`
+	IncludeTurns bool   `json:"includeTurns"`
+}
+
+type threadReadResponse struct {
+	Thread threadInfo `json:"thread"`
+}
+
+// threadTurnsParams asks for one page of a thread's turns, oldest first
+// (SortDirection "asc"), each with its items as ItemsView says: "full" is
+// every item, the same turns and items thread/read with includeTurns
+// gives (verified on 0.174.0 by comparing both on the same thread);
+// "notLoaded" is the turn without its items. thread/items/list, the other
+// pager the deprecation names, answers "not supported yet" on 0.174.0.
+type threadTurnsParams struct {
+	ThreadID      string  `json:"threadId"`
+	Limit         int     `json:"limit"`
+	SortDirection string  `json:"sortDirection"`
+	ItemsView     string  `json:"itemsView"`
+	Cursor        *string `json:"cursor,omitempty"`
+}
+
+// The values of threadTurnsParams.
+const (
+	sortAscending  = "asc"
+	itemsFull      = "full"
+	itemsNotLoaded = "notLoaded"
+)
+
+// threadTurnsResponse is one page of turns. NextCursor is null after the
+// last turn.
+type threadTurnsResponse struct {
+	Data       []threadTurn `json:"data"`
+	NextCursor *string      `json:"nextCursor"`
+}
+
+// threadInfo is a thread as thread/list, thread/search and thread/read
+// describe it. Cwd is the spelling the thread was started with, not the
+// one the list asked for (P0). Name is the title the user gave it, Preview
+// its first user message; the times are Unix seconds.
+type threadInfo struct {
+	ID        string  `json:"id"`
+	Cwd       string  `json:"cwd"`
+	Name      *string `json:"name"`
+	Preview   string  `json:"preview"`
+	CreatedAt int64   `json:"createdAt"`
+	UpdatedAt int64   `json:"updatedAt"`
+	Path      *string `json:"path"`
+}
+
+// threadTurn is a turn of thread/turns/list with its items. A turn that
+// no app-server runs any more, its last included, reads as completed or
+// interrupted (0.174.0).
+type threadTurn struct {
+	ID     string       `json:"id"`
+	Status string       `json:"status"`
+	Items  []threadItem `json:"items"`
+}
+
+// statusInProgress is the status of a turn, or of an item, that still
+// runs: in thread/turns/list, a turn another app-server is running.
+const statusInProgress = "inProgress"
 
 // notifications
 
@@ -392,6 +508,15 @@ type errorNote struct {
 	TurnID    string    `json:"turnId"`
 	Error     turnError `json:"error"`
 	WillRetry bool      `json:"willRetry"`
+}
+
+// mcpStatusNote is mcpServer/startupStatus/updated, the state of one MCP
+// server of the thread: starting, ready, failed or cancelled. P0 saw
+// starting and ready only; Error is Codex's text of a failure.
+type mcpStatusNote struct {
+	Name   string  `json:"name"`
+	Status string  `json:"status"`
+	Error  *string `json:"error"`
 }
 
 type statusNote struct {

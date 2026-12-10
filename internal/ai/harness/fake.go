@@ -3,6 +3,7 @@ package harness
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
@@ -11,6 +12,13 @@ import (
 // TUI. A test pushes events, which Events delivers numbered as a driver's
 // would be, and reads back every call the code under test made. It is
 // safe for concurrent use.
+//
+// It holds messages as a driver does: a Send with Queue while a turn it
+// pushed runs (started and not ended) is held until a pushed turn starts
+// with its ref, Withdraw takes it back, or an Interrupt that cancels the
+// queue drops it. With SetAdvance it starts the first held message itself
+// when the pushed end of a turn leaves none running, in the same step, as
+// the drivers do.
 type Fake struct {
 	em *Emitter
 
@@ -21,6 +29,9 @@ type Fake struct {
 	complete func(prefix string) []string
 	turns    int
 	ended    bool
+	running  map[string]bool // the turns pushed started and not ended
+	held     []Held
+	advance  bool
 }
 
 // Call is one recorded call of a Fake's methods. Method is the method's
@@ -43,6 +54,7 @@ type Call struct {
 const (
 	CallSend      = "Send"
 	CallInterrupt = "Interrupt"
+	CallWithdraw  = "Withdraw"
 	CallAnswer    = "Answer"
 	CallSetModel  = "SetModel"
 	CallCompact   = "Compact"
@@ -54,7 +66,7 @@ const (
 // NewFake returns a Fake that reports info. Its events are stamped with
 // the fixed time of FakeTime, so a test can compare them whole.
 func NewFake(info SessionInfo) *Fake {
-	return &Fake{em: NewEmitter(func() time.Time { return FakeTime }), info: info, fail: map[string]error{}}
+	return &Fake{em: NewEmitter(func() time.Time { return FakeTime }), info: info, fail: map[string]error{}, running: map[string]bool{}}
 }
 
 // FakeTime is the At of every event of a Fake.
@@ -64,8 +76,44 @@ var _ Session = (*Fake)(nil)
 
 // Push delivers an event as the harness would have sent it; Seq, At and
 // Kind are filled. It blocks while the buffer of Events is full and
-// returns false once the Fake has ended.
-func (f *Fake) Push(ev Event) bool { return f.em.Emit(ev) }
+// returns false once the Fake has ended. A turn's start or end is noted
+// for the held messages; with SetAdvance, the end of the last running
+// turn starts the first held message, whose start Push delivers after the
+// end, as a turn of the id "held-" and its ref.
+func (f *Fake) Push(ev Event) bool {
+	var next *Held
+	f.mu.Lock()
+	if t := ev.Turn; t != nil {
+		if t.Phase == TurnStarted {
+			f.running[t.ID] = true
+			f.held = slices.DeleteFunc(f.held, func(h Held) bool { return h.Ref != "" && h.Ref == t.Ref })
+		} else {
+			delete(f.running, t.ID)
+			if f.advance && len(f.running) == 0 && len(f.held) > 0 {
+				h := f.held[0]
+				f.held = f.held[1:]
+				next = &h
+				f.running["held-"+string(h.Ref)] = true
+			}
+		}
+	}
+	f.mu.Unlock()
+	if !f.em.Emit(ev) {
+		return false
+	}
+	if next != nil {
+		return f.em.Emit(Event{Turn: &Turn{ID: "held-" + string(next.Ref), Ref: next.Ref, Phase: TurnStarted}})
+	}
+	return true
+}
+
+// SetAdvance makes the Fake start the first held message when the end of
+// a turn leaves none running, as the drivers do.
+func (f *Fake) SetAdvance(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.advance = on
+}
 
 // End closes Events as a harness that exits does. Every method then
 // returns ErrClosed.
@@ -135,13 +183,42 @@ func (f *Fake) Send(ctx context.Context, in Input) (TurnRef, error) {
 		return "", err
 	}
 	f.turns++
+	if in.Delivery == Queue && len(f.running) > 0 {
+		f.held = append(f.held, Held{Ref: ref, Input: in})
+	}
 	return ref, nil
 }
 
+// Interrupt records the call; cancelQueued drops the held messages.
 func (f *Fake) Interrupt(ctx context.Context, cancelQueued bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.record(ctx, Call{Method: CallInterrupt, CancelQueued: cancelQueued})
+	if err := f.record(ctx, Call{Method: CallInterrupt, CancelQueued: cancelQueued}); err != nil {
+		return err
+	}
+	if cancelQueued {
+		f.held = nil
+	}
+	return nil
+}
+
+// Withdraw records the call and takes the held messages back.
+func (f *Fake) Withdraw() ([]Held, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.record(context.Background(), Call{Method: CallWithdraw}); err != nil {
+		return nil, err
+	}
+	out := f.held
+	f.held = nil
+	return out, nil
+}
+
+// Held returns the messages the Fake holds, in order.
+func (f *Fake) Held() []Held {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.held)
 }
 
 func (f *Fake) Answer(ctx context.Context, requestID string, a Answer) error {

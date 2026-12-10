@@ -45,8 +45,9 @@ func examples() []example {
 			{ID: "u1", Turn: "t2", Type: harness.ItemUser, State: harness.ItemDone, Text: "Run the tests"},
 			{ID: "c1", Turn: "t2", Type: harness.ItemCommand, State: harness.ItemDone, Command: "go test ./...", Output: "ok", ExitCode: &exit},
 		},
-		History: 1,
-		Queue:   []conv.Queued{{Ref: "r3", Text: "then commit"}},
+		History:  1,
+		Queue:    []conv.Queued{{Ref: "r3", Text: "then commit"}},
+		Segments: []conv.Segment{{Harness: harness.Claude, Model: "claude-haiku-5-5"}},
 	}
 	return []example{
 		{"ai.hello", proto.Request(1, Hello{Version: Version, Role: RoleView}), &Hello{}},
@@ -67,9 +68,15 @@ func examples() []example {
 		{"ai.interrupt", proto.Request(6, Interrupt{CancelQueued: true}), &Interrupt{}},
 		{"ai.item", proto.Request(7, Item{ID: "c1", Offset: 2097152, Sum: itemSum}), &Item{}},
 		{"ai.item-reply", proto.OKReply(7, ItemReply{ID: "c1", Offset: 0, Total: 9, Sum: itemSum, Data: []byte(`{"id":"c`)}), &ItemReply{}},
-		{"ai.switch", proto.Request(8, Switch{Harness: harness.Codex, Model: "gpt-6-luna"}), &Switch{}},
-		{"ai.tool", proto.Request(9, Tool{Name: "conversation_status", Args: json.RawMessage(`{"id":"0f8e6a3c-2b1d-4c5e-9f70-1a2b3c4d5e6f"}`)}), &Tool{}},
-		{"ai.err", proto.ErrReply(8, proto.CodeUnsupported, "switching harness comes in P2"), &struct {
+		{"ai.switch", proto.Request(8, Switch{Harness: harness.Codex, Model: "gpt-6-luna", Interrupt: true}), &Switch{}},
+		{"ai.switch-reply", proto.OKReply(8, nil), &struct{}{}},
+		{"ai.event-segment", proto.Encode(Event{Event: conv.Event{Seq: 16, Kind: conv.KindSegment,
+			Segment: &conv.Segment{Harness: harness.Codex, Model: "gpt-6-luna", AtItem: 12}}}), &Event{}},
+		{"ai.tool", proto.Request(9, Tool{Name: "conversations_search", Arguments: json.RawMessage(`{"query":"parser","scope":"project"}`),
+			Meta: json.RawMessage(`{"claudecode/toolUseId":"toolu_01"}`)}), &Tool{}},
+		{"ai.tool-reply", proto.OKReply(9, ToolReply{Text: "One conversation matches.", Result: json.RawMessage(`{"machine":"box","scope":"project","conversations":[]}`)}), &ToolReply{}},
+		{"ai.tool-failed", proto.OKReply(10, ToolReply{Text: "the index could not be read", IsError: true}), &ToolReply{}},
+		{"ai.err", proto.ErrReply(8, CodeSameHarness, "conv: the conversation runs on that harness already"), &struct {
 			Code string `json:"code"`
 			Text string `json:"text"`
 		}{}},
@@ -387,4 +394,45 @@ func TestAHostThatClosesWithTheRequestUnreadEndsTheClientWithErrClosed(t *testin
 	if !errors.Is(c.Err(), ErrClosed) {
 		t.Fatalf("the client ended with %v, want ErrClosed", c.Err())
 	}
+}
+
+func TestASwitchCarriesWhatTheUserChoseAndItsRefusalComesBackAsItsCode(t *testing.T) {
+	conn, host := net.Pipe()
+	defer host.Close()
+	c := NewClient(conn)
+	defer c.Close()
+	got := make(chan Switch, 2)
+	go func() {
+		for i := range 2 {
+			m, err := proto.ReadMsg(host)
+			if err != nil {
+				return
+			}
+			var s Switch
+			m.Decode(&s)
+			got <- s
+			reply := proto.OKReply(m.ID, nil)
+			if i == 1 {
+				reply = proto.ErrReply(m.ID, CodeSameHarness, "conv: the conversation runs on that harness already")
+			}
+			if proto.WriteMsg(host, reply) != nil {
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	to := conv.SwitchTo{Harness: harness.Codex, Model: "gpt-6-luna", Interrupt: true}
+	if err := c.Switch(ctx, to); err != nil {
+		t.Fatal(err)
+	}
+	if s := <-got; s.Harness != to.Harness || s.Model != to.Model || !s.Interrupt {
+		t.Fatalf("the host got %+v for %+v", s, to)
+	}
+	err := c.Switch(ctx, conv.SwitchTo{Harness: harness.Codex})
+	var we *Error
+	if !errors.As(err, &we) || we.Code != CodeSameHarness {
+		t.Fatalf("a refused switch = %v, want an err of code %s", err, CodeSameHarness)
+	}
+	<-got
 }

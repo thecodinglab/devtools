@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"devtools/internal/ai/aitest"
 	"devtools/internal/hub"
 	"devtools/internal/mux"
 	"devtools/internal/testkit"
@@ -18,6 +19,16 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	// The test binary is fake-claude and fake-codex too, when the tests of
+	// devtools ai list and read link it into a PATH under those names, and
+	// devtools itself under that name, for the tests of devtools ai mcp,
+	// which a harness starts as a process of its own.
+	if run, ok := aitest.Fakes()[filepath.Base(os.Args[0])]; ok {
+		os.Exit(run(os.Args[1:]))
+	}
+	if filepath.Base(os.Args[0]) == "devtools" {
+		os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	tmp, err := os.MkdirTemp("", "devtools-cli-test")
 	if err != nil {
 		panic(err)

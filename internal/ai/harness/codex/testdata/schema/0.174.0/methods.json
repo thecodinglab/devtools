@@ -7,8 +7,12 @@
     "initialize": "InitializeParams",
     "model/list": "ModelListParams",
     "thread/compact/start": "ThreadCompactStartParams",
+    "thread/list": "ThreadListParams",
+    "thread/read": "ThreadReadParams",
     "thread/resume": "ThreadResumeParams",
+    "thread/search": "ThreadSearchParams",
     "thread/start": "ThreadStartParams",
+    "thread/turns/list": "ThreadTurnsListParams",
     "turn/interrupt": "TurnInterruptParams",
     "turn/start": "TurnStartParams",
     "turn/steer": "TurnSteerParams"

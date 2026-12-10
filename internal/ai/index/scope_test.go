@@ -1,0 +1,263 @@
+package index
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"devtools/internal/ai/aitest"
+	"devtools/internal/ai/harness"
+	"devtools/internal/ai/store"
+)
+
+// scopeFixture is a workspace with one conversation of each source in
+// each place: the worktree main, its subdirectory sub, the worktree feat,
+// the plain directory, and plainx beside it.
+type scopeFixture struct {
+	*workspace
+	main, sub, feat, plain, plainx []Ref
+}
+
+func newScopeFixture(t *testing.T) *scopeFixture {
+	w := newWorkspace(t)
+	return &scopeFixture{
+		workspace: w,
+		main:      w.everywhere(w.main, "in main"),
+		sub:       w.everywhere(filepath.Join(w.main, "sub"), "in main/sub"),
+		feat:      w.everywhere(w.feat, "in feat"),
+		plain:     w.everywhere(w.plain, "in plain"),
+		plainx:    w.everywhere(w.plain+"x", "in plainx"),
+	}
+}
+
+// expect checks that the query lists exactly the refs, and no notice.
+func (f *scopeFixture) expect(q Query, want ...[]Ref) {
+	f.t.Helper()
+	res := list(f.t, f.index(), q)
+	if got, w := refs(res.Items), refStrings(want...); !slices.Equal(got, w) {
+		f.t.Fatalf("List(%+v) =\n%v\nwant\n%v", q, got, w)
+	}
+	if len(res.Notices) != 0 {
+		f.t.Fatalf("List(%+v) gave notices %+v", q, res.Notices)
+	}
+}
+
+func TestTheWorktreeScopeMatchesOnlyConversationsInsideTheWorktree(t *testing.T) {
+	f := newScopeFixture(t)
+	for _, cwd := range []string{f.workspace.main, filepath.Join(f.workspace.main, "sub")} {
+		f.expect(Query{Cwd: cwd, Scope: Scope{Kind: ScopeWorktree}}, f.main, f.sub)
+		// Inside a worktree the worktree is the default scope.
+		f.expect(Query{Cwd: cwd}, f.main, f.sub)
+	}
+	f.expect(Query{Cwd: f.workspace.feat, Scope: Scope{Kind: ScopeWorktree}}, f.feat)
+
+	r, err := ResolveScope([]string{f.root}, filepath.Join(f.workspace.main, "sub"), ScopeDefault, "")
+	if err != nil || r.Kind != ScopeWorktree || !slices.Equal(r.Prefixes, []string{Canonical(f.workspace.main)}) {
+		t.Fatalf("the default scope in main/sub = %+v, %v; want the worktree %s", r, err, Canonical(f.workspace.main))
+	}
+	if _, err := f.index().List(testCtx(t), Query{Cwd: f.workspace.plain, Scope: Scope{Kind: ScopeWorktree}}); !errors.Is(err, ErrNoProject) {
+		t.Fatalf("the worktree scope outside a project = %v, want ErrNoProject", err)
+	}
+}
+
+func TestTheProjectScopeMatchesEveryWorktreeOfTheProject(t *testing.T) {
+	f := newScopeFixture(t)
+	for _, cwd := range []string{f.workspace.main, f.workspace.feat, filepath.Join(f.workspace.main, "sub")} {
+		f.expect(Query{Cwd: cwd, Scope: Scope{Kind: ScopeProject}}, f.main, f.sub, f.feat)
+	}
+	r, err := ResolveScope([]string{f.root}, f.workspace.feat, ScopeProject, "")
+	want := []string{Canonical(f.workspace.feat), Canonical(f.workspace.main)}
+	if err != nil || !slices.Equal(r.Prefixes, want) || r.Exact != nil {
+		t.Fatalf("the project scope = %+v, %v; want the worktrees %v as discovery lists them", r, err, want)
+	}
+	if _, err := f.index().List(testCtx(t), Query{Cwd: f.workspace.plain, Scope: Scope{Kind: ScopeProject}}); !errors.Is(err, ErrNoProject) {
+		t.Fatalf("the project scope outside a project = %v, want ErrNoProject", err)
+	}
+}
+
+func TestTheDirectoryScopeMatchesInsideTheGivenDirectoryAndIsTheDefaultOutsideAProject(t *testing.T) {
+	f := newScopeFixture(t)
+	// plainx starts with plain's name, and is not inside it.
+	f.expect(Query{Cwd: f.workspace.main, Scope: Scope{Kind: ScopeDirectory, Dir: f.workspace.plain}}, f.plain)
+	f.expect(Query{Cwd: f.workspace.plain}, f.plain)
+	f.expect(Query{Cwd: f.workspace.plain + "x"}, f.plainx)
+	// A relative directory is taken against the cwd; the directory of a
+	// worktree holds all of it.
+	f.expect(Query{Cwd: f.workspace.main, Scope: Scope{Kind: ScopeDirectory, Dir: "sub"}}, f.sub)
+	f.expect(Query{Cwd: f.workspace.plain, Scope: Scope{Kind: ScopeDirectory, Dir: f.root}}, f.main, f.sub, f.feat)
+
+	r, err := ResolveScope([]string{f.root}, f.workspace.plain, ScopeDefault, "")
+	if err != nil || r.Kind != ScopeDirectory || !slices.Equal(r.Prefixes, []string{Canonical(f.workspace.plain)}) {
+		t.Fatalf("the default scope outside a project = %+v, %v; want the directory %s", r, err, f.workspace.plain)
+	}
+}
+
+func TestTheAllScopeMatchesEverywhere(t *testing.T) {
+	f := newScopeFixture(t)
+	for _, cwd := range []string{f.workspace.main, f.workspace.plain} {
+		f.expect(Query{Cwd: cwd, Scope: Scope{Kind: ScopeAll}}, f.main, f.sub, f.feat, f.plain, f.plainx)
+	}
+	// A text narrows every scope to what holds it.
+	f.expect(Query{Cwd: f.workspace.plain, Scope: Scope{Kind: ScopeAll}, Text: "IN FEAT"}, f.feat)
+	if _, err := f.index().List(testCtx(t), Query{Cwd: f.workspace.plain, Scope: Scope{Kind: "everywhere"}}); err == nil {
+		t.Fatal("a scope of an unknown kind was taken")
+	}
+}
+
+func TestASymlinkedCwdMatchesItsCanonicalScope(t *testing.T) {
+	w := newWorkspace(t)
+	link := filepath.Join(w.base, "link")
+	if err := os.Symlink(w.root, link); err != nil {
+		t.Fatal(err)
+	}
+	linkedFeat := filepath.Join(link, "proj", "feat")
+	// Conversations recorded under the link's spelling, and under the
+	// real one.
+	viaLink := w.everywhere(linkedFeat, "via the link")
+	direct := w.everywhere(w.feat, "direct")
+	w.everywhere(w.main, "elsewhere")
+	ix := w.index()
+	for _, cwd := range []string{linkedFeat, w.feat} {
+		for _, q := range []Query{
+			{Cwd: cwd},
+			{Cwd: cwd, Scope: Scope{Kind: ScopeDirectory}},
+			{Cwd: w.plain, Scope: Scope{Kind: ScopeDirectory, Dir: cwd}},
+		} {
+			res := list(t, ix, q)
+			if got, want := refs(res.Items), refStrings(viaLink, direct); !slices.Equal(got, want) {
+				t.Fatalf("List(%+v) = %v, want %v", q, got, want)
+			}
+		}
+	}
+	// Each result names the worktree that holds it, whatever the
+	// spelling of its cwd.
+	for _, r := range list(t, ix, Query{Cwd: linkedFeat}).Items {
+		if r.Worktree != "proj/feat" {
+			t.Fatalf("%s in %s names the worktree %q, want proj/feat", r.Ref, r.Cwd, r.Worktree)
+		}
+	}
+}
+
+func TestADeletedWorktreeIsQueriedByBothSpellings(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	gone := filepath.Join(real, "proj", "gone")
+	if err := os.MkdirAll(gone, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile("testdata/codex-list-deleted.ndjson")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.NewReplacer("{{REAL}}", Canonical(real), "{{LINK}}", link).Replace(string(b))
+	tr, err := aitest.Parse("codex-list-deleted.ndjson", strings.NewReader(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay := aitest.NewReplay(t, tr)
+	home := filepath.Join(base, "home")
+	ix := &Index{Dir: store.At(filepath.Join(base, "state")), Home: home, Codex: CodexApp{Spawner: replay}, Machine: "testbox"}
+
+	// The directory as the caller wrote it, through the link: the real
+	// spelling is found by resolving what still exists above it.
+	res := list(t, ix, Query{Cwd: base, Scope: Scope{Kind: ScopeDirectory, Dir: filepath.Join(link, "proj", "gone")}})
+	got := refs(res.Items)
+	want := []string{"codex:00000000-0000-4000-8000-000000000001", "codex:00000000-0000-4000-8000-000000000002"}
+	if !slices.Equal(got, want) || len(res.Notices) != 0 {
+		t.Fatalf("the deleted worktree lists %v with notices %+v, want %v", got, res.Notices, want)
+	}
+	for _, r := range res.Items {
+		if r.Machine != "testbox" || r.Updated.IsZero() || r.Title == "" || !slices.Equal(r.Harnesses, []harness.Name{harness.Codex}) {
+			t.Fatalf("a thread of the deleted worktree: %+v", r)
+		}
+	}
+}
+
+func TestAStandaloneRepositoryOfTheRootIsAProjectWithOneWorktree(t *testing.T) {
+	w := newWorkspace(t)
+	// A plain checkout under the root, as discovery.Scan lists it: a .git
+	// directory with a HEAD.
+	scratch := filepath.Join(w.root, "scratch")
+	sub := filepath.Join(scratch, "sub")
+	if err := os.MkdirAll(filepath.Join(scratch, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(scratch, ".git", "HEAD"), "ref: refs/heads/main\n")
+	atRoot := w.everywhere(scratch, "at the root of scratch")
+	inSub := w.everywhere(sub, "in scratch/sub")
+	w.everywhere(w.main, "in proj/main")
+	ix := w.index()
+	for _, q := range []Query{
+		{Cwd: sub},
+		{Cwd: sub, Scope: Scope{Kind: ScopeWorktree}},
+		{Cwd: sub, Scope: Scope{Kind: ScopeProject}},
+		{Cwd: scratch, Scope: Scope{Kind: ScopeProject}},
+	} {
+		res := list(t, ix, q)
+		if got, want := refs(res.Items), refStrings(atRoot, inSub); !slices.Equal(got, want) {
+			t.Fatalf("List(%+v) = %v, want %v", q, got, want)
+		}
+		for _, r := range res.Items {
+			if r.Worktree != "scratch/main" {
+				t.Fatalf("%s in %s names the worktree %q, want scratch/main", r.Ref, r.Cwd, r.Worktree)
+			}
+		}
+	}
+	if r, err := ResolveScope([]string{w.root}, sub, ScopeDefault, ""); err != nil || r.Kind != ScopeWorktree {
+		t.Fatalf("the default scope in scratch/sub = %+v, %v; want its worktree", r, err)
+	}
+	// A directory of the root that holds no checkout is no project.
+	if _, err := ResolveScope([]string{w.root}, w.root, ScopeProject, ""); !errors.Is(err, ErrNoProject) {
+		t.Fatalf("the project scope at the root = %v, want ErrNoProject", err)
+	}
+}
+
+func TestADeletedWorktreeUnderASymlinkedRootIsAskedOfCodexInTheRootsSpelling(t *testing.T) {
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	gone := filepath.Join(real, "proj", "gone")
+	for _, d := range []string{filepath.Join(real, "proj", ".bare", "objects"), gone, filepath.Join(base, "elsewhere")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(real, "proj", ".bare", "HEAD"), "ref: refs/heads/main\n")
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	fc := &fakeCodex{texts: map[string]string{}, items: map[string][]harness.Item{}, readCut: map[string]bool{}}
+	clock := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	// The thread was started in the worktree through the configured root,
+	// and is older than codexWide threads elsewhere.
+	old := store.NewID()
+	fc.add(old, filepath.Join(link, "proj", "gone"), "in the deleted worktree", clock)
+	for i := range codexWide + 5 {
+		fc.add(fmt.Sprintf("other-%d", i), filepath.Join(base, "elsewhere"), "other", clock.Add(time.Duration(i+1)*time.Minute))
+	}
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	ix := &Index{Dir: store.At(filepath.Join(base, "state")), Home: filepath.Join(base, "home"), Codex: fc, Roots: []string{link}, Machine: "testbox"}
+	for _, cwd := range []string{filepath.Join(Canonical(real), "proj", "gone"), filepath.Join(link, "proj", "gone")} {
+		res := list(t, ix, Query{Cwd: cwd, Scope: Scope{Kind: ScopeWorktree}})
+		if got := refs(res.Items); !slices.Equal(got, []string{"codex:" + old}) {
+			t.Fatalf("the worktree scope of the deleted worktree from %s = %v, want its thread", cwd, got)
+		}
+	}
+}

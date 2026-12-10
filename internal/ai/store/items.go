@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -143,7 +144,8 @@ func (l *ItemLog) Close() error {
 // id from its last max bytes (ReadBack when max is not positive), in the
 // order they were logged, each item once, at its last entry's position. A
 // line cut by the start of the window, and lines that do not parse, are
-// skipped. A log that does not exist has no entries.
+// skipped. A log that does not exist has no entries; one that is not a
+// regular file is ErrNotRegular, and is not read (openRead).
 func (d Dir) ReadItems(id string, max int64) ([]Entry, error) {
 	if err := checkID(id); err != nil {
 		return nil, err
@@ -151,7 +153,7 @@ func (d Dir) ReadItems(id string, max int64) ([]Entry, error) {
 	if max <= 0 {
 		max = ReadBack
 	}
-	f, err := os.Open(d.ItemsPath(id))
+	f, fi, err := openRead(d.ItemsPath(id))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -159,10 +161,6 @@ func (d Dir) ReadItems(id string, max int64) ([]Entry, error) {
 		return nil, fmt.Errorf("store: %w", err)
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("store: %w", err)
-	}
 	start := max64(0, fi.Size()-max)
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("store: %w", err)
@@ -204,6 +202,60 @@ func (d Dir) ReadItems(id string, max int64) ([]Entry, error) {
 		}
 	}
 	return out, nil
+}
+
+// ScanItems reads the whole item log of the conversation id from its
+// start and calls fn with every entry, in the order they were logged, an
+// item logged twice once per entry. It reads in bounded pieces and holds
+// one line at a time: a line longer than MaxItemLine, which Append never
+// writes, is skipped unread, as are lines that do not parse and a last
+// line without its end; it reads no more than MaxItemLog and one line
+// beyond, the most a log can hold. A log that does not exist has no
+// entries; one that is not a regular file is ErrNotRegular, and is not
+// read (openRead).
+func (d Dir) ScanItems(id string, fn func(Entry)) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	f, _, err := openRead(d.ItemsPath(id))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("store: %w", err)
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(io.LimitReader(f, MaxItemLog+MaxItemLine), 64<<10)
+	var line []byte
+	long := false // the line read so far is longer than MaxItemLine
+	for {
+		part, err := r.ReadSlice('\n')
+		if !long {
+			if len(line)+len(part) > MaxItemLine {
+				long, line = true, line[:0]
+			} else {
+				line = append(line, part...)
+			}
+		}
+		switch {
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case err != nil:
+			// The end of the log, or of what is read of it: a line
+			// without its end is one a host was writing when it died.
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("store: %w", err)
+		}
+		if !long {
+			var e Entry
+			if json.Unmarshal(line, &e) == nil && e.Item.ID != "" {
+				fn(e)
+			}
+		}
+		line, long = line[:0], false
+	}
 }
 
 func max64(a, b int64) int64 {

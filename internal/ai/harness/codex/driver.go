@@ -138,13 +138,17 @@ func (d *Driver) program() string {
 // and turn, the MCP servers as dotted config keys.
 func Argv(program string) []string { return []string{program, "app-server"} }
 
-func (d *Driver) initializeParams() initializeParams {
-	v := d.ClientVersion
-	if v == "" {
-		v = defaultClientVersion
+func (d *Driver) initializeParams() initializeParams { return clientInitialize(d.ClientVersion) }
+
+// clientInitialize is the initialize of every app-server devtools starts:
+// the client devtools at version, "dev" when empty, opted into the
+// experimental API as P0 recorded every app-server.
+func clientInitialize(version string) initializeParams {
+	if version == "" {
+		version = defaultClientVersion
 	}
 	return initializeParams{
-		ClientInfo:   clientInfo{Name: clientName, Version: v},
+		ClientInfo:   clientInfo{Name: clientName, Version: version},
 		Capabilities: initializeCapables{ExperimentalAPI: true},
 	}
 }
@@ -154,7 +158,8 @@ func (d *Driver) initializeParams() initializeParams {
 // their efforts (hidden models left out). A version below MinVersion is
 // refused with a *harness.VersionError; one newer than TestedVersion is
 // reported with Info.Provisional set. A probe that takes longer than
-// initTimeout kills the process and closes its pipes. Otherwise the
+// initTimeout kills the process and closes its pipes, and so does the end
+// of ctx, whatever the probe is waiting for then. Otherwise the
 // process is ended by closing its stdin and is given exitGrace to close
 // its output and exit; then it is killed, and when another exitGrace
 // passes without that (a process it started holds a pipe), the pipes are
@@ -165,6 +170,15 @@ func (d *Driver) Probe(ctx context.Context, sp harness.Spawner) (harness.Info, e
 		return harness.Info{}, err
 	}
 	defer p.Close()
+	// ctx ending kills the harness and closes the pipes as initTimeout
+	// does: the spawner kills its process group, but a process a hook
+	// started outside that group may hold stdout open, and the read of the
+	// answer would then wait for initTimeout, beyond ctx.
+	stop := context.AfterFunc(ctx, func() {
+		p.Kill()
+		p.Close()
+	})
+	defer stop()
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
@@ -179,6 +193,8 @@ func (d *Driver) Probe(ctx context.Context, sp harness.Spawner) (harness.Info, e
 	info, perr := d.probe(p)
 	if !timer.Stop() && perr != nil {
 		perr = fmt.Errorf("codex: no answer within %v: %w", d.initWait(), perr)
+	} else if perr != nil && ctx.Err() != nil {
+		perr = fmt.Errorf("codex: no answer: %w", ctx.Err())
 	}
 	p.CloseWrite()
 	exited := make(chan struct{})
@@ -337,9 +353,21 @@ func (c *probeConn) call(method string, params, result any) error {
 // last as long as the session. A version below MinVersion ends the
 // session and returns a *harness.VersionError.
 //
-// P1 uses o.Cwd, o.Resume, o.Model, o.Effort and o.MCP. o.Fork,
-// o.Instructions, o.Preamble and o.CatchUp are ignored until P2, which
-// adds thread/fork, developerInstructions and the catch-up block.
+// What the options add (section 3, Injection; section 5):
+//
+//   - o.MCP becomes dotted mcp_servers keys on thread/start and again on
+//     thread/resume, since the thread does not keep them (P0), and the
+//     servers' variables go into the app-server's environment, which
+//     env_vars passes on by name.
+//   - o.Instructions and o.Preamble, rendered by harness.RenderPreamble,
+//     become developerInstructions on thread/start, never on
+//     thread/resume: a resumed thread has them already, and whether a
+//     resend duplicates them is unknown.
+//   - o.CatchUp, rendered by harness.RenderCatchUp, goes before the text of
+//     the first turn/start.
+//
+// o.Fork adds nothing yet (thread/fork comes with forking), nor does
+// o.StrictMCP, which has no counterpart in Codex.
 func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Options) (harness.Session, error) {
 	cfg, err := threadConfig(o.MCP)
 	if err != nil {
@@ -389,6 +417,7 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 
 	method, params := methodThreadStart, any(threadStartParams{
 		Cwd: o.Cwd, Model: o.Model, Config: cfg, ApprovalPolicy: approvalNever, Sandbox: sandboxFullAccess,
+		DeveloperInstructions: o.StartInstructions(),
 	})
 	if o.Resume != "" {
 		method, params = methodThreadResume, threadResumeParams{

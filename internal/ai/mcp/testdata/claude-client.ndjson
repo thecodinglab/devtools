@@ -1,0 +1,13 @@
+# The client side of Claude Code 2.1.336 towards a stdio MCP server, as P0 recorded it in
+# internal/ai/harness/claude/testdata/p0/mcp-server-side.ndjson (mcp-first): > lines are what claude sends.
+# server/discover is rebuilt from the note of that file, which kept its first 400 characters: the id, the
+# method and the _meta as far as recorded; the client capabilities cut there are left out.
+# initialize, notifications/initialized and tools/list are the recorded lines verbatim. The one tools/call
+# of the P0 probe tool becomes a call of harnesses_list and one of conversations_search, each with the
+# _meta claude adds to every call (its tool use id and a progress token).
+> {"jsonrpc":"2.0","id":"server-discover-probe-1","method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"claude-code","title":"Claude Code","version":"2.1.336","description":"Anthropic's agentic coding tool","websiteUrl":"https://claude.com/claude-code"}}}}
+> {"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{"roots":{"listChanged":true},"elicitation":{"form":{},"url":{}}},"clientInfo":{"name":"claude-code","title":"Claude Code","version":"2.1.336","description":"Anthropic's agentic coding tool","websiteUrl":"https://claude.com/claude-code"}},"jsonrpc":"2.0","id":0}
+> {"jsonrpc":"2.0","method":"notifications/initialized"}
+> {"method":"tools/list","jsonrpc":"2.0","id":1}
+> {"method":"tools/call","params":{"name":"harnesses_list","arguments":{},"_meta":{"claudecode/toolUseId":"toolu_0001","progressToken":2}},"jsonrpc":"2.0","id":2}
+> {"method":"tools/call","params":{"name":"conversations_search","arguments":{"query":"parser","scope":"all","harness":"claude"},"_meta":{"claudecode/toolUseId":"toolu_0002","progressToken":3}},"jsonrpc":"2.0","id":3}

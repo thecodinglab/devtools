@@ -147,3 +147,48 @@ func TestAnItemLogReopenedAfterATornLineKeepsTheNextEntry(t *testing.T) {
 		t.Fatalf("reopening a whole log took it from %d to %d bytes", fi.Size(), fi2.Size())
 	}
 }
+
+func TestScanItemsReadsTheWholeLogOneBoundedLineAtATime(t *testing.T) {
+	d := testDir(t)
+	id := NewID()
+	l, err := d.OpenItemLog(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	// Twenty entries of most of a line each, more than the window of
+	// ReadItems, an item logged again, then lines Append never writes:
+	// one that does not parse, one longer than a line may be, and a last
+	// one a host was writing when it died.
+	for n := range 20 {
+		if err := l.Append(Entry{Segment: n / 10, At: at, Item: item(n, strings.Repeat("x", MaxItemLine-1000))}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := l.Append(Entry{Segment: 1, At: at, Item: item(3, "again")}); err != nil {
+		t.Fatal(err)
+	}
+	l.f.Write([]byte("not json\n"))
+	l.f.Write([]byte(`{"segment":1,"item":{"id":"long","text":"` + strings.Repeat("z", MaxItemLine) + "\"}}\n"))
+	if err := l.Append(Entry{Segment: 1, At: at, Item: item(20, "after the long line")}); err != nil {
+		t.Fatal(err)
+	}
+	l.f.Write([]byte(`{"segment":1,"item":{"id":"torn`))
+	l.Close()
+
+	var ids []string
+	if err := d.ScanItems(id, func(e Entry) {
+		if e.Item.ID == "i00000" && (e.Segment != 0 || len(e.Item.Text) != MaxItemLine-1000) {
+			t.Errorf("the first entry is %d bytes in segment %d", len(e.Item.Text), e.Segment)
+		}
+		ids = append(ids, e.Item.ID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 22 || ids[0] != "i00000" || ids[19] != "i00019" || ids[20] != "i00003" || ids[21] != "i00020" {
+		t.Fatalf("ScanItems read %d entries: %q", len(ids), ids)
+	}
+	if err := d.ScanItems(NewID(), func(Entry) { t.Fatal("an entry of a log that does not exist") }); err != nil {
+		t.Fatal(err)
+	}
+}

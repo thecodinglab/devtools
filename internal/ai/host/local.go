@@ -52,32 +52,63 @@ func (l local) Snapshot() conv.State {
 	return s
 }
 
+// callKind tells session what a call into the harness is. While a switch
+// runs, a message waits for its end, so that it reaches the new harness
+// after the messages the switch hands over; an answer or an interrupt
+// goes to the outgoing harness while the switch waits for its turn to end
+// (the turn may wait for the answer), and waits only once the switch has
+// begun to close that harness.
+type callKind int
+
+const (
+	callSend callKind = iota
+	callOther
+)
+
 // session returns the harness's session for a call into it, or ErrEnded
-// once the host is stopping. pre runs on the owner goroutine first.
-func (l local) session(ctx context.Context, pre func()) (harness.Session, error) {
+// once the host is stopping. pre runs on the owner goroutine first, in
+// the same step that picks the session.
+func (l local) session(ctx context.Context, kind callKind, pre func()) (harness.Session, error) {
 	h := l.h
-	var s harness.Session
-	err := h.do(ctx, func() {
-		select {
-		case <-h.stopping:
-			return
-		default:
+	for {
+		var s harness.Session
+		var wait chan struct{}
+		err := h.do(ctx, func() {
+			select {
+			case <-h.stopping:
+				return
+			default:
+			}
+			if h.ended {
+				return
+			}
+			if sw := h.sw; sw != nil && (kind == callSend || sw.swapping) {
+				wait = sw.done
+				return
+			}
+			s = h.cur.session()
+			if pre != nil {
+				pre()
+			}
+		})
+		if err != nil {
+			return nil, err
 		}
-		if h.ended {
-			return
+		if wait != nil {
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-h.stopping:
+				return nil, conv.ErrEnded
+			}
 		}
-		s = h.sess
-		if pre != nil {
-			pre()
+		if s == nil {
+			return nil, conv.ErrEnded
 		}
-	})
-	if err != nil {
-		return nil, err
+		return s, nil
 	}
-	if s == nil {
-		return nil, conv.ErrEnded
-	}
-	return s, nil
 }
 
 func (l local) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
@@ -86,14 +117,25 @@ func (l local) Send(ctx context.Context, in harness.Input) (harness.TurnRef, err
 	}
 	h := l.h
 	var wasIdle bool
-	s, err := l.session(ctx, func() {
-		wasIdle = len(h.running) == 0 && !h.awaitTurn
-		h.inflight++
-		h.updateStatus()
-	})
+	s, err := l.session(ctx, callSend, func() { wasIdle = h.beginSend() })
 	if err != nil {
 		return "", err
 	}
+	return h.deliver(ctx, s, in, wasIdle)
+}
+
+// beginSend is the owner's part of a message before it goes to the
+// harness: it counts the call in flight and reports whether nothing ran.
+func (h *Host) beginSend() (wasIdle bool) {
+	wasIdle = len(h.running) == 0 && !h.awaitTurn
+	h.inflight++
+	h.updateStatus()
+	return wasIdle
+}
+
+// deliver sends in to the session s, on the caller's goroutine, and then
+// gives the owner its part of the outcome; beginSend came before.
+func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input, wasIdle bool) (harness.TurnRef, error) {
 	ref, err := s.Send(ctx, in)
 	h.do(context.Background(), func() {
 		h.inflight--
@@ -106,7 +148,7 @@ func (l local) Send(ctx context.Context, in harness.Input) (harness.TurnRef, err
 }
 
 func (l local) Answer(ctx context.Context, requestID string, a harness.Answer) error {
-	s, err := l.session(ctx, nil)
+	s, err := l.session(ctx, callOther, nil)
 	if err != nil {
 		return err
 	}
@@ -114,7 +156,7 @@ func (l local) Answer(ctx context.Context, requestID string, a harness.Answer) e
 }
 
 func (l local) Interrupt(ctx context.Context, cancelQueued bool) error {
-	s, err := l.session(ctx, nil)
+	s, err := l.session(ctx, callOther, nil)
 	if err != nil {
 		return err
 	}
@@ -122,8 +164,11 @@ func (l local) Interrupt(ctx context.Context, cancelQueued bool) error {
 		return err
 	}
 	if cancelQueued {
+		// The messages a switch took back from the driver are the queue's
+		// too: they are dropped with it.
 		h := l.h
 		h.do(context.Background(), func() {
+			h.taken = nil
 			if len(h.st.Queue) > 0 {
 				h.st.Queue = nil
 				h.emitQueue()
@@ -134,10 +179,8 @@ func (l local) Interrupt(ctx context.Context, cancelQueued bool) error {
 	return nil
 }
 
-// Switch is P2 (section 5, "Switching harness").
-func (l local) Switch(ctx context.Context, to harness.Name, model string) error {
-	return conv.ErrUnsupported
-}
+// Switch moves the conversation to another harness (switch.go).
+func (l local) Switch(ctx context.Context, to conv.SwitchTo) error { return l.h.switchTo(ctx, to) }
 
 func (l local) Item(ctx context.Context, id string) (harness.Item, error) {
 	h := l.h

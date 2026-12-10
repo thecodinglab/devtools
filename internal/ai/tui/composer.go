@@ -2,6 +2,7 @@ package tui
 
 import (
 	"strings"
+	"unicode"
 
 	"devtools/internal/screen"
 	"devtools/internal/widget"
@@ -16,6 +17,41 @@ import (
 // cursor in view. Enter is the model's (it sends); shift+enter and
 // alt+enter insert a newline; ctrl+j is the pane navigation of devtools and
 // is never bound.
+
+// cmdHarness is a slash command the view takes for itself (section 5,
+// "Switching harness"): a message that starts with it, followed by the
+// end or a space, switches harness instead of being sent. Every slash
+// text but it and cmdResume goes to the harness as typed; the palette of
+// section 8 is P4.
+var cmdHarness = "/harness"
+
+// cmdResume is the other slash command the view takes for itself
+// (section 8, the command palette): alone, it opens the conversation
+// picker; with arguments it is refused with a notice, never sent.
+var cmdResume = "/resume"
+
+// resumeCommand reports whether text is the /resume command and returns
+// its arguments.
+func resumeCommand(text string) ([]string, bool) {
+	return slashCommand(cmdResume, text)
+}
+
+// harnessCommand reports whether text is the /harness command and returns
+// its arguments: none opens the picker, a harness's name and optionally a
+// model switch at once.
+func harnessCommand(text string) ([]string, bool) {
+	return slashCommand(cmdHarness, text)
+}
+
+// slashCommand reports whether text is the command cmd, followed by its
+// end or a space, and returns its arguments.
+func slashCommand(cmd, text string) ([]string, bool) {
+	rest, ok := strings.CutPrefix(text, cmd)
+	if !ok || (rest != "" && !unicode.IsSpace(rune(rest[0]))) {
+		return nil, false
+	}
+	return strings.Fields(rest), true
+}
 
 // composer is the state of one editor; the question card's free-text
 // field is one too, with newlines refused.

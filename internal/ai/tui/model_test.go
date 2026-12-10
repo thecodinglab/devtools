@@ -1,14 +1,19 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
+
 	"devtools/internal/ai/aitest"
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
+	"devtools/internal/ui"
 )
 
 // A rig is a view over a conversation for the tests of the keys, run twice:
@@ -312,4 +317,565 @@ func TestCtrlOExpandsAToolCard(t *testing.T) {
 			t.Fatalf("a second ctrl+o did not close the card:\n%s", s)
 		}
 	})
+}
+
+// fakeHarnesses lists the models of both harnesses as the probes of the
+// command do.
+func fakeHarnesses(context.Context) (map[harness.Name]harness.Info, error) {
+	return map[harness.Name]harness.Info{
+		harness.Claude: {Version: "2.1.336", LoggedIn: true, Models: []harness.Model{{ID: "claude-opus-5-5"}, {ID: "claude-sonnet-5-5"}}},
+		harness.Codex: {Version: "0.174.0", LoggedIn: true, Models: []harness.Model{
+			{ID: "gpt-6-sol", Efforts: []string{"low", "medium", "high"}}, {ID: "gpt-6-astra", Efforts: []string{"high"}},
+		}},
+	}, nil
+}
+
+// switchModel returns a view at 80x24 of a fake conversation of Claude
+// Code whose harnesses are listed by fakeHarnesses.
+func switchModel(t *testing.T) (*aitest.Conversation, *Model) {
+	t.Helper()
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 80, 24, nil)
+	m.o.Harnesses = fakeHarnesses
+	return c, m
+}
+
+// runTurn starts a turn of the fake conversation as a host would show it.
+func runTurn(t *testing.T, c *aitest.Conversation, m *Model) {
+	t.Helper()
+	c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Working})
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnStarted}})
+	feed(m)
+	if !m.turnRuns() {
+		t.Fatalf("the turn does not run")
+	}
+}
+
+// toastSays reports whether a notice on screen says text.
+func toastSays(m *Model, text string) bool {
+	return slices.ContainsFunc(m.toasts, func(t toast) bool { return strings.Contains(t.text, text) })
+}
+
+// command types text into the composer and sends it with enter.
+func command(t *testing.T, m *Model, text string) {
+	t.Helper()
+	typeText(t, m, text)
+	press(t, m, keyEnter)
+}
+
+func TestAnMCPFailureTheSnapshotHoldsIsToldOnceWhenTheViewStarts(t *testing.T) {
+	// The harness told the failure before the view subscribed: only the
+	// snapshot holds it.
+	const failure = "MCP client for `devtools` failed to start"
+	st := fakeState(harness.Codex)
+	st.MCPFailed = failure
+	c := aitest.NewConversation(st)
+	m := newModel(t, c, 80, 24, nil)
+	want := ui.AI("mcp-failed", string(harness.Codex), failure)
+	count := func() int {
+		n := 0
+		for _, t := range m.toasts {
+			if t.text == want {
+				n++
+			}
+		}
+		return n
+	}
+	if count() != 1 {
+		t.Fatalf("the notices %+v do not say %q once", m.toasts, want)
+	}
+	// A resync whose snapshot holds the same failure does not tell it
+	// again; one that holds a new failure does.
+	m.Update(eventsMsg{events: []conv.Event{{Kind: conv.KindResync}}})
+	if count() != 1 {
+		t.Fatalf("a resync told the same failure again: %+v", m.toasts)
+	}
+	c.PushHarness(harness.Event{Notice: &harness.Notice{Level: harness.NoticeWarn, Code: harness.NoticeMCPFailed, Text: "again"}})
+	drain(m.sub, nil) // dropped, as a full queue drops them
+	m.Update(eventsMsg{events: []conv.Event{{Kind: conv.KindResync}}})
+	if !toastSays(m, ui.AI("mcp-failed", string(harness.Codex), "again")) {
+		t.Fatalf("the failure a resync brought is not told: %+v", m.toasts)
+	}
+}
+
+func TestSlashHarnessWithANameSwitchesWithoutAPicker(t *testing.T) {
+	c, m := switchModel(t)
+	command(t, m, "/harness codex gpt-6-sol")
+	if m.picker != nil || m.ask != nil {
+		t.Fatalf("a switch with a name opened the picker or the dialog")
+	}
+	sw := convCalls(c, "Switch")
+	if want := (conv.SwitchTo{Harness: harness.Codex, Model: "gpt-6-sol"}); len(sw) != 1 || sw[0].Switch != want {
+		t.Fatalf("the switches are %+v, want one to %+v", sw, want)
+	}
+	if !m.comp.Empty() || len(convCalls(c, "Send")) != 0 {
+		t.Fatalf("the command was sent, or left in the composer (%q)", m.comp.Text())
+	}
+	if m.switching {
+		t.Fatalf("the switch is still on its way after it returned")
+	}
+
+	command(t, m, "/harness codex")
+	if sw := convCalls(c, "Switch"); len(sw) != 2 || sw[1].Switch != (conv.SwitchTo{Harness: harness.Codex}) {
+		t.Fatalf("a switch without a model is %+v", sw[len(sw)-1])
+	}
+	for _, bad := range []string{"/harness gemini", "/harness codex gpt-6-sol extra", "/harness claude"} {
+		command(t, m, bad)
+	}
+	if n := len(convCalls(c, "Switch")); n != 2 {
+		t.Fatalf("an unknown harness, too many words or the harness that runs made a switch: %d switches", n)
+	}
+	for _, want := range []string{"There is no harness gemini.", "Use /harness to choose", "The conversation runs on Claude Code already."} {
+		if !toastSays(m, want) {
+			t.Fatalf("the notices %+v do not say %q", m.toasts, want)
+		}
+	}
+}
+
+func TestSlashHarnessAloneOpensThePickerAndEnterSwitches(t *testing.T) {
+	c, m := switchModel(t)
+	command(t, m, "/harness")
+	if m.picker == nil {
+		t.Fatalf("the picker did not open")
+	}
+	s := screenText(m)
+	for _, want := range []string{"Switch harness", "Claude Code", "runs now", "Codex", "gpt-6-sol", "gpt-6-astra"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("the picker does not show %q:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "claude-sonnet-5-5") {
+		t.Fatalf("the picker offers a model of the harness that runs:\n%s", s)
+	}
+	if n := len(c.Calls()); n != 0 {
+		t.Fatalf("opening the picker made %d calls", n)
+	}
+	// The harness that runs cannot be chosen: up from Codex goes around
+	// it to Codex's last model.
+	press(t, m, keyUp)
+	if to, _ := m.picker.choose(m.picker.sel); to.Model != "gpt-6-astra" {
+		t.Fatalf("up highlights %+v", to)
+	}
+	press(t, m, keyDown)
+	press(t, m, keyDown)
+	press(t, m, keyEnter)
+	if m.picker != nil {
+		t.Fatalf("the picker stayed open after enter")
+	}
+	sw := convCalls(c, "Switch")
+	if want := (conv.SwitchTo{Harness: harness.Codex, Model: "gpt-6-sol"}); len(sw) != 1 || sw[0].Switch != want {
+		t.Fatalf("the switches are %+v, want one to %+v", sw, want)
+	}
+}
+
+func TestEscClosesThePickerWithoutSwitching(t *testing.T) {
+	c, m := switchModel(t)
+	runTurn(t, c, m)
+	command(t, m, "/harness")
+	if m.picker == nil {
+		t.Fatalf("the picker did not open")
+	}
+	press(t, m, keyDown)
+	press(t, m, keyEsc)
+	if m.picker != nil {
+		t.Fatalf("esc did not close the picker")
+	}
+	for _, method := range []string{"Switch", "Interrupt", "Send"} {
+		if n := len(convCalls(c, method)); n != 0 {
+			t.Fatalf("esc on the picker made %d calls of %s", n, method)
+		}
+	}
+	if s := screenText(m); strings.Contains(s, "Switch harness") {
+		t.Fatalf("the picker is still drawn:\n%s", s)
+	}
+}
+
+func TestASwitchWhileATurnRunsAsksWhetherToWaitOrInterrupt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		keys      []tea.KeyPressMsg
+		interrupt bool
+	}{
+		{"wait", nil, false},
+		{"interrupt", []tea.KeyPressMsg{keyRight}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, m := switchModel(t)
+			runTurn(t, c, m)
+			command(t, m, "/harness codex gpt-6-sol")
+			if m.ask == nil {
+				t.Fatalf("a switch while a turn runs did not ask")
+			}
+			if s := screenText(m); !strings.Contains(s, "Wait for the turn") || !strings.Contains(s, "Interrupt it") {
+				t.Fatalf("the dialog does not offer both:\n%s", s)
+			}
+			if n := len(convCalls(c, "Switch")); n != 0 {
+				t.Fatalf("the switch was made before the answer")
+			}
+			for _, k := range tc.keys {
+				press(t, m, k)
+			}
+			press(t, m, keyEnter)
+			if m.ask != nil {
+				t.Fatalf("the dialog stayed open")
+			}
+			want := conv.SwitchTo{Harness: harness.Codex, Model: "gpt-6-sol", Interrupt: tc.interrupt}
+			if sw := convCalls(c, "Switch"); len(sw) != 1 || sw[0].Switch != want {
+				t.Fatalf("the switches are %+v, want one to %+v", sw, want)
+			}
+			if n := len(convCalls(c, "Interrupt")); n != 0 {
+				t.Fatalf("the view interrupted by itself; the switch does")
+			}
+		})
+	}
+	t.Run("esc", func(t *testing.T) {
+		c, m := switchModel(t)
+		runTurn(t, c, m)
+		command(t, m, "/harness codex")
+		press(t, m, keyEsc)
+		if m.ask != nil || len(convCalls(c, "Switch")) != 0 || len(convCalls(c, "Interrupt")) != 0 {
+			t.Fatalf("esc on the dialog did not cancel the switch alone: %+v", c.Calls())
+		}
+	})
+}
+
+func TestOtherSlashTextIsSentToTheHarnessUnchanged(t *testing.T) {
+	c, m := switchModel(t)
+	texts := []string{"/compact", "/harnesses", "/review the /harness command", " /harness codex", "/model gpt-6-sol"}
+	for _, text := range texts {
+		command(t, m, text)
+	}
+	var got []string
+	for _, call := range convCalls(c, "Send") {
+		got = append(got, call.Input.Text)
+	}
+	if !slices.Equal(got, texts) {
+		t.Fatalf("sent %q, want %q", got, texts)
+	}
+	if m.picker != nil || len(convCalls(c, "Switch")) != 0 {
+		t.Fatalf("slash text other than /harness switched or opened the picker")
+	}
+}
+
+func TestAFailedListingShowsTheHarnessesWithoutModels(t *testing.T) {
+	c, m := switchModel(t)
+	calls := 0
+	m.o.Harnesses = func(ctx context.Context) (map[harness.Name]harness.Info, error) {
+		calls++
+		all, _ := fakeHarnesses(ctx)
+		return map[harness.Name]harness.Info{harness.Claude: all[harness.Claude]}, errors.New("codex: not logged in")
+	}
+	command(t, m, "/harness")
+	if s := screenText(m); !strings.Contains(s, "Codex") || strings.Contains(s, "gpt-6-sol") {
+		t.Fatalf("the picker after a failed listing:\n%s", s)
+	}
+	if !toastSays(m, "The models could not be listed: codex: not logged in") {
+		t.Fatalf("the failure is not a notice: %+v", m.toasts)
+	}
+	press(t, m, keyEnter)
+	if sw := convCalls(c, "Switch"); len(sw) != 1 || sw[0].Switch != (conv.SwitchTo{Harness: harness.Codex}) {
+		t.Fatalf("the harness's own row switched to %+v", sw)
+	}
+	command(t, m, "/harness")
+	if calls != 2 {
+		t.Fatalf("the picker listed %d times; a failed listing is tried again", calls)
+	}
+}
+
+func TestAFailedSwitchIsANotice(t *testing.T) {
+	c, m := switchModel(t)
+	c.FailNext("Switch", errors.New("codex could not be started"))
+	command(t, m, "/harness codex")
+	if !toastSays(m, "Not switched: codex could not be started") {
+		t.Fatalf("the failure is not a notice: %+v", m.toasts)
+	}
+	c.FailNext("Switch", conv.ErrSwitching)
+	command(t, m, "/harness codex")
+	if !toastSays(m, "A switch of harness is running already.") {
+		t.Fatalf("a switch that runs already is not a notice: %+v", m.toasts)
+	}
+}
+
+// heldSwitch is a fake conversation whose Switch waits until release is
+// closed, as a switch that waits for a turn does.
+type heldSwitch struct {
+	*aitest.Conversation
+	release chan struct{}
+}
+
+func (h *heldSwitch) Switch(ctx context.Context, to conv.SwitchTo) error {
+	select {
+	case <-h.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return h.Conversation.Switch(ctx, to)
+}
+
+// within runs cmd and its batches on another goroutine and hands the
+// model the messages that come back within five seconds, failing the test
+// otherwise.
+func within(t *testing.T, m *Model, cmd tea.Cmd) {
+	t.Helper()
+	got := make(chan tea.Msg, 1)
+	go func() { got <- cmd() }()
+	select {
+	case msg := <-got:
+		exec(t, m, func() tea.Msg { return msg })
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the call is held")
+	}
+}
+
+func TestAnswersAndInterruptsAreNotHeldBehindASwitchThatWaits(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	h := &heldSwitch{Conversation: c, release: make(chan struct{})}
+	m := newModel(t, h, 80, 24, nil)
+	runTurn(t, c, m)
+	command(t, m, "/harness codex")
+	_, sw := m.Update(keyEnter) // wait for the turn
+	if !m.switching {
+		t.Fatalf("the switch is not on its way")
+	}
+	switched := make(chan tea.Msg, 1)
+	go func() { switched <- sw() }()
+
+	c.PushHarness(harness.Event{Request: &harness.Request{ID: "a1", Kind: harness.RequestApproval, Text: "rm -rf build", Decisions: []string{"accept", "decline"}}})
+	feed(m)
+	_, cmd := m.Update(keyEnter)
+	within(t, m, cmd)
+	if a := convCalls(c, "Answer"); len(a) != 1 || a[0].Answer.Decision != "accept" {
+		t.Fatalf("the answer did not reach the conversation while the switch waits: %+v", a)
+	}
+	_, cmd = m.Update(keyEsc)
+	within(t, m, cmd)
+	if n := len(convCalls(c, "Interrupt")); n != 1 {
+		t.Fatalf("the interrupt did not reach the conversation while the switch waits")
+	}
+
+	// A message sent now waits for the switch and goes after it.
+	c.PushHarness(harness.Event{Resolved: &harness.Resolved{ID: "a1"}})
+	feed(m)
+	typeText(t, m, "next")
+	_, send := m.Update(keyEnter)
+	sent := make(chan tea.Msg, 1)
+	go func() { sent <- send() }()
+	select {
+	case <-sent:
+		t.Fatalf("a message went past the switch that waits")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(h.release)
+	m.Update(<-switched)
+	m.Update(<-sent)
+	if m.switching {
+		t.Fatalf("the switch is still on its way after it returned")
+	}
+	var order []string
+	for _, call := range c.Calls() {
+		order = append(order, call.Method)
+	}
+	if want := []string{"Answer", "Interrupt", "Switch", "Send"}; !slices.Equal(order, want) {
+		t.Fatalf("the calls reached the conversation as %q, want %q", order, want)
+	}
+}
+
+func TestADividerGoesBeforeTheFirstItemOfEachSegment(t *testing.T) {
+	tr := newTranscript(newStyles(ui.Theme{}, 0), time.Now)
+	st := conv.State{
+		Items:   []harness.Item{{ID: "a", Type: harness.ItemUser}, {ID: "b", Type: harness.ItemUser}, {ID: "c", Type: harness.ItemUser}},
+		Omitted: 1,
+		Segments: []conv.Segment{
+			{Harness: harness.Claude, AtItem: 0}, {Harness: harness.Codex, Model: "gpt-6-sol", AtItem: 0},
+			{Harness: harness.Claude, AtItem: 2}, {Harness: harness.Codex, AtItem: 4},
+		},
+	}
+	tr.sync(&st)
+	var keys []string
+	for i := range tr.Len() {
+		keys = append(keys, tr.Key(i))
+	}
+	want := []string{keyOmitted, keyDivider + "0/1", "a", keyDivider + "2/0", "b", "c", keyDivider + "4/0"}
+	if !slices.Equal(keys, want) {
+		t.Fatalf("the rows are %q, want %q", keys, want)
+	}
+	if l := tr.dividerLabel(1); l != "Codex takes over with gpt-6-sol" {
+		t.Fatalf("the divider says %q", l)
+	}
+	if tr.Version(1) == tr.Version(3) {
+		t.Fatalf("two dividers of different labels have one version")
+	}
+}
+
+func TestTheDividerOfASwitchNamesTheModelTheHarnessReportsLater(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 100, 30, newClock())
+	userSaid(c, "u1", "Hello.")
+	c.Push(conv.Event{Kind: conv.KindSegment, Segment: &conv.Segment{Harness: harness.Codex, AtItem: 1}})
+	feed(m)
+	if l := m.tr.dividerLabel(1); l != "Codex takes over" {
+		t.Fatalf("the divider before the model is known says %q", l)
+	}
+	c.PushHarness(harness.Event{Session: &harness.SessionInfo{Harness: harness.Codex, ID: "th-1", Model: "gpt-6-sol"}})
+	feed(m)
+	if l := m.tr.dividerLabel(1); l != "Codex takes over with gpt-6-sol" {
+		t.Fatalf("the divider after the session reported its model says %q", l)
+	}
+}
+
+func TestASecondEscDropsTheMessageHeldBehindASwitchThatWaits(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	h := &heldSwitch{Conversation: c, release: make(chan struct{})}
+	clk := newClock()
+	m := newModel(t, h, 80, 24, clk)
+	runTurn(t, c, m)
+	command(t, m, "/harness codex")
+	_, sw := m.Update(keyEnter) // wait for the turn
+	switched := make(chan tea.Msg, 1)
+	go func() { switched <- sw() }()
+
+	// A message sent while the switch waits is held behind it, and both
+	// escs go past it.
+	typeText(t, m, "held")
+	_, send := m.Update(keyEnter)
+	sent := make(chan tea.Msg, 1)
+	go func() { sent <- send() }()
+	_, cmd := m.Update(keyEsc)
+	within(t, m, cmd)
+	clk.advance(time.Second)
+	_, cmd = m.Update(keyEsc)
+	within(t, m, cmd)
+	if calls := convCalls(c, "Interrupt"); len(calls) != 2 || !calls[1].CancelQueued {
+		t.Fatalf("the escs made %+v", calls)
+	}
+	if !toastSays(m, ui.AI("queue-dropped")) {
+		t.Fatalf("the second esc does not say that the queue was dropped: %+v", m.toasts)
+	}
+
+	// A message sent after the second esc is not dropped by it.
+	typeText(t, m, "after")
+	_, later := m.Update(keyEnter)
+	sentLater := make(chan tea.Msg, 1)
+	go func() { sentLater <- later() }()
+
+	close(h.release)
+	m.Update(<-switched)
+	m.Update(<-sent)
+	m.Update(<-sentLater)
+	var texts []string
+	for _, call := range convCalls(c, "Send") {
+		texts = append(texts, call.Input.Text)
+	}
+	if !slices.Equal(texts, []string{"after"}) {
+		t.Fatalf("after the switch the conversation got %q, want only the message sent after the second esc", texts)
+	}
+	if m.pending != 0 || toastSays(m, "Not sent") {
+		t.Fatalf("the dropped message is still pending (%d) or a failure: %+v", m.pending, m.toasts)
+	}
+}
+
+// heldSend is a fake conversation whose Send waits until release is
+// closed, as a send still on its way to the host does.
+type heldSend struct {
+	*aitest.Conversation
+	release chan struct{}
+}
+
+func (h *heldSend) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
+	select {
+	case <-h.release:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	return h.Conversation.Send(ctx, in)
+}
+
+func TestASwitchRightAfterASendAsksWhetherToWaitOrInterrupt(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	h := &heldSend{Conversation: c, release: make(chan struct{})}
+	m := newModel(t, h, 80, 24, nil)
+	typeText(t, m, "hello")
+	_, send := m.Update(keyEnter)
+	sent := make(chan tea.Msg, 1)
+	go func() { sent <- send() }()
+	// The host may have started the turn of the send by the time the
+	// switch reaches it; the events have not said so yet.
+	typeText(t, m, "/harness codex")
+	m.Update(keyEnter)
+	if m.ask == nil || m.switching {
+		t.Fatalf("a switch made while a send is on its way did not ask (switching %v)", m.switching)
+	}
+	close(h.release)
+	m.Update(<-sent)
+	_, cmd := m.Update(keyRight)
+	exec(t, m, cmd)
+	press(t, m, keyEnter)
+	if sw := convCalls(c, "Switch"); len(sw) != 1 || sw[0].Switch != (conv.SwitchTo{Harness: harness.Codex, Interrupt: true}) {
+		t.Fatalf("the switches are %+v", sw)
+	}
+}
+
+func TestAPasteUnderThePickerOrTheDialogReachesNoEditor(t *testing.T) {
+	question := &harness.Request{ID: "q1", Kind: harness.RequestQuestion, Questions: []harness.Question{
+		{ID: "name", Text: "Which name?", Other: true, Options: []harness.Option{{Label: "a"}}},
+	}}
+	for _, tc := range []struct {
+		name string
+		open func(t *testing.T, c *aitest.Conversation, m *Model)
+	}{
+		{"picker", func(t *testing.T, c *aitest.Conversation, m *Model) {
+			command(t, m, "/harness")
+			if m.picker == nil {
+				t.Fatalf("the picker did not open")
+			}
+		}},
+		{"dialog", func(t *testing.T, c *aitest.Conversation, m *Model) {
+			runTurn(t, c, m)
+			command(t, m, "/harness codex")
+			if m.ask == nil {
+				t.Fatalf("the dialog did not open")
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, m := switchModel(t)
+			tc.open(t, c, m)
+			m.Update(tea.PasteMsg{Content: "pasted"})
+			if !m.comp.Empty() {
+				t.Fatalf("the paste reached the composer: %q", m.comp.Text())
+			}
+			// A question that arrives while the overlay is open does not
+			// take the paste either.
+			c.PushHarness(harness.Event{Request: question})
+			feed(m)
+			m.Update(tea.PasteMsg{Content: "pasted"})
+			if m.card == nil || m.card.other.Text() != "" || !m.comp.Empty() {
+				t.Fatalf("the paste reached the question's answer (%v) or the composer (%q)", m.card != nil && m.card.other.Text() != "", m.comp.Text())
+			}
+		})
+	}
+}
+
+func TestThePickerSaysAHarnessRowTakesTheModelUsedLast(t *testing.T) {
+	st := fakeState(harness.Claude)
+	m := newModel(t, aitest.NewConversation(st), 80, 24, nil)
+	m.o.Harnesses = fakeHarnesses
+	command(t, m, "/harness")
+	if s := screenText(m); !strings.Contains(s, ui.AI("picker-default")) || strings.Contains(s, ui.AI("picker-last")) {
+		t.Fatalf("a harness the conversation has not run on does not say its default model:\n%s", s)
+	}
+
+	// The conversation ran on Codex with gpt-6-astra, then on Claude
+	// again: Codex's row switches with no model, which the host takes as
+	// gpt-6-astra, not Codex's default.
+	st.Segments = []conv.Segment{{Harness: harness.Claude}, {Harness: harness.Codex, Model: "gpt-6-astra", AtItem: 0}, {Harness: harness.Claude, AtItem: 0}}
+	m = newModel(t, aitest.NewConversation(st), 80, 24, nil)
+	m.o.Harnesses = fakeHarnesses
+	command(t, m, "/harness")
+	if s := screenText(m); strings.Contains(s, ui.AI("picker-default")) || !strings.Contains(s, ui.AI("picker-last")) {
+		t.Fatalf("a harness the conversation ran on promises its default model:\n%s", s)
+	}
+	if to, ok := m.picker.choose(m.picker.sel); !ok || to != (conv.SwitchTo{Harness: harness.Codex}) {
+		t.Fatalf("the harness's row switches to %+v", to)
+	}
 }

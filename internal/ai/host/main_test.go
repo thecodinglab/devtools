@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,19 +65,43 @@ func shortDir(t *testing.T) store.Dir {
 	return store.At(filepath.Join(testkit.ShortTempDir(t), "ai"))
 }
 
+// testMCPCommand is the program of the devtools MCP server the hosts
+// under test inject: a fixed path, so that the thread config of a codex
+// transcript can name it. No harness of these tests starts it.
+const testMCPCommand = "/opt/devtools-test/bin/devtools"
+
+// bareConfig is the thread config of the codex recordings, made without
+// the devtools MCP server, and injectedConfig the one a host sends: the
+// server's command, arguments and tool timeout, and the names, never the
+// values, of its variables.
+const (
+	bareConfig     = `"config":{"features.default_mode_request_user_input":true}`
+	injectedConfig = `"config":{"features.default_mode_request_user_input":true,` +
+		`"mcp_servers.devtools.command":"` + testMCPCommand + `","mcp_servers.devtools.args":["ai","mcp"],` +
+		`"mcp_servers.devtools.tool_timeout_sec":900,` +
+		`"mcp_servers.devtools.env_vars":["DEVTOOLS_AI_CONVERSATION","DEVTOOLS_AI_CRED","DEVTOOLS_AI_ENDPOINT","DEVTOOLS_AI_STATE"]}`
+)
+
+// withMCP returns a codex transcript with the bare thread config of every
+// thread/start and thread/resume replaced by the one a host sends.
+func withMCP(transcript string) string {
+	return strings.ReplaceAll(transcript, bareConfig, injectedConfig)
+}
+
 // options returns the options of a host under test: a short state
 // directory, the fake drivers, signals the test sends, a clean
 // environment and a working directory of its own.
 func options(t *testing.T, f fakes) Options {
 	t.Helper()
 	return Options{
-		Dir:     shortDir(t),
-		Drivers: f.drivers(),
-		Signals: make(chan os.Signal, 4),
-		Env:     testkit.CleanEnv(t.TempDir()),
-		Cwd:     t.TempDir(),
-		Machine: "test",
-		Log:     t.Logf,
+		Dir:        shortDir(t),
+		Drivers:    f.drivers(),
+		Signals:    make(chan os.Signal, 4),
+		Env:        testkit.CleanEnv(t.TempDir()),
+		Cwd:        t.TempDir(),
+		Machine:    "test",
+		Log:        t.Logf,
+		MCPCommand: testMCPCommand,
 	}
 }
 

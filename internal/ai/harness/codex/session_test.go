@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -372,4 +373,195 @@ func TestCommandAndCompleteAreNotServed(t *testing.T) {
 	if err := <-done; !errors.As(err, &rerr) || rerr.Message != "nothing to compact" || rerr.Method != methodCompact {
 		t.Fatalf("Compact = %v, want the RPC error", err)
 	}
+}
+
+func TestDeveloperInstructionsGoOnThreadStartOnly(t *testing.T) {
+	o := harness.Options{
+		Cwd:          "/w",
+		Instructions: "Use the devtools tools to read other panes.",
+		Preamble: []harness.Item{
+			{Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: "My cat is called Tofu."},
+			{Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Noted."},
+		},
+		From: harness.Claude,
+	}
+	s, thread := startWire(t, testDriver(), o)
+	defer s.Close()
+	got, _ := thread.Params["developerInstructions"].(string)
+	want := "Use the devtools tools to read other panes.\n\n" + harness.RenderPreamble(o.Preamble, harness.Claude, 0)
+	if got != want {
+		t.Fatalf("thread/start's developerInstructions are\n%s\nwant\n%s", got, want)
+	}
+	if !strings.Contains(got, "another assistant, Claude Code") || !strings.Contains(got, "[user] My cat is called Tofu.") {
+		t.Fatalf("the preamble is not rendered into the instructions:\n%s", got)
+	}
+
+	// A resume sends neither the instructions nor the preamble.
+	o.Resume = "00000000-0000-4000-8000-000000000001"
+	r, resume := startWire(t, testDriver(), o)
+	defer r.Close()
+	if _, ok := resume.Params["developerInstructions"]; ok || strings.Contains(resume.raw, "Tofu") || strings.Contains(resume.raw, "devtools tools") {
+		t.Fatalf("thread/resume carries instructions: %s", resume.raw)
+	}
+
+	// A session without either sends no key at all.
+	p, plain := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+	defer p.Close()
+	if _, ok := plain.Params["developerInstructions"]; ok {
+		t.Fatalf("a plain thread/start carries developerInstructions: %s", plain.raw)
+	}
+}
+
+func TestTheCatchUpGoesIntoTheFirstTurnStart(t *testing.T) {
+	since := []harness.Item{
+		{Turn: "t9", Type: harness.ItemUser, State: harness.ItemDone, Text: "Add a doc comment to Bar."},
+		{Turn: "t9", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Done."},
+	}
+	o := harness.Options{Cwd: "/w", Resume: threadID, CatchUp: since, From: harness.Claude}
+	s, resume := startWire(t, testDriver(), o)
+	defer s.Close()
+	if strings.Contains(resume.raw, "doc comment") {
+		t.Fatalf("thread/resume carries the catch-up: %s", resume.raw)
+	}
+	block := harness.RenderCatchUp(since, harness.Claude, 0)
+	first := harness.PrependCatchUp(block, "What changed?")
+
+	// A turn/start Codex refuses keeps the block for the next message.
+	type sent struct {
+		ref harness.TurnRef
+		err error
+	}
+	ch := make(chan sent, 1)
+	go func() {
+		ref, err := s.Send(context.Background(), harness.Input{Text: "What changed?"})
+		ch <- sent{ref, err}
+	}()
+	m := s.w.expect(methodTurnStart)
+	if text, _ := sub(m.Params, "input").([]any)[0].(map[string]any)["text"].(string); text != first {
+		t.Fatalf("the first turn/start's text is\n%s", text)
+	}
+	s.w.frame(fmt.Sprintf(`{"id":%s,"error":{"code":-32600,"message":"busy"}}`, m.ID))
+	if r := <-ch; r.err == nil {
+		t.Fatalf("a refused turn/start returned %q", r.ref)
+	}
+	m = s.start("What changed?", turnOne)
+	input := sub(m.Params, "input").([]any)
+	if len(input) != 1 || input[0].(map[string]any)["text"] != first {
+		t.Fatalf("the turn/start after the refusal carries %v, not the block before the text", input)
+	}
+
+	// Codex echoes the text it got; the user item shows the user's own.
+	s.w.frame(turnStarted(turnOne))
+	echo, _ := json.Marshal(map[string]any{"type": "userMessage", "id": "u1", "content": []any{map[string]any{"type": "text", "text": first}}})
+	s.w.frame(itemNotification("item/completed", turnOne, string(echo)))
+	evs := s.until("the user item", func(ev harness.Event) bool { return ev.Item != nil && ev.Item.Type == harness.ItemUser })
+	if it := evs[len(evs)-1].Item; it.Text != "What changed?" {
+		t.Fatalf("the user item shows %q", it.Text)
+	}
+	s.w.frame(turnCompletedNote(turnOne, "completed"))
+	s.until("the end of the turn", endedTurn)
+
+	m = s.start("And then?", turnTwo)
+	if input := sub(m.Params, "input").([]any); input[0].(map[string]any)["text"] != "And then?" {
+		t.Fatalf("the second turn/start carries the catch-up again: %v", input)
+	}
+}
+
+func TestOnlyTheUserItemThatCarriedTheCatchUpLosesIt(t *testing.T) {
+	since := []harness.Item{
+		{Turn: "t9", Type: harness.ItemUser, State: harness.ItemDone, Text: "Add a doc comment to Bar."},
+		{Turn: "t9", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Done."},
+	}
+	s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w", Resume: threadID, CatchUp: since, From: harness.Claude})
+	defer s.Close()
+	first := harness.PrependCatchUp(harness.RenderCatchUp(since, harness.Claude, 0), "What changed?")
+	userItem := func(method, turn, id, text string) harness.Item {
+		t.Helper()
+		echo, _ := json.Marshal(map[string]any{"type": "userMessage", "id": id, "content": []any{map[string]any{"type": "text", "text": text}}})
+		s.w.frame(itemNotification(method, turn, string(echo)))
+		evs := s.until("the user item "+id, func(ev harness.Event) bool { return ev.Item != nil && ev.Item.ID == id })
+		return *evs[len(evs)-1].Item
+	}
+
+	s.start("What changed?", turnOne)
+	s.w.frame(turnStarted(turnOne))
+	for _, method := range []string{"item/started", "item/completed"} {
+		if it := userItem(method, turnOne, "u1", first); it.Text != "What changed?" {
+			t.Fatalf("%s of the item that carried the block shows %q", method, it.Text)
+		}
+	}
+	// A message steered into the same turn, in which the user pasted the
+	// block, is shown as the user sent it.
+	if it := userItem("item/completed", turnOne, "u2", first); it.Text != first {
+		t.Fatalf("a steered message that starts with the block shows\n%s", it.Text)
+	}
+	s.w.frame(turnCompletedNote(turnOne, "completed"))
+	s.until("the end of the turn", endedTurn)
+
+	// So is a later turn's.
+	m := s.start(first, turnTwo)
+	if input := sub(m.Params, "input").([]any); input[0].(map[string]any)["text"] != first {
+		t.Fatalf("the pasted message is sent as %v", input)
+	}
+	s.w.frame(turnStarted(turnTwo))
+	if it := userItem("item/completed", turnTwo, "u3", first); it.Text != first {
+		t.Fatalf("a later message that starts with the block shows\n%s", it.Text)
+	}
+}
+
+func TestAnInjectedMCPServerThatFailedToStartBecomesANotice(t *testing.T) {
+	devtools := harness.MCPServer{Name: "devtools", Command: "/bin/devtools", Args: []string{"ai", "mcp"}}
+	s, _ := startWire(t, testDriver(), harness.Options{MCP: []harness.MCPServer{devtools}})
+	status := func(name, state, err string) string {
+		e := "null"
+		if err != "" {
+			e = `"` + err + `"`
+		}
+		return `{"method":"mcpServer/startupStatus/updated","params":{"threadId":"` + threadID + `","name":"` + name +
+			`","environmentId":null,"status":"` + state + `","durationMs":null,"error":` + e + `,"failureReason":null}}`
+	}
+	// Starting and ready say nothing, nor does a failure of the user's own
+	// server; a failure of devtools does, with Codex's error, or its
+	// status when it gave none.
+	s.w.frame(
+		status("devtools", "starting", ""), status("codex_apps", "failed", "no network"),
+		status("devtools", "ready", ""), status("devtools", "failed", "spawn failed"), status("devtools", "failed", ""),
+	)
+	var told []string
+	for _, ev := range s.until("two notices", func(ev harness.Event) bool {
+		if n := ev.Notice; n != nil && n.Code == harness.NoticeMCPFailed {
+			told = append(told, n.Text)
+		}
+		return len(told) == 2
+	}) {
+		if n := ev.Notice; n != nil && n.Level != harness.NoticeWarn {
+			t.Fatalf("the notice is %+v, not a warning", n)
+		}
+	}
+	if !slices.Equal(told, []string{"spawn failed", "failed"}) {
+		t.Fatalf("the notices say %q", told)
+	}
+	if c := s.Frames(); c.Unknown != 0 {
+		t.Fatalf("the statuses of MCP servers are counted unknown: %+v", c)
+	}
+}
+
+func TestWithdrawTakesTheHeldMessagesBackAndTurnCompletedStartsNone(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{})
+	s.start("one", turnOne)
+	s.w.frame(turnStarted(turnOne))
+	ctx := context.Background()
+	two, _ := s.Send(ctx, harness.Input{Text: "two"})
+	three, _ := s.Send(ctx, harness.Input{Text: "three", Images: []harness.Image{{Path: "/w/shot.png"}}})
+	s.w.quiet(50*time.Millisecond, "two messages are queued during a turn")
+
+	held, err := s.Withdraw()
+	if err != nil || len(held) != 2 || held[0].Ref != two || held[1].Ref != three || held[1].Input.Images[0].Path != "/w/shot.png" {
+		t.Fatalf("Withdraw = %+v, %v", held, err)
+	}
+	// turn/completed ends the running turn, which goes on until then, and
+	// nothing held is left to start.
+	s.w.frame(turnCompletedNote(turnOne, "completed"))
+	s.until("the end of the running turn", endedTurn)
+	s.w.quiet(50*time.Millisecond, "the messages taken back are not started")
 }

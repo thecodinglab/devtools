@@ -2,8 +2,12 @@
 // full-screen bubbletea program over a conv.Conversation. It draws the
 // transcript (messages with markdown, code blocks highlighted by
 // internal/syntax, tool cards), the card of a question or an approval the
-// harness waits on, the composer and the status bar, and it sends, answers
-// and interrupts through the conversation.
+// harness waits on, the composer and the status bar, and it sends, answers,
+// interrupts and switches harness (/harness and its picker) through the
+// conversation, with a divider in the transcript at each switch. /resume
+// opens the conversation picker (picker.go) over the view; a pick ends the
+// view with Result.Picked, for its caller to resume. Pick runs the same
+// picker on its own, as the screen of devtools ai resume without an id.
 //
 // It draws with internal/widget onto a screen.Canvas, never with strings:
 // the element tree of a frame is laid out and painted by widget, and the
@@ -30,6 +34,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"devtools/internal/ai/conv"
+	"devtools/internal/ai/harness"
+	"devtools/internal/ai/index"
 	"devtools/internal/ui"
 	"devtools/internal/widget"
 )
@@ -60,6 +66,43 @@ type Options struct {
 	// Width and Height are the size of a terminal that cannot be asked
 	// (an Out that is no terminal, in tests); 0 asks the terminal.
 	Width, Height int
+	// Harnesses lists the models of each harness for the harness picker,
+	// by probing them. The view calls it on a goroutine of its own when
+	// the picker first opens, bounded by harnessesWait, and again on the
+	// next opening after a failure. It may return the harnesses it could
+	// probe with an error for the others; those are shown without models.
+	// nil lists none.
+	Harnesses func(ctx context.Context) (map[harness.Name]harness.Info, error)
+	// Search, Scopes and DefaultScope are those of the conversation
+	// picker /resume opens, as PickOptions has them, and Home the home
+	// directory it writes ~; a nil Search makes /resume a notice that
+	// conversations cannot be searched.
+	Search       SearchFunc
+	Scopes       []index.ScopeKind
+	DefaultScope index.ScopeKind
+	Home         string
+}
+
+// PickOptions says what the conversation picker of Pick searches, and
+// where it is shown.
+type PickOptions struct {
+	// Search searches the conversations; Pick refuses a nil one.
+	Search SearchFunc
+	// Scopes are the scopes tab steps through, in order (PickScopes),
+	// and Default the one the picker opens on; an empty Scopes is all
+	// only, and a Default not among them the first.
+	Scopes  []index.ScopeKind
+	Default index.ScopeKind
+	// Home is the home directory, written ~ in the places of the
+	// results; "" writes them as they are.
+	Home string
+	// In, Out, Env, Tokens, Now, Width and Height are those of Options.
+	In            io.Reader
+	Out           io.Writer
+	Env           []string
+	Tokens        []ui.Token
+	Now           func() time.Time
+	Width, Height int
 }
 
 // Result is how a view ended.
@@ -68,6 +111,10 @@ type Result struct {
 	Gone bool
 	// Ended: the conversation ended (its host stopped).
 	Ended bool
+	// Picked is the conversation chosen in the conversation picker: of
+	// /resume, which ends the view with it, or of Pick. nil when none was
+	// chosen (esc, ctrl+c, the terminal gone).
+	Picked *index.Result
 }
 
 // Run shows the view until the user quits, the conversation ends or the
@@ -85,30 +132,70 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	m := New(o, look, theme)
 	m.term = term
 	defer m.Close()
-	var in io.Reader
-	if o.In != nil {
-		in = term.wrapIn(o.In)
-	}
-	opts := []tea.ProgramOption{
-		tea.WithInput(in),
-		tea.WithOutput(term.wrapOut(o.Out)),
-		tea.WithEnvironment(o.Env),
-		tea.WithContext(ctx),
-		tea.WithFPS(widget.MaxFPS),
-	}
-	if o.Width > 0 && o.Height > 0 {
-		opts = append(opts, tea.WithWindowSize(o.Width, o.Height))
-	}
-	final, err := tea.NewProgram(m, opts...).Run()
+	final, err := runProgram(ctx, m, term, o.In, o.Out, o.Env, o.Width, o.Height)
 	if fm, ok := final.(*Model); ok && fm != nil {
 		m = fm
 	}
-	res := Result{Gone: m.gone || term.isGone(), Ended: m.ended}
-	switch {
-	case err == nil, res.Gone:
-		return res, nil
-	case errors.Is(err, tea.ErrProgramKilled) && ctx.Err() != nil:
-		return res, nil
+	res := Result{Gone: m.gone || term.isGone(), Ended: m.ended, Picked: m.picked}
+	return res, programError(ctx, err, res.Gone)
+}
+
+// ErrNoSearch is the error of a Pick without a Search.
+var ErrNoSearch = errors.New(ui.AI("no-search"))
+
+// Pick shows the conversation picker on its own until a conversation is
+// chosen (Result.Picked), the user cancels (esc, ctrl+c; Result.Picked
+// nil) or the terminal goes away (Result.Gone). ctx ends it early.
+func Pick(ctx context.Context, o PickOptions) (Result, error) {
+	if o.Search == nil {
+		return Result{}, ErrNoSearch
 	}
-	return res, err
+	term := newTerminal()
+	look := ui.ThemeOptions{Tokens: o.Tokens, UTF8: utf8Locale(o.Env), Colors: 16}
+	theme, err := ui.NewTheme(look)
+	if err != nil {
+		return Result{}, err
+	}
+	m := newPickModel(ctx, o, look, theme)
+	m.term = term
+	defer m.close()
+	final, err := runProgram(ctx, m, term, o.In, o.Out, o.Env, o.Width, o.Height)
+	if fm, ok := final.(*pickModel); ok && fm != nil {
+		m = fm
+	}
+	res := Result{Gone: m.gone || term.isGone(), Picked: m.picked}
+	return res, programError(ctx, err, res.Gone)
+}
+
+// runProgram runs model as a bubbletea program on the terminal in and
+// out, watched by term, until it quits; w and h are the size of a
+// terminal that cannot be asked, 0 to ask.
+func runProgram(ctx context.Context, model tea.Model, term *terminal, in io.Reader, out io.Writer, env []string, w, h int) (tea.Model, error) {
+	var input io.Reader
+	if in != nil {
+		input = term.wrapIn(in)
+	}
+	opts := []tea.ProgramOption{
+		tea.WithInput(input),
+		tea.WithOutput(term.wrapOut(out)),
+		tea.WithEnvironment(env),
+		tea.WithContext(ctx),
+		tea.WithFPS(widget.MaxFPS),
+	}
+	if w > 0 && h > 0 {
+		opts = append(opts, tea.WithWindowSize(w, h))
+	}
+	return tea.NewProgram(model, opts...).Run()
+}
+
+// programError is the error of a program that ended with err: none when
+// the terminal went away or ctx ended it.
+func programError(ctx context.Context, err error, gone bool) error {
+	switch {
+	case err == nil, gone:
+		return nil
+	case errors.Is(err, tea.ErrProgramKilled) && ctx.Err() != nil:
+		return nil
+	}
+	return err
 }

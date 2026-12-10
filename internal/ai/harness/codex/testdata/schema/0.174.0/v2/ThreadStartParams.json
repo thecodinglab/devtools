@@ -55,6 +55,12 @@
         "null"
       ]
     },
+    "developerInstructions": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "model": {
       "type": [
         "string",

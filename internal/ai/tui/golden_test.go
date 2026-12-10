@@ -147,3 +147,37 @@ func TestTheScreenOfAResizeWhileStreaming(t *testing.T) {
 		delta(c, "a1", "\treturn build(toks)\n}\n```\n\nThat is all of it.")
 	})
 }
+
+func TestTheScreenOfADividerAtASwitchOfHarness(t *testing.T) {
+	screens(t, "switch-divider", harness.Claude, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		userSaid(c, "u1", "Why does the parser test fail?")
+		item(c, harness.Item{ID: "a1", Type: harness.ItemAgent, State: harness.ItemDone, Text: "The test feeds a tab where the lexer expects spaces."})
+		c.Push(conv.Event{Kind: conv.KindSegment, Segment: &conv.Segment{Harness: harness.Codex, Model: "gpt-6-sol", AtItem: 2}})
+		userSaid(c, "u2", "Fix the lexer, then.")
+		item(c, harness.Item{ID: "a2", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Done: the lexer now takes a tab as whitespace."})
+	})
+}
+
+func TestTheScreenOfTheHarnessPicker(t *testing.T) {
+	screens(t, "harness-picker", harness.Claude, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		m.o.Harnesses = fakeHarnesses
+		userSaid(c, "u1", "Hello.")
+		item(c, harness.Item{ID: "a1", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Hello. What should we work on?"})
+		feed(m)
+		typeText(t, m, "/harness")
+		press(t, m, keyEnter)
+		press(t, m, keyDown)
+	})
+}
+
+func TestTheScreenOfTheDialogOfASwitchWhileATurnRuns(t *testing.T) {
+	screens(t, "switch-dialog", harness.Claude, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Working})
+		userSaid(c, "u1", "Write a parser for the config format.")
+		c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnStarted}})
+		item(c, harness.Item{ID: "a1", Type: harness.ItemAgent, State: harness.ItemRunning, Text: "Reading the format first."})
+		feed(m)
+		typeText(t, m, "/harness codex gpt-6-sol")
+		press(t, m, keyEnter)
+	})
+}

@@ -77,19 +77,37 @@ type Conversation interface {
 	Answer(ctx context.Context, requestID string, a harness.Answer) error
 	// Interrupt ends the running turn; cancelQueued also drops the queue.
 	Interrupt(ctx context.Context, cancelQueued bool) error
-	// Switch moves the conversation to another harness. It returns
-	// ErrUnsupported until P2 (harness switching, section 5).
-	Switch(ctx context.Context, to harness.Name, model string) error
+	// Switch moves the conversation to another harness (section 5,
+	// "Switching harness") and returns once the new harness runs. A turn
+	// that runs is waited for, bounded by ctx, or interrupted first when
+	// to.Interrupt is set. It returns ErrSameHarness for the harness that
+	// runs, ErrNoHarness for a name that is none, and ErrSwitching while
+	// another switch runs.
+	Switch(ctx context.Context, to SwitchTo) error
 	// Item returns the whole item with this id, as the host holds it; the
 	// events and the snapshot of a remote view carry items cut to fit the
 	// wire.
 	Item(ctx context.Context, id string) (harness.Item, error)
 }
 
+// SwitchTo is what the user chose for a switch of harness: the harness,
+// its model ("" is the model the conversation last used with that
+// harness, else the harness's default) and whether a running turn is
+// interrupted rather than waited for.
+type SwitchTo struct {
+	Harness   harness.Name `json:"harness"`
+	Model     string       `json:"model,omitempty"`
+	Interrupt bool         `json:"interrupt,omitempty"`
+}
+
 // Errors of a Conversation.
 var (
-	// ErrUnsupported is what Switch returns until P2.
-	ErrUnsupported = errors.New("conv: not supported yet")
+	// ErrSameHarness is what Switch returns for the harness that runs.
+	ErrSameHarness = errors.New("conv: the conversation runs on that harness already")
+	// ErrNoHarness is what Switch returns for a name that is no harness.
+	ErrNoHarness = errors.New("conv: no such harness")
+	// ErrSwitching is what Switch returns while another switch runs.
+	ErrSwitching = errors.New("conv: the conversation is switching harness already")
 	// ErrEnded is what the methods of an ended conversation return.
 	ErrEnded = errors.New("conv: the conversation has ended")
 	// ErrNoItem is what Item returns for an id the host does not hold.
@@ -104,6 +122,9 @@ const (
 	KindStatus  EventKind = "status"  // Status: the host's status changed
 	KindTitle   EventKind = "title"   // Title: the title changed
 	KindQueue   EventKind = "queue"   // Queue: the whole queue as it now is
+	// KindSegment: Segment, the conversation moved to another harness
+	// session (a switch); State.AddSegment folds it in.
+	KindSegment EventKind = "segment"
 	// KindResync carries nothing: the subscriber fell behind, events were
 	// dropped, and it must take a new Snapshot.
 	KindResync EventKind = "resync"
@@ -120,8 +141,30 @@ type Event struct {
 	Status    Status         `json:"status,omitempty"`
 	Title     string         `json:"title,omitempty"`
 	Queue     []Queued       `json:"queue,omitempty"`
+	Segment   *Segment       `json:"segment,omitempty"`
 	Truncated bool           `json:"truncated,omitempty"`
 }
+
+// Segment is where one harness session of the conversation begins, for
+// the divider a view draws at a switch: the harness, its model ("" when
+// the harness's default was not reported yet) and AtItem, the number of
+// items the conversation had before it, counting the items State dropped
+// from the front (Omitted), so that the divider goes before
+// Items[AtItem-Omitted]. A segment whose divider would go before the
+// first item held is drawn at the top.
+type Segment struct {
+	Harness harness.Name `json:"harness"`
+	Model   string       `json:"model,omitempty"`
+	AtItem  int          `json:"at_item"`
+}
+
+// MaxSegments bounds the segments a State holds; beyond it the oldest are
+// dropped. A segment is one switch, and a view draws dividers only for the
+// items it holds, of which there are at most MaxItems.
+const MaxSegments = 1000
+
+// MCPFailedMax bounds the text State.MCPFailed keeps of a notice.
+const MCPFailedMax = 4 << 10
 
 // MaxItems bounds the items a State holds. Beyond it the oldest are
 // dropped, a tenth at a time, and counted in Omitted; the item log of the
@@ -149,6 +192,17 @@ type State struct {
 	Requests []harness.Request `json:"requests,omitempty"`
 	Queue    []Queued          `json:"queue,omitempty"`
 	Usage    *harness.Usage    `json:"usage,omitempty"`
+	// Segments lists the harness sessions of the conversation in order,
+	// the first included, at most MaxSegments of the latest.
+	Segments []Segment `json:"segments,omitempty"`
+	// MCPFailed is the text of the last NoticeMCPFailed of the harness
+	// session the conversation runs on, "" while none came, cut to
+	// MCPFailedMax bytes. The notice is an event, and a harness may send it
+	// while it starts, before the first view subscribes; the state keeps
+	// it, so that a view that subscribes later still tells it. A new
+	// segment clears it: the devtools tools of the session before are gone
+	// with it.
+	MCPFailed string `json:"mcp_failed,omitempty"`
 
 	index map[string]int // item id -> position in Items; nil until needed
 }
@@ -159,6 +213,7 @@ func (s *State) Clone() State {
 	c.Items = slices.Clone(s.Items)
 	c.Requests = slices.Clone(s.Requests)
 	c.Queue = slices.Clone(s.Queue)
+	c.Segments = slices.Clone(s.Segments)
 	if s.Usage != nil {
 		u := *s.Usage
 		c.Usage = &u
@@ -209,12 +264,37 @@ func (s *State) Put(it harness.Item) {
 	}
 }
 
+// AddSegment folds in the start of a harness session: it appends seg,
+// dropping the oldest beyond MaxSegments, and makes seg's harness the
+// conversation's. What belonged to the harness session before goes with
+// it: its running turn, its requests, which nobody can answer any more,
+// its usage, whose context window is not the new one's, and the failure of
+// its devtools tools.
+func (s *State) AddSegment(seg Segment) {
+	s.Segments = append(s.Segments, seg)
+	if n := len(s.Segments) - MaxSegments; n > 0 {
+		s.Segments = slices.Delete(s.Segments, 0, n)
+	}
+	s.Harness = seg.Harness
+	s.Turn = ""
+	s.Requests = nil
+	s.Usage = nil
+	s.MCPFailed = ""
+}
+
 // Apply folds an event of the harness into s. Status, the title and the
-// queue are the host's and are not changed here.
+// queue are the host's and are not changed here. A Session event that
+// names a model gives it to the last segment, the session's own when it is
+// of the same harness: a segment begins with the model asked for, "" or an
+// alias, and the harness reports the model it resolved later, which the
+// divider then names, as the record does.
 func (s *State) Apply(ev harness.Event) {
 	switch {
 	case ev.Session != nil:
 		s.Session = *ev.Session
+		if n := len(s.Segments); n > 0 && ev.Session.Model != "" && s.Segments[n-1].Harness == ev.Session.Harness {
+			s.Segments[n-1].Model = ev.Session.Model
+		}
 	case ev.Turn != nil:
 		if ev.Turn.Phase == harness.TurnStarted {
 			s.Turn = ev.Turn.ID
@@ -242,6 +322,8 @@ func (s *State) Apply(ev harness.Event) {
 	case ev.Usage != nil:
 		u := *ev.Usage
 		s.Usage = &u
+	case ev.Notice != nil && ev.Notice.Code == harness.NoticeMCPFailed:
+		s.MCPFailed = CutText(ev.Notice.Text, MCPFailedMax)
 	}
 }
 

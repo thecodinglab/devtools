@@ -38,6 +38,13 @@
         "ref": "r3",
         "text": "then commit"
       }
+    ],
+    "segments": [
+      {
+        "harness": "claude",
+        "model": "claude-haiku-5-5",
+        "at_item": 0
+      }
     ]
   },
   "cut": [

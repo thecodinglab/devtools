@@ -1,0 +1,12 @@
+# The client side of Codex 0.174.0 (its app-server) towards a stdio MCP server, as P0 recorded it in
+# internal/ai/harness/codex/testdata/p0/mcp-server-side.ndjson: > lines are what codex sends. Its messages
+# carry no "jsonrpc" member as recorded, and its ids are integers from 0.
+# server/discover, initialize, notifications/initialized and tools/list are the recorded lines verbatim.
+# The one tools/call of the P0 probe_env tool becomes a call of harnesses_list and one of
+# conversations_search, each with the _meta codex adds to every call (its thread and turn).
+> {"id":0,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"codex-mcp-client","title":"Codex","version":"0.174.0"},"io.modelcontextprotocol/clientCapabilities":{"experimental":{"codex/auth-change":{}},"extensions":{"codex/connection-lease":{}},"elicitation":{"form":{},"url":{}}}}}}
+> {"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
+> {"method":"notifications/initialized"}
+> {"id":2,"method":"tools/list","params":{"_meta":{"progressToken":0}}}
+> {"id":3,"method":"tools/call","params":{"_meta":{"callId":"exec-00000000-0000-4000-8000-000000000001","x-codex-turn-metadata":{"session_id":"00000000-0000-4000-8000-000000000002","thread_id":"00000000-0000-4000-8000-000000000002","turn_id":"00000000-0000-4000-8000-000000000003","model":"gpt-6-luna","codex_version":"0.174.0"},"threadId":"00000000-0000-4000-8000-000000000002","progressToken":1},"name":"harnesses_list","arguments":{}}}
+> {"id":4,"method":"tools/call","params":{"_meta":{"callId":"exec-00000000-0000-4000-8000-000000000004","x-codex-turn-metadata":{"session_id":"00000000-0000-4000-8000-000000000002","thread_id":"00000000-0000-4000-8000-000000000002","turn_id":"00000000-0000-4000-8000-000000000003","model":"gpt-6-luna","codex_version":"0.174.0"},"threadId":"00000000-0000-4000-8000-000000000002","progressToken":2},"name":"conversations_search","arguments":{"query":"parser","scope":"all","harness":"claude"}}}

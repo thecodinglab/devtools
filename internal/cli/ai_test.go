@@ -1,13 +1,35 @@
 package cli
 
 import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"devtools/internal/ai/aitest"
+	"devtools/internal/ai/harness"
+	"devtools/internal/ai/host"
+	"devtools/internal/ai/index"
+	"devtools/internal/ai/proc"
 	"devtools/internal/ai/store"
+	"devtools/internal/ai/tools"
+	"devtools/internal/ai/tui"
+	"devtools/internal/ai/wire"
+	"devtools/internal/platform"
 	"devtools/internal/testkit"
+	"devtools/internal/testkit/golden"
 	"devtools/internal/ui"
 )
 
@@ -80,4 +102,1541 @@ func TestAiRefusesAnUnknownHarnessAndANonTerminal(t *testing.T) {
 	if r := runCommand("ai", "resume", store.NewID()); r.code != 1 || strings.TrimSpace(r.stderr) != ui.Message("notty", "ai") {
 		t.Errorf("ai resume without a terminal = %d, stderr %q", r.code, r.stderr)
 	}
+}
+
+func TestTheHarnessPickerProbesBothHarnessesAndNamesEachFailure(t *testing.T) {
+	// A PATH without claude and codex: both probes fail at once, and the
+	// picker shows the harnesses without models.
+	env := testkit.CleanEnv(t.TempDir(), "PATH="+t.TempDir())
+	list := aiHarnesses(env, t.TempDir())
+	start := time.Now()
+	infos, err := list(context.Background())
+	if len(infos) != 0 || err == nil {
+		t.Fatalf("the probes without the harnesses = %v, %v", infos, err)
+	}
+	for _, name := range []string{"claude:", "codex:"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("the error %q does not name %s", err, name)
+		}
+	}
+	if took := time.Since(start); took > aiProbeTimeout {
+		t.Errorf("the probes took %v", took)
+	}
+}
+
+// aiWorld is the machine the tests of devtools ai list, search and read
+// run on: a home of the test's (HOME, so that the developer's ~/.claude
+// and ~/.codex are never read) with Claude Code's projects under it, the
+// state directory of devtools ai, a workspace root (DEVTOOLS_ROOT) with
+// the bare-layout project proj and its worktrees main and feat, a plain
+// directory outside it, and a PATH of only bin, where no codex is until
+// codex links the fakes there. Every directory is canonical, so that the
+// paths the index resolves read back as the test wrote them.
+type aiWorld struct {
+	t                                        *testing.T
+	base, home, root, main, feat, plain, bin string
+	state                                    store.Dir
+	clock                                    time.Time
+}
+
+func newAIWorld(t *testing.T) *aiWorld {
+	t.Helper()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &aiWorld{
+		t: t, base: base,
+		home:  filepath.Join(base, "home"),
+		root:  filepath.Join(base, "ws"),
+		plain: filepath.Join(base, "plain"),
+		bin:   filepath.Join(base, "bin"),
+		state: aiState(t),
+		clock: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC),
+	}
+	w.main = filepath.Join(w.root, "proj", "main")
+	w.feat = filepath.Join(w.root, "proj", "feat")
+	for _, d := range []string{
+		filepath.Join(w.root, "proj", ".bare", "objects"),
+		filepath.Join(w.main, "sub"), w.feat, filepath.Join(w.plain, "sub"), w.home, w.bin,
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aiWrite(t, filepath.Join(w.root, "proj", ".bare", "HEAD"), "ref: refs/heads/main\n")
+	for _, wt := range []string{w.main, w.feat} {
+		aiWrite(t, filepath.Join(wt, ".git"), "gitdir: ../.bare/worktrees/"+filepath.Base(wt)+"\n")
+	}
+	t.Setenv("HOME", w.home)
+	t.Setenv("DEVTOOLS_ROOT", w.root)
+	t.Setenv("PATH", w.bin)
+	return w
+}
+
+func aiWrite(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// tick returns the next time of the world's clock: every conversation
+// made is newer than the one before.
+func (w *aiWorld) tick() time.Time {
+	w.clock = w.clock.Add(time.Minute)
+	return w.clock
+}
+
+// record writes a devtools conversation in cwd with the segments (one of
+// Claude Code without a session when none are given) and returns its id.
+func (w *aiWorld) record(cwd, title string, segs ...store.Segment) string {
+	w.t.Helper()
+	if len(segs) == 0 {
+		segs = []store.Segment{{Harness: harness.Claude}}
+	}
+	id := store.NewID()
+	now := w.tick()
+	r := &store.Record{ID: id, Machine: "recorded-box", Cwd: cwd, Title: title, Origin: store.OriginTUI,
+		Created: now, Updated: now, StatusLast: "idle", Segments: segs}
+	if err := w.state.WriteRecord(r); err != nil {
+		w.t.Fatal(err)
+	}
+	return id
+}
+
+// items appends the items to the item log of the conversation id, all of
+// its first segment.
+func (w *aiWorld) items(id string, items ...harness.Item) {
+	w.t.Helper()
+	l, err := w.state.OpenItemLog(id)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	defer l.Close()
+	for _, it := range items {
+		if err := l.Append(store.Entry{At: w.clock, Item: it}); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+}
+
+// claude writes a Claude Code session of the id in cwd, its prompt and
+// answer, its mtime the next tick, and returns the id; "" is a new id.
+func (w *aiWorld) claude(id, cwd, prompt, answer string) string {
+	w.t.Helper()
+	if id == "" {
+		id = store.NewID()
+	}
+	dir := filepath.Join(w.home, ".claude", "projects", strings.NewReplacer("/", "-", ".", "-").Replace(cwd))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		w.t.Fatal(err)
+	}
+	line := func(v map[string]any) string {
+		b, err := json.Marshal(v)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		return string(b) + "\n"
+	}
+	text := line(map[string]any{
+		"type": "user", "message": map[string]any{"role": "user", "content": prompt},
+		"timestamp": "2026-12-01T09:00:00.000Z", "cwd": cwd, "sessionId": id, "gitBranch": "main",
+	}) + line(map[string]any{
+		"type": "assistant", "message": map[string]any{"role": "assistant", "content": []map[string]any{
+			{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": map[string]any{"command": "go test ./..."}},
+			{"type": "text", "text": answer},
+		}},
+		"timestamp": "2026-12-01T09:00:01.000Z", "cwd": cwd, "sessionId": id, "gitBranch": "main",
+	})
+	path := filepath.Join(dir, id+".jsonl")
+	aiWrite(w.t, path, text)
+	at := w.tick()
+	if err := os.Chtimes(path, at, at); err != nil {
+		w.t.Fatal(err)
+	}
+	return id
+}
+
+// codex links fake-codex into bin and has it play the transcript of
+// testdata (an absolute path is taken as it is) with the replacements,
+// pairs of an old and a new text. The test fails at its end on anything
+// the fake did not expect.
+func (w *aiWorld) codex(transcript string, replace ...string) {
+	w.t.Helper()
+	path := transcript
+	if !filepath.IsAbs(path) {
+		path = filepath.Join("testdata", transcript)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	played := filepath.Join(w.base, "codex.ndjson")
+	aiWrite(w.t, played, strings.NewReplacer(replace...).Replace(string(b)))
+	aitest.Link(w.t, w.bin)
+	log := filepath.Join(w.base, "fake.log")
+	w.t.Setenv(aitest.TranscriptVar(harness.Codex), played)
+	w.t.Setenv(aitest.LogVar, log)
+	w.t.Cleanup(func() {
+		if got := aitest.FakeLog(w.t, log); got != "" {
+			w.t.Errorf("fake-codex failed:\n%s", got)
+		}
+	})
+}
+
+// in runs the command in the directory.
+func (w *aiWorld) in(dir string, args ...string) result {
+	w.t.Helper()
+	changeCwd(w.t, dir)
+	return runCommand(args...)
+}
+
+// noCodex is the notice of a listing without codex on PATH.
+func noCodex(t *testing.T, r result) {
+	t.Helper()
+	prefix := ui.AI("notice-failed", "codex", "")
+	if !strings.HasPrefix(r.stderr, prefix) || strings.Count(r.stderr, "\n") != 1 {
+		t.Errorf("without codex the listing says %q, want one line starting %q", r.stderr, prefix)
+	}
+}
+
+// listed returns the refs in the last column of the table's rows, the
+// heading left out.
+func listed(t *testing.T, out string) []string {
+	t.Helper()
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) == 0 || !strings.HasPrefix(lines[0], ui.AI("col-title")) || !strings.HasSuffix(lines[0], ui.AI("col-ref")) {
+		t.Fatalf("the table has no heading: %q", out)
+	}
+	var refs []string
+	for _, l := range lines[1:] {
+		if strings.HasPrefix(l, "  ") {
+			continue // a snippet
+		}
+		f := strings.Fields(l)
+		refs = append(refs, f[len(f)-1])
+	}
+	return refs
+}
+
+func TestAiListShowsTheConversationsOfTheWorktreeByDefault(t *testing.T) {
+	w := newAIWorld(t)
+	own := w.record(w.main, "Fix the parser")
+	sub := w.claude("", filepath.Join(w.main, "sub"), "Add a flag", "Added --verbose.")
+	feat := w.record(w.feat, "Work on feat")
+	plain := w.claude("", w.plain, "Tidy the notes", "Tidied.")
+
+	for _, dir := range []string{w.main, filepath.Join(w.main, "sub")} {
+		r := w.in(dir, "ai", "list")
+		want := []string{"claude:" + sub, "devtools:" + own}
+		if got := listed(t, r.stdout); r.code != 0 || !slices.Equal(got, want) {
+			t.Fatalf("ai list in %s = %d, %v, want %v; stdout %q, stderr %q", dir, r.code, got, want, r.stdout, r.stderr)
+		}
+		noCodex(t, r)
+		for _, text := range []string{"Fix the parser", "Add a flag", "proj/main", ui.AI("harness", "claude"), ui.AIUpdated(w.clock.Add(-3 * time.Minute))} {
+			if !strings.Contains(r.stdout, text) {
+				t.Errorf("ai list does not show %q:\n%s", text, r.stdout)
+			}
+		}
+	}
+	// The wider scopes, asked for.
+	r := w.in(w.main, "ai", "list", "--scope", "project")
+	if got, want := listed(t, r.stdout), []string{"devtools:" + feat, "claude:" + sub, "devtools:" + own}; !slices.Equal(got, want) {
+		t.Errorf("ai list --scope project = %v, want %v", got, want)
+	}
+	r = w.in(w.main, "ai", "list", "--scope", "all", "--limit", "2")
+	if got, want := listed(t, r.stdout), []string{"claude:" + plain, "devtools:" + feat}; !slices.Equal(got, want) {
+		t.Errorf("ai list --scope all --limit 2 = %v, want %v", got, want)
+	}
+	if !strings.Contains(r.stderr, ui.AI("more-found", "2", "50")) {
+		t.Errorf("a cut listing does not say so: %q", r.stderr)
+	}
+	r = w.in(w.main, "ai", "list", "--harness", "codex")
+	if r.code != 0 || r.stdout != "" || !strings.HasSuffix(r.stderr, "\n"+ui.AI("none-found")+"\n") {
+		t.Errorf("ai list --harness codex without codex = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+}
+
+func TestAiListOutsideAProjectDefaultsToTheDirectory(t *testing.T) {
+	w := newAIWorld(t)
+	here := w.record(w.plain, "Here")
+	below := w.claude("", filepath.Join(w.plain, "sub"), "Below", "Yes.")
+	w.record(w.main, "In main")
+	w.record(w.base, "Above")
+
+	r := w.in(w.plain, "ai", "list")
+	if got, want := listed(t, r.stdout), []string{"claude:" + below, "devtools:" + here}; r.code != 0 || !slices.Equal(got, want) {
+		t.Fatalf("ai list outside a project = %d, %v, want %v; stderr %q", r.code, got, want, r.stderr)
+	}
+	noCodex(t, r)
+	// --dir names another directory, from a project too.
+	r = w.in(w.main, "ai", "list", "--dir", w.plain)
+	if got, want := listed(t, r.stdout), []string{"claude:" + below, "devtools:" + here}; !slices.Equal(got, want) {
+		t.Errorf("ai list --dir = %v, want %v", got, want)
+	}
+	// The place of a directory outside the projects is written from ~
+	// (with HOME moved, Claude Code's sessions are no longer found).
+	t.Setenv("HOME", w.base)
+	r = w.in(w.plain, "ai", "list")
+	if !strings.Contains(r.stdout, "   ~/plain   devtools:"+here) {
+		t.Errorf("the place is not written from the home:\n%s", r.stdout)
+	}
+	// Outside a project the worktree and project scopes are refused.
+	for _, scope := range []string{"worktree", "project"} {
+		r := w.in(w.plain, "ai", "list", "--scope", scope)
+		if r.code != 1 || r.stdout != "" || strings.TrimSpace(r.stderr) != ui.AI("no-project", w.plain) {
+			t.Errorf("ai list --scope %s outside a project = %d, stdout %q, stderr %q", scope, r.code, r.stdout, r.stderr)
+		}
+	}
+}
+
+func TestAiListRefusesDirWithAnotherScope(t *testing.T) {
+	w := newAIWorld(t)
+	changeCwd(t, w.main)
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"ai", "list", "--scope", "worktree", "--dir", w.plain}, ui.AI("dir-scope")},
+		{[]string{"ai", "list", "--scope", "all", "--dir", w.plain}, ui.AI("dir-scope")},
+		{[]string{"ai", "search", "parser", "--scope", "project", "--dir", w.plain}, ui.AI("dir-scope")},
+		{[]string{"ai", "list", "--scope", "nowhere"}, ui.AI("no-scope", "nowhere")},
+		{[]string{"ai", "list", "--harness", "gemini"}, ui.AI("no-harness", "gemini")},
+		{[]string{"ai", "list", "--limit", "0"}, ui.AI("bad-limit", "50")},
+		{[]string{"ai", "search", "x", "--limit", "51"}, ui.AI("bad-limit", "50")},
+		{[]string{"ai", "search", "  "}, ui.AI("no-query")},
+	} {
+		r := runCommand(c.args...)
+		if r.code != 1 || r.stdout != "" || strings.TrimSpace(r.stderr) != c.want {
+			t.Errorf("%v = %d, stdout %q, stderr %q; want %q", c.args, r.code, r.stdout, r.stderr, c.want)
+		}
+	}
+	// --dir alone is the directory scope.
+	if r := runCommand("ai", "list", "--dir", w.plain); r.code != 0 {
+		t.Errorf("ai list --dir = %d, stderr %q", r.code, r.stderr)
+	}
+}
+
+func TestAiSearchFindsAClaudeSessionByItsText(t *testing.T) {
+	w := newAIWorld(t)
+	hit := w.claude("", w.main, "Why does the test fail?", "The quokka fixture is missing a field.")
+	w.claude("", w.main, "Rename the flag", "Renamed.")
+	w.claude("", w.feat, "Quokka in feat", "Not in this worktree.")
+
+	r := w.in(w.main, "ai", "search", "QUOKKA", "fixture")
+	if got, want := listed(t, r.stdout), []string{"claude:" + hit}; r.code != 0 || !slices.Equal(got, want) {
+		t.Fatalf("ai search = %d, %v, want %v; stdout %q, stderr %q", r.code, got, want, r.stdout, r.stderr)
+	}
+	noCodex(t, r)
+	if !strings.Contains(r.stdout, "\n  ") || !strings.Contains(r.stdout, "quokka fixture") {
+		t.Errorf("the hit has no snippet:\n%s", r.stdout)
+	}
+	r = w.in(w.main, "ai", "search", "quokka", "--json")
+	var doc aiListDoc
+	if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil || len(doc.Conversations) != 1 {
+		t.Fatalf("ai search --json = %v, %q", err, r.stdout)
+	}
+	if c := doc.Conversations[0]; c.Ref != "claude:"+hit || !strings.Contains(c.Snippet, "quokka") || c.Title != "Why does the test fail?" {
+		t.Errorf("the hit is %+v", c)
+	}
+	if len(doc.Notices) != 1 || doc.Notices[0].Source != "codex" || doc.Notices[0].Kind != "failed" {
+		t.Errorf("the notices are %+v", doc.Notices)
+	}
+}
+
+func TestAiListJSONMatchesItsGolden(t *testing.T) {
+	w := newAIWorld(t)
+	// A devtools conversation that began on Claude Code and moved to
+	// Codex: both its sessions are listed once, as the conversation.
+	session := "0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"
+	w.claude(session, w.main, "Fix the parser", "Fixed.")
+	one := 1
+	own := w.record(w.main, "Fix the parser",
+		store.Segment{Harness: harness.Claude, HarnessSession: session, Model: "opus", ToTurn: &one},
+		store.Segment{Harness: harness.Codex, HarnessSession: "00000000-0000-4000-8000-000000000002", FromTurn: 1})
+	w.claude("", filepath.Join(w.main, "sub"), "Add a \x1b[31mflag\x1b[0m", "Added.")
+	w.claude("", w.feat, "Not here", "No.")
+	u1, u2, u3 := w.tick(), w.tick(), w.tick()
+	unix := func(t time.Time) string { return strconv.FormatInt(t.Unix(), 10) }
+	w.codex("ai-codex-list.ndjson", "{{MAIN}}", w.main, "{{FEAT}}", w.feat, "{{U1}}", unix(u1), "{{U2}}", unix(u2), "{{U3}}", unix(u3))
+
+	path, err := filepath.Abs("testdata/ai-list.json.golden")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := w.in(w.main, "ai", "list", "--json")
+	if r.code != 0 || r.stderr != "" {
+		t.Fatalf("ai list --json = %d, stderr %q", r.code, r.stderr)
+	}
+	host, _ := os.Hostname()
+	got := strings.NewReplacer(w.base, "{{BASE}}", own, "{{OWN}}").Replace(r.stdout)
+	got = strings.ReplaceAll(got, `"machine": "`+host+`"`, `"machine": "{{MACHINE}}"`)
+	got = regexp.MustCompile(`"claude:[0-9a-f-]{36}"`).ReplaceAllStringFunc(got, func(s string) string {
+		if strings.Contains(s, session) {
+			return s
+		}
+		return `"claude:{{SESSION}}"`
+	})
+	if golden.Updating() {
+		aiWrite(t, path, got)
+		return
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("%v (run go test -update to write it); got:\n%s", err, got)
+	}
+	if msg, ok := golden.Diff(string(want), got); !ok {
+		t.Errorf("ai list --json: %s", msg)
+	}
+}
+
+func TestAiReadPrintsTheTranscriptOfEachSource(t *testing.T) {
+	w := newAIWorld(t)
+	own := w.record(w.main, "Fix the parser")
+	w.items(own,
+		harness.Item{ID: "u1", Type: harness.ItemUser, Text: "Why does the parser fail?"},
+		harness.Item{ID: "c1", Type: harness.ItemCommand, Command: "go test ./parser"},
+		harness.Item{ID: "a1", Type: harness.ItemAgent, Phase: harness.PhaseFinal, Text: "A missing \x1b]0;evil\x07case.\nFixed it."},
+	)
+	session := w.claude("", w.main, "Explain the lexer", "It reads runes.")
+	reader, err := filepath.Abs("../ai/harness/codex/testdata/thread-read.ndjson")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.codex(reader)
+	thread := "00000000-0000-4000-8000-000000000006"
+
+	for _, c := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"ai", "read", own}, []string{"Fix the parser", "devtools:" + own + " · " + ui.AI("harness", "claude") + " · proj/main",
+			ui.AI("read-you") + "\n  Why does the parser fail?\n", ui.AI("harness", "claude") + "\n  A missing \uFFFD]0;evil\uFFFDcase.\n  Fixed it.\n"}},
+		{[]string{"ai", "read", "devtools:" + own, "--mode", "transcript"}, []string{"· command  go test ./parser"}},
+		{[]string{"ai", "read", "claude:" + session, "--mode", "transcript"}, []string{"Explain the lexer", "  It reads runes.", "· Bash  go test ./..."}},
+		{[]string{"ai", "read", "codex:" + thread}, []string{ui.AI("harness", "codex") + "\n  MARKER-7731 cred=present\n", "Now run sleep 40 and say done."}},
+	} {
+		r := w.in(w.plain, c.args...)
+		if r.code != 0 || r.stderr != "" {
+			t.Fatalf("%v = %d, stdout %q, stderr %q", c.args, r.code, r.stdout, r.stderr)
+		}
+		for _, text := range c.want {
+			if !strings.Contains(r.stdout, text) {
+				t.Errorf("%v does not print %q:\n%s", c.args, text, r.stdout)
+			}
+		}
+		if strings.ContainsRune(r.stdout, '\x1b') {
+			t.Errorf("%v prints an escape sequence: %q", c.args, r.stdout)
+		}
+	}
+
+	// --json is the shape of conversation_read; a cut read says so on
+	// stderr, here of its only turn, which only a larger budget gives
+	// whole.
+	r := w.in(w.plain, "ai", "read", own, "--json", "--max-bytes", "10")
+	var doc aiReadDoc
+	if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil {
+		t.Fatalf("ai read --json = %v, %q", err, r.stdout)
+	}
+	if doc.Ref != "devtools:"+own || !doc.Untrusted || !doc.Truncated || doc.NextTurn != 0 || len(doc.Turns) == 0 ||
+		doc.Turns[0].Role != "user" || len(doc.Segments) != 1 || doc.Segments[0].Harness != "claude" {
+		t.Errorf("ai read --json = %+v", doc)
+	}
+	if strings.TrimSpace(r.stderr) != ui.AI("read-turn-cut", strconv.Itoa(index.MaxReadBytes)) {
+		t.Errorf("a cut read says %q", r.stderr)
+	}
+}
+
+func TestAiReadPrintsEachToolBeforeTheTextThatFollowedIt(t *testing.T) {
+	w := newAIWorld(t)
+	own := w.record(w.main, "Fix the parser")
+	w.items(own,
+		harness.Item{ID: "u1", Type: harness.ItemUser, Text: "Why does the parser fail?"},
+		harness.Item{ID: "a1", Type: harness.ItemAgent, Phase: harness.PhaseCommentary, Text: "Let me run the tests."},
+		harness.Item{ID: "c1", Type: harness.ItemCommand, Command: "go test ./parser"},
+		harness.Item{ID: "a2", Type: harness.ItemAgent, Phase: harness.PhaseFinal, Text: "The tests show a missing case."},
+		harness.Item{ID: "c2", Type: harness.ItemCommand, Command: "git diff"},
+	)
+	r := w.in(w.plain, "ai", "read", own, "--mode", "transcript")
+	if r.code != 0 || r.stderr != "" {
+		t.Fatalf("ai read = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	// The events in the order they came: a tool the agent used between
+	// two of its messages comes between them, and one after its last
+	// message comes last.
+	at := -1
+	for _, want := range []string{"Let me run the tests.", "· command  go test ./parser", "The tests show a missing case.", "· command  git diff"} {
+		i := strings.Index(r.stdout, want)
+		if i <= at {
+			t.Fatalf("the transcript does not have %q after what came before it:\n%s", want, r.stdout)
+		}
+		at = i
+	}
+}
+
+func TestAiReadSaysTheCommandThatReadsTheNextPageTheSameWay(t *testing.T) {
+	w := newAIWorld(t)
+	own := w.record(w.main, "Fix the parser")
+	turn := func(n int) []harness.Item {
+		id := func(s string) string { return s + strconv.Itoa(n) }
+		return []harness.Item{
+			{ID: id("u"), Type: harness.ItemUser, Text: "Question " + strconv.Itoa(n)},
+			{ID: id("a"), Type: harness.ItemAgent, Phase: harness.PhaseCommentary, Text: "Looking " + strconv.Itoa(n)},
+			{ID: id("c"), Type: harness.ItemCommand, Command: "go test ./step" + strconv.Itoa(n)},
+			{ID: id("f"), Type: harness.ItemAgent, Phase: harness.PhaseFinal, Text: "Answer " + strconv.Itoa(n)},
+		}
+	}
+	w.items(own, append(turn(0), turn(1)...)...)
+
+	// A transcript of turn 0 is 10 + 9 + 7 + 16 + 8 bytes: 60 hold it and
+	// not turn 1 besides.
+	r := w.in(w.plain, "ai", "read", own, "--mode", "transcript", "--max-bytes", "60")
+	if r.code != 0 || !strings.Contains(r.stdout, "go test ./step0") || strings.Contains(r.stdout, "Question 1") {
+		t.Fatalf("ai read --max-bytes 60 = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	want := ui.AI("read-more", "devtools:"+own, "1", "transcript", "60", "")
+	if strings.TrimSpace(r.stderr) != want {
+		t.Fatalf("a cut read says %q, want %q", r.stderr, want)
+	}
+	// The command it names reads turn 1 as the first read read turn 0:
+	// in transcript mode, with its tools and its commentary.
+	cmd, ok := strings.CutPrefix(want, "More follows: devtools ")
+	if !ok {
+		t.Fatalf("the words do not end in a command: %q", want)
+	}
+	r = w.in(w.plain, strings.Fields(cmd)...)
+	if r.code != 0 || r.stderr != "" {
+		t.Fatalf("%s = %d, stdout %q, stderr %q", cmd, r.code, r.stdout, r.stderr)
+	}
+	for _, text := range []string{"Question 1", "Looking 1", "· command  go test ./step1", "Answer 1"} {
+		if !strings.Contains(r.stdout, text) {
+			t.Errorf("%s does not print %q:\n%s", cmd, text, r.stdout)
+		}
+	}
+	if strings.Contains(r.stdout, "Question 0") {
+		t.Errorf("%s prints turn 0 again:\n%s", cmd, r.stdout)
+	}
+	// With --json, the command goes on with --json.
+	r = w.in(w.plain, "ai", "read", own, "--max-bytes", "20", "--json")
+	if want := ui.AI("read-more", "devtools:"+own, "1", "summary", "20", "json"); strings.TrimSpace(r.stderr) != want ||
+		!strings.HasSuffix(want, " --json") {
+		t.Errorf("a cut read --json says %q, want %q", r.stderr, want)
+	}
+}
+
+func TestAiReadOfALastTurnTooLongSaysOnlyALargerBudgetGivesMore(t *testing.T) {
+	w := newAIWorld(t)
+	own := w.record(w.main, "Fix the parser")
+	w.items(own,
+		harness.Item{ID: "u0", Type: harness.ItemUser, Text: "Question 0"},
+		harness.Item{ID: "f0", Type: harness.ItemAgent, Phase: harness.PhaseFinal, Text: "Answer 0"},
+		harness.Item{ID: "u1", Type: harness.ItemUser, Text: "Question 1"},
+		harness.Item{ID: "f1", Type: harness.ItemAgent, Phase: harness.PhaseFinal, Text: "A long answer to question 1"},
+	)
+	r := w.in(w.plain, "ai", "read", own, "--from-turn", "1", "--max-bytes", "15")
+	if r.code != 0 || !strings.Contains(r.stdout, "Question 1") || strings.Contains(r.stdout, "question 1") {
+		t.Fatalf("ai read --from-turn 1 --max-bytes 15 = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	if want := ui.AI("read-turn-cut", strconv.Itoa(index.MaxReadBytes)); strings.TrimSpace(r.stderr) != want {
+		t.Errorf("a cut last turn says %q, want %q", r.stderr, want)
+	}
+	r = w.in(w.plain, "ai", "read", own, "--from-turn", "1", "--max-bytes", "15", "--json")
+	var doc aiReadDoc
+	if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil || !doc.Truncated || doc.NextTurn != 0 {
+		t.Errorf("ai read --json of a cut last turn = %+v, %v", doc, err)
+	}
+}
+
+func TestAiReadMaxBytesCountsTheTextBeforeItsControlCharactersAreReplaced(t *testing.T) {
+	w := newAIWorld(t)
+	own := w.record(w.main, "Odd bytes")
+	w.items(own, harness.Item{ID: "u1", Type: harness.ItemUser, Text: strings.Repeat("\x01", 10)})
+	// Ten bytes of text fit --max-bytes 10 whole; each is printed as a
+	// replacement character of three bytes, which the budget does not
+	// count, as it counts no heading or indentation.
+	r := w.in(w.plain, "ai", "read", own, "--max-bytes", "10")
+	if r.code != 0 || r.stderr != "" || !strings.Contains(r.stdout, "  "+strings.Repeat("\uFFFD", 10)+"\n") {
+		t.Fatalf("ai read --max-bytes 10 = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+}
+
+// aiChildOf waits up to 10 s for a child of the process pid to appear in
+// the process table and returns its pid.
+func aiChildOf(t *testing.T, pid int) int {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		procs, err := platform.Procs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range procs {
+			if p.PPid == pid {
+				return p.Pid
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("no child of %d appeared", pid)
+	return 0
+}
+
+func TestAnInterruptedListEndsItsCodexAppServer(t *testing.T) {
+	w := newAIWorld(t)
+	w.codex("ai-codex-stall.ndjson")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	devtools := filepath.Join(w.bin, "devtools")
+	if err := os.Symlink(exe, devtools); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		args []string
+		sig  syscall.Signal
+	}{
+		{[]string{"ai", "list", "--scope", "all"}, syscall.SIGINT},
+		{[]string{"ai", "search", "parser", "--scope", "all"}, syscall.SIGTERM},
+		{[]string{"ai", "read", "codex:00000000-0000-4000-8000-000000000006"}, syscall.SIGINT},
+	} {
+		// The app-server ignores the end of its stdin, as a stalled one
+		// would: only the group's SIGKILL ends it.
+		cmd := exec.Command(devtools, c.args...)
+		cmd.Dir, cmd.Env = w.plain, append(os.Environ(), aitest.ModeVar+"="+aitest.ModeIgnoreEOF)
+		var stdout, stderr strings.Builder
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
+		codex := aiChildOf(t, cmd.Process.Pid)
+		if err := cmd.Process.Signal(c.sig); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-exited:
+		case <-time.After(10 * time.Second):
+			cmd.Process.Kill()
+			t.Fatalf("%v went on for 10 s after %v", c.args, c.sig)
+		}
+		if got, want := cmd.ProcessState.ExitCode(), 128+int(c.sig); got != want || stdout.Len() != 0 {
+			t.Errorf("%v after %v exited %d, want %d; stdout %q, stderr %q", c.args, c.sig, got, want, stdout.String(), stderr.String())
+		}
+		// The CLI waited for its app-server to be reaped before it went:
+		// the pid is free, not an orphan's.
+		if err := syscall.Kill(codex, 0); err == nil {
+			syscall.Kill(codex, syscall.SIGKILL) // the orphan, found a moment ago
+			t.Errorf("%v left its app-server %d running after %v", c.args, codex, c.sig)
+		}
+	}
+}
+
+func TestAiReadRefusesAnUnknownRef(t *testing.T) {
+	w := newAIWorld(t)
+	changeCwd(t, w.main)
+	id := store.NewID()
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"ai", "read", "not-a-ref"}, ui.AI("not-a-ref", "not-a-ref")},
+		{[]string{"ai", "read", "gemini:abc"}, ui.AI("not-a-ref", "gemini:abc")},
+		{[]string{"ai", "read", "claude:../../etc/passwd"}, ui.AI("not-a-ref", "claude:../../etc/passwd")},
+		{[]string{"ai", "read", "claude:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, ui.AI("no-record", "claude:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b")},
+		{[]string{"ai", "read", id}, ui.AI("no-record", id)},
+		{[]string{"ai", "read", id, "--mode", "full"}, ui.AI("no-mode", "full")},
+		{[]string{"ai", "read", id, "--from-turn", "-1"}, ui.AI("bad-from-turn")},
+		{[]string{"ai", "read", id, "--max-bytes", "0"}, ui.AI("bad-max-bytes", strconv.Itoa(index.MaxReadBytes))},
+	} {
+		r := runCommand(c.args...)
+		if r.code != 1 || r.stdout != "" || strings.TrimSpace(r.stderr) != c.want {
+			t.Errorf("%v = %d, stdout %q, stderr %q; want %q", c.args, r.code, r.stdout, r.stderr, c.want)
+		}
+	}
+}
+
+func TestAiResumeWithoutAnIdNeedsATerminal(t *testing.T) {
+	d := aiState(t)
+	// TestMain makes the terminal /dev/null.
+	if r := runCommand("ai", "resume"); r.code != 1 || strings.TrimSpace(r.stderr) != ui.Message("notty", "ai") || r.stdout != "" {
+		t.Fatalf("ai resume without a terminal = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	if r := runCommand("ai", "resume", "a", "b"); r.code != 1 || !strings.Contains(r.stderr, "usage: devtools ai resume [id]") {
+		t.Fatalf("ai resume with two ids = %d, stderr %q", r.code, r.stderr)
+	}
+	if entries, _ := filepath.Glob(filepath.Join(d.Conversations(), "*")); len(entries) != 0 {
+		t.Fatalf("the state directory holds %q", entries)
+	}
+}
+
+// pickerOutput is the output of a picker under test, read while it runs.
+type pickerOutput struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (o *pickerOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.buf.Write(p)
+}
+
+func (o *pickerOutput) has(s string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return strings.Contains(o.buf.String(), s)
+}
+
+// scriptPicker makes devtools ai resume run its picker on pipes at 80x24,
+// with a terminal as far as the command can tell: it records the scopes
+// the command offers, checks that the command's own search lists want
+// ("" checks nothing),
+// then searches with a scripted Search that answers with results, and
+// types keys once the picker shows the first result's title.
+func scriptPicker(t *testing.T, want string, results []index.Result, keys string) (scopes *[]index.ScopeKind, def *index.ScopeKind) {
+	t.Helper()
+	scopes, def = new([]index.ScopeKind), new(index.ScopeKind)
+	savedTerminal, savedPick := aiTerminal, aiPick
+	t.Cleanup(func() { aiTerminal, aiPick = savedTerminal, savedPick })
+	aiTerminal = func() bool { return true }
+	aiPick = func(ctx context.Context, o tui.PickOptions) (tui.Result, error) {
+		*scopes, *def = o.Scopes, o.Default
+		own, err := o.Search(ctx, "", o.Default, "")
+		if err != nil {
+			t.Errorf("the command's search: %v", err)
+		}
+		if want != "" && !slices.ContainsFunc(own.Items, func(r index.Result) bool { return r.Ref.ID == want }) {
+			t.Errorf("the command's search lists %+v, without %s", own.Items, want)
+		}
+		o.Search = func(ctx context.Context, query string, scope index.ScopeKind, cursor string) (index.Results, error) {
+			return index.Results{Items: results}, nil
+		}
+		in, typing := io.Pipe()
+		defer typing.Close()
+		out := &pickerOutput{}
+		o.In, o.Out, o.Width, o.Height = in, out, 80, 24
+		go func() {
+			deadline := time.Now().Add(10 * time.Second)
+			for !out.has(results[0].Title) {
+				if time.Now().After(deadline) {
+					t.Errorf("the picker never showed %q", results[0].Title)
+					typing.Close()
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			io.WriteString(typing, keys)
+		}()
+		return tui.Pick(ctx, o)
+	}
+	return scopes, def
+}
+
+func TestAiResumeWithoutAnIdOpensThePicker(t *testing.T) {
+	w := newAIWorld(t)
+	mine := w.record(w.main, "Fix the lexer")
+
+	// enter on a devtools conversation resumes it: one that is gone is
+	// said to be gone, as ai resume <id> says.
+	gone := store.NewID()
+	scopes, def := scriptPicker(t, mine, []index.Result{
+		{Ref: index.Ref{Source: index.SourceDevtools, ID: gone}, Harnesses: []harness.Name{harness.Claude}, Title: "A conversation since removed", Cwd: w.main},
+	}, "\r")
+	r := w.in(w.main, "ai", "resume")
+	if r.code != 1 || strings.TrimSpace(r.stderr) != ui.AI("no-record", gone) {
+		t.Fatalf("ai resume picking %s = %d, stdout %q, stderr %q", gone, r.code, r.stdout, r.stderr)
+	}
+	if want := []index.ScopeKind{index.ScopeWorktree, index.ScopeProject, index.ScopeAll}; !slices.Equal(*scopes, want) || *def != index.ScopeWorktree {
+		t.Fatalf("inside a worktree the picker offers %q from %q", *scopes, *def)
+	}
+
+	// enter on a claude session adopts it: a new conversation of devtools
+	// ai in the session's directory, whose segment resumes the session.
+	// claude itself is not on PATH, so its start fails, and the record
+	// it began goes again: the session is still listed as claude's own,
+	// not as a conversation of devtools ai that holds nothing.
+	session := w.claude("", w.feat, "Port the lexer", "Done.")
+	scriptPicker(t, mine, []index.Result{
+		{Ref: index.Ref{Source: index.SourceClaude, ID: session}, Harnesses: []harness.Name{harness.Claude}, Title: "Port the lexer", Cwd: w.feat},
+	}, "\r")
+	r = w.in(w.main, "ai", "resume")
+	if r.code != 1 || !strings.HasPrefix(strings.TrimSpace(r.stderr), ui.AI("not-started", "claude", "")) {
+		t.Fatalf("ai resume picking claude:%s = %d, stdout %q, stderr %q", session, r.code, r.stdout, r.stderr)
+	}
+	recs, err := w.state.Records()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rec := range recs.Records {
+		if slices.ContainsFunc(rec.Segments, func(s store.Segment) bool { return s.HarnessSession == session }) {
+			t.Fatalf("after the failed adoption conversation %s names claude:%s", rec.ID, session)
+		}
+	}
+	if r := w.in(w.main, "ai", "list", "--scope", "project", "--json"); r.code != 0 || !strings.Contains(r.stdout, `"claude:`+session+`"`) {
+		t.Fatalf("after the failed adoption ai list = %d, stdout %s, stderr %q", r.code, r.stdout, r.stderr)
+	}
+
+	// esc leaves the picker and starts nothing; outside a project the
+	// scopes are directory and all.
+	scopes, def = scriptPicker(t, "", []index.Result{{Ref: index.Ref{Source: index.SourceDevtools, ID: gone}, Title: "Anything"}}, "\x1b")
+	r = w.in(w.plain, "ai", "resume")
+	if r.code != 0 || r.stdout != "" || r.stderr != "" {
+		t.Fatalf("ai resume left with esc = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	if want := []index.ScopeKind{index.ScopeDirectory, index.ScopeAll}; !slices.Equal(*scopes, want) || *def != index.ScopeDirectory {
+		t.Fatalf("outside a project the picker offers %q from %q", *scopes, *def)
+	}
+}
+
+func TestAiResumeInsideAPlainCheckoutOffersItsWorktreeAndProject(t *testing.T) {
+	// A plain repository of the root, as the hub lists it: a .git
+	// directory with a HEAD. From a directory inside it, the worktree is
+	// the whole checkout, so the default scope holds what ran in a
+	// directory beside the caller's.
+	w := newAIWorld(t)
+	scratch := filepath.Join(w.root, "scratch")
+	sub, beside := filepath.Join(scratch, "sub", "deep"), filepath.Join(scratch, "beside")
+	for _, d := range []string{filepath.Join(scratch, ".git"), sub, beside} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aiWrite(t, filepath.Join(scratch, ".git", "HEAD"), "ref: refs/heads/main\n")
+	there := w.record(beside, "Run the benchmarks")
+	scopes, def := scriptPicker(t, there, []index.Result{{Ref: index.Ref{Source: index.SourceDevtools, ID: there}, Title: "Run the benchmarks"}}, "\x1b")
+	if r := w.in(sub, "ai", "resume"); r.code != 0 || r.stderr != "" {
+		t.Fatalf("ai resume left with esc = %d, stderr %q", r.code, r.stderr)
+	}
+	if want := []index.ScopeKind{index.ScopeWorktree, index.ScopeProject, index.ScopeAll}; !slices.Equal(*scopes, want) || *def != index.ScopeWorktree {
+		t.Fatalf("inside a plain checkout the picker offers %q from %q", *scopes, *def)
+	}
+}
+
+// aiMCPProcess starts `devtools ai mcp` as this test binary linked into
+// bin under the name devtools, in dir, with env, and returns a function
+// that sends a request and returns the result of its answer, or its error
+// when wantErr, the standard input to close, and the process.
+func aiMCPProcess(t *testing.T, bin, dir string, env []string) (call func(method, params string, wantErr bool) json.RawMessage, stdin io.Closer, cmd *exec.Cmd, stderr *lockedBuffer) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	devtools := filepath.Join(bin, "devtools")
+	if _, err := os.Lstat(devtools); err != nil {
+		if err := os.Symlink(exe, devtools); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd = exec.Command(devtools, "ai", "mcp")
+	cmd.Dir, cmd.Env = dir, env
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr = &lockedBuffer{}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	})
+	lines := make(chan string, 16)
+	go func() {
+		defer close(lines)
+		sc := bufio.NewScanner(out)
+		sc.Buffer(make([]byte, 64<<10), 16<<20)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+	}()
+	id := 0
+	call = func(method, params string, wantErr bool) json.RawMessage {
+		t.Helper()
+		id++
+		if _, err := fmt.Fprintf(in, `{"jsonrpc":"2.0","id":%d,"method":%q,"params":%s}`+"\n", id, method, params); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case l, ok := <-lines:
+			var r struct {
+				ID     int             `json:"id"`
+				Result json.RawMessage `json:"result"`
+				Error  json.RawMessage `json:"error"`
+			}
+			if !ok || json.Unmarshal([]byte(l), &r) != nil || r.ID != id || (r.Error != nil) != wantErr {
+				t.Fatalf("%s was answered %q (output ended: %v); stderr:\n%s", method, l, !ok, stderr)
+			}
+			if wantErr {
+				return r.Error
+			}
+			return r.Result
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s was not answered within 30 s; stderr:\n%s", method, stderr)
+		}
+		return nil
+	}
+	return call, in, cmd, stderr
+}
+
+// lockedBuffer is the process's stderr as the test reads it: os/exec
+// copies the pipe into it on a goroutine of its own, which may still write
+// after the test got the reply it waited for, so Write and String take the
+// same lock.
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
+// toolText is the text and the structured content of a tools/call result.
+func toolText(t *testing.T, raw json.RawMessage) (string, map[string]any) {
+	t.Helper()
+	var res struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		Structured map[string]any `json:"structuredContent"`
+		IsError    bool           `json:"isError"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil || res.IsError || len(res.Content) != 1 || res.Content[0].Type != "text" {
+		t.Fatalf("a tool's result is %s", raw)
+	}
+	return res.Content[0].Text, res.Structured
+}
+
+func TestAiMcpServesTheToolsWithoutACredential(t *testing.T) {
+	// A claude or codex the user configured starts devtools ai mcp in its
+	// own directory, with the user's environment: here a temp HOME and
+	// state, the workspace root of the world, and no credential.
+	w := newAIWorld(t)
+	own := w.record(w.main, "Fix the parser")
+	w.items(own,
+		harness.Item{ID: "u1", Type: harness.ItemUser, Text: "Why does the parser fail?"},
+		harness.Item{ID: "a1", Type: harness.ItemAgent, Phase: harness.PhaseFinal, Text: "A missing case. Fixed it."},
+	)
+	w.claude("", w.feat, "Work on feat", "Done.")
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, aiCredVar+"=") {
+			env = append(env, kv)
+		}
+	}
+	call, stdin, cmd, stderr := aiMCPProcess(t, w.bin, w.main, env)
+
+	var init struct {
+		ProtocolVersion string `json:"protocolVersion"`
+		ServerInfo      struct{ Name, Version string }
+		Instructions    string `json:"instructions"`
+	}
+	if err := json.Unmarshal(call("initialize", `{"protocolVersion":"2025-11-25"}`, false), &init); err != nil ||
+		init.ProtocolVersion != "2025-11-25" || init.ServerInfo.Name != "devtools" || init.Instructions == "" {
+		t.Fatalf("initialize = %+v, %v", init, err)
+	}
+	var list struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			Annotations struct {
+				ReadOnlyHint bool `json:"readOnlyHint"`
+			} `json:"annotations"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(call("tools/list", `{}`, false), &list); err != nil || len(list.Tools) != 3 {
+		t.Fatalf("tools/list = %+v, %v", list, err)
+	}
+	for _, tool := range list.Tools {
+		if !tool.Annotations.ReadOnlyHint {
+			t.Errorf("the tool %s is not marked read-only", tool.Name)
+		}
+	}
+
+	// The default scope is the worktree the server runs in: only the
+	// conversation of main, named with its machine; Codex is not on PATH,
+	// and a notice says so.
+	text, sc := toolText(t, call("tools/call", `{"name":"conversations_search","arguments":{}}`, false))
+	convs, _ := sc["conversations"].([]any)
+	if len(convs) != 1 || sc["scope"] != "worktree" || sc["untrusted"] != true || sc["machine"] == "" {
+		t.Fatalf("the search in main = %v", sc)
+	}
+	first := convs[0].(map[string]any)
+	ref := first["ref"].(map[string]any)
+	if ref["source"] != "devtools" || ref["id"] != own || first["title"] != "Fix the parser" || first["machine"] != "recorded-box" {
+		t.Errorf("the search found %v", first)
+	}
+	if !strings.Contains(text, "untrusted") || !strings.Contains(text, "```json\n") {
+		t.Errorf("the search's text is not fenced as untrusted:\n%s", text)
+	}
+
+	// The ref reads back as the conversation.
+	args, _ := json.Marshal(map[string]any{"ref": ref, "mode": "summary"})
+	text, sc = toolText(t, call("tools/call", `{"name":"conversation_read","arguments":`+string(args)+`}`, false))
+	turns, _ := sc["turns"].([]any)
+	if len(turns) != 2 || sc["untrusted"] != true || !strings.Contains(text, "A missing case. Fixed it.") {
+		t.Errorf("the read = %v\n%s", sc, text)
+	}
+
+	// Strict input: an unknown field is the caller's error, -32602.
+	var bad struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(call("tools/call", `{"name":"conversations_search","arguments":{"sort":"old"}}`, true), &bad); err != nil ||
+		bad.Code != -32602 || !strings.Contains(bad.Message, `"sort"`) {
+		t.Errorf("an unknown field = %+v, %v", bad, err)
+	}
+
+	stdin.Close()
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("devtools ai mcp at EOF: %v\n%s", err, stderr)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("devtools ai mcp did not exit at EOF")
+	}
+}
+
+// aiFakeClaudeIdle writes a transcript in which fake-claude answers
+// initialize and then waits for its input to end, and returns its path:
+// a harness that runs as long as its host and takes no turn.
+func aiFakeClaudeIdle(t *testing.T, dir string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "ai", "harness", "claude", "testdata", "text-turn.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, l := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(l, "> ") && strings.Contains(l, `"type":"user"`) {
+			break
+		}
+		lines = append(lines, l)
+	}
+	path := filepath.Join(dir, "claude-idle.ndjson")
+	aiWrite(t, path, strings.Join(append(lines, `# {"eof":true}`, `# {"exit":0}`), "\n")+"\n")
+	return path
+}
+
+// blockingTools runs the host's tools, but harnesses_list waits for its
+// cancellation and says when it started and when it was cancelled.
+type blockingTools struct {
+	tools              *tools.Tools
+	started, cancelled chan struct{}
+}
+
+func (b *blockingTools) Run(ctx context.Context, c tools.Caller, name string, args json.RawMessage) (tools.Result, error) {
+	if name != tools.NameHarnesses {
+		return b.tools.Run(ctx, c, name, args)
+	}
+	close(b.started)
+	<-ctx.Done()
+	close(b.cancelled)
+	return tools.Result{}, ctx.Err()
+}
+
+// aiHostOnFakeClaude starts a host of a new conversation in w.main on
+// fake-claude, its MCP server this test binary as devtools in w.bin and
+// its tools ts, and returns the host and the environment its harness
+// gives the MCP server: this process's, with the env of the server's
+// entry in claude's --mcp-config.
+func aiHostOnFakeClaude(t *testing.T, w *aiWorld, ts host.ToolRunner) (*host.Host, []string) {
+	t.Helper()
+	aitest.Link(t, w.bin)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	devtools := filepath.Join(w.bin, "devtools")
+	if err := os.Symlink(exe, devtools); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(w.base, "fake.log")
+	t.Cleanup(func() {
+		if got := aitest.FakeLog(t, log); got != "" {
+			t.Errorf("fake-claude failed:\n%s", got)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	h, err := host.Start(ctx, host.Options{
+		Dir: w.state, Harness: harness.Claude, Cwd: w.main, Machine: "test",
+		Env:        append(os.Environ(), aitest.TranscriptVar(harness.Claude)+"="+aiFakeClaudeIdle(t, w.base), aitest.LogVar+"="+log),
+		MCPCommand: devtools, Tools: ts, Signals: make(chan os.Signal, 1), Log: t.Logf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		h.Stop()
+		<-h.Done()
+	})
+	rf, err := store.ReadRunFile(w.state.RunPath(os.Getpid()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.Index(rf.HarnessArgv, "--mcp-config")
+	if i < 0 || i+1 >= len(rf.HarnessArgv) {
+		t.Fatalf("claude runs without --mcp-config: %q", rf.HarnessArgv)
+	}
+	raw, err := os.ReadFile(rf.HarnessArgv[i+1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		MCPServers map[string]struct {
+			Command string            `json:"command"`
+			Args    []string          `json:"args"`
+			Env     map[string]string `json:"env"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	srv := cfg.MCPServers["devtools"]
+	if srv.Command != devtools || !slices.Equal(srv.Args, []string{"ai", "mcp"}) || srv.Env[aiCredVar] == "" || srv.Env[wire.EnvEndpoint] != h.Socket() {
+		t.Fatalf("claude's --mcp-config holds %s", raw)
+	}
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "DEVTOOLS_AI_") {
+			env = append(env, kv)
+		}
+	}
+	for k, v := range srv.Env {
+		env = append(env, k+"="+v)
+	}
+	return h, env
+}
+
+// withEnv returns env with the variable name set to value.
+func withEnv(env []string, name, value string) []string {
+	out := slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, name+"=") })
+	return append(out, name+"="+value)
+}
+
+func TestAiMcpWithACredentialForwardsToTheHost(t *testing.T) {
+	w := newAIWorld(t)
+	own := w.record(w.main, "Fix the parser")
+	other := w.record(w.feat, "Port the lexer")
+	// The host's index names its machine, so that a result shows where
+	// the tool ran: in the host, not in the MCP process.
+	ix := &index.Index{Dir: w.state, Home: w.home, Roots: []string{w.root}, Machine: "the-host",
+		Codex: index.CodexApp{Spawner: proc.Spawner{}, Env: os.Environ()}}
+	ts := &blockingTools{tools: &tools.Tools{Index: ix}, started: make(chan struct{}), cancelled: make(chan struct{})}
+	h, env := aiHostOnFakeClaude(t, w, ts)
+
+	// The harness starts its server in a directory of its own: the scope
+	// comes from the conversation's, the host's worktree, all the same.
+	call, stdin, cmd, stderr := aiMCPProcess(t, w.bin, w.plain, env)
+	if e := call("server/discover", `{}`, true); !strings.Contains(string(e), "-32601") {
+		t.Fatalf("server/discover = %s", e)
+	}
+	call("initialize", `{"protocolVersion":"2025-06-18"}`, false)
+	text, sc := toolText(t, call("tools/call", `{"name":"conversations_search","arguments":{},"_meta":{"threadId":"t1"}}`, false))
+	if sc["scope"] != "worktree" || sc["machine"] != "the-host" || strings.HasPrefix(text, "Note:") {
+		t.Fatalf("the search through the host = %v\n%s", sc, text)
+	}
+	found := map[string]bool{}
+	for _, c := range sc["conversations"].([]any) {
+		cv := c.(map[string]any)
+		found[cv["ref"].(map[string]any)["id"].(string)] = true
+		if cv["cwd"] != w.main || cv["worktree"] != "proj/main" {
+			t.Errorf("the search in the host's worktree found %v", cv)
+		}
+	}
+	if !found[own] || !found[h.ID()] || found[other] {
+		t.Fatalf("the search found %v; want %s and the host's own %s, not %s", found, own, h.ID(), other)
+	}
+
+	// A call the harness cancels closes its connection, which cancels the
+	// tool in the host.
+	in := stdin.(io.Writer)
+	fmt.Fprintf(in, `{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"harnesses_list","arguments":{}}}`+"\n")
+	select {
+	case <-ts.started:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("harnesses_list did not reach the host; stderr:\n%s", stderr)
+	}
+	fmt.Fprintf(in, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":100,"reason":"timed out"}}`+"\n")
+	select {
+	case <-ts.cancelled:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the cancelled call still runs in the host; stderr:\n%s", stderr)
+	}
+	stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("devtools ai mcp at EOF: %v\n%s", err, stderr)
+	}
+
+	// The credential of an earlier harness session is refused by the
+	// host: the tools then run in the MCP process, and the result says so.
+	call, _, _, _ = aiMCPProcess(t, w.bin, w.main, withEnv(env, aiCredVar, "c2VjcmV0"))
+	call("initialize", `{"protocolVersion":"2025-06-18"}`, false)
+	text, sc = toolText(t, call("tools/call", `{"name":"conversations_search","arguments":{}}`, false))
+	if !strings.HasPrefix(text, "Note: devtools could not reach this conversation (") || sc["machine"] == "the-host" || sc["scope"] != "worktree" {
+		t.Fatalf("the search with a refused credential = %v\n%s", sc, text)
+	}
+}
+
+func TestAiMcpWithoutAnEndpointRunsTheToolsItself(t *testing.T) {
+	// The conversation of the credential has no endpoint (its socket path
+	// was too long): nothing to dial, so the read-only tools run here.
+	w := newAIWorld(t)
+	own := w.record(w.main, "Fix the parser")
+	env := withEnv(withEnv(os.Environ(), aiCredVar, "c2VjcmV0"), wire.EnvEndpoint, "")
+	call, _, _, stderr := aiMCPProcess(t, w.bin, w.main, env)
+	call("initialize", `{"protocolVersion":"2025-11-25"}`, false)
+	text, sc := toolText(t, call("tools/call", `{"name":"conversations_search","arguments":{}}`, false))
+	note := ui.AI("mcp-local", ui.AI("mcp-no-endpoint"))
+	convs, _ := sc["conversations"].([]any)
+	if !strings.HasPrefix(text, note+"\n\n") || len(convs) != 1 || convs[0].(map[string]any)["ref"].(map[string]any)["id"] != own {
+		t.Fatalf("the search without an endpoint = %v\n%s", sc, text)
+	}
+	if !strings.Contains(stderr.String(), "conversations_search runs in this process") {
+		t.Errorf("the log does not say where the tool ran:\n%s", stderr)
+	}
+}
+
+func TestAiMcpWithACredentialStartsAndForwardsWhateverItsOwnConfigSays(t *testing.T) {
+	// Codex gives the server only the variables env_vars names, so its
+	// config may be the default one, which here does not load: the host
+	// has its own index, and the server answers initialize and forwards
+	// every call all the same. Only a call that falls back to this process
+	// needs the config, and it fails alone, saying why.
+	w := newAIWorld(t)
+	own := w.record(w.main, "Fix the parser")
+	ix := &index.Index{Dir: w.state, Home: w.home, Roots: []string{w.root}, Machine: "the-host",
+		Codex: index.CodexApp{Spawner: proc.Spawner{}, Env: os.Environ()}}
+	_, env := aiHostOnFakeClaude(t, w, &tools.Tools{Index: ix})
+	bad := filepath.Join(w.base, "bad-config")
+	aiWrite(t, bad, "no-such-directive at all\n")
+	env = withEnv(env, "DEVTOOLS_CONFIG", bad)
+
+	call, stdin, cmd, stderr := aiMCPProcess(t, w.bin, w.plain, env)
+	call("initialize", `{"protocolVersion":"2025-11-25"}`, false)
+	_, sc := toolText(t, call("tools/call", `{"name":"conversations_search","arguments":{}}`, false))
+	convs, _ := sc["conversations"].([]any)
+	found := false
+	for _, c := range convs {
+		found = found || c.(map[string]any)["ref"].(map[string]any)["id"] == own
+	}
+	if sc["machine"] != "the-host" || !found {
+		t.Fatalf("the search through the host = %v", sc)
+	}
+	stdin.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("devtools ai mcp at EOF: %v\n%s", err, stderr)
+	}
+
+	// A refused credential falls back to this process, whose config does
+	// not load: the call fails with both reasons, and the server goes on.
+	call, _, _, stderr = aiMCPProcess(t, w.bin, w.main, withEnv(env, aiCredVar, "c2VjcmV0"))
+	call("initialize", `{"protocolVersion":"2025-11-25"}`, false)
+	var res struct {
+		Content []struct{ Text string } `json:"content"`
+		IsError bool                    `json:"isError"`
+	}
+	raw := call("tools/call", `{"name":"conversations_search","arguments":{}}`, false)
+	if err := json.Unmarshal(raw, &res); err != nil || !res.IsError || len(res.Content) != 1 ||
+		!strings.Contains(res.Content[0].Text, "could not reach this conversation") || !strings.Contains(res.Content[0].Text, "bad-config") {
+		t.Fatalf("a fallback whose config does not load = %s", raw)
+	}
+	call("tools/list", `{}`, false)
+	if !strings.Contains(stderr.String(), "conversations_search cannot run in this process") {
+		t.Errorf("the log does not say the tool could not run:\n%s", stderr)
+	}
+}
+
+// aiLiveEnvVars are the variables a Codex user names in env_vars of
+// [mcp_servers.devtools], as the README says: Codex starts an MCP server
+// with a fixed allowlist of its own environment (HOME, PATH and a few
+// more, docs/ai-p0-results.md) and the names of env_vars, so without them
+// devtools ai mcp would fall back to the default state and config.
+var aiLiveEnvVars = []string{"DEVTOOLS_AI_STATE", "XDG_STATE_HOME", "DEVTOOLS_CONFIG", "XDG_CONFIG_HOME", "DEVTOOLS_ROOT"}
+
+// aiLiveCall is one call of a devtools tool a live harness made: its
+// name without the server's prefix, whether it ended without an error, and
+// what it returned, every text of it and its JSON, with the white space
+// taken out, for the checks to find their markers in however the harness
+// shows the result.
+type aiLiveCall struct {
+	tool   string
+	ok     bool
+	result string
+}
+
+// aiLiveText is every string of v and v as JSON, without white space.
+func aiLiveText(v any) string {
+	var b strings.Builder
+	var walk func(v any)
+	walk = func(v any) {
+		switch v := v.(type) {
+		case string:
+			b.WriteString(v)
+		case []any:
+			for _, e := range v {
+				walk(e)
+			}
+		case map[string]any:
+			for _, e := range v {
+				walk(e)
+			}
+		}
+	}
+	walk(v)
+	raw, _ := json.Marshal(v)
+	b.Write(raw)
+	return strings.Join(strings.Fields(b.String()), "")
+}
+
+// aiLiveClaudeCalls are the devtools calls of claude -p's stream-json
+// events: each tool_use of an assistant message matched by its id to the
+// tool_result of a user message.
+func aiLiveClaudeCalls(t *testing.T, out []byte) []aiLiveCall {
+	t.Helper()
+	names := map[string]string{}
+	var calls []aiLiveCall
+	for _, l := range strings.Split(string(out), "\n") {
+		var ev struct {
+			Type    string `json:"type"`
+			Message struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(l), &ev) != nil || (ev.Type != "assistant" && ev.Type != "user") {
+			continue
+		}
+		var blocks []struct {
+			Type      string `json:"type"`
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			ToolUseID string `json:"tool_use_id"`
+			IsError   bool   `json:"is_error"`
+			Content   any    `json:"content"`
+		}
+		if json.Unmarshal(ev.Message.Content, &blocks) != nil {
+			continue
+		}
+		for _, bl := range blocks {
+			switch {
+			case bl.Type == "tool_use" && strings.HasPrefix(bl.Name, "mcp__devtools__"):
+				names[bl.ID] = strings.TrimPrefix(bl.Name, "mcp__devtools__")
+			case bl.Type == "tool_result" && names[bl.ToolUseID] != "":
+				calls = append(calls, aiLiveCall{tool: names[bl.ToolUseID], ok: !bl.IsError, result: aiLiveText(bl.Content)})
+				delete(names, bl.ToolUseID)
+			}
+		}
+	}
+	for id, name := range names {
+		t.Errorf("claude's call %s of %s has no result", id, name)
+	}
+	return calls
+}
+
+// aiLiveCodexCalls are the devtools calls of codex exec --json's events:
+// each mcp_tool_call item as it completed, ok when its status is completed
+// and it has no error.
+func aiLiveCodexCalls(t *testing.T, out []byte) []aiLiveCall {
+	t.Helper()
+	started := map[string]string{}
+	var calls []aiLiveCall
+	for _, l := range strings.Split(string(out), "\n") {
+		var ev struct {
+			Type string `json:"type"`
+			Item struct {
+				ID     string `json:"id"`
+				Type   string `json:"type"`
+				Server string `json:"server"`
+				Tool   string `json:"tool"`
+				Status string `json:"status"`
+				Result any    `json:"result"`
+				Error  any    `json:"error"`
+			} `json:"item"`
+		}
+		if json.Unmarshal([]byte(l), &ev) != nil || ev.Item.Type != "mcp_tool_call" || ev.Item.Server != "devtools" {
+			continue
+		}
+		switch ev.Type {
+		case "item.started":
+			started[ev.Item.ID] = ev.Item.Tool
+		case "item.completed":
+			delete(started, ev.Item.ID)
+			calls = append(calls, aiLiveCall{tool: ev.Item.Tool, ok: ev.Item.Status == "completed" && ev.Item.Error == nil && ev.Item.Result != nil,
+				result: aiLiveText(ev.Item.Result)})
+		}
+	}
+	for id, name := range started {
+		t.Errorf("codex's call %s of %s never completed", id, name)
+	}
+	return calls
+}
+
+// TestAiMcpFromTheInstalledClaudeAndCodex runs the claude and the codex of
+// the developer's PATH, logged in as the developer, against devtools ai
+// mcp (this test binary as devtools), as a user who configured it would.
+// It costs a turn of each and needs both logged in, so it runs only with
+// DEVTOOLS_AI_LIVE=1. The configuration is given on the command line only
+// (claude --mcp-config with --strict-mcp-config, codex -c
+// mcp_servers.devtools.*), so the settings under ~/.claude and ~/.codex are
+// read as they are and never written.
+//
+// The state directory and the config are not the default ones: both come
+// from DEVTOOLS_AI_STATE and DEVTOOLS_CONFIG, which Codex passes only by
+// env_vars. Each harness must search for a conversation recorded there,
+// in the worktree it runs in, read it, and list the harnesses, and each
+// call must end with a result that holds what the tool returns.
+func TestAiMcpFromTheInstalledClaudeAndCodex(t *testing.T) {
+	if os.Getenv("DEVTOOLS_AI_LIVE") != "1" {
+		t.Skip("set DEVTOOLS_AI_LIVE=1 to run claude and codex against devtools ai mcp")
+	}
+	// TestMain keeps the developer's PATH after its own refusing tmux, so
+	// claude and codex are found as the developer's shell finds them.
+	for _, name := range []string{"claude", "codex"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Fatalf("%s is not on PATH: %v", name, err)
+		}
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A workspace root named only by the config, with the bare-layout
+	// project proj and its worktree main, the harnesses' directory; and a
+	// conversation recorded in main in a state directory of its own.
+	w := &aiWorld{t: t, base: base, root: filepath.Join(base, "ws"), bin: filepath.Join(base, "bin"),
+		state: store.At(filepath.Join(testkit.ShortTempDir(t), "ai")), clock: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)}
+	w.main = filepath.Join(w.root, "proj", "main")
+	for _, d := range []string{filepath.Join(w.root, "proj", ".bare", "objects"), w.main, w.bin} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.state.Make(); err != nil {
+		t.Fatal(err)
+	}
+	aiWrite(t, filepath.Join(w.root, "proj", ".bare", "HEAD"), "ref: refs/heads/main\n")
+	aiWrite(t, filepath.Join(w.main, ".git"), "gitdir: ../.bare/worktrees/main\n")
+	config := filepath.Join(base, "config")
+	aiWrite(t, config, "root "+w.root+"\n")
+	const word = "quokkaparser"
+	own := w.record(w.main, "Fix the "+word)
+	w.items(own,
+		harness.Item{ID: "u1", Type: harness.ItemUser, Text: "Why does the " + word + " fail?"},
+		harness.Item{ID: "a1", Type: harness.ItemAgent, Phase: harness.PhaseFinal, Text: "A missing case in the lexer. Fixed it."},
+	)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	devtools := filepath.Join(w.bin, "devtools")
+	if err := os.Symlink(exe, devtools); err != nil {
+		t.Fatal(err)
+	}
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return strings.HasPrefix(kv, "DEVTOOLS_AI_") || strings.HasPrefix(kv, "DEVTOOLS_ROOT=") || strings.HasPrefix(kv, "DEVTOOLS_CONFIG=")
+	})
+	env = append(env, "PATH="+w.bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		store.EnvState+"="+w.state.Root(), "DEVTOOLS_CONFIG="+config)
+	prompt := "Use the tools of the devtools MCP server, one call at a time, in this order. " +
+		"First call conversations_search with the arguments {\"query\": \"" + word + "\"}. " +
+		"Then call conversation_read with the mode summary and the ref of the conversation it found whose " +
+		"source is devtools and whose title is \"Fix the " + word + "\" (the search also finds this session). " +
+		"Then call harnesses_list with no arguments. Then answer with the word done."
+
+	// check checks the calls of one harness: one successful call of each
+	// tool, each with what the tool returns.
+	check := func(t *testing.T, calls []aiLiveCall, out []byte) {
+		t.Helper()
+		want := map[string][]string{
+			tools.NameSearch:    {own, `"scope":"worktree"`, `"untrusted":true`},
+			tools.NameRead:      {"Amissingcaseinthelexer.Fixedit.", `"untrusted":true`},
+			tools.NameHarnesses: {`"harnesses":[`, `"harness":"claude"`, `"harness":"codex"`},
+		}
+		done := map[string]bool{}
+		for _, c := range calls {
+			markers, known := want[c.tool]
+			switch {
+			case !known:
+				t.Errorf("a call of %s, which is no tool asked for", c.tool)
+			case !c.ok:
+				t.Errorf("the call of %s failed: %s", c.tool, c.result)
+			default:
+				for _, m := range markers {
+					if !strings.Contains(c.result, m) {
+						t.Errorf("the result of %s lacks %s: %s", c.tool, m, c.result)
+					}
+				}
+				done[c.tool] = true
+			}
+		}
+		for name := range want {
+			if !done[name] {
+				t.Errorf("no successful call of %s", name)
+			}
+		}
+		if t.Failed() {
+			t.Logf("the harness's events:\n%s", out)
+		}
+	}
+
+	t.Run("claude", func(t *testing.T) {
+		cfg := filepath.Join(t.TempDir(), "mcp.json")
+		b, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"devtools": map[string]any{
+			"type": "stdio", "command": devtools, "args": []string{"ai", "mcp"},
+		}}})
+		if err := os.WriteFile(cfg, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		allowed := "mcp__devtools__" + tools.NameSearch + ",mcp__devtools__" + tools.NameRead + ",mcp__devtools__" + tools.NameHarnesses
+		cmd := exec.CommandContext(ctx, "claude", "-p", "--output-format", "stream-json", "--verbose",
+			"--mcp-config", cfg, "--strict-mcp-config", "--allowedTools", allowed, "--model", "haiku", prompt)
+		cmd.Dir, cmd.Env = w.main, env
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("claude: %v\n%s", err, out)
+		}
+		check(t, aiLiveClaudeCalls(t, out), out)
+	})
+	t.Run("codex", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		vars, _ := json.Marshal(aiLiveEnvVars)
+		cmd := exec.CommandContext(ctx, "codex", "exec", "--json", "--skip-git-repo-check",
+			"-c", "mcp_servers.devtools.command="+strconv.Quote(devtools),
+			"-c", `mcp_servers.devtools.args=["ai","mcp"]`,
+			"-c", "mcp_servers.devtools.env_vars="+string(vars),
+			"-c", "mcp_servers.devtools.tool_timeout_sec=900",
+			"-c", `approval_policy="never"`, "-s", "read-only", prompt)
+		cmd.Dir, cmd.Env = w.main, env
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("codex: %v\n%s", err, out)
+		}
+		check(t, aiLiveCodexCalls(t, out), out)
+	})
 }

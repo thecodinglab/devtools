@@ -722,6 +722,23 @@ func Message(kind string, args ...string) string {
 //	busy, no-record                                     the conversation's id
 //	no-harness     the name asked for
 //	not-started    the harness's name, the reason
+//	switched       the harness taking over, its model ("" when not known): the divider
+//	picker-title, picker-default, picker-last, picker-current, picker-listing, hint-picker   the harness picker
+//	ask-title      the harness switched to: the dialog of a switch while a turn runs
+//	ask-text, ask-wait, ask-interrupt, hint-ask                                 that dialog
+//	switching      the harness switched to: the notice of a switch that began
+//	not-switched, no-models                             notices: the reason
+//	same-harness   the harness's name: the notice of a switch to the harness that runs
+//	switching-already, harness-usage                    notices
+//	resume-title, resume-placeholder, hint-resume, searching   the conversation picker
+//	scope          the scope's kind: worktree, project, directory or all
+//	badge          the harness's name: its badge in the picker
+//	found          the number of conversations the picker lists
+//	found-more     the number shown when more matched
+//	resume-usage, no-search                             notices of /resume
+//	mcp-failed     the harness's name, its reason: the notice of a devtools MCP server that did not start
+//	mcp-local      the reason: the note before a result of devtools ai mcp that ran without its conversation
+//	mcp-no-endpoint none: that reason when the conversation has no endpoint
 func AI(kind string, args ...string) string {
 	arg := func(i int) string { return need("AI", kind, args, i) }
 	switch kind {
@@ -830,12 +847,161 @@ func AI(kind string, args ...string) string {
 		return oneLine(arg(0)) + " is not a conversation id."
 	case "busy":
 		return "Conversation " + arg(0) + " is open in another devtools ai. Close it there first."
+	case "adopting":
+		return "Another devtools ai is opening this session of " + harnessName(arg(0)) + " now. Try again once it has started."
 	case "no-record":
 		return "There is no conversation " + arg(0) + " on this machine."
 	case "no-harness":
 		return "There is no harness " + oneLine(arg(0)) + ". Use claude or codex."
 	case "not-started":
 		return harnessName(arg(0)) + " could not be started: " + oneLine(arg(1))
+	case "switched":
+		if m := oneLine(arg(1)); m != "" {
+			return harnessName(arg(0)) + " takes over with " + m
+		}
+		return harnessName(arg(0)) + " takes over"
+	case "picker-title":
+		return "Switch harness"
+	case "picker-default":
+		return "its default model"
+	case "picker-last":
+		return "the model it used last"
+	case "picker-current":
+		return "runs now"
+	case "picker-listing":
+		return "Listing the models…"
+	case "hint-picker":
+		return "up and down choose, enter switches, esc closes"
+	case "ask-title":
+		return "Switch to " + harnessName(arg(0))
+	case "ask-text":
+		return "A turn is running. Wait for it to end, or interrupt it?"
+	case "ask-wait":
+		return "Wait for the turn"
+	case "ask-interrupt":
+		return "Interrupt it"
+	case "hint-ask":
+		return "left and right choose, enter switches, esc cancels"
+	case "switching":
+		return "Switching to " + harnessName(arg(0)) + "…"
+	case "not-switched":
+		return "Not switched: " + oneLine(arg(0))
+	case "no-models":
+		return "The models could not be listed: " + oneLine(arg(0))
+	case "same-harness":
+		return "The conversation runs on " + harnessName(arg(0)) + " already."
+	case "switching-already":
+		return "A switch of harness is running already."
+	case "harness-usage":
+		return "Use /harness to choose, or /harness claude|codex [model]."
+	case "resume-title":
+		return "Resume a conversation"
+	case "resume-placeholder":
+		return "Type to search the titles and messages"
+	case "hint-resume":
+		return "tab changes the scope, up and down choose, enter resumes, esc cancels"
+	case "searching":
+		return "Searching…"
+	case "scope":
+		switch arg(0) {
+		case "worktree", "project", "directory", "all":
+			return arg(0)
+		}
+		panic("ui.AI: unknown scope " + strconv.Quote(arg(0)))
+	case "badge":
+		switch arg(0) {
+		case "claude", "codex":
+			return arg(0)
+		}
+		return oneLine(arg(0))
+	case "found":
+		return plural(arg(0), "conversation", "conversations")
+	case "found-more":
+		return "The newest " + count(arg(0)) + " are shown; type to narrow the search."
+	case "found-next":
+		return "The newest " + count(arg(0)) + " are shown; going down past the last shows more."
+	case "loading-more":
+		return "Loading more…"
+	case "resume-usage":
+		return "Use /resume alone, then choose the conversation."
+	case "no-search":
+		return "Conversations cannot be searched here."
+	// devtools ai list, search and read
+	case "col-title":
+		return "title"
+	case "col-harnesses":
+		return "harness"
+	case "col-updated":
+		return "updated"
+	case "col-place":
+		return "place"
+	case "col-ref":
+		return "ref"
+	case "untitled":
+		return "(untitled)"
+	case "none-found":
+		return "No conversations found."
+	case "more-found":
+		return "Only the newest " + count(arg(0)) + " are shown; --limit shows up to " + count(arg(1)) + "."
+	case "source":
+		if arg(0) == "devtools" {
+			return "devtools ai"
+		}
+		return harnessName(arg(0))
+	case "notice-failed":
+		return "The conversations of " + AI("source", arg(0)) + " could not be listed: " + oneLine(arg(1))
+	case "notice-cut":
+		return "Some conversations of " + AI("source", arg(0)) + " may be missing: " + oneLine(arg(1))
+	case "not-listed":
+		return "The conversations could not be listed: " + oneLine(arg(0))
+	case "no-scope":
+		return "There is no scope " + oneLine(arg(0)) + ". Use worktree, project, directory or all."
+	case "dir-scope":
+		return "--dir goes with --scope directory only."
+	case "no-project":
+		return oneLine(arg(0)) + " is not inside a project. Use --scope directory or --scope all."
+	case "bad-limit":
+		return "--limit takes a number from 1 to " + count(arg(0)) + "."
+	case "no-query":
+		return "Give the text to search for: devtools ai search <query>."
+	case "not-a-ref":
+		return oneLine(arg(0)) + " is not a conversation. Use a devtools id, claude:<id> or codex:<id>."
+	case "no-mode":
+		return "There is no mode " + oneLine(arg(0)) + ". Use summary or transcript."
+	case "bad-from-turn":
+		return "--from-turn takes a turn number, 0 or more."
+	case "bad-max-bytes":
+		return "--max-bytes takes a number from 1 to " + count(arg(0)) + "."
+	case "not-read":
+		return oneLine(arg(0)) + " could not be read: " + oneLine(arg(1))
+	case "read-you":
+		return "You"
+	case "read-no-turns":
+		return "The conversation has no messages from here."
+	case "read-more":
+		// The command that goes on: the ref, the next turn, and the mode,
+		// the byte budget and, when arg(4) is "json", --json of the read
+		// that was cut, so that the next page reads as this one did.
+		more := "More follows: devtools ai read " + oneLine(arg(0)) + " --mode " + oneLine(arg(2)) +
+			" --from-turn " + arg(1) + " --max-bytes " + arg(3)
+		if arg(4) == "json" {
+			more += " --json"
+		}
+		return more
+	case "read-turn-cut":
+		return "The last turn was longer than --max-bytes and was cut; a larger --max-bytes, up to " + arg(0) + ", gives more of it."
+	case "read-turn-cut-max":
+		return "The last turn was longer than the most a read gives, " + arg(0) + " bytes, and was cut."
+	case "read-cut":
+		return "Part of the conversation was too long to read; its earliest or latest turns may be missing."
+	case "mcp-local":
+		return "Note: devtools could not reach this conversation (" + oneLine(arg(0)) + "), so this tool ran on its own, as for a harness outside devtools ai."
+	case "mcp-no-endpoint":
+		return "it has no endpoint"
+	case "mcp-no-local":
+		return "devtools could not reach this conversation (" + oneLine(arg(0)) + "), and the tools cannot run on their own either: " + oneLine(arg(1))
+	case "mcp-failed":
+		return "The devtools tools did not start in " + harnessName(arg(0)) + ": " + oneLine(arg(1))
 	}
 	panic("ui.AI: unknown kind " + strconv.Quote(kind))
 }
@@ -850,6 +1016,40 @@ func harnessName(name string) string {
 		return "Codex"
 	}
 	return oneLine(name)
+}
+
+// AIUpdated is when a conversation of devtools ai list last changed, in
+// local time to the minute: "2026-12-10 14:05".
+func AIUpdated(t time.Time) string {
+	if t.IsZero() {
+		return "-"
+	}
+	return t.Local().Format("2006-01-02 15:04")
+}
+
+// AIAgo is how long ago a conversation of the picker last changed, d
+// before now: "just now" below a minute, then "5m ago", "3h ago" below a
+// day, "4d ago" below 60 days, "5mo ago" below two years and "3y ago";
+// "-" for a time not known (a d below zero is a clock that went back,
+// and reads "just now").
+func AIAgo(d time.Duration, known bool) string {
+	if !known {
+		return "-"
+	}
+	day := 24 * time.Hour
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return strconv.Itoa(int(d/time.Minute)) + "m ago"
+	case d < day:
+		return strconv.Itoa(int(d/time.Hour)) + "h ago"
+	case d < 60*day:
+		return strconv.Itoa(int(d/day)) + "d ago"
+	case d < 730*day:
+		return strconv.Itoa(int(d/(30*day))) + "mo ago"
+	}
+	return strconv.Itoa(int(d/(365*day))) + "y ago"
 }
 
 // AIDuration is how long a tool ran or runs: "0.4s" and "9.5s" below ten

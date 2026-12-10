@@ -112,7 +112,9 @@ const devtoolsWrapped = ".devtools-wrapped"
 // isAI is the devtools ai row of the identity table (section 6 of
 // docs/ai-plan.md): a devtools process that runs a conversation's host
 // here, which is devtools ai with no subcommand or with a prompt, and
-// devtools ai resume <id>. The process is named devtools or by its
+// devtools ai resume with an id or without one (the conversation picker,
+// then the host of the conversation picked, in the same process). The
+// process is named devtools or by its
 // wrapper, or its argv[0] is devtools (a wrapper that keeps argv[0]).
 // Every other devtools ai command (aiCommands) and every other devtools
 // command is not an agent: they come and go without a conversation on the
@@ -174,7 +176,7 @@ func isAI(p Proc) bool {
 		return true // devtools ai, devtools ai -- <prompt>
 	case words[1] == "resume":
 		// The flags of devtools ai are not those of its resume.
-		return !aiFlag && len(words)-2+len(rest) == 1
+		return !aiFlag && len(words)-2+len(rest) <= 1
 	case aiCommands[words[1]]:
 		return false
 	}
@@ -193,7 +195,7 @@ var aiFlags = map[string]bool{"--harness": true, "--model": true}
 // count: a word that is not one is the start of a prompt. Each subcommand
 // the plan adds (list, search, read, send, harnesses, mcp, host) goes here
 // when it is registered; the test of internal/cli fails until it does.
-var aiCommands = map[string]bool{}
+var aiCommands = map[string]bool{"list": true, "search": true, "read": true, "mcp": true}
 
 // firstArgs returns at most n arguments after argv[0].
 func firstArgs(args []string, n int) []string {

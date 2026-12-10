@@ -1,0 +1,12 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 16,
+    "kind": "segment",
+    "segment": {
+      "harness": "codex",
+      "model": "gpt-6-luna",
+      "at_item": 12
+    }
+  }
+}

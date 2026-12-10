@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
+	"devtools/internal/ai/tools"
 	"devtools/internal/ai/wire"
 	"devtools/internal/proto"
 )
@@ -183,8 +187,14 @@ func TestTheEndpointWantsHelloFirstAndAsAViewAndRefusesWhatIsNotThereYet(t *test
 	cl.Close()
 
 	cl, _ = wire.Dial(ctx, h.Socket())
-	if err := cl.Call(ctx, wire.Hello{Version: wire.Version, Role: wire.RoleTool, Credential: "x"}, nil); code(err) != proto.CodeUnsupported {
-		t.Fatalf("a hello with a credential = %v", err)
+	if _, err := cl.HelloTool(ctx, "x"); code(err) != wire.CodeCredential {
+		t.Fatalf("a tool's hello with a wrong credential = %v", err)
+	}
+	cl.Close()
+
+	cl, _ = wire.Dial(ctx, h.Socket())
+	if err := cl.Call(ctx, wire.Hello{Version: wire.Version, Role: wire.RoleView, Credential: "x"}, nil); code(err) != proto.CodeInvalid {
+		t.Fatalf("a view's hello with a credential = %v", err)
 	}
 	cl.Close()
 
@@ -199,9 +209,6 @@ func TestTheEndpointWantsHelloFirstAndAsAViewAndRefusesWhatIsNotThereYet(t *test
 		t.Fatalf("a second hello = %v", err)
 	}
 	cl = dial(t, h)
-	if err := cl.Call(ctx, wire.Switch{Harness: harness.Codex}, nil); code(err) != proto.CodeUnsupported {
-		t.Fatalf("ai.switch = %v", err)
-	}
 	if err := cl.Call(ctx, wire.Tool{Name: "x"}, nil); code(err) != proto.CodeUnsupported {
 		t.Fatalf("ai.tool = %v", err)
 	}
@@ -310,5 +317,425 @@ func TestTheChunksOfAnItemReadByIdAreOfOneSnapshot(t *testing.T) {
 	}
 	if it, err := other.Item(ctx, "c1"); err != nil || it.State != harness.ItemDone || it.Output != done.Output {
 		t.Fatalf("the item read by id is %s with %d bytes of output (%v)", it.State, len(it.Output), err)
+	}
+}
+
+func TestAiSwitchOverTheEndpointSwitchesTheHarness(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	code := func(err error) string {
+		var we *wire.Error
+		if errors.As(err, &we) {
+			return we.Code
+		}
+		return fmt.Sprint(err)
+	}
+	cl := dial(t, h)
+	if err := cl.Watch(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// What cannot be switched to, each with its code.
+	if err := cl.Switch(ctx, conv.SwitchTo{Harness: harness.Claude}); code(err) != wire.CodeSameHarness {
+		t.Fatalf("a switch to the harness that runs = %v", err)
+	}
+	if err := cl.Switch(ctx, conv.SwitchTo{Harness: "gemini"}); code(err) != wire.CodeNoHarness {
+		t.Fatalf("a switch to no harness = %v", err)
+	}
+	// A switch while another waits for the running turn.
+	ref, err := cl.Send(ctx, harness.Input{Text: "long"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude := f.claude.Started()[0]
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnStarted}})
+	remoteUntil(t, cl, "working", func(ev conv.Event) bool { return ev.Kind == conv.KindStatus && ev.Status == conv.Working })
+	waiting := dial(t, h)
+	done := make(chan error, 1)
+	go func() { done <- waiting.Switch(ctx, conv.SwitchTo{Harness: harness.Codex, Model: "gpt-6-luna"}) }()
+	waitFor(t, "the switch to wait", func() bool {
+		busy := false
+		h.do(ctx, func() { busy = h.sw != nil })
+		return busy
+	})
+	if err := cl.Switch(ctx, conv.SwitchTo{Harness: harness.Codex}); code(err) != wire.CodeSwitching {
+		t.Fatalf("a switch while another runs = %v", err)
+	}
+
+	// The turn ends; the switch answers ok once codex runs, and a watcher
+	// sees where the new segment begins.
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	if err := <-done; err != nil {
+		t.Fatalf("ai.switch = %v", err)
+	}
+	ev := remoteUntil(t, cl, "the segment", func(ev conv.Event) bool { return ev.Kind == conv.KindSegment })
+	if ev.Segment == nil || ev.Segment.Harness != harness.Codex || ev.Segment.Model != "gpt-6-luna" {
+		t.Fatalf("the segment event says %+v", ev.Segment)
+	}
+	if o := f.codex.Options(); len(o) != 1 || o[0].Model != "gpt-6-luna" {
+		t.Fatalf("codex started with %+v", o)
+	}
+	st, err := cl.State(ctx)
+	if err != nil || st.State.Harness != harness.Codex || len(st.State.Segments) != 2 {
+		t.Fatalf("the state after the switch is on %s with the segments %+v (%v)", st.State.Harness, st.State.Segments, err)
+	}
+	w, err := dial(t, h).Hello(ctx)
+	if code(err) != wire.CodeHello { // dial said hello already
+		t.Fatalf("a second hello = %+v, %v", w, err)
+	}
+	fresh, err := wire.Dial(ctx, h.Socket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	if w, err := fresh.Hello(ctx); err != nil || w.Harness != harness.Codex {
+		t.Fatalf("the welcome after the switch = %+v, %v", w, err)
+	}
+}
+
+// credentialOf returns the credential the last start of d gave the
+// devtools MCP server.
+func credentialOf(t *testing.T, d *harness.FakeDriver) string {
+	t.Helper()
+	o := lastOptions(t, d)
+	if len(o.MCP) != 1 || o.MCP[0].Env[wire.EnvCred] == "" {
+		t.Fatalf("%s got no devtools MCP server with a credential: %+v", d.Harness, o.MCP)
+	}
+	return o.MCP[0].Env[wire.EnvCred]
+}
+
+// toolHello dials h and says hello as a tool with cred; the connection is
+// closed when the test ends.
+func toolHello(t *testing.T, h *Host, cred string) (*wire.Client, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cl, err := wire.Dial(ctx, h.Socket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cl.Close() })
+	_, err = cl.HelloTool(ctx, cred)
+	return cl, err
+}
+
+// codeOf is the code of a wire error, the error's text otherwise.
+func codeOf(err error) string {
+	var we *wire.Error
+	if errors.As(err, &we) {
+		return we.Code
+	}
+	if err == nil {
+		return "no error"
+	}
+	return err.Error()
+}
+
+// fakeTools is a ToolRunner that records its calls and answers with run.
+type fakeTools struct {
+	mu    sync.Mutex
+	calls []fakeToolCall
+	run   func(ctx context.Context, name string) (tools.Result, error)
+}
+
+type fakeToolCall struct {
+	caller tools.Caller
+	name   string
+	args   string
+}
+
+func (f *fakeTools) Run(ctx context.Context, c tools.Caller, name string, args json.RawMessage) (tools.Result, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, fakeToolCall{c, name, string(args)})
+	f.mu.Unlock()
+	return f.run(ctx, name)
+}
+
+func (f *fakeTools) recorded() []fakeToolCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
+func TestAToolHelloWithAWrongCredentialIsRefused(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	cred := credentialOf(t, f.claude)
+	wrong := []byte(cred)
+	wrong[0] ^= 1
+	for _, c := range []string{"", "x", string(wrong), cred + "A"} {
+		if _, err := toolHello(t, h, c); codeOf(err) != wire.CodeCredential {
+			t.Fatalf("a tool's hello with the credential %q = %v", c, err)
+		}
+	}
+	cl, err := toolHello(t, h, cred)
+	if err != nil {
+		t.Fatalf("a tool's hello with the credential of the harness = %v", err)
+	}
+	// A tool's connection runs tools and nothing else.
+	ctx := context.Background()
+	if _, err := cl.State(ctx); codeOf(err) != proto.CodeUnsupported {
+		t.Fatalf("ai.state on a tool's connection = %v", err)
+	}
+	if _, err := cl.Send(ctx, harness.Input{Text: "x"}); codeOf(err) != proto.CodeUnsupported {
+		t.Fatalf("ai.send on a tool's connection = %v", err)
+	}
+}
+
+func TestTheCredentialOfTheHarnessBeforeASwitchIsRefused(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	before := credentialOf(t, f.claude)
+	switchTo(t, h, conv.SwitchTo{Harness: harness.Codex})
+	after := credentialOf(t, f.codex)
+	if _, err := toolHello(t, h, before); codeOf(err) != wire.CodeCredential {
+		t.Fatalf("the credential of claude after the switch to codex = %v", err)
+	}
+	if _, err := toolHello(t, h, after); err != nil {
+		t.Fatalf("the credential of codex after the switch = %v", err)
+	}
+	switchTo(t, h, conv.SwitchTo{Harness: harness.Claude})
+	if _, err := toolHello(t, h, after); codeOf(err) != wire.CodeCredential {
+		t.Fatalf("the credential of codex after the switch back = %v", err)
+	}
+	if again := credentialOf(t, f.claude); again == before {
+		t.Fatal("claude got its old credential again")
+	} else if _, err := toolHello(t, h, again); err != nil {
+		t.Fatalf("the credential of the new claude = %v", err)
+	}
+}
+
+func TestAToolConnectionKeptOpenAcrossASwitchRunsNoMoreCalls(t *testing.T) {
+	// The connection of claude's MCP process said hello while claude ran
+	// the conversation; after the switch to codex it may still be open,
+	// and its calls are refused as its hello would be now.
+	f := newFakes()
+	o := options(t, f)
+	ft := &fakeTools{run: func(ctx context.Context, name string) (tools.Result, error) {
+		return tools.Result{Text: "ran"}, nil
+	}}
+	o.Tools = ft
+	h := start(t, o)
+	cl, err := toolHello(t, h, credentialOf(t, f.claude))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if reply, err := cl.Tool(ctx, wire.Tool{Name: "conversations_search"}); err != nil || reply.Text != "ran" {
+		t.Fatalf("the call before the switch = %+v, %v", reply, err)
+	}
+	switchTo(t, h, conv.SwitchTo{Harness: harness.Codex})
+	if reply, err := cl.Tool(ctx, wire.Tool{Name: "conversations_search"}); codeOf(err) != wire.CodeCredential {
+		t.Fatalf("a call of claude's connection after the switch = %+v, %v", reply, err)
+	}
+	if n := len(ft.recorded()); n != 1 {
+		t.Fatalf("the tools ran %d times, want only the call before the switch", n)
+	}
+	// codex's own connection runs its calls.
+	cx, err := toolHello(t, h, credentialOf(t, f.codex))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := cx.Tool(ctx, wire.Tool{Name: "conversations_search"}); err != nil || reply.Text != "ran" {
+		t.Fatalf("a call of codex's connection = %+v, %v", reply, err)
+	}
+}
+
+func TestAToolCallRunsInTheHostWithItsConversationAsCaller(t *testing.T) {
+	f := newFakes()
+	o := options(t, f)
+	ft := &fakeTools{run: func(ctx context.Context, name string) (tools.Result, error) {
+		switch name {
+		case "conversations_search":
+			return tools.Result{Text: "One conversation.", Value: map[string]any{"scope": "worktree"}}, nil
+		case "harnesses_list":
+			return tools.Result{}, errors.New("codex could not be probed")
+		}
+		return tools.Result{}, fmt.Errorf("%w %q", tools.ErrUnknownTool, name)
+	}}
+	o.Tools = ft
+	h := start(t, o)
+	cl, err := toolHello(t, h, credentialOf(t, f.claude))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	reply, err := cl.Tool(ctx, wire.Tool{Name: "conversations_search", Arguments: json.RawMessage(`{"query":"parser"}`),
+		Meta: json.RawMessage(`{"claudecode/toolUseId":"toolu_01"}`)})
+	if err != nil || reply.Text != "One conversation." || string(reply.Result) != `{"scope":"worktree"}` || reply.IsError {
+		t.Fatalf("the call = %+v, %v", reply, err)
+	}
+	calls := ft.recorded()
+	want := fakeToolCall{caller: tools.Caller{Conversation: h.ID(), Cwd: o.Cwd}, name: "conversations_search", args: `{"query":"parser"}`}
+	if len(calls) != 1 || calls[0] != want {
+		t.Fatalf("the tools ran %+v, want %+v", calls, want)
+	}
+
+	// A tool that fails is a result the model reads; a name that is no
+	// tool is the caller's error.
+	if reply, err := cl.Tool(ctx, wire.Tool{Name: "harnesses_list"}); err != nil || !reply.IsError || reply.Text != "codex could not be probed" {
+		t.Fatalf("a failing tool = %+v, %v", reply, err)
+	}
+	if _, err := cl.Tool(ctx, wire.Tool{Name: "rm"}); codeOf(err) != proto.CodeInvalid {
+		t.Fatalf("no such tool = %v", err)
+	}
+	// A view cannot call tools.
+	if err := dial(t, h).Call(ctx, wire.Tool{Name: "conversations_search"}, nil); codeOf(err) != proto.CodeUnsupported {
+		t.Fatalf("ai.tool from a view = %v", err)
+	}
+}
+
+func TestAToolResultLargerThanTheWireIsAnErrorAndTheConnectionGoesOn(t *testing.T) {
+	// The tools keep their results within tools.MaxResult; a runner that
+	// does not gets an error the MCP process can pass on, rather than a
+	// connection closed under it.
+	f := newFakes()
+	o := options(t, f)
+	o.Tools = &fakeTools{run: func(ctx context.Context, name string) (tools.Result, error) {
+		if name == "big" {
+			return tools.Result{Text: strings.Repeat("x", proto.MaxMessage)}, nil
+		}
+		return tools.Result{Text: "small"}, nil
+	}}
+	h := start(t, o)
+	cl, err := toolHello(t, h, credentialOf(t, f.claude))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	var we *wire.Error
+	if _, err := cl.Tool(ctx, wire.Tool{Name: "big"}); !errors.As(err, &we) || we.Code != proto.CodeInternal || !strings.Contains(we.Text, "larger than the wire takes") {
+		t.Fatalf("a result larger than the wire = %v", err)
+	}
+	if reply, err := cl.Tool(ctx, wire.Tool{Name: "next"}); err != nil || reply.Text != "small" {
+		t.Fatalf("the call after it on the same connection = %+v, %v", reply, err)
+	}
+}
+
+func TestClosingTheConnectionCancelsARunningToolCall(t *testing.T) {
+	f := newFakes()
+	o := options(t, f)
+	running, cancelled := make(chan struct{}), make(chan struct{})
+	o.Tools = &fakeTools{run: func(ctx context.Context, name string) (tools.Result, error) {
+		close(running)
+		<-ctx.Done()
+		close(cancelled)
+		return tools.Result{}, ctx.Err()
+	}}
+	h := start(t, o)
+	cl, err := toolHello(t, h, credentialOf(t, f.claude))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go cl.Tool(context.Background(), wire.Tool{Name: "conversations_search"})
+	select {
+	case <-running:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tool did not start")
+	}
+	// The read loop is not held by the call: the connection still reads,
+	// so it sees the close.
+	cl.Close()
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("closing the connection did not cancel the tool")
+	}
+}
+
+// aSwitchRuns reports whether a switch of h is in progress.
+func aSwitchRuns(t *testing.T, h *Host) bool {
+	t.Helper()
+	busy := false
+	if err := h.do(context.Background(), func() { busy = h.sw != nil }); err != nil {
+		t.Fatal(err)
+	}
+	return busy
+}
+
+func TestAnAnswerOnTheConnectionOfAWaitingSwitchReachesTheTurnItWaitsFor(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	ctx := context.Background()
+	cl := dial(t, h)
+	if err := cl.Watch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	claude := f.claude.Started()[0]
+	ref, err := cl.Send(ctx, harness.Input{Text: "ask me"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnStarted}})
+	claude.Push(harness.Event{Request: &harness.Request{ID: "q1", Kind: harness.RequestQuestion,
+		Questions: []harness.Question{{ID: "x", Text: "Which?", Options: []harness.Option{{Label: "a"}}}}}})
+	remoteUntil(t, cl, "the question", func(ev conv.Event) bool { return ev.Kind == conv.KindStatus && ev.Status == conv.Blocked })
+
+	// The switch waits for the turn, which waits for the answer, which
+	// comes on the same connection.
+	done := make(chan error, 1)
+	go func() { done <- cl.Switch(ctx, conv.SwitchTo{Harness: harness.Codex}) }()
+	waitFor(t, "the switch to wait", func() bool { return aSwitchRuns(t, h) })
+	actx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := cl.Answer(actx, "q1", harness.Answer{Answers: map[string][]string{"x": {"a"}}}); err != nil {
+		t.Fatalf("the answer during the switch = %v", err)
+	}
+	if !slices.ContainsFunc(claude.Calls(), func(c harness.Call) bool { return c.Method == harness.CallAnswer && c.RequestID == "q1" }) {
+		t.Fatalf("the answer did not reach claude: %+v", claude.Calls())
+	}
+	claude.Push(harness.Event{Resolved: &harness.Resolved{ID: "q1"}})
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ai.switch = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the switch did not end after the turn")
+	}
+	if s := h.Conversation().Snapshot(); s.Harness != harness.Codex {
+		t.Fatalf("the conversation runs on %s", s.Harness)
+	}
+}
+
+func TestClosingTheConnectionOrItsDeadlineGivesUpAWaitingSwitch(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	ctx := context.Background()
+	claude := f.claude.Started()[0]
+	ref, err := h.Conversation().Send(ctx, harness.Input{Text: "long"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnStarted}})
+
+	// The client closes while the switch waits for the turn: the host
+	// gives the switch up and stays on claude.
+	cl := dial(t, h)
+	go cl.Switch(ctx, conv.SwitchTo{Harness: harness.Codex})
+	waitFor(t, "the switch to wait", func() bool { return aSwitchRuns(t, h) })
+	cl.Close()
+	waitFor(t, "the switch to be given up", func() bool { return !aSwitchRuns(t, h) })
+
+	// The deadline of the client's context bounds the host's wait too:
+	// the host gives the switch up even though the connection stays.
+	cl = dial(t, h)
+	dctx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	// The host's wait ends first, or the client's: either way it fails.
+	if err := cl.Switch(dctx, conv.SwitchTo{Harness: harness.Codex}); !errors.Is(err, context.DeadlineExceeded) &&
+		!strings.Contains(fmt.Sprint(err), context.DeadlineExceeded.Error()) {
+		t.Fatalf("a switch past its deadline = %v", err)
+	}
+	waitFor(t, "the switch past its deadline to be given up", func() bool { return !aSwitchRuns(t, h) })
+	if len(f.codex.Options()) != 0 || h.Conversation().Snapshot().Harness != harness.Claude {
+		t.Fatal("a switch given up moved the conversation")
+	}
+	// The connection goes on.
+	if _, err := cl.State(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -2,6 +2,7 @@ package claude
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -495,5 +496,36 @@ func TestShutdownEndsWhenAProcessClaudeStartedHoldsItsPipes(t *testing.T) {
 		if !w.isClosed() {
 			t.Fatalf("the probe left the pipes open (stdout held %v, stderr held %v)", held.out, held.err)
 		}
+	}
+}
+
+func TestTheEndOfAProbesContextEndsAReadThatAHeldPipeKeepsWaiting(t *testing.T) {
+	// A SessionStart hook started a helper outside claude's process group
+	// that holds stdout open: the kill of the group ends no read, so only
+	// closing the pipes does, and that must come with ctx, not with
+	// initTimeout.
+	d := shortDriver(time.Minute, 200*time.Millisecond)
+	w := newWire(t)
+	w.hold(true, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	sp := spawnFunc(func(ctx context.Context, argv, env []string, dir string) (harness.Pipe, error) { return w, nil })
+	go func() {
+		_, err := d.Probe(ctx, sp)
+		done <- err
+	}()
+	w.next()
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil || !strings.HasPrefix(err.Error(), "claude:") || !errors.Is(err, context.Canceled) {
+			t.Fatalf("Probe after its ctx ended = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Probe still waits for an answer after its ctx ended")
+	}
+	if !w.isClosed() {
+		t.Fatal("the probe returned without closing the pipes")
 	}
 }

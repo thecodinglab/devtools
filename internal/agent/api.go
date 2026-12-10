@@ -17,7 +17,7 @@ const (
 	Claude Kind = "claude"
 	Codex  Kind = "codex"
 	// AI is the host of a devtools ai conversation (devtools ai, devtools
-	// ai resume <id>). Its status comes from its OSC 7501 reports only.
+	// ai resume [id]). Its status comes from its OSC 7501 reports only.
 	AI Kind = "ai"
 )
 

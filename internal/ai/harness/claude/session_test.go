@@ -328,3 +328,134 @@ func TestStderrIsKeptInABoundedRingAndShownAsADebugNotice(t *testing.T) {
 		t.Fatalf("the ring holds %d bytes ending %q", len(kept), kept[max(0, len(kept)-20):])
 	}
 }
+
+func TestTheCatchUpGoesBeforeTheFirstMessageOnly(t *testing.T) {
+	since := []harness.Item{
+		{Turn: "t9", Type: harness.ItemUser, State: harness.ItemDone, Text: "Rename internal/foo.go to internal/bar.go."},
+		{Turn: "t9", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Renamed."},
+	}
+	o := harness.Options{Cwd: "/w", Resume: "00000000-0000-4000-8000-000000000004", CatchUp: since, From: harness.Codex}
+	s := startWireWith(t, testDriver(), o)
+	defer s.end()
+	block := harness.RenderCatchUp(since, harness.Codex, 0)
+
+	// A Send that fails before its message is written keeps the block.
+	if _, err := s.Send(context.Background(), harness.Input{}); err == nil {
+		t.Fatal("an empty message was sent")
+	}
+	if _, err := s.Send(context.Background(), harness.Input{Text: "x", Delivery: "later"}); err == nil {
+		t.Fatal("a message of an unknown delivery was sent")
+	}
+	s.w.quiet(50*time.Millisecond, "the failed Sends write nothing")
+
+	ref, err := s.Send(context.Background(), harness.Input{Text: "What did you rename?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := s.w.next()
+	text := sub(line, "message", "content")
+	if text != harness.PrependCatchUp(block, "What did you rename?") || !strings.HasSuffix(text, "\n\nWhat did you rename?") {
+		t.Fatalf("the first message is\n%s", text)
+	}
+	if strings.Contains(strings.Join(s.argv, " "), "Rename") {
+		t.Errorf("the catch-up is on argv: %q", s.argv)
+	}
+	evs := s.until("the user item", func(ev harness.Event) bool { return ev.Item != nil })
+	if it := evs[len(evs)-1].Item; it.Type != harness.ItemUser || it.Text != "What did you rename?" {
+		t.Fatalf("the user item shows %+v, not the user's own text", it)
+	}
+	s.w.frame(resultOK(string(ref)))
+	s.until("the end of the turn", endedTurn)
+
+	_, line = s.send("And then?", harness.Queue)
+	if c := sub(line, "message", "content"); c != "And then?" {
+		t.Fatalf("the second message carries the catch-up again: %q", c)
+	}
+}
+
+func TestASlashCommandLeavesTheCatchUpForTheNextMessage(t *testing.T) {
+	since := []harness.Item{
+		{Turn: "t9", Type: harness.ItemUser, State: harness.ItemDone, Text: "Rename internal/foo.go to internal/bar.go."},
+		{Turn: "t9", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Renamed."},
+	}
+	o := harness.Options{Cwd: "/w", Resume: "00000000-0000-4000-8000-000000000004", CatchUp: since, From: harness.Codex}
+	s := startWireWith(t, testDriver(), o)
+	defer s.end()
+	block := harness.RenderCatchUp(since, harness.Codex, 0)
+
+	// Compact right after the resume: claude must get /compact at the
+	// start of the text, or it runs it as a prompt.
+	if err := s.Compact(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	line := s.w.next()
+	if c := sub(line, "message", "content"); c != "/compact" {
+		t.Fatalf("the command is sent as\n%s", c)
+	}
+	s.w.frame(resultOK(line["uuid"].(string)))
+	s.until("the end of the command's turn", endedTurn)
+
+	if _, err := s.Send(context.Background(), harness.Input{Text: "What did you rename?"}); err != nil {
+		t.Fatal(err)
+	}
+	line = s.w.next()
+	if c := sub(line, "message", "content"); c != harness.PrependCatchUp(block, "What did you rename?") {
+		t.Fatalf("the first message after the command is\n%s", c)
+	}
+}
+
+func TestAnInjectedMCPServerThatDidNotStartIsToldOncePerState(t *testing.T) {
+	devtools := harness.MCPServer{Name: "devtools", Command: "/bin/devtools", Args: []string{"ai", "mcp"}}
+	s := startWireWith(t, testDriver(), harness.Options{Cwd: "/w", MCP: []harness.MCPServer{devtools}, Files: &memFiles{}})
+	defer s.end()
+	init := func(servers string) string {
+		return `{"type":"system","subtype":"init","cwd":"/w","session_id":"s1","model":"haiku","mcp_servers":` + servers + `}`
+	}
+	// system/init comes with every turn: the user's own server that failed
+	// is claude's to tell, and the devtools server is told once while it
+	// stays failed, and again when it fails anew after it came up.
+	var told []string
+	for _, servers := range []string{
+		`[{"name":"devtools","status":"pending"},{"name":"mine","status":"failed"}]`,
+		`[{"name":"devtools","status":"failed"},{"name":"mine","status":"failed"}]`,
+		`[{"name":"devtools","status":"failed"}]`,
+		`[{"name":"devtools","status":"connected"}]`,
+		`[{"name":"devtools","status":"needs-auth"}]`,
+	} {
+		ref, _ := s.send("hi", harness.Queue)
+		s.w.frame(init(servers), resultOK(string(ref)))
+		for _, ev := range s.until("the end of the turn", endedTurn) {
+			if n := ev.Notice; n != nil && n.Code == harness.NoticeMCPFailed {
+				if n.Level != harness.NoticeWarn {
+					t.Fatalf("the notice is %+v, not a warning", n)
+				}
+				told = append(told, n.Text)
+			}
+		}
+	}
+	if !slices.Equal(told, []string{"failed", "needs-auth"}) {
+		t.Fatalf("the notices of the devtools server say %q", told)
+	}
+}
+
+func TestWithdrawTakesTheHeldMessagesBackAndTheResultStartsNone(t *testing.T) {
+	s := startWire(t, testDriver())
+	ctx := context.Background()
+	one, _ := s.send("one", harness.Queue)
+	two, _ := s.Send(ctx, harness.Input{Text: "two"})
+	three, _ := s.Send(ctx, harness.Input{Text: "three"})
+	s.w.quiet(50*time.Millisecond, "two messages are queued during a turn")
+
+	held, err := s.Withdraw()
+	if err != nil || len(held) != 2 || held[0].Ref != two || held[0].Input.Text != "two" || held[1].Ref != three {
+		t.Fatalf("Withdraw = %+v, %v", held, err)
+	}
+	// The result ends the running turn, which goes on until then, and
+	// nothing held is left to write.
+	s.w.frame(resultOK(string(one)))
+	s.until("the end of the running turn", endedTurn)
+	s.w.quiet(50*time.Millisecond, "the messages taken back are not written")
+	if held, err := s.Withdraw(); err != nil || len(held) != 0 {
+		t.Fatalf("a second Withdraw = %+v, %v", held, err)
+	}
+}

@@ -5,8 +5,10 @@
 //	<state>/ai/conversations/<id>.json         the record, written only by its host
 //	<state>/ai/conversations/<id>.lock         the host's exclusive flock
 //	<state>/ai/conversations/<id>.items.ndjson the item log, append-only and bounded
+//	<state>/ai/conversations/adopt-<hash>.lock the flock of an adoption of a harness's session (lock.go)
 //	<state>/ai/run/<pid>.json                  the run file of the host with this pid
 //	<state>/ai/run/<key>.<gen>.sock            the host's unix endpoint
+//	<state>/ai/mcp/<key>.<session>.<kind>      a file a harness session reads by path (files.go)
 //
 // The state directory is fixed once, by Resolve: DEVTOOLS_AI_STATE when it
 // is set to an absolute path, else proto.StateDir()/ai. The host passes it

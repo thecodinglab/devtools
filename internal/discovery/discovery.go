@@ -3,10 +3,12 @@ package discovery
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 type Target struct {
@@ -55,20 +57,30 @@ func Scan(root string) ([]Target, error) {
 			}
 			continue
 		}
-		if isWorktree(projectPath) {
-			targets = append(targets, Target{
-				Label:    project,
-				Project:  project,
-				Worktree: "main",
-				Path:     projectPath,
-				Kind:     "repo",
-			})
+		if t, ok := RepoAt(root, project); ok {
+			targets = append(targets, t)
 		}
 	}
 	sort.Slice(targets, func(i, j int) bool {
 		return targets[i].Label < targets[j].Label
 	})
 	return targets, nil
+}
+
+// RepoAt returns the target Scan lists for <root>/<project> when it is a
+// plain repository, of Kind "repo": a real directory (not a symlink, as
+// Scan enters none) that is not a bare-layout project and holds a Git
+// checkout. It looks at that one directory only, where Scan reads the
+// whole root.
+func RepoAt(root, project string) (Target, bool) {
+	projectPath := filepath.Join(root, project)
+	if stat, err := os.Lstat(projectPath); err != nil || !stat.IsDir() {
+		return Target{}, false
+	}
+	if isGitDir(filepath.Join(projectPath, ".bare")) || !isWorktree(projectPath) {
+		return Target{}, false
+	}
+	return Target{Label: project, Project: project, Worktree: "main", Path: projectPath, Kind: "repo"}, true
 }
 
 func Resolve(targets []Target, query string) (Target, error) {
@@ -115,6 +127,17 @@ func isGitDir(path string) bool {
 	return exists(filepath.Join(path, "HEAD")) && exists(filepath.Join(path, "objects"))
 }
 
+// maxGitFile bounds what isWorktree reads of a .git file: Git writes one
+// line, "gitdir: <path>", and a path is at most a few KiB long. Only the
+// start of the file is looked at, so a longer file is read no further.
+const maxGitFile = 16 << 10
+
+// isWorktree reports whether path holds a Git checkout: a .git directory
+// with a HEAD, or a .git file that begins with a gitdir line. The .git of
+// a directory under a workspace root is foreign, so a .git file is opened
+// non-blocking and read only if the opened file is regular (a fifo there
+// would block the open, and so the hub's scan, forever), and at most
+// maxGitFile bytes of it are read.
 func isWorktree(path string) bool {
 	gitPath := filepath.Join(path, ".git")
 	stat, err := os.Stat(gitPath)
@@ -124,7 +147,15 @@ func isWorktree(path string) bool {
 	if stat.IsDir() {
 		return exists(filepath.Join(gitPath, "HEAD"))
 	}
-	data, err := os.ReadFile(gitPath)
+	f, err := os.OpenFile(gitPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxGitFile))
 	if err != nil {
 		return false
 	}

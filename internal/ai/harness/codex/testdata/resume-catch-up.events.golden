@@ -1,0 +1,23 @@
+{"seq":1,"kind":"session","session":{"harness":"codex","id":"00000000-0000-4000-8000-000000000001","version":"0.174.0","pid":4000,"cwd":"/tmp/p0cx.w1","model":"gpt-6-luna","effort":"low"}}
+{"seq":2,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":3,"kind":"usage","usage":{"in":0,"out":0,"context_used":16099,"context_max":258400}}
+{"seq":4,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000008","ref":"00000000-0000-4000-8000-000000000008","phase":"started"}}
+{"seq":5,"kind":"status","status":{"state":"working","text":"active"}}
+{"seq":6,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000009","turn":"00000000-0000-4000-8000-000000000008","type":"user","state":"running","text":"Call the probe_env tool of the devtools MCP server again and reply with only its text output."}}
+{"seq":7,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000009","turn":"00000000-0000-4000-8000-000000000008","type":"user","state":"done","text":"Call the probe_env tool of the devtools MCP server again and reply with only its text output."}}
+{"seq":8,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000010","turn":"00000000-0000-4000-8000-000000000008","type":"mcp","state":"running","server":"devtools","tool":"probe_env","input":"{}"}}
+{"seq":9,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000010","turn":"00000000-0000-4000-8000-000000000008","type":"mcp","state":"done","server":"devtools","tool":"probe_env","input":"{}","result":"MARKER-7731 cred=present"}}
+{"seq":10,"kind":"usage","usage":{"in":16146,"cached_in":16000,"out":38,"context_used":16184,"context_max":258400}}
+{"seq":11,"kind":"item","item":{"id":"msg_0011","turn":"00000000-0000-4000-8000-000000000008","type":"agent","state":"running","phase":"final"}}
+{"seq":12,"kind":"delta","delta":{"item":"msg_0011","field":"text","text":"MARK"}}
+{"seq":13,"kind":"delta","delta":{"item":"msg_0011","field":"text","text":"ER"}}
+{"seq":14,"kind":"delta","delta":{"item":"msg_0011","field":"text","text":"-"}}
+{"seq":15,"kind":"delta","delta":{"item":"msg_0011","field":"text","text":"773"}}
+{"seq":16,"kind":"delta","delta":{"item":"msg_0011","field":"text","text":"1"}}
+{"seq":17,"kind":"delta","delta":{"item":"msg_0011","field":"text","text":" cred"}}
+{"seq":18,"kind":"delta","delta":{"item":"msg_0011","field":"text","text":"="}}
+{"seq":19,"kind":"delta","delta":{"item":"msg_0011","field":"text","text":"present"}}
+{"seq":20,"kind":"item","item":{"id":"msg_0011","turn":"00000000-0000-4000-8000-000000000008","type":"agent","state":"done","text":"MARKER-7731 cred=present","phase":"final"}}
+{"seq":21,"kind":"usage","usage":{"in":32361,"cached_in":32000,"out":50,"context_used":16227,"context_max":258400}}
+{"seq":22,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":23,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000008","ref":"00000000-0000-4000-8000-000000000008","phase":"ended","status":"ok","duration":2730000000}}

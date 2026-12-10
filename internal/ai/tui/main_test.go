@@ -60,7 +60,8 @@ func feed(m *Model) {
 }
 
 // exec runs the command an update returned, and hands the messages of the
-// calls into the conversation back to the model, until none is left.
+// calls into the conversation and the listing of the harnesses' models
+// back to the model, until none is left.
 func exec(t *testing.T, m *Model, cmd tea.Cmd) {
 	t.Helper()
 	if cmd == nil {
@@ -71,7 +72,7 @@ func exec(t *testing.T, m *Model, cmd tea.Cmd) {
 		for _, c := range msg {
 			exec(t, m, c)
 		}
-	case doneMsg:
+	case doneMsg, infosMsg:
 		_, next := m.Update(msg)
 		exec(t, m, next)
 	}
@@ -104,6 +105,7 @@ var (
 	keyEsc        = tea.KeyPressMsg{Code: tea.KeyEscape}
 	keyCtrlO      = tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl}
 	keyDown       = tea.KeyPressMsg{Code: tea.KeyDown}
+	keyUp         = tea.KeyPressMsg{Code: tea.KeyUp}
 	keyRight      = tea.KeyPressMsg{Code: tea.KeyRight}
 	keyLeft       = tea.KeyPressMsg{Code: tea.KeyLeft}
 	keySpace      = tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}
@@ -156,7 +158,7 @@ var sizes = [][2]int{{80, 24}, {160, 48}}
 func sizeName(s [2]int) string { return itoa(s[0]) + "x" + itoa(s[1]) }
 
 // fakeState is the snapshot of a conversation of Claude Code, idle, with
-// the model and the usage the status bar shows.
+// the model and the usage the status bar shows, and its first segment.
 func fakeState(h harness.Name) conv.State {
 	cost := 0.4213
 	st := conv.State{
@@ -169,6 +171,7 @@ func fakeState(h harness.Name) conv.State {
 		st.Session.Effort = "medium"
 		st.Usage = &harness.Usage{In: 8100, Out: 900, ContextUsed: 172000, ContextMax: 200000}
 	}
+	st.Segments = []conv.Segment{{Harness: h, Model: st.Session.Model}}
 	return st
 }
 

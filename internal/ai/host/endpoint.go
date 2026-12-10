@@ -7,11 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/store"
+	"devtools/internal/ai/tools"
 	"devtools/internal/ai/wire"
 	"devtools/internal/platform"
 	"devtools/internal/proto"
@@ -19,6 +21,11 @@ import (
 
 // helloTimeout bounds the wait for a peer's ai.hello.
 const helloTimeout = 10 * time.Second
+
+// maxToolCalls bounds the ai.tool requests of one connection that run at
+// once; one more is refused. The MCP process opens a connection per call,
+// so it never has more than one on a connection.
+const maxToolCalls = 16
 
 // endpoint is a host's unix socket (section 2, "Host endpoint"): it
 // serves the host's Conversation to wire clients. A peer is accepted only
@@ -142,6 +149,20 @@ type peer struct {
 	sub  *conv.Sub
 	pump sync.WaitGroup
 
+	// role is the role its hello was accepted as: a view's connection takes
+	// every request but ai.tool, a tool's only ai.tool. cred is the
+	// credential a tool's hello was accepted with: the connection belongs
+	// to that harness session, and each ai.tool checks that the session
+	// still runs the conversation, so that a connection kept open across a
+	// switch or a resume runs no call for the session after it. calls are its
+	// ai.tool requests and its ai.switch that run, each on a goroutine of
+	// its own under ctx, which ends when the connection does; handle waits
+	// for them before it lets the endpoint close.
+	role    string
+	cred    string
+	calls   sync.WaitGroup
+	running atomic.Int32
+
 	// pin is the snapshot of the item read in progress (ai.item), kept from
 	// its first chunk until its last so that every chunk is of the same
 	// snapshot. Requests are answered one at a time, so only handle uses
@@ -161,7 +182,10 @@ func (p *peer) fail(id uint64, code, text string) error {
 }
 
 // handle serves one connection: ai.hello first, then requests one at a
-// time, in order.
+// time, in order, except ai.tool and ai.switch, which run off this loop
+// so that the loop sees the connection close while they run and cancels
+// them, and so that an answer or an interrupt that a turn a switch waits
+// for needs gets through.
 func (e *endpoint) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &peer{e: e, c: c, ctx: ctx}
@@ -172,6 +196,7 @@ func (e *endpoint) handle(c *net.UnixConn) {
 			p.sub.Close()
 		}
 		p.pump.Wait()
+		p.calls.Wait()
 		e.mu.Lock()
 		delete(e.conns, c)
 		e.mu.Unlock()
@@ -217,15 +242,21 @@ func (p *peer) hello(m proto.Msg) bool {
 	case hl.Version != wire.Version:
 		p.fail(m.ID, proto.CodeInvalid, "this host speaks version 1 of ai.*")
 		return false
-	case hl.Credential != "" || hl.Role == wire.RoleTool:
-		// P2: the devtools MCP process says hello with the credential the
-		// host gave it, and gets the tools.
-		p.fail(m.ID, proto.CodeUnsupported, "credentials come with the devtools tools")
+	case hl.Role == wire.RoleTool:
+		// The devtools MCP process of the harness that runs now: only its
+		// credential is taken, never one of a session before.
+		if !p.e.h.credentialOK(hl.Credential) {
+			p.fail(m.ID, wire.CodeCredential, "the credential is not the one of the harness that runs this conversation now")
+			return false
+		}
+	case hl.Credential != "":
+		p.fail(m.ID, proto.CodeInvalid, "a view says hello without a credential")
 		return false
 	case hl.Role != wire.RoleView:
 		p.fail(m.ID, proto.CodeInvalid, "no role "+hl.Role)
 		return false
 	}
+	p.role, p.cred = hl.Role, hl.Credential
 	p.e.mu.Lock()
 	closing := p.e.closing
 	p.e.mu.Unlock()
@@ -234,8 +265,11 @@ func (p *peer) hello(m proto.Msg) bool {
 		return false
 	}
 	h := p.e.h
+	h.mu.Lock()
+	name := h.harness
+	h.mu.Unlock()
 	err := p.write(proto.OKReply(m.ID, wire.Welcome{
-		Version: wire.Version, Conversation: h.id, Gen: h.gen, Harness: h.harness,
+		Version: wire.Version, Conversation: h.id, Gen: h.gen, Harness: name,
 	}))
 	return err == nil
 }
@@ -243,9 +277,17 @@ func (p *peer) hello(m proto.Msg) bool {
 // request answers one request; an error ends the connection.
 func (p *peer) request(m proto.Msg) error {
 	cv := p.e.conv
-	switch m.T {
-	case wire.TypeHello:
+	switch {
+	case m.T == wire.TypeHello:
 		return p.fail(m.ID, wire.CodeHello, "ai.hello comes once")
+	case p.role == wire.RoleTool && m.T == wire.TypeTool:
+		return p.startTool(m)
+	case p.role == wire.RoleTool:
+		return p.fail(m.ID, proto.CodeUnsupported, "a tool's connection takes ai.tool only")
+	case m.T == wire.TypeTool:
+		return p.fail(m.ID, proto.CodeUnsupported, "ai.tool needs the hello of a tool, with its credential")
+	}
+	switch m.T {
 	case wire.TypeState:
 		return p.write(wire.FitState(m.ID, cv.Snapshot()))
 	case wire.TypeWatch:
@@ -318,11 +360,101 @@ func (p *peer) request(m proto.Msg) error {
 		}
 		return p.write(proto.OKReply(m.ID, chunk))
 	case wire.TypeSwitch:
-		return p.fail(m.ID, proto.CodeUnsupported, "switching harness comes in P2")
-	case wire.TypeTool:
-		return p.fail(m.ID, proto.CodeUnsupported, "the devtools tools come in P2")
+		var r wire.Switch
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		return p.startSwitch(m.ID, r)
 	}
 	return p.fail(m.ID, proto.CodeUnsupported, "no request "+m.T)
+}
+
+// startTool starts one ai.tool on a goroutine of its own, under the
+// connection's ctx, and returns at once, so that the read loop goes on
+// and sees the connection close. At most maxToolCalls run at once. A call
+// is refused with the code credential once the harness session whose
+// credential opened the connection no longer runs the conversation; a
+// call it started before goes on until it ends or the connection does.
+func (p *peer) startTool(m proto.Msg) error {
+	var t wire.Tool
+	if err := m.Decode(&t); err != nil {
+		return p.fail(m.ID, proto.CodeInvalid, err.Error())
+	}
+	if !p.e.h.credentialOK(p.cred) {
+		return p.fail(m.ID, wire.CodeCredential, "the harness session of this connection no longer runs this conversation")
+	}
+	if p.running.Add(1) > maxToolCalls {
+		p.running.Add(-1)
+		return p.fail(m.ID, proto.CodeInternal, "too many tool calls at once on one connection")
+	}
+	p.calls.Add(1)
+	go func() {
+		defer p.calls.Done()
+		defer p.running.Add(-1)
+		reply, err := p.e.h.runTool(p.ctx, t)
+		if p.ctx.Err() != nil {
+			return // the connection has ended: the call was cancelled, and nobody reads
+		}
+		if err != nil {
+			code := proto.CodeInternal
+			if errors.Is(err, tools.ErrBadArguments) || errors.Is(err, tools.ErrUnknownTool) {
+				code = proto.CodeInvalid
+			}
+			err = p.fail(m.ID, code, err.Error())
+		} else if err = p.write(proto.OKReply(m.ID, reply)); errors.Is(err, proto.ErrTooLarge) {
+			// tools.MaxResult keeps the results of the tools within the
+			// wire; a runner that does not is told as an error, which
+			// fits, and WriteMsg wrote nothing of the reply.
+			err = p.fail(m.ID, proto.CodeInternal, "the result of "+cutName(t.Name)+" is larger than the wire takes")
+		}
+		if err != nil {
+			p.c.Close() // the read loop ends with it
+		}
+	}()
+	return nil
+}
+
+// cutName is a tool's name as an error says it, at most 64 bytes: the
+// name comes from the harness, and a name of no tool is refused before it
+// runs, but the error must fit the wire whatever it is.
+func cutName(name string) string { return conv.CutText(name, 64) }
+
+// startSwitch makes the switch r the conversation's, or refuses it at
+// once, and runs the rest of it on a goroutine of its own, which answers
+// the request once the new harness runs: a switch waits for the running
+// turn, which may wait for an answer this connection sends. The switch
+// waits under ctx, bounded by r.WaitMS, so the end of the connection gives
+// up a switch that still waits for the turn. A request read after it is
+// answered meanwhile; a Send waits for the switch in the host, so that it
+// reaches the new harness.
+func (p *peer) startSwitch(id uint64, r wire.Switch) error {
+	run, err := p.e.h.claimSwitch(p.ctx, conv.SwitchTo{Harness: r.Harness, Model: r.Model, Interrupt: r.Interrupt})
+	if err != nil {
+		return p.failWith(id, err)
+	}
+	p.calls.Add(1)
+	go func() {
+		defer p.calls.Done()
+		ctx := p.ctx
+		if r.WaitMS > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, time.Duration(r.WaitMS)*time.Millisecond)
+			defer cancel()
+		}
+		err := run(ctx)
+		if p.ctx.Err() != nil {
+			return // the connection has ended, and nobody reads
+		}
+		if err != nil {
+			err = p.failWith(id, err)
+		} else {
+			err = p.write(proto.OKReply(id, nil))
+		}
+		if err != nil {
+			p.c.Close() // the read loop ends with it
+		}
+	}()
+	return nil
 }
 
 // failWith answers a request that failed with err.
@@ -332,8 +464,12 @@ func (p *peer) failWith(id uint64, err error) error {
 		return p.fail(id, wire.CodeEnded, err.Error())
 	case errors.Is(err, conv.ErrNoItem):
 		return p.fail(id, wire.CodeNoItem, err.Error())
-	case errors.Is(err, conv.ErrUnsupported):
-		return p.fail(id, proto.CodeUnsupported, err.Error())
+	case errors.Is(err, conv.ErrSameHarness):
+		return p.fail(id, wire.CodeSameHarness, err.Error())
+	case errors.Is(err, conv.ErrNoHarness):
+		return p.fail(id, wire.CodeNoHarness, err.Error())
+	case errors.Is(err, conv.ErrSwitching):
+		return p.fail(id, wire.CodeSwitching, err.Error())
 	}
 	return p.fail(id, proto.CodeInternal, err.Error())
 }

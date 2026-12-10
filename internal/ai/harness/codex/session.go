@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,8 +74,15 @@ type Session struct {
 	started    bool        // the Session event is out; a Status before it waits for it
 	total      tokenCounts // the thread's token total as last reported
 	lastDiff   TurnDiff
-	ended      bool
-	closing    bool // Close has half-closed stdin, so an exit is expected
+	injected   map[string]bool // the names of the servers of Options.MCP
+	// catchUp is the rendered catch-up block that goes before the text of
+	// the first turn/start, "" once one is written or when there is none.
+	// A turn/start Codex refuses gives it back, so the next message
+	// carries it. The turn that message starts holds the block (carried)
+	// for the user item Codex echoes it in.
+	catchUp string
+	ended   bool
+	closing bool // Close has half-closed stdin, so an exit is expected
 
 	closeOnce  sync.Once
 	killed     atomic.Bool // the driver killed the harness; its exit is no crash
@@ -119,14 +127,23 @@ type turn struct {
 	base         tokenCounts       // the thread's token total when it began
 	interrupting bool
 	diff         string // the last turn/diff/updated
+	// carried is the catch-up block the turn/start of this turn put
+	// before the user's text, "" when it put none. The first userMessage
+	// item that starts with it is the one that carried it: carriedItem
+	// names it once seen, and only its snapshots show the user's text
+	// without the block. Another message steered into the turn, or a later
+	// turn, keeps its text whole even when the user pasted the block.
+	carried, carriedItem string
 }
 
 // starting is a turn/start the driver has written whose turn has not
 // begun: ref is the ref Send returned for its message ("" when Send
-// returns the turn's id), interrupt that an Interrupt came meanwhile.
+// returns the turn's id), interrupt that an Interrupt came meanwhile, and
+// carried the catch-up block it put before the message's text.
 type starting struct {
 	ref       string
 	interrupt bool
+	carried   string
 }
 
 // heldMsg is a message the driver holds until the running turn ends.
@@ -156,9 +173,14 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
 		stderrDone: make(chan struct{}),
 		model:      o.Model,
 		effort:     o.Effort,
+		catchUp:    strings.TrimRight(harness.RenderCatchUp(o.CatchUp, o.From, o.CarryMax), "\n"),
 		info: harness.SessionInfo{
 			Harness: harness.Codex, ID: o.Resume, Cwd: o.Cwd, Model: o.Model, Effort: o.Effort, Pid: p.Pid(),
 		},
+		injected: map[string]bool{},
+	}
+	for _, m := range o.MCP {
+		s.injected[m.Name] = true
 	}
 	s.econd = sync.NewCond(&s.emu)
 	s.wcond = sync.NewCond(&s.wmu)
@@ -233,9 +255,13 @@ func (s *Session) notice(level harness.NoticeLevel, code, text string) {
 }
 
 // noticeCut cuts text to noticeText bytes at a rune boundary.
-func noticeCut(text string) string {
-	if len(text) > noticeText {
-		cut := noticeText
+func noticeCut(text string) string { return cutText(text, noticeText) }
+
+// cutText cuts text to at most max bytes at a rune boundary and marks the
+// cut with an ellipsis, which the max bytes do not count.
+func cutText(text string, max int) string {
+	if len(text) > max {
+		cut := max
 		for cut > 0 && !utf8.RuneStart(text[cut]) {
 			cut--
 		}
@@ -573,10 +599,31 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		} else {
 			s.notice(harness.NoticeError, NoticeError, text)
 		}
+	case noteMCPStatus:
+		var n mcpStatusNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		s.onMCPStatus(n)
 	default:
 		return false, nil
 	}
 	return true, nil
+}
+
+// onMCPStatus emits a warning notice of code NoticeMCPFailed when a server
+// of Options.MCP failed to start, with Codex's error as its Text (its
+// status when it gave none). Codex reports each start of a server once, so
+// every failure is told. The user's own servers are not told. mu is held.
+func (s *Session) onMCPStatus(n mcpStatusNote) {
+	if !s.injected[n.Name] || n.Status != "failed" {
+		return
+	}
+	text := n.Status
+	if n.Error != nil && *n.Error != "" {
+		text = *n.Error
+	}
+	s.notice(harness.NoticeWarn, harness.NoticeMCPFailed, text)
 }
 
 // delta passes a piece of an item's text or output on, and takes it into
@@ -679,15 +726,15 @@ func (s *Session) beginTurn(id string) *turn {
 		// old, which can only have been cut.
 		s.endTurn(t, harness.TurnInterrupted, "", 0)
 	}
-	ref, interrupt := "", false
+	ref, interrupt, carried := "", false, ""
 	if st := s.starting; st != nil {
-		ref, interrupt = st.ref, st.interrupt
+		ref, interrupt, carried = st.ref, st.interrupt, st.carried
 		if ref == "" {
 			ref = id
 		}
 		s.starting = nil
 	}
-	t := &turn{id: id, ref: ref, base: s.total}
+	t := &turn{id: id, ref: ref, base: s.total, carried: carried}
 	s.cur = t
 	s.emit(harness.Event{Turn: &harness.Turn{ID: id, Ref: harness.TurnRef(ref), Phase: harness.TurnStarted}})
 	if interrupt {
@@ -776,19 +823,27 @@ func (s *Session) heldFailed(ref string, err error) {
 
 // startTurn writes a turn/start for a message: approvalPolicy never and
 // the sandboxPolicy dangerFullAccess on every one (section 4,
-// Permissions), and the model and effort when set. ref is the ref Send
-// returned for the message, "" when Send returns the turn's id. When Codex
-// refuses the turn/start, a held message is dropped with a notice and the
-// next one is tried. mu is held.
+// Permissions), the model and effort when set, and the pending catch-up
+// block before the message's text (section 5, step 4). ref is the ref
+// Send returned for the message, "" when Send returns the turn's id. When
+// Codex refuses the turn/start, a held message is dropped with a notice
+// and the next one is tried, and the catch-up block it carried is pending
+// again. mu is held.
 func (s *Session) startTurn(ref string, in harness.Input) (*call, error) {
+	block := s.catchUp
+	wire := in
+	wire.Text = harness.PrependCatchUp(block, in.Text)
 	params := turnStartParams{
-		ThreadID: s.info.ID, Input: userInputs(in), Model: s.model, Effort: s.effort,
+		ThreadID: s.info.ID, Input: userInputs(wire), Model: s.model, Effort: s.effort,
 		ApprovalPolicy: approvalNever, SandboxPolicy: sandboxPolicy{Type: sandboxPolicyFull},
 	}
-	s.starting = &starting{ref: ref}
+	s.starting = &starting{ref: ref, carried: block}
 	c, err := s.startCall(methodTurnStart, params, func(result json.RawMessage, err error) {
 		if err != nil {
 			s.starting = nil
+			if block != "" && s.catchUp == "" {
+				s.catchUp = block
+			}
 			if ref != "" && !s.ended {
 				s.heldFailed(ref, err)
 			}
@@ -802,8 +857,25 @@ func (s *Session) startTurn(ref string, in harness.Input) (*call, error) {
 	})
 	if err != nil {
 		s.starting = nil
+	} else if block != "" {
+		s.catchUp = ""
 	}
 	return c, err
+}
+
+// userText returns the text of the userMessage item id of turn t as the
+// user wrote it: without the catch-up block the driver put before it, when
+// it is the item that carried it. mu is held.
+func (t *turn) userText(id, text string) string {
+	if t.carried == "" || (t.carriedItem != "" && t.carriedItem != id) {
+		return text
+	}
+	rest, ok := strings.CutPrefix(text, t.carried)
+	if !ok {
+		return text
+	}
+	t.carriedItem = id
+	return strings.TrimPrefix(rest, "\n\n")
 }
 
 // userInputs is the input of a user message: its text, then its images,
@@ -1006,6 +1078,25 @@ func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
 	}
 	_, err = s.await(ctx, c)
 	return err
+}
+
+// Withdraw takes back the held messages, which Codex has not seen: the
+// turn/completed that ends the running turn finds none to start
+// (advance), since both take mu. A message of a Send with Now whose
+// interrupt is still in flight is among them; the caller withdraws with
+// no Send in progress.
+func (s *Session) Withdraw() ([]harness.Held, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return nil, harness.ErrClosed
+	}
+	out := make([]harness.Held, 0, len(s.held))
+	for _, h := range s.held {
+		out = append(out, harness.Held{Ref: harness.TurnRef(h.ref), Input: h.in})
+	}
+	s.held = nil
+	return out, nil
 }
 
 // Answer answers one of Codex's open requests (items.go has the forms).

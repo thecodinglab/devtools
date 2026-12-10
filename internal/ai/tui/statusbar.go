@@ -13,9 +13,10 @@ import (
 
 // The status bar, the last line of the screen: on the left the status of
 // the conversation (working, needs you, idle), the harness, the model and
-// its effort; on the right the context gauge, the tokens, the cost where
-// the harness reports one (Claude Code), the messages queued, and the
-// worktree or directory. When the line is too narrow for all of them the
+// its effort, which follow a switch of harness at once (sessionLook); on
+// the right the context gauge, the tokens, the cost where the harness
+// reports one (Claude Code), the messages queued, and the worktree or
+// directory. When the line is too narrow for all of them the
 // least important part goes first (the place, the effort, the tokens, the
 // cost, the model, the gauge, the harness), so the status and the count of
 // queued messages stay as long as anything does; what still does not fit
@@ -48,14 +49,11 @@ func statusBar(s *conv.State, place string, w int, st *styles) *widget.Element {
 	}
 	glyph, word, style := statusLook(s.Status, st)
 	add(false, 9, widget.Span{Text: glyph + " " + word, Style: style})
-	h := s.Session.Harness
-	if h == "" {
-		h = s.Harness
-	}
+	h, model, effort := sessionLook(s)
 	add(false, 7, widget.Span{Text: ui.AI("harness", string(h)), Style: st.strong})
-	add(false, 5, widget.Span{Text: s.Session.Model, Style: st.ink})
-	if s.Session.Effort != "" {
-		add(false, 2, widget.Span{Text: ui.AI("effort", s.Session.Effort), Style: st.muted})
+	add(false, 5, widget.Span{Text: model, Style: st.ink})
+	if effort != "" {
+		add(false, 2, widget.Span{Text: ui.AI("effort", effort), Style: st.muted})
 	}
 	if u := s.Usage; u != nil {
 		if u.ContextMax > 0 {
@@ -120,6 +118,25 @@ func statusBar(s *conv.State, place string, w int, st *styles) *widget.Element {
 	row.H = widget.Fixed(1)
 	row.Pad = widget.PadXY(1, 0)
 	return row
+}
+
+// sessionLook is the harness, the model and the effort the status bar
+// shows: the session's, unless the session is of another harness than the
+// conversation runs on, which is the outgoing one's until the harness a
+// switch started reports its own; then the harness and the model of the
+// latest segment, and no effort.
+func sessionLook(s *conv.State) (harness.Name, string, string) {
+	switch h := s.Session.Harness; {
+	case h == "":
+		return s.Harness, s.Session.Model, s.Session.Effort
+	case s.Harness != "" && h != s.Harness:
+		model := ""
+		if n := len(s.Segments); n > 0 && s.Segments[n-1].Harness == s.Harness {
+			model = s.Segments[n-1].Model
+		}
+		return s.Harness, model, ""
+	}
+	return s.Session.Harness, s.Session.Model, s.Session.Effort
 }
 
 // statusLook is the mark, the word and the style of a status.

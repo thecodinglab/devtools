@@ -47,8 +47,15 @@ import (
 // conversation really runs in.
 const recordedCwd = "/tmp/p0cx.w1"
 
+// recordedDevtools is the devtools binary the Codex scenarios were written
+// with: thread/start carries it as the command of the devtools MCP server,
+// so it is replaced by m's, which the host runs as and injects
+// (os.Executable).
+const recordedDevtools = "/tmp/p0cx.bin/devtools"
+
 // aiFake makes m's harness of name the fake that plays the scenario
-// testdata/ai/<scenario>, with recordedCwd replaced by cwd: it links the
+// testdata/ai/<scenario>, with recordedCwd replaced by cwd and
+// recordedDevtools by m's devtools: it links the
 // fake into m's bin directory, writes the scenario among m's files and
 // names it, and the fakes' log, in every environment of m from now on.
 // The server takes its environment when it starts, and its panes theirs
@@ -62,6 +69,7 @@ func aiFake(t *testing.T, m *Machine, name harness.Name, scenario, cwd string) s
 		t.Fatal(err)
 	}
 	path := m.fakeDir("ai-" + scenario)
+	raw = bytes.ReplaceAll(raw, []byte(recordedDevtools), []byte(m.Bin(devtools)))
 	if err := os.WriteFile(path, bytes.ReplaceAll(raw, []byte(recordedCwd), []byte(cwd)), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,17 @@
+# The app-server devtools ai list starts for the worktree scope at {{MAIN}}: thread/list for the worktree's
+# one spelling (the test's directories are canonical), then the newest threads of every cwd, which hold
+# the thread of the worktree again, the thread a devtools conversation of the worktree took over as its
+# second segment, and a thread of the worktree feat that the scope leaves out.
+# {{MAIN}} and {{FEAT}} are the worktrees and {{U1}}, {{U2}} and {{U3}} the updatedAt of the threads, all
+# put in by the test. Built from the shape of internal/ai/index/testdata/codex-list-deleted.ndjson
+# (Codex 0.174.0).
+# {"argv":["codex","app-server"]}
+> {"id":1,"method":"initialize","params":{"clientInfo":{"name":"devtools","version":"dev"},"capabilities":{"experimentalApi":true}}}
+< {"id":1,"result":{"userAgent":"devtools/0.174.0 (Mac OS 27.2.1; arm64) xterm-256color (devtools; dev)","codexHome":"/Users/user/.codex","platformFamily":"unix","platformOs":"macos"}}
+> {"method":"initialized"}
+> {"id":2,"method":"thread/list","params":{"cwd":"{{MAIN}}","limit":100}}
+< {"id":2,"result":{"data":[{"id":"00000000-0000-4000-8000-000000000001","preview":"Rename the option to --scope","name":null,"createdAt":{{U1}},"updatedAt":{{U1}},"path":null,"cwd":"{{MAIN}}","turns":[]},{"id":"00000000-0000-4000-8000-000000000002","preview":"Carry on with the parser","name":null,"createdAt":{{U2}},"updatedAt":{{U2}},"path":null,"cwd":"{{MAIN}}","turns":[]}],"nextCursor":null,"backwardsCursor":null}}
+> {"id":3,"method":"thread/list","params":{"limit":100}}
+< {"id":3,"result":{"data":[{"id":"00000000-0000-4000-8000-000000000003","preview":"Work on feat","name":null,"createdAt":{{U3}},"updatedAt":{{U3}},"path":null,"cwd":"{{FEAT}}","turns":[]},{"id":"00000000-0000-4000-8000-000000000002","preview":"Carry on with the parser","name":null,"createdAt":{{U2}},"updatedAt":{{U2}},"path":null,"cwd":"{{MAIN}}","turns":[]},{"id":"00000000-0000-4000-8000-000000000001","preview":"Rename the option to --scope","name":null,"createdAt":{{U1}},"updatedAt":{{U1}},"path":null,"cwd":"{{MAIN}}","turns":[]}],"nextCursor":null,"backwardsCursor":null}}
+# {"eof":true}
+# {"exit":0}

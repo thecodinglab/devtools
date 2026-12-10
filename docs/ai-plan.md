@@ -537,6 +537,8 @@ The scopes follow the hub's scope bar:
 - `thread/list` filters on one cwd only. It resolves symlinks of paths that exist, but returns each `cwd` as the thread was started with it; after a directory is deleted only that exact spelling matches (verified). For a deleted worktree devtools queries both the canonical and the literal path.
 - For wider scopes, devtools lists with `searchTerm` and filters by path prefix itself, after making each returned `cwd` canonical.
 - A thread is listed only after its first turn.
+- `thread/search` searches every cwd. Its hits are filtered by scope, and the search follows Codex's cursor until enough hits are in the scope or a bound of hits read is reached, so that a narrow scope's hits are found behind those of other directories.
+- `thread/read` with `includeTurns` answers with the whole thread in one line, 75.6 MB for 144 turns of 512 KiB (verified on 0.174.0 with a synthetic rollout), past the 64 MiB line bound. devtools reads the thread without its turns and pages them with `thread/turns/list` (`itemsView: "full"`, oldest first), which gives the same turns and items; `thread/items/list` answers "not supported yet" on 0.174.0.
 
 ## 6. Integration with devtools
 

@@ -262,8 +262,10 @@ func (s *Session) dispatch(h head, line []byte) (bool, error) {
 }
 
 // onInit takes the session id, the model and the cwd from system/init,
-// which starts every turn, and emits a Session event when they changed.
+// which starts every turn, and emits a Session event when they changed;
+// then it tells the injected MCP servers that did not start (onMCP).
 func (s *Session) onInit(f systemInit) {
+	defer s.onMCP(f.MCPServers)
 	info := s.info
 	if f.SessionID != "" {
 		info.ID = f.SessionID
@@ -277,6 +279,29 @@ func (s *Session) onInit(f systemInit) {
 	if info.ID != s.info.ID || info.Model != s.info.Model || info.Cwd != s.info.Cwd {
 		s.info = info
 		s.emit(harness.Event{Session: &info})
+	}
+}
+
+// onMCP emits a warning notice of code NoticeMCPFailed for every server
+// of Options.MCP that system/init reports in a state other than connected
+// or pending, the state its Text, once per state: system/init comes with
+// every turn, and a server that stays failed is told once. The user's own
+// servers are not told; claude shows them itself. mu is held.
+func (s *Session) onMCP(servers []mcpStatus) {
+	for _, m := range servers {
+		if !s.injected[m.Name] {
+			continue
+		}
+		switch m.Status {
+		case "connected", "pending", "":
+			s.mcpTold[m.Name] = m.Status
+			continue
+		}
+		if s.mcpTold[m.Name] == m.Status {
+			continue
+		}
+		s.mcpTold[m.Name] = m.Status
+		s.notice(harness.NoticeWarn, harness.NoticeMCPFailed, m.Status)
 	}
 }
 

@@ -446,6 +446,15 @@ var noMultiplexer = [][]string{
 	// a conversation of devtools ai runs its own host and view; this form
 	// refuses the id before it would open one
 	{"ai", "resume", "not-an-id"},
+	// list, search and read find the conversations through the index,
+	// which reads files and asks a codex app-server of its own; these
+	// forms refuse their flags or ref before they would read anything
+	{"ai", "list", "--scope", "nowhere"},
+	{"ai", "search", "parser", "--scope", "nowhere"},
+	{"ai", "read", "not-a-ref"},
+	// the MCP server serves the tools on its standard input and output;
+	// this form refuses its argument before it would read anything
+	{"ai", "mcp", "extra"},
 }
 
 // directiveRows maps each directive of internal/config to its row.

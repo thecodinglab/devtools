@@ -249,6 +249,11 @@ const (
 	NoticeBadFrame     = "bad_frame"     // a frame that is not the JSON the protocol says
 	NoticeStderr       = "stderr"        // what the harness wrote to stderr
 	NoticeInvalidEvent = "invalid_event" // a driver bug: an event without exactly one payload
+	// NoticeMCPFailed: an MCP server of Options.MCP did not start, as
+	// claude's system/init or codex's mcpServer/startupStatus/updated
+	// reports it. Text is the harness's own word for why, untrusted; each
+	// server's failure is told once per session.
+	NoticeMCPFailed = "mcp_failed"
 )
 
 // Emitter numbers the events of one Session and hands them to the channel

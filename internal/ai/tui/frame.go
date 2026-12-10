@@ -38,6 +38,15 @@ const (
 	keyHeader       = "/h"
 	keyOmitted      = "omitted"
 	keyToasts       = "toasts"
+	keyDivider      = "segment/" // and the item it goes before, "/", its place among the dividers there
+	keyPicker       = "picker"
+	keyPickerRow    = "picker/row/" // and the row's index
+	keyAsk          = "ask"
+	keyAskButton    = "ask/b/" // and the button's index
+	keyResume       = "resume"
+	keyResumeQuery  = "resume/query"
+	keyResumeRow    = "resume/row/"   // and the result's index
+	keyResumeScope  = "resume/scope/" // and the scope's index
 )
 
 // tickEvery is the interval of the animation: the spinner of a running
@@ -155,10 +164,15 @@ func (m *Model) render() {
 }
 
 // cursorCell is where the terminal's cursor goes: in the composer, or in
-// the free-text field of the card when it has the keys; nil elsewhere.
+// the free-text field of the card when it has the keys; nil elsewhere,
+// and while the picker or the dialog of a switch is open.
 func (m *Model) cursorCell() *tea.Cursor {
 	key, ed := keyComposerText, &m.comp
 	switch {
+	case m.resume != nil:
+		return m.resume.cursorIn(m.p)
+	case m.picker != nil || m.ask != nil:
+		return nil
 	case m.card != nil && m.card.onField():
 		key, ed = keyField, &m.card.other
 	case m.card != nil || m.ended:

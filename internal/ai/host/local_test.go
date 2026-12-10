@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -21,7 +22,8 @@ import (
 const recordedCwd = "/tmp/p0cx.w1"
 
 // fakeHarness links the fake binaries onto a PATH of their own, writes
-// the transcript at path with the test's cwd in it, and returns the
+// the transcript at path with the test's cwd in it and the devtools MCP
+// server in its thread config (withMCP), and returns the
 // options of a host that runs the real driver of name against the fake,
 // the transcript, and the path of the fakes' failure log. mode is the
 // fake's misbehaviour, "" for none.
@@ -37,7 +39,7 @@ func fakeHarness(t *testing.T, name harness.Name, path, mode string) (Options, *
 		t.Fatal(err)
 	}
 	transcript := filepath.Join(files, filepath.Base(path))
-	if err := os.WriteFile(transcript, []byte(strings.ReplaceAll(string(raw), recordedCwd, o.Cwd)), 0o600); err != nil {
+	if err := os.WriteFile(transcript, []byte(withMCP(strings.ReplaceAll(string(raw), recordedCwd, o.Cwd))), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	tr, err := aitest.Load(transcript)
@@ -253,8 +255,8 @@ func TestTheStatusFollowsTurnsQuestionsAndTheQueue(t *testing.T) {
 	if s := c.Snapshot(); s.Title != "first" {
 		t.Fatalf("the title is %q", s.Title)
 	}
-	if err := c.Switch(ctx, harness.Codex, ""); err != conv.ErrUnsupported {
-		t.Fatalf("Switch = %v", err)
+	if err := c.Switch(ctx, conv.SwitchTo{Harness: harness.Claude}); !errors.Is(err, conv.ErrSameHarness) {
+		t.Fatalf("a switch to the harness that runs = %v", err)
 	}
 	if err := c.Interrupt(ctx, true); err != nil {
 		t.Fatal(err)

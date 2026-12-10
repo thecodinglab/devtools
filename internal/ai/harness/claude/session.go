@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -74,6 +75,17 @@ type Session struct {
 	approvals     int
 	ctxUsed       int64    // the context the last message took
 	lastTotal     *float64 // the last result's total_cost_usd
+	// injected names the MCP servers of Options.MCP, and mcpTold the state
+	// of each that was last told in a NoticeMCPFailed, so that a server
+	// that stays failed is told once, not at every turn's system/init.
+	injected map[string]bool
+	mcpTold  map[string]string
+	// catchUp is the rendered catch-up block that goes before the text of
+	// the first message written that is not a slash command, "" once it is
+	// written or when there is none. It is cleared only when that message's
+	// line is queued for the writer, so a Send that fails before keeps it
+	// for the next message.
+	catchUp string
 
 	closeOnce  sync.Once
 	killed     atomic.Bool // the driver killed the harness; its exit is no crash
@@ -149,6 +161,12 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
 		done:       make(chan struct{}),
 		stderrDone: make(chan struct{}),
 		info:       harness.SessionInfo{Harness: harness.Claude, ID: o.Resume, Cwd: o.Cwd, Model: o.Model, Pid: p.Pid()},
+		catchUp:    harness.RenderCatchUp(o.CatchUp, o.From, o.CarryMax),
+		injected:   map[string]bool{},
+		mcpTold:    map[string]string{},
+	}
+	for _, m := range o.MCP {
+		s.injected[m.Name] = true
 	}
 	s.econd = sync.NewCond(&s.emu)
 	s.wcond = sync.NewCond(&s.wmu)
@@ -623,12 +641,16 @@ func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, 
 			priority = "now"
 		}
 		var line []byte
-		line, err = encodeUser(ref, in, priority)
+		var carried bool
+		line, carried, err = s.messageLine(ref, in, priority)
 		if err == nil {
 			it := userItem(ref, s.turnID(), in)
 			s.emitItem(it)
 			s.pending = append(s.pending, pendingMsg{ref: ref, item: it})
 			done = s.enqueue(line)
+			if carried {
+				s.catchUp = ""
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -644,7 +666,7 @@ func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, 
 // writeUser writes a message while no turn runs: it starts the message's
 // turn and emits its user item. mu is held.
 func (s *Session) writeUser(ref string, in harness.Input) (chan error, error) {
-	line, err := encodeUser(ref, in, "")
+	line, carried, err := s.messageLine(ref, in, "")
 	if err != nil {
 		return nil, err
 	}
@@ -652,7 +674,29 @@ func (s *Session) writeUser(ref string, in harness.Input) (chan error, error) {
 	it := userItem(ref, ref, in)
 	s.emitItem(it)
 	s.pending = append(s.pending, pendingMsg{ref: ref, item: it})
-	return s.enqueue(line), nil
+	done := s.enqueue(line)
+	if carried {
+		s.catchUp = ""
+	}
+	return done, nil
+}
+
+// messageLine returns the line of a user message as claude gets it: with
+// the pending catch-up block before its text (section 5, step 4), and
+// whether it carries the block. The user item keeps the user's own text;
+// the block is shown from the devtools transcript. A slash command, a
+// message whose text starts with "/" (Command, or one the user typed),
+// goes without the block: claude reads a command only at the start of
+// the text, so the block would make it a prompt, and the block stays
+// pending for the next message. The caller clears the block once a line
+// that carries it is queued. mu is held.
+func (s *Session) messageLine(ref string, in harness.Input, priority string) (line []byte, carried bool, err error) {
+	if s.catchUp != "" && !strings.HasPrefix(in.Text, "/") {
+		in.Text = harness.PrependCatchUp(s.catchUp, in.Text)
+		carried = true
+	}
+	line, err = encodeUser(ref, in, priority)
+	return line, carried, err
 }
 
 func userItem(ref, turnID string, in harness.Input) harness.Item {
@@ -700,6 +744,23 @@ func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
 	}
 	_, err = s.await(ctx, id, "interrupt", w, done)
 	return err
+}
+
+// Withdraw takes back the held messages, which claude has not seen: the
+// result that ends the running turn finds none to write (advance), since
+// both take mu.
+func (s *Session) Withdraw() ([]harness.Held, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return nil, harness.ErrClosed
+	}
+	out := make([]harness.Held, 0, len(s.held))
+	for _, h := range s.held {
+		out = append(out, harness.Held{Ref: harness.TurnRef(h.ref), Input: h.in})
+	}
+	s.held = nil
+	return out, nil
 }
 
 // The answers to a can_use_tool that are not an allow. The message goes

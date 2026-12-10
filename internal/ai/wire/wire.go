@@ -4,10 +4,10 @@
 // JSON object of at most proto.MaxMessage bytes), how the events of a
 // conversation are cut to fit that limit, and a Client that speaks it.
 //
-// A connection begins with ai.hello, as a view or, from P2 on, with a
-// credential (the devtools MCP process of the harness). Then the client
-// sends requests, each with an id, answered by "ok" or "err" with the same
-// id:
+// A connection begins with ai.hello, as a view, or as a tool with the
+// credential the host gave the devtools MCP process of its harness
+// (section 3 of the plan, "Credential"). Then the client sends requests,
+// each with an id, answered by "ok" or "err" with the same id:
 //
 //	ai.hello      -> ok Welcome      first, once
 //	ai.state      -> ok StateReply   the snapshot, items cut to fit
@@ -16,13 +16,31 @@
 //	ai.answer     -> ok
 //	ai.interrupt  -> ok
 //	ai.item       -> ok ItemReply    a whole item, in chunks
-//	ai.switch     -> err unsupported until P2 (harness switching)
-//	ai.tool       -> err unsupported until P2 (the devtools tools)
+//	ai.switch     -> ok              once the new harness runs (Switch)
+//	ai.tool       -> ok ToolReply    a tool call, on a tool's connection only
+//
+// A view's connection takes every request but ai.tool; a tool's takes
+// ai.tool only. A tool's hello is accepted only with the credential of the
+// harness session the conversation runs on now: the credentials of earlier
+// sessions, before a switch or a resume, are refused with an err of code
+// credential, and so is every ai.tool of a connection whose session no
+// longer runs the conversation, though its hello was accepted. The host runs every ai.tool on a goroutine of its own, so
+// several calls of one connection run at once and a connection that
+// closes cancels the calls it made: the MCP process dials one connection
+// per call and closes it to cancel that call.
 //
 // Events carry item text cut to fit the wire; such an event is marked
 // truncated, and the whole item is read by its id with ai.item, which
 // returns the item's JSON in chunks well below the limit. A watcher that
 // falls behind gets an ai.event of kind resync and sends ai.state again.
+//
+// ai.switch moves the conversation to another harness (section 5 of the
+// plan, "Switching harness"). Its reply comes once the new harness runs,
+// which may take as long as the running turn when the switch waits for
+// it; a watcher sees an ai.event of kind segment at that point. The
+// switches that cannot be made are answered with an err of code
+// same-harness, no-harness or switching, and one that failed on the way
+// with the code of its cause.
 //
 // No message has a member "id" of its own: the envelope's "id" is the
 // request's.
@@ -43,6 +61,7 @@ import (
 	"slices"
 	"sync"
 	"syscall"
+	"time"
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
@@ -63,10 +82,8 @@ const (
 	TypeAnswer    = "ai.answer"
 	TypeInterrupt = "ai.interrupt"
 	TypeItem      = "ai.item"
-	// TypeSwitch and TypeTool are reserved: a host of P1 answers them with
-	// an err of code unsupported.
-	TypeSwitch = "ai.switch"
-	TypeTool   = "ai.tool"
+	TypeSwitch    = "ai.switch"
+	TypeTool      = "ai.tool"
 )
 
 // Error codes of the family besides those of internal/proto
@@ -78,17 +95,43 @@ const (
 	// CodeChanged answers ai.item for a later chunk of a snapshot the host
 	// no longer holds, of an item that has changed since.
 	CodeChanged = "changed"
+	// The switches that cannot be made (conv.ErrSameHarness,
+	// conv.ErrNoHarness, conv.ErrSwitching).
+	CodeSameHarness = "same-harness"
+	CodeNoHarness   = "no-harness"
+	CodeSwitching   = "switching"
+	// CodeCredential answers a tool's hello whose credential is not the
+	// one of the harness session that runs now, and an ai.tool on a
+	// connection whose session no longer runs the conversation.
+	CodeCredential = "credential"
+)
+
+// The variables the host gives the devtools MCP process of each harness
+// session (section 3, "Credential"), as the env of the server it injects:
+// claude puts them into the server's environment from its --mcp-config
+// file, codex passes them by name (env_vars) from the app-server's own
+// environment, which it otherwise clears to an allowlist (P0), so every
+// one of them is named there.
+const (
+	// EnvCred holds the credential: 32 bytes of crypto/rand, base64 (URL
+	// alphabet, no padding), new on every start of a harness session.
+	EnvCred = "DEVTOOLS_AI_CRED"
+	// EnvEndpoint holds the path of the host's endpoint, "" when the
+	// conversation has none (a socket path too long for the system).
+	EnvEndpoint = "DEVTOOLS_AI_ENDPOINT"
+	// EnvConversation holds the conversation's id.
+	EnvConversation = "DEVTOOLS_AI_CONVERSATION"
 )
 
 // Roles of a Hello.
 const (
 	RoleView = "view" // a TUI, or a tool reading the conversation
-	RoleTool = "tool" // the devtools MCP process of the harness, with a credential (P2)
+	RoleTool = "tool" // the devtools MCP process of the harness, with a credential
 )
 
 // Hello opens a connection. A view sends Role view and no credential; the
-// devtools MCP process of P2 sends Role tool and the credential the host
-// gave it in its environment. A host of P1 refuses a credential.
+// devtools MCP process sends Role tool and the credential the host gave it
+// in its environment (EnvCred).
 type Hello struct {
 	Version    int    `json:"version"`
 	Role       string `json:"role"`
@@ -197,21 +240,48 @@ type ItemReply struct {
 // 2.7 MiB, below proto.MaxMessage.
 const ItemChunk = 2 << 20
 
-// Switch is reserved for P2: move the conversation to another harness.
+// Switch moves the conversation to another harness
+// (conv.Conversation.Switch); Interrupt ends a running turn first instead
+// of waiting for its end. WaitMS, when positive, bounds in milliseconds
+// how long the host waits for the running turn before it gives the switch
+// up, as the context of a Switch in process does; the end of the
+// connection gives it up too. The host answers it once the new harness
+// runs, and goes on reading the connection meanwhile, so that an answer
+// or an interrupt the running turn waits for reaches it.
 type Switch struct {
-	Harness harness.Name `json:"harness"`
-	Model   string       `json:"model,omitempty"`
+	Harness   harness.Name `json:"harness"`
+	Model     string       `json:"model,omitempty"`
+	Interrupt bool         `json:"interrupt,omitempty"`
+	WaitMS    int64        `json:"wait_ms,omitempty"`
 }
 
 func (Switch) Type() string { return TypeSwitch }
 
-// Tool is reserved for P2: a call of a devtools tool by the MCP process.
+// Tool is a call of a devtools tool by the MCP process of the harness:
+// the tool's name, its arguments as the harness sent them (a JSON object;
+// nil is {}), and the _meta the harness added to its tools/call, which the
+// host logs and never takes as an identity: the caller is the
+// conversation whose credential opened the connection.
 type Tool struct {
-	Name string          `json:"name"`
-	Args json.RawMessage `json:"args,omitempty"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Meta      json.RawMessage `json:"meta,omitempty"`
 }
 
 func (Tool) Type() string { return TypeTool }
+
+// ToolReply is the ok reply to Tool: Text is what the model reads, Result
+// the same result as a JSON object (the MCP structuredContent), and
+// IsError marks a tool that failed, its reason in Text, which the model
+// reads as the call's result. Arguments that do not fit the tool, and a
+// name that is no tool, are an err of code invalid instead: the caller's
+// error, not the tool's. A reply fits the wire: a tool's output is bounded
+// far below proto.MaxMessage (section 9, "Bounded reads").
+type ToolReply struct {
+	Text    string          `json:"text"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	IsError bool            `json:"isError,omitempty"`
+}
 
 // envelopeRoom is what the envelope of a message takes besides its
 // payload, with room to spare: {"t":"ai.event","event":{...}} and the
@@ -595,6 +665,23 @@ func (c *Client) Hello(ctx context.Context) (Welcome, error) {
 	return w, err
 }
 
+// HelloTool says hello as the devtools MCP process with its credential and
+// returns the host's welcome. A credential the host does not take now is
+// an *Error of code CodeCredential.
+func (c *Client) HelloTool(ctx context.Context, credential string) (Welcome, error) {
+	var w Welcome
+	err := c.Call(ctx, Hello{Version: Version, Role: RoleTool, Credential: credential}, &w)
+	return w, err
+}
+
+// Tool runs a tool in the host. The end of ctx returns at once; the caller
+// then closes the connection, which cancels the call in the host.
+func (c *Client) Tool(ctx context.Context, t Tool) (ToolReply, error) {
+	var r ToolReply
+	err := c.Call(ctx, t, &r)
+	return r, err
+}
+
 // State returns the snapshot.
 func (c *Client) State(ctx context.Context) (StateReply, error) {
 	var r StateReply
@@ -620,6 +707,18 @@ func (c *Client) Answer(ctx context.Context, requestID string, a harness.Answer)
 // Interrupt ends the running turn.
 func (c *Client) Interrupt(ctx context.Context, cancelQueued bool) error {
 	return c.Call(ctx, Interrupt{CancelQueued: cancelQueued}, nil)
+}
+
+// Switch moves the conversation to another harness and returns once the
+// new harness runs. ctx bounds the wait; its deadline goes to the host as
+// WaitMS and bounds the host's wait for a running turn there, and closing
+// the client gives up a switch that still waits for one.
+func (c *Client) Switch(ctx context.Context, to conv.SwitchTo) error {
+	r := Switch{Harness: to.Harness, Model: to.Model, Interrupt: to.Interrupt}
+	if d, ok := ctx.Deadline(); ok {
+		r.WaitMS = max(1, time.Until(d).Milliseconds())
+	}
+	return c.Call(ctx, r, nil)
 }
 
 // MaxItem bounds the whole item Item reads: the item log cuts items to a

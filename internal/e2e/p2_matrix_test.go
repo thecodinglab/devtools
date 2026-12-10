@@ -11,6 +11,7 @@ package e2e
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -289,7 +290,12 @@ func TestP2TmuxNamedInADevtoolsPaneIsAMismatch(t *testing.T) {
 	x := openSession(t, m, plain(m, 120, 24), "alpha")
 	// typed in the pane: its own environment and terminal
 	x.Type("DEVTOOLS_MULTIPLEXER=tmux devtools sessions; echo sessions-status-$?\r")
-	waitText(t, x, 10*time.Second, "sessions-status-")
+	// The typed line holds "sessions-status-" too, so the wait is for the
+	// status after it: a digit, which only the echo prints.
+	status := regexp.MustCompile(`sessions-status-[0-9]`)
+	waitUntil(t, x, 10*time.Second, "the status of devtools sessions on screen", func(rows []string) bool {
+		return status.MatchString(strings.Join(rows, "\n"))
+	})
 	screen := strings.Join(x.Screen(), "\n")
 	for _, line := range strings.Split(ui.Message("mismatch", "tmux", devtools), "\n") {
 		if !strings.Contains(screen, line) {

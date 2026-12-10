@@ -14,9 +14,10 @@ import (
 
 // wordVars are the package variables whose strings are names, never shown:
 // the key names of bubbletea, the locale variables and the spellings of
-// UTF-8 in their values, the members of a tool's JSON input, and the debug
-// variable.
-var wordVars = map[string]bool{"bindings": true, "localeVars": true, "utf8Codesets": true, "argKeys": true, "envDebug": true}
+// UTF-8 in their values, the members of a tool's JSON input, the debug
+// variable, and the slash commands the view takes for itself, which are
+// typed, never shown.
+var wordVars = map[string]bool{"bindings": true, "localeVars": true, "utf8Codesets": true, "argKeys": true, "envDebug": true, "cmdHarness": true, "cmdResume": true}
 
 // TestEveryWordOfTheTuiComesFromUi reads the package's source: a string
 // literal with a letter in it may stand only where it is no word on

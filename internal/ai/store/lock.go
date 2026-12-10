@@ -1,11 +1,15 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
+	"devtools/internal/ai/harness"
 	"devtools/internal/platform"
 )
 
@@ -65,4 +69,34 @@ func (l *Lock) Release() {
 		l.f.Close()
 		l.f = nil
 	}
+}
+
+// AdoptionLockPath returns the path of the lock of an adoption of session
+// of harness h: conversations/adopt-<hash>.lock, the hash the SHA-256 of
+// "<h>:<session>" in hex, so that the name is of a fixed length and holds
+// nothing of a session id that came from a harness's files. Records
+// passes it over: it does not end in .json.
+func (d Dir) AdoptionLockPath(h harness.Name, session string) string {
+	sum := sha256.Sum256([]byte(string(h) + ":" + session))
+	return filepath.Join(d.Conversations(), "adopt-"+hex.EncodeToString(sum[:])+".lock")
+}
+
+// LockAdoption takes, without waiting, the lock that serializes the
+// adoptions of one session a harness keeps itself (a claude session or a
+// codex thread a new conversation resumes): a host holds it while it
+// looks for the conversation that holds the session already and, finding
+// none, writes the record that does, so that two adoptions of one session
+// never make two conversations of it. It returns ErrBusy when another
+// host holds it. The conversations directory must exist (Make). The lock
+// file stays when it is released, as a conversation's lock does: removing
+// a file another process may be about to lock would let two hold it.
+func (d Dir) LockAdoption(h harness.Name, session string) (*Lock, error) {
+	f, err := platform.Lock(d.AdoptionLockPath(h, session))
+	if err == nil {
+		return &Lock{f: f}, nil
+	}
+	if errors.Is(err, platform.ErrLocked) {
+		return nil, ErrBusy
+	}
+	return nil, fmt.Errorf("store: the adoption lock of %s session %q: %w", h, session, err)
 }

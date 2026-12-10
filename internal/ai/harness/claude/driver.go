@@ -32,6 +32,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"devtools/internal/ai/harness"
@@ -126,17 +127,27 @@ func (d *Driver) program() string {
 // login and the models. A version below MinVersion is refused with a
 // *harness.VersionError; one newer than TestedVersion is reported with
 // Info.Provisional set. The process is killed, and its pipes are closed,
-// when it has not answered initialize within initTimeout. Otherwise it is
+// when it has not answered initialize within initTimeout, and when ctx
+// ends, whatever the probe is waiting for then. Otherwise it is
 // ended by closing its stdin, killed when it has not closed its output and
 // exited exitGrace later, and when another exitGrace passes without that
 // (a process it started holds a pipe), the pipes are closed. The pipes are
 // closed in the end in every case.
 func (d *Driver) Probe(ctx context.Context, sp harness.Spawner) (harness.Info, error) {
-	p, err := sp.Start(ctx, Argv(d.program(), harness.Options{}), d.Env, d.ProbeDir)
+	p, err := sp.Start(ctx, Argv(d.program(), harness.Options{}, Paths{}), d.Env, d.ProbeDir)
 	if err != nil {
 		return harness.Info{}, err
 	}
 	defer p.Close()
+	// ctx ending kills the harness and closes the pipes as initTimeout
+	// does: the spawner kills its process group, but a process a hook
+	// started outside that group may hold stdout open, and the read of the
+	// answer would then wait for initTimeout, beyond ctx.
+	stop := context.AfterFunc(ctx, func() {
+		p.Kill()
+		p.Close()
+	})
+	defer stop()
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
@@ -151,6 +162,8 @@ func (d *Driver) Probe(ctx context.Context, sp harness.Spawner) (harness.Info, e
 	init, perr := probeInitialize(p, d.ids()())
 	if !timer.Stop() && perr != nil {
 		perr = fmt.Errorf("claude: no answer to initialize within %v: %w", d.initWait(), perr)
+	} else if perr != nil && ctx.Err() != nil {
+		perr = fmt.Errorf("claude: no answer to initialize: %w", ctx.Err())
 	}
 	p.CloseWrite()
 	exited := make(chan struct{})
@@ -240,12 +253,38 @@ func probeInitialize(p harness.Pipe, id string) (initResponse, error) {
 // the session. A version below MinVersion ends the session and returns a
 // *harness.VersionError.
 //
-// P1 uses o.Cwd, o.Resume and o.Model. o.Effort, o.Fork, o.MCP,
-// o.Instructions, o.Preamble and o.CatchUp are ignored until P2, which adds
-// --mcp-config with MCP_TOOL_TIMEOUT, --append-system-prompt-file and the
-// catch-up block.
+// What the options add (section 3, Injection; section 5):
+//
+//   - o.Instructions and o.Preamble, rendered by harness.RenderPreamble,
+//     go into a file o.Files writes, passed as --append-system-prompt-file,
+//     for a new session only: claude keeps the system prompt of a
+//     session's first request and ignores another on --resume (P0).
+//   - o.MCP goes into a --mcp-config file o.Files writes, on every start
+//     and every resume, since a resume starts the servers again; the
+//     servers' env, the credential among it, is in that file only.
+//     MCP_TOOL_TIMEOUT in claude's environment is the longest ToolTimeout
+//     of the servers; when d.Env is nil it is added to this process's
+//     environment.
+//   - o.CatchUp, rendered by harness.RenderCatchUp, goes before the text of
+//     the first message the session writes that is not a slash command.
+//
+// A session that needs a file fails before claude starts when o.Files is
+// nil or cannot write it. o.Effort and o.Fork add nothing yet: P0
+// verified no way to set claude's effort (SetModel), and forking comes
+// later.
 func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Options) (harness.Session, error) {
-	p, err := sp.Start(ctx, Argv(d.program(), o), d.Env, o.Cwd)
+	paths, err := writeFiles(o)
+	if err != nil {
+		return nil, err
+	}
+	env := d.Env
+	if hasTimeout(o.MCP) {
+		if env == nil {
+			env = os.Environ()
+		}
+		env = Env(env, o.MCP)
+	}
+	p, err := sp.Start(ctx, Argv(d.program(), o, paths), env, o.Cwd)
 	if err != nil {
 		return nil, err
 	}
@@ -264,4 +303,14 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 		return nil, verr
 	}
 	return s, nil
+}
+
+// hasTimeout reports whether an MCP server sets a tool timeout.
+func hasTimeout(servers []harness.MCPServer) bool {
+	for _, m := range servers {
+		if m.ToolTimeout > 0 {
+			return true
+		}
+	}
+	return false
 }

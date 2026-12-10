@@ -1,0 +1,105 @@
+size 80x24 cursor 0,0 hidden
+╭─ Resume a conversation ──────────────────────────────────────────────────────╮|
+│ › Type to search the titles and messages              worktree  project  all │|
+│   ● claude codex Fix the lexer for tabs in the …  devtools/feature… 3m ago   │|
+│ ▌   claude       Write the README section on de…  devtools/feature… 2h ago   │|
+│     codex        Why does the parser [2J test f…  devtools/feature… 1d ago   │|
+│     codex        (untitled)                       devtools/feature… 9d ago   │|
+│     claude       Plan the migration of the canv…  devtools/feature… 2mo ago  │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│                                                                              │|
+│ 5 conversations                                                              │|
+│ tab changes the scope, up and down choose, enter resumes, esc cancels        │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+styles
+0 0 3 p4
+0 3 21 bold
+0 24 56 p4
+1 0 1 p4
+1 2 1 p4
+1 56 8 bold p4
+1 66 7 p8
+1 75 3 p8
+1 79 1 p4
+2 0 1 p4
+2 2 1 p4
+2 4 1 p4
+2 6 6 p4
+2 13 5 p3
+2 52 17 p8
+2 70 6 p8
+2 79 1 p4
+3 0 1 p4
+3 2 1 p4
+3 4 1 p4
+3 6 6 p4
+3 19 31 bold
+3 52 17 p8
+3 70 6 p8
+3 79 1 p4
+4 0 1 p4
+4 2 1 p4
+4 4 1 p4
+4 6 5 p3
+4 52 17 p8
+4 70 6 p8
+4 79 1 p4
+5 0 1 p4
+5 2 1 p4
+5 4 1 p4
+5 6 5 p3
+5 52 17 p8
+5 70 6 p8
+5 79 1 p4
+6 0 1 p4
+6 2 1 p4
+6 4 1 p4
+6 6 6 p4
+6 52 17 p8
+6 70 7 p8
+6 79 1 p4
+7 0 1 p4
+7 79 1 p4
+8 0 1 p4
+8 79 1 p4
+9 0 1 p4
+9 79 1 p4
+10 0 1 p4
+10 79 1 p4
+11 0 1 p4
+11 79 1 p4
+12 0 1 p4
+12 79 1 p4
+13 0 1 p4
+13 79 1 p4
+14 0 1 p4
+14 79 1 p4
+15 0 1 p4
+15 79 1 p4
+16 0 1 p4
+16 79 1 p4
+17 0 1 p4
+17 79 1 p4
+18 0 1 p4
+18 79 1 p4
+19 0 1 p4
+19 79 1 p4
+20 0 1 p4
+20 79 1 p4
+21 0 1 p4
+21 79 1 p4
+22 0 1 p4
+22 79 1 p4
+23 0 80 p4

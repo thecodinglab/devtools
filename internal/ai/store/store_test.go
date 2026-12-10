@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -261,5 +262,215 @@ func TestTheLockIsExclusiveAndLockWaitWaitsForItsRelease(t *testing.T) {
 	fi, err := os.Stat(d.LockPath(id))
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("the lock file: %v %v", fi.Mode(), err)
+	}
+}
+
+func TestRecordsListsEveryReadableRecordAndSkipsTheRest(t *testing.T) {
+	d := testDir(t)
+	if got, err := At(filepath.Join(t.TempDir(), "none")).Records(); err != nil || len(got.Records) != 0 || got.Skipped != 0 {
+		t.Fatalf("Records of a missing directory = %+v, %v", got, err)
+	}
+	var ids []string
+	for range 3 {
+		id := NewID()
+		ids = append(ids, id)
+		if err := d.WriteRecord(&Record{ID: id, Origin: OriginTUI, Cwd: "/w"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slices.Sort(ids)
+	// A record that does not parse and one that names another id are
+	// skipped; a lock, an item log and a name that is no id are passed
+	// over.
+	bad, other := NewID(), NewID()
+	os.WriteFile(d.RecordPath(bad), []byte("not json"), 0o600)
+	os.WriteFile(d.RecordPath(other), []byte(`{"id":"`+ids[0]+`"}`), 0o600)
+	os.WriteFile(d.LockPath(ids[0]), nil, 0o600)
+	os.WriteFile(d.ItemsPath(ids[0]), []byte("{}\n"), 0o600)
+	os.WriteFile(filepath.Join(d.Conversations(), "x.json"), []byte("{}"), 0o600)
+	got, err := d.Records()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotIDs []string
+	for _, r := range got.Records {
+		gotIDs = append(gotIDs, r.ID)
+	}
+	if !slices.Equal(gotIDs, ids) || got.Skipped != 2 || got.Truncated {
+		t.Fatalf("Records = %v, skipped %d, truncated %v; want %v, 2 skipped", gotIDs, got.Skipped, got.Truncated, ids)
+	}
+}
+
+func TestRunsFindsTheRunFilesOfEveryConversation(t *testing.T) {
+	d := testDir(t)
+	a, b := NewID(), NewID()
+	d.WriteRunFile(20, RunFile{ID: a, HostStart: 7})
+	d.WriteRunFile(21, RunFile{ID: b})
+	os.WriteFile(filepath.Join(d.Run(), "22.json"), []byte("not json"), 0o600)
+	runs, err := d.Runs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.SortFunc(runs, func(x, y Run) int { return x.Pid - y.Pid })
+	if len(runs) != 2 || runs[0].ID != a || runs[0].HostStart != 7 || runs[1].ID != b {
+		t.Fatalf("Runs = %+v", runs)
+	}
+	if runs, err := At(filepath.Join(t.TempDir(), "none")).Runs(); err != nil || len(runs) != 0 {
+		t.Fatalf("Runs of a missing directory = %+v, %v", runs, err)
+	}
+}
+
+// within runs fn and fails the test when it has not returned within ten
+// seconds: a read that blocks on a fifo never returns.
+func within(t *testing.T, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s blocked on a fifo", what)
+	}
+}
+
+func TestAFifoOrASymlinkToOneInTheStateDirectoryIsSkippedWithoutBlocking(t *testing.T) {
+	d := testDir(t)
+	good := &Record{ID: NewID(), Origin: OriginTUI, Segments: []Segment{{Harness: harness.Claude}}}
+	if err := d.WriteRecord(good); err != nil {
+		t.Fatal(err)
+	}
+	fifo, linked := NewID(), NewID()
+	if err := syscall.Mkfifo(d.RecordPath(fifo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(d.RecordPath(fifo), d.RecordPath(linked)); err != nil {
+		t.Fatal(err)
+	}
+	within(t, "Records", func() {
+		list, err := d.Records()
+		if err != nil || len(list.Records) != 1 || list.Records[0].ID != good.ID || list.Skipped != 2 {
+			t.Errorf("Records = %d records, %d skipped, %v; want the one record and the fifos skipped", len(list.Records), list.Skipped, err)
+		}
+	})
+
+	if err := d.WriteRunFile(42, RunFile{ID: good.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(d.RunPath(43), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	within(t, "Runs", func() {
+		runs, err := d.Runs()
+		if err != nil || len(runs) != 1 || runs[0].Pid != 42 {
+			t.Errorf("Runs = %+v, %v; want the run file of 42 alone", runs, err)
+		}
+	})
+
+	if err := syscall.Mkfifo(d.ItemsPath(fifo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	within(t, "ReadItems", func() {
+		if _, err := d.ReadItems(fifo, 0); err == nil {
+			t.Error("ReadItems of a fifo succeeded")
+		}
+	})
+	within(t, "ScanItems", func() {
+		if err := d.ScanItems(fifo, func(Entry) {}); err == nil {
+			t.Error("ScanItems of a fifo succeeded")
+		}
+	})
+}
+
+func TestTheAdoptionLockIsOnePerSessionAndPassedOverByRecords(t *testing.T) {
+	d := testDir(t)
+	a, err := d.LockAdoption(harness.Claude, "s-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.LockAdoption(harness.Claude, "s-1"); !errors.Is(err, ErrBusy) {
+		t.Fatalf("a second adoption lock of one session = %v, want ErrBusy", err)
+	}
+	// Another session, or the same id under the other harness, is
+	// another lock.
+	for _, other := range []struct {
+		h harness.Name
+		s string
+	}{{harness.Claude, "s-2"}, {harness.Codex, "s-1"}} {
+		l, err := d.LockAdoption(other.h, other.s)
+		if err != nil {
+			t.Fatalf("the adoption lock of %s %s = %v", other.h, other.s, err)
+		}
+		l.Release()
+	}
+	a.Release()
+	b, err := d.LockAdoption(harness.Claude, "s-1")
+	if err != nil {
+		t.Fatalf("the adoption lock after its release = %v", err)
+	}
+	defer b.Release()
+	if name := filepath.Base(d.AdoptionLockPath(harness.Claude, strings.Repeat("x", 256))); len(name) != len("adopt-.lock")+64 {
+		t.Fatalf("the adoption lock of a long session is named %q", name)
+	}
+	list, err := d.Records()
+	if err != nil || len(list.Records) != 0 || list.Skipped != 0 {
+		t.Fatalf("Records beside the adoption locks = %+v, %v", list, err)
+	}
+}
+
+func TestOwnerFindsTheConversationOfASessionAndDiscardKeepsAnItemLogWithEntries(t *testing.T) {
+	d := testDir(t)
+	first, second := NewID(), NewID()
+	if second < first {
+		first, second = second, first
+	}
+	for _, id := range []string{first, second} {
+		r := &Record{ID: id, Origin: OriginTUI, Segments: []Segment{{Harness: harness.Codex, HarnessSession: "t-1"}, {Harness: harness.Claude, HarnessSession: "s-1", Adopted: id == first}}}
+		if err := d.WriteRecord(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Two records naming one session (as a version that did not
+	// serialize adoptions may have left): the last by id, as the index
+	// lists it.
+	if owner, err := d.Owner(harness.Claude, "s-1"); err != nil || owner != second {
+		t.Fatalf("Owner(claude, s-1) = %q, %v; want %s", owner, err, second)
+	}
+	if owner, err := d.Owner(harness.Claude, "t-1"); err != nil || owner != "" {
+		t.Fatalf("Owner(claude, t-1), a codex thread's id = %q, %v; want none", owner, err)
+	}
+
+	// An empty item log goes with its record; one with entries stays.
+	for _, id := range []string{first, second} {
+		l, err := d.OpenItemLog(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id == second {
+			if err := l.Append(Entry{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		l.Close()
+		if err := d.Discard(id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(d.RecordPath(id)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("the record of %s outlived Discard: %v", id, err)
+		}
+	}
+	if _, err := os.Stat(d.ItemsPath(first)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the empty item log outlived Discard: %v", err)
+	}
+	if _, err := os.Stat(d.ItemsPath(second)); err != nil {
+		t.Fatalf("Discard removed an item log with an entry: %v", err)
+	}
+	if err := d.Discard(first); err != nil {
+		t.Fatalf("a second Discard = %v", err)
+	}
+	if owner, err := d.Owner(harness.Claude, "s-1"); err != nil || owner != "" {
+		t.Fatalf("Owner after the Discards = %q, %v", owner, err)
 	}
 }

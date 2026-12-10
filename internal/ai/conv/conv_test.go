@@ -137,3 +137,65 @@ func TestFitCutsTheLongestFieldsAtACharacterBoundaryUntilTheItemFits(t *testing.
 		t.Fatal("Fit cut an item that fits")
 	}
 }
+
+func TestASegmentMovesTheStateToItsHarnessAndDropsWhatTheSessionBeforeLeft(t *testing.T) {
+	var s State
+	s.AddSegment(Segment{Harness: harness.Claude, Model: "haiku"})
+	s.Apply(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnStarted}})
+	s.Apply(harness.Event{Request: &harness.Request{ID: "r1", Kind: harness.RequestQuestion}})
+	s.Apply(harness.Event{Usage: &harness.Usage{In: 10, ContextMax: 200000}})
+	s.Put(harness.Item{ID: "u1", Type: harness.ItemUser, State: harness.ItemDone})
+	c := s.Clone()
+
+	s.AddSegment(Segment{Harness: harness.Codex, Model: "gpt-6-luna", AtItem: 1})
+	if s.Harness != harness.Codex || s.Turn != "" || len(s.Requests) != 0 || s.Usage != nil || len(s.Items) != 1 {
+		t.Fatalf("after the segment the state is on %s, turn %q, %d requests, usage %v, %d items",
+			s.Harness, s.Turn, len(s.Requests), s.Usage, len(s.Items))
+	}
+	if len(s.Segments) != 2 || s.Segments[1].AtItem != 1 || len(c.Segments) != 1 {
+		t.Fatalf("the segments are %+v, the clone's %+v", s.Segments, c.Segments)
+	}
+	for i := range MaxSegments + 5 {
+		s.AddSegment(Segment{Harness: harness.Claude, AtItem: i})
+	}
+	if len(s.Segments) != MaxSegments || s.Segments[MaxSegments-1].AtItem != MaxSegments+4 {
+		t.Fatalf("the state holds %d segments, the last at %d", len(s.Segments), s.Segments[len(s.Segments)-1].AtItem)
+	}
+}
+
+func TestTheStateKeepsTheMCPFailureOfItsSessionUntilTheNextSegment(t *testing.T) {
+	var s State
+	s.AddSegment(Segment{Harness: harness.Codex})
+	s.Apply(harness.Event{Notice: &harness.Notice{Level: harness.NoticeWarn, Code: harness.NoticeStderr, Text: "noise"}})
+	if s.MCPFailed != "" {
+		t.Fatalf("another notice set the failure %q", s.MCPFailed)
+	}
+	long := strings.Repeat("é", MCPFailedMax)
+	s.Apply(harness.Event{Notice: &harness.Notice{Level: harness.NoticeWarn, Code: harness.NoticeMCPFailed, Text: long}})
+	if len(s.MCPFailed) > MCPFailedMax || !strings.HasPrefix(long, s.MCPFailed) || !utf8.ValidString(s.MCPFailed) || s.MCPFailed == "" {
+		t.Fatalf("the failure kept is %d bytes, not a prefix of the notice cut to %d", len(s.MCPFailed), MCPFailedMax)
+	}
+	if c := s.Clone(); c.MCPFailed != s.MCPFailed {
+		t.Fatal("the clone lost the failure")
+	}
+	s.AddSegment(Segment{Harness: harness.Claude})
+	if s.MCPFailed != "" {
+		t.Fatalf("the next segment kept the failure of the session before")
+	}
+}
+
+func TestASessionThatReportsItsModelGivesItToItsSegment(t *testing.T) {
+	var s State
+	s.AddSegment(Segment{Harness: harness.Claude, Model: "opus"})
+	s.AddSegment(Segment{Harness: harness.Codex, AtItem: 3})
+	s.Apply(harness.Event{Session: &harness.SessionInfo{Harness: harness.Codex, ID: "th"}})
+	if s.Segments[1].Model != "" {
+		t.Fatalf("a session without a model gave its segment %q", s.Segments[1].Model)
+	}
+	s.Apply(harness.Event{Session: &harness.SessionInfo{Harness: harness.Codex, ID: "th", Model: "gpt-6-sol"}})
+	// A session of another harness than the last segment's is not its.
+	s.Apply(harness.Event{Session: &harness.SessionInfo{Harness: harness.Claude, Model: "haiku"}})
+	if s.Segments[0].Model != "opus" || s.Segments[1].Model != "gpt-6-sol" || s.Session.Model != "haiku" {
+		t.Fatalf("the segments are %+v, the session %+v", s.Segments, s.Session)
+	}
+}

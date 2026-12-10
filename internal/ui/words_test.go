@@ -585,9 +585,25 @@ var aiKinds = map[string][]string{
 	"not-answered": {"timeout"}, "not-interrupted": {"timeout"},
 	"provisional": {"claude"}, "unreadable": {"codex"}, "harness-notice": {"codex", "rate limited"},
 	"title": nil, "resume-hint": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
-	"not-an-id": {"x"}, "busy": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
+	"not-an-id": {"x"}, "busy": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "adopting": {"claude"},
 	"no-record": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "no-harness": {"gemini"},
 	"not-started": {"claude", "executable file not found"},
+	"switched":    {"codex", "gpt-6-sol"}, "picker-title": nil, "picker-default": nil, "picker-last": nil, "picker-current": nil,
+	"picker-listing": nil, "hint-picker": nil, "ask-title": {"codex"}, "ask-text": nil, "ask-wait": nil,
+	"ask-interrupt": nil, "hint-ask": nil, "switching": {"codex"}, "not-switched": {"timeout"},
+	"no-models": {"codex: not logged in"}, "same-harness": {"claude"}, "switching-already": nil, "harness-usage": nil,
+	"col-title": nil, "col-harnesses": nil, "col-updated": nil, "col-place": nil, "col-ref": nil,
+	"untitled": nil, "none-found": nil, "more-found": {"20", "50"}, "source": {"devtools"},
+	"notice-failed": {"codex", "executable file not found"}, "notice-cut": {"claude", "more than 5000 sessions"},
+	"not-listed": {"context deadline exceeded"}, "no-scope": {"nowhere"}, "dir-scope": nil,
+	"no-project": {"/tmp/plain"}, "bad-limit": {"50"}, "no-query": nil, "not-a-ref": {"gemini:x"},
+	"no-mode": {"full"}, "bad-from-turn": nil, "bad-max-bytes": {"262144"},
+	"not-read": {"codex:x", "thread not found"}, "read-you": nil, "read-no-turns": nil,
+	"read-more": {"claude:x", "3", "transcript", "50", "json"}, "read-turn-cut": {"262144"}, "read-turn-cut-max": {"262144"}, "read-cut": nil,
+	"mcp-local": {"it has no endpoint"}, "mcp-no-endpoint": nil, "mcp-no-local": {"it has no endpoint", "bad config"}, "mcp-failed": {"codex", "failed to start"},
+	"resume-title": nil, "resume-placeholder": nil, "hint-resume": nil, "searching": nil,
+	"scope": {"worktree"}, "badge": {"codex"}, "found": {"12"}, "found-more": {"1000"}, "found-next": {"50"}, "loading-more": nil,
+	"resume-usage": nil, "no-search": nil,
 }
 
 func TestEveryAIKindHasWords(t *testing.T) {
@@ -609,8 +625,37 @@ func TestEveryAIKindHasWords(t *testing.T) {
 	if got := AI("queued", "1") + ", " + AI("more-lines", "1") + ", " + AI("omitted", "1"); got != "1 queued, 1 more line, 1 earlier item is not shown" {
 		t.Errorf("the singular forms are %q", got)
 	}
+	if got := AI("switched", "codex", "gpt-6-sol") + ", " + AI("switched", "claude", ""); got != "Codex takes over with gpt-6-sol, Claude Code takes over" {
+		t.Errorf("the divider of a switch says %q", got)
+	}
 	if got := AI("harness-notice", "codex", "a\x1b[2Jb\nc"); strings.ContainsAny(got, "\n\x1b") {
 		t.Errorf("a harness's text keeps its control characters: %q", got)
+	}
+}
+
+func TestAIAgoSaysHowLongAgoInOneShortWord(t *testing.T) {
+	day := 24 * time.Hour
+	for d, want := range map[time.Duration]string{
+		-time.Minute: "just now", 59 * time.Second: "just now", 5 * time.Minute: "5m ago", 3 * time.Hour: "3h ago",
+		4 * day: "4d ago", 61 * day: "2mo ago", 800 * day: "2y ago",
+	} {
+		if got := AIAgo(d, true); got != want {
+			t.Errorf("AIAgo(%v) = %q, want %q", d, got, want)
+		}
+	}
+	if got := AIAgo(time.Hour, false); got != "-" {
+		t.Errorf("AIAgo of a time not known = %q", got)
+	}
+	for _, s := range []string{"worktree", "project", "directory", "all"} {
+		if got := AI("scope", s); got != s {
+			t.Errorf("AI(scope, %s) = %q", s, got)
+		}
+	}
+	if !panics(func() { AI("scope", "nowhere") }) {
+		t.Error("an unknown scope does not panic")
+	}
+	if got := AI("found", "1") + ", " + AI("found", "3"); got != "1 conversation, 3 conversations" {
+		t.Errorf("the counts of the picker are %q", got)
 	}
 }
 

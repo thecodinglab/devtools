@@ -2,14 +2,17 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
+	"devtools/internal/ai/index"
 	"devtools/internal/screen"
 	"devtools/internal/ui"
 	"devtools/internal/widget"
@@ -25,6 +28,16 @@ import (
 // call waits for the one made before it (Model.call): they reach the
 // conversation in the order of the keys that made them, and an esc that
 // drops the queue comes after the message sent before it.
+//
+// A switch of harness is such a call too, and it may wait for a whole
+// turn. While it runs, answers and interrupts take a lane beside it: they
+// wait for the calls made before the switch and for each other, not for
+// the switch, so the approval a turn asks for can be answered and the
+// turn interrupted while the switch waits for its end (the host lets them
+// reach the outgoing harness until it is being closed). A message sent
+// meanwhile waits for the switch and goes to the new harness, unless a
+// second esc drops the queue before the switch has returned: the view holds
+// that message, the host does not, so the esc drops it in the view.
 
 // escWindow is how long after an esc that interrupted a second esc also
 // drops the queued messages (section 8, Interrupt).
@@ -32,6 +45,10 @@ const escWindow = 2 * time.Second
 
 // maxToasts bounds the toasts shown at once; the oldest goes first.
 const maxToasts = 3
+
+// harnessesWait bounds the listing of the harnesses' models
+// (Options.Harnesses); past it the picker shows them without models.
+const harnessesWait = 30 * time.Second
 
 // envDebug is the variable that shows the debug notices of a harness.
 var envDebug = "DEVTOOLS_AI_DEBUG"
@@ -87,14 +104,63 @@ const (
 	opSend op = iota
 	opAnswer
 	opInterrupt
+	opSwitch
 )
 
 // doneMsg is the result of a call into the conversation.
 type doneMsg struct {
-	op     op
-	err    error
-	cancel bool // an interrupt that dropped the queue
+	op      op
+	err     error
+	cancel  bool         // an interrupt that dropped the queue
+	dropped bool         // a send held behind a switch that a second esc dropped; never shown
+	to      harness.Name // the harness of a switch
 }
+
+// heldSends are the sends made while a switch is on its way, which wait
+// for it in Model.call. A second esc drops them: those that have not
+// started then are never made, and its interrupt waits for those that have
+// before it drops the host's queue, so no message of the batch reaches
+// the incoming harness after the notice that the queue was dropped. Once
+// dropped, no send of the batch starts, so the WaitGroup gains no count
+// after its Wait has begun.
+type heldSends struct {
+	mu      sync.Mutex
+	dropped bool
+	started sync.WaitGroup
+}
+
+// start reports whether a held send may be made, counting it as started
+// when it may; the caller then calls started.Done when it has returned.
+func (h *heldSends) start() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.dropped {
+		return false
+	}
+	h.started.Add(1)
+	return true
+}
+
+// drop keeps every held send that has not started from starting.
+func (h *heldSends) drop() {
+	h.mu.Lock()
+	h.dropped = true
+	h.mu.Unlock()
+}
+
+// infosMsg is the result of Options.Harnesses: the harnesses' models, and
+// why some or all of them could not be listed.
+type infosMsg struct {
+	infos map[harness.Name]harness.Info
+	err   error
+}
+
+// The states of the listing of the harnesses' models.
+const (
+	infosNone    = iota // not listed, or the last listing failed
+	infosListing        // the listing runs
+	infosListed         // the listing succeeded; it is not made again
+)
 
 // toast is a notice in the top right corner until it leaves by itself.
 type toast struct {
@@ -131,8 +197,22 @@ type Model struct {
 
 	escAt    time.Time     // when an esc interrupted; zero once a second esc came or the window passed
 	lastCall chan struct{} // closed when the call into the conversation made last has returned
-	selected string        // the card clicked last, which ctrl+o opens
-	pending  int           // sends on their way
+	// The lane beside a switch: beforeSwitch is closed when the call made
+	// before the running switch has returned, lastSide when the answer or
+	// interrupt made last beside a switch has.
+	beforeSwitch, lastSide chan struct{}
+	switching              bool       // a switch of harness is on its way
+	held                   *heldSends // the sends made since the switch began; nil when none or no switch
+
+	picker     *harnessPicker // the harness picker, nil when closed
+	ask        *switchAsk     // the dialog of a switch while a turn runs, nil when closed
+	resume     *convPicker    // the conversation picker of /resume, nil when closed
+	searches   *searchGroup   // the searches of every /resume, which Close waits for
+	picked     *index.Result  // the conversation /resume chose, which ends the view
+	infos      map[harness.Name]harness.Info
+	infosState int
+	selected   string // the card clicked last, which ctrl+o opens
+	pending    int    // sends on their way
 
 	dirty    bool
 	cached   string
@@ -158,6 +238,7 @@ func New(o Options, look ui.ThemeOptions, t ui.Theme) *Model {
 	}
 	m := &Model{o: o, conv: o.Conv, now: now, look: look, theme: t, scroll: widget.NewScroll(), comp: composer{multi: true, want: -1}}
 	m.ctx, m.cancel = context.WithCancel(ctx)
+	m.searches = &searchGroup{}
 	m.pace = newPacer(now)
 	m.styles = newStyles(t, 0)
 	m.p = widget.NewPainter(t)
@@ -173,19 +254,23 @@ func New(o Options, look ui.ThemeOptions, t ui.Theme) *Model {
 	}
 	m.tr.sync(&m.st)
 	m.syncCard()
+	m.tellMCPFailed("")
 	m.ended = m.st.Status == conv.Ended
 	m.dirty = true
 	return m
 }
 
 // Close ends the model's subscription and the calls in flight, and frees
-// the Docs of streaming code blocks.
+// the Docs of streaming code blocks; then it waits up to
+// searchCleanupWait for the searches of /resume to return.
 func (m *Model) Close() {
+	m.closeResume()
 	m.cancel()
 	if m.sub != nil {
 		m.sub.Close()
 	}
 	m.tr.close()
+	m.searches.wait(searchCleanupWait)
 }
 
 // Init starts the batches of events, the watch of the terminal and the
@@ -232,10 +317,28 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		return tea.Quit
 	case doneMsg:
 		m.done(msg)
+	case infosMsg:
+		m.listed(msg)
+	case pickDueMsg:
+		if m.resume != nil && msg.p == m.resume {
+			return m.resume.due(msg)
+		}
+	case pickResultsMsg:
+		if m.resume != nil && msg.p == m.resume && m.resume.results(msg) {
+			m.dirty = true
+		}
 	case tea.KeyPressMsg:
 		return m.key(msg)
 	case tea.PasteMsg:
 		switch {
+		case m.resume != nil:
+			m.resume.query.Insert(msg.Content)
+			m.dirty = true
+			return m.resume.changed()
+		case m.picker != nil || m.ask != nil:
+			// The picker and the dialog are modal: a paste reaches
+			// neither the composer nor a question under them.
+			return nil
 		case m.card != nil && m.card.isQuestion() && m.card.hasField():
 			if !m.card.sent {
 				m.card.sel = m.card.fieldIndex()
@@ -317,7 +420,7 @@ func (m *Model) retheme() {
 
 // events applies one batch of events and asks for the next.
 func (m *Model) events(msg eventsMsg) tea.Cmd {
-	resync := false
+	resync, segments := false, false
 	touched := map[string]bool{}
 	for _, ev := range msg.events {
 		if ev.Kind == conv.KindResync {
@@ -333,8 +436,12 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 		switch ev.Kind {
 		case conv.KindHarness:
 			if ev.Harness != nil {
+				before := lastModel(&m.st)
 				m.st.Apply(*ev.Harness)
 				m.harnessEvent(*ev.Harness, touched)
+				// A session that reports its model names it in the
+				// divider of its segment.
+				segments = segments || lastModel(&m.st) != before
 			}
 		case conv.KindStatus:
 			m.st.Status = ev.Status
@@ -342,12 +449,19 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 			m.st.Title = ev.Title
 		case conv.KindQueue:
 			m.st.Queue = slices.Clone(ev.Queue)
+		case conv.KindSegment:
+			if ev.Segment != nil {
+				m.segment(*ev.Segment)
+				segments = true
+			}
 		}
 	}
 	if resync && m.conv != nil {
+		before := m.st.MCPFailed
 		m.st = m.conv.Snapshot()
 		m.tr.sync(&m.st)
-	} else if m.st.Omitted != m.tr.omitted || len(m.st.Items) != len(m.tr.items) {
+		m.tellMCPFailed(before)
+	} else if segments || m.st.Omitted != m.tr.omitted || len(m.st.Items) != len(m.tr.items) {
 		m.tr.sync(&m.st)
 	} else {
 		m.tr.items = m.st.Items
@@ -362,9 +476,31 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 	if msg.ended {
 		m.ended, m.quitting = true, true
 		m.st.Status = conv.Ended
+		m.picker, m.ask = nil, nil
+		m.closeResume()
 		return tea.Quit
 	}
 	return m.waitEvents()
+}
+
+// lastModel is the model of the last segment of s, "" without one.
+func lastModel(s *conv.State) string {
+	if n := len(s.Segments); n > 0 {
+		return s.Segments[n-1].Model
+	}
+	return ""
+}
+
+// segment folds in the start of a harness session: the conversation runs
+// on seg's harness from here on. The session the state holds is the
+// outgoing one's, so until the new harness reports its own the status bar
+// shows seg's harness and model, and no effort.
+func (m *Model) segment(seg conv.Segment) {
+	m.st.AddSegment(seg)
+	m.st.Session = harness.SessionInfo{Harness: seg.Harness, Model: seg.Model, Cwd: m.st.Session.Cwd}
+	if m.picker != nil {
+		m.picker.fill(&m.st, m.infos, m.infosState == infosListing)
+	}
 }
 
 // harnessEvent does what an event of the harness means beyond the state:
@@ -401,9 +537,22 @@ func (m *Model) harnessEvent(ev harness.Event, touched map[string]bool) {
 			m.toast(ui.AI("provisional", h), style)
 		case harness.NoticeLineTooLong, harness.NoticeBadFrame, harness.NoticeInvalidEvent:
 			m.toast(ui.AI("unreadable", h), style)
+		case harness.NoticeMCPFailed:
+			m.toast(ui.AI("mcp-failed", h, n.Text), style)
 		default:
 			m.toast(ui.AI("harness-notice", h, n.Text), style)
 		}
+	}
+}
+
+// tellMCPFailed tells the failure of the devtools tools that a snapshot
+// holds, unless it is before, the failure the view held already: the
+// notice itself may have come before the view subscribed, or among the
+// events a resync dropped. A notice the view reads as an event is told by
+// harnessEvent.
+func (m *Model) tellMCPFailed(before string) {
+	if f := m.st.MCPFailed; f != "" && f != before {
+		m.toast(ui.AI("mcp-failed", string(m.st.Harness), f), m.styles.warning)
 	}
 }
 
@@ -470,8 +619,183 @@ func (m *Model) done(msg doneMsg) {
 		case msg.cancel:
 			m.toast(ui.AI("queue-dropped"), m.styles.warning)
 		}
+	case opSwitch:
+		m.switching, m.held = false, nil
+		if msg.err != nil {
+			m.toast(switchError(msg.err, msg.to), m.styles.err)
+		}
 	}
 	m.dirty = true
+}
+
+// switchError is the notice of a switch that failed.
+func switchError(err error, to harness.Name) string {
+	switch {
+	case errors.Is(err, conv.ErrSameHarness):
+		return ui.AI("same-harness", string(to))
+	case errors.Is(err, conv.ErrSwitching):
+		return ui.AI("switching-already")
+	case errors.Is(err, conv.ErrNoHarness):
+		return ui.AI("no-harness", string(to))
+	}
+	return ui.AI("not-switched", err.Error())
+}
+
+// listed takes the harnesses' models. A failure is a notice, and the next
+// opening of the picker lists them again; the harnesses that were listed
+// keep their models.
+func (m *Model) listed(msg infosMsg) {
+	m.infosState = infosListed
+	if msg.infos != nil {
+		m.infos = msg.infos
+	}
+	if msg.err != nil {
+		m.infosState = infosNone
+		m.toast(ui.AI("no-models", msg.err.Error()), m.styles.err)
+	}
+	if m.picker != nil {
+		m.picker.fill(&m.st, m.infos, false)
+	}
+	m.dirty = true
+}
+
+// listInfos is the command that lists the harnesses' models, nil when
+// there is nothing to list with or a listing runs or has succeeded. It is
+// bounded by harnessesWait even when Options.Harnesses does not heed its
+// context: the goroutine it runs on is then left to end by itself.
+func (m *Model) listInfos() tea.Cmd {
+	f := m.o.Harnesses
+	if f == nil || m.infosState != infosNone {
+		return nil
+	}
+	m.infosState = infosListing
+	parent := m.ctx
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(parent, harnessesWait)
+		defer cancel()
+		got := make(chan infosMsg, 1)
+		go func() {
+			infos, err := f(ctx)
+			got <- infosMsg{infos: infos, err: err}
+		}()
+		select {
+		case msg := <-got:
+			return msg
+		case <-ctx.Done():
+			return infosMsg{err: ctx.Err()}
+		}
+	}
+}
+
+// openPicker opens the harness picker and lists the models when they are
+// not listed yet.
+func (m *Model) openPicker() tea.Cmd {
+	cmd := m.listInfos()
+	m.picker = newPicker(&m.st, m.infos, m.infosState == infosListing)
+	m.dirty = true
+	return cmd
+}
+
+// turnRuns reports whether a turn runs, which a switch waits for or
+// interrupts.
+func (m *Model) turnRuns() bool {
+	return m.st.Status == conv.Working || m.st.Status == conv.Blocked || m.st.Turn != ""
+}
+
+// requestSwitch asks for a switch: refused at once when one is on its way
+// or the harness runs already, asked about when a turn runs, else made. A
+// send still on its way counts as a turn that runs: the switch waits for
+// it in Model.call, and by the time the switch reaches the host the send
+// may have started a turn that the events have not shown yet, which the
+// host would then wait for without the user having chosen to.
+func (m *Model) requestSwitch(to conv.SwitchTo) tea.Cmd {
+	switch {
+	case m.switching:
+		m.toast(ui.AI("switching-already"), m.styles.warning)
+		return nil
+	case to.Harness == m.st.Harness:
+		m.toast(ui.AI("same-harness", string(to.Harness)), m.styles.warning)
+		return nil
+	case m.turnRuns() || m.pending > 0:
+		m.ask = &switchAsk{to: to}
+		m.dirty = true
+		return nil
+	}
+	return m.switchTo(to)
+}
+
+// switchTo makes the switch through the conversation. Its result is a
+// notice only when it failed: the divider and the status bar show one that
+// worked.
+func (m *Model) switchTo(to conv.SwitchTo) tea.Cmd {
+	m.switching = true
+	m.toast(ui.AI("switching", string(to.Harness)), m.styles.muted)
+	c := m.conv
+	return m.call(opSwitch, func(ctx context.Context) doneMsg {
+		return doneMsg{op: opSwitch, err: c.Switch(ctx, to), to: to.Harness}
+	})
+}
+
+// slash runs the /harness command with its arguments: none opens the
+// picker, a harness's name and optionally a model switch.
+func (m *Model) slash(args []string) tea.Cmd {
+	switch {
+	case len(args) == 0:
+		return m.openPicker()
+	case len(args) > 2:
+		m.toast(ui.AI("harness-usage"), m.styles.warning)
+		return nil
+	case !harness.Name(args[0]).Valid():
+		m.toast(ui.AI("no-harness", args[0]), m.styles.err)
+		return nil
+	}
+	to := conv.SwitchTo{Harness: harness.Name(args[0])}
+	if len(args) == 2 {
+		to.Model = args[1]
+	}
+	return m.requestSwitch(to)
+}
+
+// openResume opens the conversation picker of /resume over the view, and
+// starts its first search; without a Search it is a notice instead.
+func (m *Model) openResume() tea.Cmd {
+	if m.o.Search == nil {
+		m.toast(ui.AI("no-search"), m.styles.warning)
+		return nil
+	}
+	m.picker, m.ask = nil, nil
+	m.resume = newConvPicker(m.ctx, m.o.Search, m.searches, m.o.Scopes, m.o.DefaultScope, m.o.Home, m.now)
+	m.dirty = true
+	return m.resume.start()
+}
+
+// closeResume closes the conversation picker and cancels its search.
+func (m *Model) closeResume() {
+	if m.resume != nil {
+		m.resume.close()
+		m.resume, m.dirty = nil, true
+	}
+}
+
+// resumeOutcome does what a key or a click did to the conversation
+// picker: a choice ends the view with it, a cancel closes the picker.
+func (m *Model) resumeOutcome(cmd tea.Cmd, out pickOutcome) tea.Cmd {
+	m.dirty = true
+	switch out {
+	case pickChosen:
+		r, ok := m.resume.chosen()
+		if !ok {
+			return nil
+		}
+		m.picked = &r
+		m.closeResume()
+		m.quitting = true
+		return tea.Quit
+	case pickCanceled:
+		m.closeResume()
+		return nil
+	}
+	return cmd
 }
 
 // busy reports whether a turn runs or messages wait: what an esc
@@ -482,25 +806,56 @@ func (m *Model) busy() bool {
 
 // sendText sends text as a message. Typed while a turn runs it is queued
 // by the harness's driver until the turn ends; the host counts it in the
-// queue, which the status bar shows.
+// queue, which the status bar shows. Typed while a switch is on its way it
+// is held in the view until the switch returns, one of m.held, which a
+// second esc drops.
 func (m *Model) sendText(text string) tea.Cmd {
 	m.pending++
 	c := m.conv
+	var held *heldSends
+	if m.switching {
+		if m.held == nil {
+			m.held = &heldSends{}
+		}
+		held = m.held
+	}
 	return m.call(opSend, func(ctx context.Context) doneMsg {
+		if held != nil {
+			if !held.start() {
+				return doneMsg{op: opSend, dropped: true}
+			}
+			defer held.started.Done()
+		}
 		_, err := c.Send(ctx, harness.Input{Text: text})
 		return doneMsg{op: opSend, err: err}
 	})
 }
 
 // call returns the command of a call into the conversation: it waits until
-// the call made before it has returned, then makes its own. The view's end
-// ends the wait, and the call is not made then.
+// the call made before it has returned, then makes its own. While a switch
+// is on its way an answer or an interrupt waits instead for the call made
+// before the switch and the one made last beside it; every other call
+// waits for the one made last beside a switch too. The view's end ends
+// the wait, and the call is not made then.
 func (m *Model) call(o op, f func(ctx context.Context) doneMsg) tea.Cmd {
-	prev, done, ctx := m.lastCall, make(chan struct{}), m.ctx
-	m.lastCall = done
+	done, ctx := make(chan struct{}), m.ctx
+	var waits [2]chan struct{}
+	if m.switching && (o == opAnswer || o == opInterrupt) {
+		waits = [2]chan struct{}{m.beforeSwitch, m.lastSide}
+		m.lastSide = done
+	} else {
+		waits = [2]chan struct{}{m.lastCall, m.lastSide}
+		if o == opSwitch {
+			m.beforeSwitch = m.lastCall
+		}
+		m.lastCall = done
+	}
 	return func() tea.Msg {
 		defer close(done)
-		if prev != nil {
+		for _, prev := range waits {
+			if prev == nil {
+				continue
+			}
 			select {
 			case <-prev:
 			case <-ctx.Done():
@@ -512,7 +867,9 @@ func (m *Model) call(o op, f func(ctx context.Context) doneMsg) tea.Cmd {
 }
 
 // interrupt is esc: the first interrupts the running turn, a second within
-// escWindow also drops the queued messages.
+// escWindow also drops the queued messages, those the view holds behind a
+// switch among them: it waits for the held sends that have started, so
+// that the host's queue it drops holds them.
 func (m *Model) interrupt() tea.Cmd {
 	now := m.now()
 	second := !m.escAt.IsZero() && now.Sub(m.escAt) <= escWindow
@@ -524,8 +881,16 @@ func (m *Model) interrupt() tea.Cmd {
 	} else {
 		m.escAt = now
 	}
+	var held *heldSends
+	if second && m.held != nil {
+		held, m.held = m.held, nil
+		held.drop()
+	}
 	c := m.conv
 	return m.call(opInterrupt, func(ctx context.Context) doneMsg {
+		if held != nil {
+			held.started.Wait()
+		}
 		err := c.Interrupt(ctx, second)
 		return doneMsg{op: opInterrupt, err: err, cancel: second}
 	})
@@ -557,10 +922,19 @@ func (m *Model) expand() {
 	}
 }
 
-// key handles a key press: the keys of the whole view first, then those of
-// the card while a request waits, then the composer's.
+// key handles a key press: an open picker or dialog takes every key;
+// else the keys of the whole view first, then those of the card while a
+// request waits, then the composer's.
 func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 	act := bindings[msg.String()]
+	switch {
+	case m.resume != nil:
+		return m.resumeOutcome(m.resume.key(act, msg, rowsFit(m.h-2)))
+	case m.picker != nil:
+		return m.pickerKey(act)
+	case m.ask != nil:
+		return m.askKey(act)
+	}
 	switch act {
 	case actInterrupt:
 		return m.interrupt()
@@ -609,6 +983,16 @@ func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		m.comp.Reset()
+		if args, ok := harnessCommand(text); ok {
+			return m.slash(args)
+		}
+		if args, ok := resumeCommand(text); ok {
+			if len(args) > 0 {
+				m.toast(ui.AI("resume-usage"), m.styles.warning)
+				return nil
+			}
+			return m.openResume()
+		}
 		m.scroll.ScrollToBottom()
 		return m.sendText(text)
 	case actNewline:
@@ -643,6 +1027,66 @@ func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 		}
 	}
 	return nil
+}
+
+// pickerKey handles a key while the picker is open: up and down (tab and
+// shift+tab too) move, enter switches to the highlighted row, esc and
+// ctrl+c close it.
+func (m *Model) pickerKey(act action) tea.Cmd {
+	p := m.picker
+	switch act {
+	case actInterrupt, actQuit:
+		m.picker = nil
+	case actUp, actBackTab:
+		p.move(-1)
+	case actDown, actTab:
+		p.move(1)
+	case actSend:
+		to, ok := p.choose(p.sel)
+		if !ok {
+			return nil
+		}
+		m.picker = nil
+		m.dirty = true
+		return m.requestSwitch(to)
+	default:
+		return nil
+	}
+	m.dirty = true
+	return nil
+}
+
+// askKey handles a key while the dialog of a switch is open: left and
+// right (tab and shift+tab too) move, enter takes the highlighted button,
+// esc and ctrl+c cancel the switch.
+func (m *Model) askKey(act action) tea.Cmd {
+	a := m.ask
+	switch act {
+	case actInterrupt, actQuit:
+		m.ask = nil
+	case actLeft, actBackTab, actUp:
+		a.sel = (a.sel + askButtons - 1) % askButtons
+	case actRight, actTab, actDown:
+		a.sel = (a.sel + 1) % askButtons
+	case actSend:
+		return m.askChoose(a.sel)
+	default:
+		return nil
+	}
+	m.dirty = true
+	return nil
+}
+
+// askChoose takes button i of the dialog: the switch is made, waiting for
+// the turn or interrupting it.
+func (m *Model) askChoose(i int) tea.Cmd {
+	to, ok := m.ask.choose(i)
+	if !ok {
+		return nil
+	}
+	m.ask = nil
+	m.dirty = true
+	return m.switchTo(to)
 }
 
 // typed is the text a key types: its text when no ctrl or alt is held.
@@ -738,6 +1182,9 @@ func (m *Model) mouse(msg tea.MouseMsg) tea.Cmd {
 	if ev.Action != widget.Press || ev.Button != widget.ButtonLeft {
 		return nil
 	}
+	if m.picker != nil || m.ask != nil || m.resume != nil {
+		return m.overlayClick(res)
+	}
 	if id, ok := strings.CutSuffix(res.Target, keyHeader); ok {
 		m.selected = id
 		if m.tr.toggle(id) {
@@ -760,13 +1207,46 @@ func (m *Model) mouse(msg tea.MouseMsg) tea.Cmd {
 	return nil
 }
 
+// overlayClick handles a click while a picker or the dialog is open: a
+// result of the conversation picker is chosen and a scope searched; a row
+// of the harness picker switches to it; a click outside either picker
+// closes it; a button of the dialog is taken, a click outside it does
+// nothing.
+func (m *Model) overlayClick(res widget.Result) tea.Cmd {
+	if m.resume != nil {
+		if res.Outside {
+			m.closeResume()
+			return nil
+		}
+		return m.resumeOutcome(m.resume.click(res.Target))
+	}
+	if p := m.picker; p != nil {
+		if res.Outside {
+			m.picker, m.dirty = nil, true
+			return nil
+		}
+		if i, ok := pickerRowOf(res.Target); ok {
+			if to, ok := p.choose(i); ok {
+				m.picker, m.dirty = nil, true
+				return m.requestSwitch(to)
+			}
+		}
+		return nil
+	}
+	if i, ok := askButtonOf(res.Target); ok && !res.Outside {
+		return m.askChoose(i)
+	}
+	return nil
+}
+
 // composerWidth is the width of the composer's text: the screen less the
 // border, the padding and the prompt mark.
 func (m *Model) composerWidth() int { return max(m.w-6, 1) }
 
 // tree builds the element tree of a frame and its overlays: the
 // transcript, the card of a waiting request, the composer and the status
-// bar, one under the other, and the toasts over them.
+// bar, one under the other, then the picker or the dialog of a switch in
+// the middle, and the toasts over everything.
 func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 	st := m.styles
 	tr := &widget.Element{Key: keyTranscript, Scroll: m.scroll, Items: m.tr, H: widget.Fill(1), Pad: widget.PadXY(1, 0)}
@@ -778,6 +1258,14 @@ func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 	root := widget.Col(kids...)
 	root.W, root.H = widget.Fill(1), widget.Fill(1)
 	var overlays []widget.Overlay
+	switch {
+	case m.resume != nil:
+		overlays = append(overlays, widget.Overlay{El: m.resume.element(max(m.w-4, 1), max(m.h-2, 1), st), Modal: true})
+	case m.picker != nil:
+		overlays = append(overlays, widget.Overlay{El: m.picker.element(m.w-4, m.h-2, st), Modal: true})
+	case m.ask != nil:
+		overlays = append(overlays, widget.Overlay{El: m.ask.element(m.w-4, st), Modal: true})
+	}
 	if t := m.toastElement(); t != nil {
 		overlays = append(overlays, widget.Overlay{El: t, Place: widget.PlaceTopRight})
 	}

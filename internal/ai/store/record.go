@@ -7,6 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
 	"time"
 
 	"devtools/internal/ai/harness"
@@ -43,18 +46,48 @@ type Record struct {
 	// listens at the one after it.
 	EndpointGen uint64 `json:"endpoint_gen"`
 
+	// Turns counts the turns of the conversation that have ended, in
+	// every segment; the host writes it at the end of each turn, so that
+	// a host that starts again knows how many turns the last segment had.
+	Turns int `json:"turns,omitempty"`
+
 	Segments []Segment `json:"segments"`
 }
 
-// Segment is one harness session of a conversation. FromTurn is the
-// number of turns the conversation had when it began; ToTurn is set when
-// it ended, which in P1, without switching, it never does.
+// Segment is one harness session of a conversation (section 5). FromTurn
+// is the number of turns that had ended when it began, ToTurn the number
+// when it ended, at a switch; the last segment has no ToTurn and counts
+// up to Record.Turns. ContextMax is the context window, in tokens, that
+// the harness last reported in the segment, 0 before it reported one; a
+// switch to the harness sizes the carried context by it. Adopted marks
+// the first segment of a conversation that began by resuming a session
+// the harness kept itself (a claude or codex session picked in devtools ai
+// resume): that session has turns of its own, which the record does not
+// count, so it is resumed, never started afresh, even before the first
+// turn of devtools.
 type Segment struct {
 	Harness        harness.Name `json:"harness"`
 	HarnessSession string       `json:"harness_session,omitempty"`
 	Model          string       `json:"model,omitempty"`
 	FromTurn       int          `json:"from_turn"`
 	ToTurn         *int         `json:"to_turn,omitempty"`
+	ContextMax     int64        `json:"context_max,omitempty"`
+	Adopted        bool         `json:"adopted,omitempty"`
+}
+
+// SegmentTurns returns the number of turns that ended in the segment at
+// index i: up to its ToTurn, or up to Turns for a segment that has not
+// ended. A record written by hand with turns out of order counts none.
+func (r *Record) SegmentTurns(i int) int {
+	if i < 0 || i >= len(r.Segments) {
+		return 0
+	}
+	s := r.Segments[i]
+	to := r.Turns
+	if s.ToTurn != nil {
+		to = *s.ToTurn
+	}
+	return max(0, to-s.FromTurn)
 }
 
 // Last returns the last segment, the one a resume starts.
@@ -103,6 +136,128 @@ func (d Dir) ReadRecord(id string) (*Record, error) {
 	return &r, nil
 }
 
+// Discard removes the record of the conversation id, and its item log
+// when the log is empty: what a host leaves of a new conversation whose
+// start failed, so that the record does not claim a harness session (an
+// adopted one, above all) that nothing runs. The caller holds the
+// conversation's lock. A log that holds entries, of a conversation this
+// is not the first start of, is left alone; files that are gone already
+// are no error.
+func (d Dir) Discard(id string) error {
+	if err := checkID(id); err != nil {
+		return err
+	}
+	if err := os.Remove(d.RecordPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("store: %w", err)
+	}
+	if fi, err := os.Lstat(d.ItemsPath(id)); err == nil && fi.Mode().IsRegular() && fi.Size() == 0 {
+		if err := os.Remove(d.ItemsPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("store: %w", err)
+		}
+	}
+	return nil
+}
+
+// Owner returns the id of the conversation whose record names session of
+// harness h in a segment, "" when no record does. When several do (left
+// by a version that did not serialize adoptions), it is the last in the
+// order of their ids, the one the index lists the session as. It reads
+// what Records reads, within its bounds.
+func (d Dir) Owner(h harness.Name, session string) (string, error) {
+	list, err := d.Records()
+	if err != nil {
+		return "", err
+	}
+	owner := ""
+	for _, r := range list.Records {
+		for _, s := range r.Segments {
+			if s.Harness == h && s.HarnessSession == session {
+				owner = r.ID
+				break
+			}
+		}
+	}
+	return owner, nil
+}
+
+// The bounds of Records. A conversation has up to three files in the
+// conversations directory (record, lock, item log), so the names read are
+// bounded by a multiple of the records kept: a directory of millions of
+// stray files costs no more than maxRecordNames of them.
+const (
+	MaxRecords     = 10000
+	maxRecordNames = 4 * MaxRecords
+	recordBatch    = 256
+)
+
+// RecordList is the result of Records.
+type RecordList struct {
+	// Records are in the order of their ids, each read as ReadRecord
+	// reads it.
+	Records []*Record
+	// Skipped counts the <id>.json files that could not be read or
+	// parsed, that are not regular files (a fifo is never opened in a way
+	// that blocks), or that name another id: they are left out, never fail
+	// the listing.
+	Skipped int
+	// Truncated is set when the directory held more than maxRecordNames
+	// names, or more than MaxRecords records, and the rest were not
+	// looked at.
+	Truncated bool
+}
+
+// Records lists the records of the conversations directory: every
+// <id>.json whose id is Valid, read at most MaxRecord bytes each, at most
+// MaxRecords of them, from at most maxRecordNames names of the directory.
+// Other names (locks, item logs, temporary files of a write) are passed
+// over unread. A conversations directory that does not exist lists
+// nothing; only one that exists and cannot be read is an error.
+func (d Dir) Records() (RecordList, error) {
+	f, err := openDir(d.Conversations())
+	if errors.Is(err, os.ErrNotExist) {
+		return RecordList{}, nil
+	}
+	if err != nil {
+		return RecordList{}, fmt.Errorf("store: %w", err)
+	}
+	defer f.Close()
+	var out RecordList
+	var names []string
+	for len(names) < maxRecordNames {
+		batch, err := f.Readdirnames(min(recordBatch, maxRecordNames-len(names)))
+		names = append(names, batch...)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return RecordList{}, fmt.Errorf("store: %w", err)
+		}
+	}
+	if len(names) >= maxRecordNames {
+		if probe, _ := f.Readdirnames(1); len(probe) > 0 {
+			out.Truncated = true
+		}
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		id, ok := strings.CutSuffix(name, ".json")
+		if !ok || !Valid(id) {
+			continue
+		}
+		if len(out.Records) == MaxRecords {
+			out.Truncated = true
+			break
+		}
+		r, err := d.ReadRecord(id)
+		if err != nil {
+			out.Skipped++
+			continue
+		}
+		out.Records = append(out.Records, r)
+	}
+	return out, nil
+}
+
 // writeAtomic writes b to path through a temporary file in the same
 // directory, created 0600, synced, then renamed over path. A failure
 // removes the temporary file and leaves path as it was.
@@ -140,9 +295,46 @@ func writeAtomic(path string, b []byte) (err error) {
 // errTooLarge is returned for a file longer than its bound.
 var errTooLarge = errors.New("store: the file is larger than its bound")
 
-// readBounded reads the file at path when it has at most max bytes.
+// ErrNotRegular is the error of a state file that is not a regular file,
+// or a symlink to one: a fifo or a device under a valid name is never
+// read.
+var ErrNotRegular = errors.New("store: not a regular file")
+
+// openRead opens the file at path for reading if it is a regular file, or
+// a symlink to one. It opens it non-blocking, so that a fifo cannot block
+// the open (and with it a listing, past any deadline of its caller), and
+// checks what it opened through the descriptor; anything that is not
+// regular is closed unread and is ErrNotRegular. O_NONBLOCK changes
+// nothing for the reads of a regular file. A path that does not exist is
+// an error matching os.ErrNotExist.
+func openRead(path string) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, nil, fmt.Errorf("%w: %s", ErrNotRegular, path)
+	}
+	return f, fi, nil
+}
+
+// openDir opens the directory at path for reading its names, as a
+// directory only and non-blocking: a fifo in its place fails the open
+// instead of blocking it.
+func openDir(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
+}
+
+// readBounded reads the file at path when it is regular (openRead) and
+// has at most max bytes.
 func readBounded(path string, max int64) ([]byte, error) {
-	f, err := os.Open(path)
+	f, _, err := openRead(path)
 	if err != nil {
 		return nil, err
 	}

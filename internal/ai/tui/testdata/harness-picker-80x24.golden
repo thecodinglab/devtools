@@ -1,0 +1,50 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Hello.|
+|
+ ● Hello. What should we work on?|
+|
+|
+|
+|
+               ╭─ Switch harness ───────────────────────────────╮|
+               │   ● Claude Code  runs now                      │|
+               │   ○ Codex  its default model                   │|
+               │ ▌     gpt-6-sol                                │|
+               │       gpt-6-astra                              │|
+               │ up and down choose, enter switches, esc closes │|
+               ╰────────────────────────────────────────────────╯|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message. Enter sends it, shift+enter starts a new line.            │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5            ──────── 21% context · $0.42|
+styles
+3 1 1 p4
+8 15 3 p4
+8 18 14 bold
+8 32 33 p4
+9 15 1 p4
+9 17 1 p4
+9 19 1 p4
+9 64 1 p4
+10 15 1 p4
+10 17 1 p4
+10 64 1 p4
+11 15 1 p4
+11 17 1 p4
+11 23 9 bold
+11 64 1 p4
+12 15 1 p4
+12 17 1 p4
+12 64 1 p4
+13 15 1 p4
+13 64 1 p4
+14 15 50 p4
+21 2 1 p4
+23 10 11 bold
+23 51 2 p4

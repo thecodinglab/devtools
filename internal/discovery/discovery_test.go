@@ -4,8 +4,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestScanFindsNormalReposAndBareWorktrees(t *testing.T) {
@@ -59,6 +62,81 @@ func TestScanFindsLinkedWorktreeGitFiles(t *testing.T) {
 	want := "widgets/feature"
 	if got != want {
 		t.Fatalf("labels = %q, want %q", got, want)
+	}
+}
+
+// bareProject makes <root>/<name> a bare-layout project (.bare with HEAD
+// and objects) and returns its directory.
+func bareProject(t *testing.T, root, name string) string {
+	t.Helper()
+	project := filepath.Join(root, name)
+	bare := filepath.Join(project, ".bare")
+	if err := os.MkdirAll(filepath.Join(bare, "objects"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bare, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return project
+}
+
+func TestAGitFileThatIsAFifoIsNoWorktreeAndDoesNotBlockTheScan(t *testing.T) {
+	root := t.TempDir()
+	project := bareProject(t, root, "widgets")
+	for _, wt := range []string{"fifo", "good"} {
+		if err := os.MkdirAll(filepath.Join(project, wt), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := syscall.Mkfifo(filepath.Join(project, "fifo", ".git"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(project, "good", ".git"), []byte("gitdir: ../.bare/worktrees/good\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan string, 1)
+	go func() {
+		targets, err := Scan(root)
+		if err != nil {
+			done <- "error: " + err.Error()
+			return
+		}
+		done <- labels(targets)
+	}()
+	select {
+	case got := <-done:
+		if got != "widgets/good" {
+			t.Fatalf("labels = %q, want only widgets/good", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Scan blocked on a .git that is a fifo")
+	}
+}
+
+func TestALargeGitFileIsReadOnlyAsFarAsItsGitdirLine(t *testing.T) {
+	root := t.TempDir()
+	project := bareProject(t, root, "widgets")
+	big := filepath.Join(project, "big")
+	if err := os.MkdirAll(big, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A .git file of 32 MiB whose first line is a gitdir line: a worktree,
+	// read no further than maxGitFile.
+	body := "gitdir: ../.bare/worktrees/big\n" + strings.Repeat("x", 32<<20)
+	if err := os.WriteFile(filepath.Join(big, ".git"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body = ""
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	ok := isWorktree(big)
+	runtime.ReadMemStats(&after)
+	if !ok {
+		t.Fatal("a .git file that begins with a gitdir line is no worktree")
+	}
+	if n := after.TotalAlloc - before.TotalAlloc; n > 1<<20 {
+		t.Fatalf("isWorktree allocated %d bytes for a .git file of 32 MiB, want less than 1 MiB", n)
 	}
 }
 

@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -365,5 +366,37 @@ func TestASteerIsInTheCoversOfATurnThatEndsRightAfterIt(t *testing.T) {
 			t.Fatalf("the end of the steered turn is %+v; want the ref %s and the steer %s covered", end, held, r.ref)
 		}
 		s.Close()
+	}
+}
+
+func TestTheEndOfAProbesContextEndsAReadThatAHeldPipeKeepsWaiting(t *testing.T) {
+	// A process the app-server started outside its process group holds
+	// stdout open: the kill of the group ends no read, so only closing the
+	// pipes does, and that must come with ctx, not with initTimeout.
+	d := shortDriver(time.Minute, 200*time.Millisecond)
+	w := newWire(t)
+	w.mu.Lock()
+	w.heldOut, w.heldErr = true, true
+	w.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	sp := spawnFunc(func(ctx context.Context, argv, env []string, dir string) (harness.Pipe, error) { return w, nil })
+	go func() {
+		_, err := d.Probe(ctx, sp)
+		done <- err
+	}()
+	w.expect(methodInitialize)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil || !strings.HasPrefix(err.Error(), "codex:") || !errors.Is(err, context.Canceled) {
+			t.Fatalf("Probe after its ctx ended = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Probe still waits for an answer after its ctx ended")
+	}
+	if !w.isClosed() {
+		t.Fatal("the probe returned without closing the pipes")
 	}
 }

@@ -199,6 +199,13 @@ var rules = []rule{
 		ID: "16", Text: "the tree-sitter bindings and grammars are imported by internal/syntax only",
 		In: all, Of: treeSitter, Only: []pattern{"devtools/internal/syntax"},
 	},
+	{
+		// An empty Allow that is not nil: the standard library and
+		// nothing else.
+		ID: "17", Text: "internal/ai/mcp, the MCP server, imports the standard library only",
+		In:    []pattern{"devtools/internal/ai/mcp"},
+		Allow: []pattern{},
+	},
 }
 
 // exception is one listed exception of 5.2: in Pkg (and, when Files is set,
@@ -485,6 +492,8 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 	// harness and testkit.
 	write("internal/ai/harness/claude/c.go", "package claude\nimport (\n\t_ \"devtools/internal/ai/harness\"\n\t_ \"devtools/internal/session\"\n\t_ \"encoding/json\"\n)\n")
 	write("internal/ai/aitest/a.go", "package aitest\nimport (\n\t_ \"devtools/internal/ai/harness\"\n\t_ \"devtools/internal/testkit/golden\"\n)\n")
+	// The MCP server imports the standard library.
+	write("internal/ai/mcp/m.go", "package mcp\nimport (\n\t_ \"encoding/json\"\n\t_ \"bufio\"\n)\n")
 	// The view of devtools ai imports bubbletea, the canvas and widget.
 	write("internal/ai/tui/t.go", "package tui\nimport (\n\t_ \"charm.land/bubbletea/v2\"\n\t_ \"devtools/internal/screen\"\n\t_ \"devtools/internal/widget\"\n)\n")
 	// The canvas may share the labels of ui and the highlighting of syntax.
@@ -557,6 +566,9 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 		{"internal/cli/a.go", "package cli\nimport _ \"devtools/internal/ai/aitest\"\n", "8"},
 		{"internal/ai/tui/c.go", "package tui\nimport _ \"devtools/internal/client\"\n", "14"},
 		{"internal/ai/tui/h.go", "package tui\nimport _ \"devtools/internal/hub\"\n", "14"},
+		{"internal/ai/mcp/t.go", "package mcp\nimport _ \"devtools/internal/ai/tools\"\n", "17"},
+		{"internal/ai/mcp/h.go", "package mcp\nimport _ \"devtools/internal/ai/harness\"\n", "17"},
+		{"internal/ai/mcp/x.go", "package mcp\nimport _ \"golang.org/x/sync/errgroup\"\n", "17"},
 	} {
 		dir := t.TempDir()
 		root = dir

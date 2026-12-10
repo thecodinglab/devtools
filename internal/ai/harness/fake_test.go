@@ -164,3 +164,53 @@ func TestOnlyOneOfTwoConcurrentClosesSucceeds(t *testing.T) {
 		}
 	}
 }
+
+func TestTheFakeHoldsQueuedMessagesAsADriverDoes(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake(SessionInfo{})
+	next := func() Event {
+		t.Helper()
+		select {
+		case ev := <-f.Events():
+			return ev
+		case <-time.After(5 * time.Second):
+			t.Fatal("no event")
+		}
+		return Event{}
+	}
+	// Nothing runs: a message is not held.
+	one, _ := f.Send(ctx, Input{Text: "one"})
+	if len(f.Held()) != 0 {
+		t.Fatalf("a message with nothing running is held: %+v", f.Held())
+	}
+	f.Push(Event{Turn: &Turn{ID: "t1", Ref: one, Phase: TurnStarted}})
+	next()
+	two, _ := f.Send(ctx, Input{Text: "two"})
+	f.Send(ctx, Input{Text: "steered", Delivery: Steer})
+	three, _ := f.Send(ctx, Input{Text: "three", Images: []Image{{Path: "/p.png"}}})
+	if h := f.Held(); len(h) != 2 || h[0].Ref != two || h[1].Ref != three {
+		t.Fatalf("the Fake holds %+v", h)
+	}
+	// Withdraw takes them back whole.
+	got, err := f.Withdraw()
+	if err != nil || len(got) != 2 || got[1].Input.Images[0].Path != "/p.png" || len(f.Held()) != 0 {
+		t.Fatalf("Withdraw = %+v, %v; held %+v", got, err, f.Held())
+	}
+	// With SetAdvance, the end of the turn starts the first held message
+	// in the same step; an interrupt that cancels the queue drops them.
+	f.SetAdvance(true)
+	four, _ := f.Send(ctx, Input{Text: "four"})
+	f.Send(ctx, Input{Text: "five"})
+	f.Push(Event{Turn: &Turn{ID: "t1", Ref: one, Phase: TurnEnded, Status: TurnOK}})
+	next()
+	if ev := next(); ev.Turn == nil || ev.Turn.Phase != TurnStarted || ev.Turn.Ref != four {
+		t.Fatalf("after the end of the turn: %+v", ev)
+	}
+	if err := f.Interrupt(ctx, true); err != nil || len(f.Held()) != 0 {
+		t.Fatalf("Interrupt(true) = %v, held %+v", err, f.Held())
+	}
+	f.End()
+	if _, err := f.Withdraw(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Withdraw after the end = %v", err)
+	}
+}

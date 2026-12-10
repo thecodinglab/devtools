@@ -11,19 +11,35 @@
 //     hangup and would leave its harness behind (P0). Until Start returns,
 //     such a signal cuts the start short (watchStart);
 //  2. takes the conversation's lock, waiting up to store.ResumeWait on a
-//     resume for a host that is still stopping;
+//     resume for a host that is still stopping. An adoption
+//     (Options.Adopt) first takes the adoption lock of its session
+//     (store.LockAdoption), held to the end of Start, and looks for the
+//     conversation whose record names the session already
+//     (store.Owner): when there is one, the adoption is a resume of it,
+//     so that one session is never two conversations nor run by two
+//     harnesses at once;
 //  3. ends a leftover harness named by an old run file of the conversation,
 //     after checking its start time and its argv, and removes that host's
-//     socket and run file;
+//     socket and run file, and the files its harness sessions left in
+//     <state>/ai/mcp;
 //  4. bumps the endpoint generation past every one seen, writes the record
 //     and its own run file, and listens on the unix endpoint, accepting
-//     only peers of its own uid;
+//     only peers of its own uid. The record of a new conversation is
+//     discarded again (store.Discard) when the start fails after it, so
+//     that an adoption whose harness did not start leaves no record
+//     claiming the session, which would hide it from the index;
 //  5. starts the harness through internal/ai/proc, with DEVTOOLS_AI_STATE in
-//     its environment, resuming the last segment's harness session on a
-//     resume. The run file is written again with the harness's pid, start
-//     time and argv as soon as the process exists, before the driver's
-//     handshake, so that a host killed during the handshake leaves a run
-//     file that names its harness.
+//     its environment and the devtools MCP server injected with a new
+//     credential (mcp.go), as every harness session the host starts gets
+//     it. A resume starts the last segment's harness: its own
+//     session when the segment has had a turn, and otherwise what a switch
+//     to that harness would start (switch.go), so that a catch-up or a
+//     preamble the segment never delivered is computed again. A new
+//     conversation that adopts a harness's own session (Options.Adopt)
+//     starts by resuming that session. The run file is written again with
+//     the harness's pid, start time and argv as soon as the process
+//     exists, before the driver's handshake, so that a host killed during
+//     the handshake leaves a run file that names its harness.
 //
 // One goroutine owns the conversation's state: it folds the harness's
 // events in, writes the record and the item log, and pushes the events to
@@ -31,9 +47,22 @@
 // interrupt) run on the caller's goroutine, never on the owner's, so a
 // harness that stops reading its stdin cannot stop the events.
 //
+// A host runs one harness session at a time, but not one for its whole
+// life: a switch of harness (switch.go) closes the session and starts
+// another. Each harness session is a live. The owner reads the events of
+// the live the conversation runs on, and knows by it which segment an
+// event belongs to; a switch marks the outgoing live retired before it
+// closes it, so that the end of its events is not the end of the host.
+// The events of a live the owner does not read (one a switch started but
+// the stop sequence kept from running, one whose events did not end in
+// time) are drained, so that no driver blocks on them.
+//
 // The stop sequence (Stop, a signal, or the harness ending by itself)
-// first stops accepting ai.hello and removes the socket, then ends the
-// harness with proc.Stop within its budget, then writes the record a last
+// first stops accepting ai.hello and removes the socket, then ends every
+// harness that runs with proc.Stop within its budget, in parallel: the
+// live one and, during a switch, the outgoing one being closed or the
+// incoming one being started, so that a hangup in the middle of a switch
+// still ends whichever harness is live. Then it writes the record a last
 // time, removes the run file and releases the lock, last, so that a host
 // waiting for the lock finds everything in order. It runs once; a SIGTERM
 // that arrives while it runs keeps it running instead of starting it over.
@@ -55,6 +84,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -65,6 +95,7 @@ import (
 	"devtools/internal/ai/harness/codex"
 	"devtools/internal/ai/proc"
 	"devtools/internal/ai/store"
+	"devtools/internal/ai/wire"
 	"devtools/internal/platform"
 	"devtools/internal/proto"
 )
@@ -87,12 +118,29 @@ type Options struct {
 	Model, Effort string
 	// Machine names this machine in the record; "" is the hostname.
 	Machine string
+	// Adopt, when set, starts a new conversation whose first segment
+	// resumes a session the harness kept itself, outside devtools: a
+	// claude session (--resume) or a codex thread (thread/resume) picked
+	// in devtools ai resume. It takes the place of Harness, and its Cwd
+	// that of Cwd; it cannot go with Resume. When a conversation's record
+	// names the session already, Start resumes that conversation instead
+	// (Host.ID says which), so a session is one conversation however
+	// often, or however many times at once, it is adopted.
+	Adopt *Adopt
 
 	// Dir is the state directory; the zero value is store.Resolve().
 	Dir store.Dir
 	// Env is the environment the harness starts with, before
 	// DEVTOOLS_AI_STATE is added; nil is the host's own.
 	Env []string
+	// MCPCommand is the program of the devtools MCP server injected into
+	// every harness session, run as `<MCPCommand> ai mcp`; "" is this
+	// process's executable (os.Executable). Tests name the test binary.
+	MCPCommand string
+	// Tools runs the devtools tools that the MCP server of the harness
+	// calls over the endpoint (ai.tool); nil is an index of Dir and the
+	// user's home without workspace roots (defaultTools).
+	Tools ToolRunner
 	// Drivers makes the driver of a harness for an environment; nil, or a
 	// harness missing from it, is the real driver.
 	Drivers map[harness.Name]func(env []string) harness.Driver
@@ -106,6 +154,10 @@ type Options struct {
 	// Budget bounds the two waits of the harness's stop sequence; zero is
 	// proc.DefaultBudget.
 	Budget proc.Budget
+	// SummaryWait bounds the hidden turn in which a switch asks the
+	// outgoing harness for a summary of the oldest turns; zero is
+	// DefaultSummaryWait.
+	SummaryWait time.Duration
 
 	// Sockets overrides where the endpoint goes; nil is Dir.Sockets().
 	Sockets *store.Sockets
@@ -121,12 +173,58 @@ type Options struct {
 	Log func(format string, args ...any)
 }
 
+// Adopt names a session of a harness for Options.Adopt.
+type Adopt struct {
+	// Harness is the harness that keeps the session.
+	Harness harness.Name
+	// Session is the harness's own id of it: a claude session id or a
+	// codex thread id. It goes on claude's command line, so it must not
+	// look like a flag: AdoptValid checks it.
+	Session string
+	// Cwd is the working directory the session ran in, which becomes the
+	// conversation's: claude finds a session to --resume only from the
+	// directory it was stored under. "" is Options.Cwd.
+	Cwd string
+	// Title is the session's title as its harness lists it, the
+	// conversation's title until it has one of its own; "" takes the
+	// first message's, as a new conversation does. It is cut as such a
+	// title is.
+	Title string
+}
+
+// maxSession bounds the length of an adopted session's id; the ids of
+// both harnesses are UUIDs, 36 bytes.
+const maxSession = 256
+
+// valid checks an Adopt: a harness devtools knows, and a session id of
+// at most maxSession bytes of letters, digits, '-', '_' and '.' that does
+// not begin with '-' or '.', so that it is never taken for a flag of
+// claude's command line nor names a path.
+func (a *Adopt) valid() error {
+	if !a.Harness.Valid() {
+		return fmt.Errorf("host: no harness %q to adopt a session of", a.Harness)
+	}
+	s := a.Session
+	bad := s == "" || len(s) > maxSession || s[0] == '-' || s[0] == '.'
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
+			bad = true
+		}
+	}
+	if bad {
+		return fmt.Errorf("host: %q is not a session id of %s", s, a.Harness)
+	}
+	return nil
+}
+
 // InPane reports whether this process runs inside a devtools pane.
 func InPane() bool { return os.Getenv(proto.EnvPane) != "" }
 
 // Errors of Start.
 var (
-	// ErrBusy: another host runs the conversation (store.ErrBusy).
+	// ErrBusy: another host runs the conversation (store.ErrBusy), or
+	// starts an adoption of the same session. Start returns it as a
+	// *BusyError, which names the conversation.
 	ErrBusy = store.ErrBusy
 	// ErrNoRecord: a resume of a conversation that has no record.
 	ErrNoRecord = errors.New("host: the conversation has no record")
@@ -134,6 +232,23 @@ var (
 	// harness, if it had started, is killed, and nothing of the host runs.
 	ErrStopped = errors.New("host: stopped by a signal while starting")
 )
+
+// BusyError is the error of a Start refused because another host runs
+// the conversation; it matches ErrBusy. ID is the conversation's id: the
+// one asked for, or the one an adoption found holding its session. It is
+// "" when another adoption of the same session was starting, whose
+// conversation may not exist yet.
+type BusyError struct{ ID string }
+
+func (e *BusyError) Error() string {
+	if e.ID == "" {
+		return "host: another host is adopting the session"
+	}
+	return "host: another host runs the conversation " + e.ID
+}
+
+// Is makes a BusyError match ErrBusy.
+func (e *BusyError) Is(target error) bool { return target == ErrBusy }
 
 // eventsGrace bounds each of the waits of the stop sequence after the
 // harness has been stopped: for its session to close, again after its
@@ -166,36 +281,52 @@ type Host struct {
 	logf   func(format string, args ...any)
 	budget proc.Budget
 
-	harness harness.Name // the harness of the running segment
 	lock    *store.Lock
+	adopt   *store.Lock // the adoption lock of Options.Adopt's session, held during Start only
+	created bool        // Start writes the first record of a new conversation, which a failed start discards
 	items   *store.ItemLog
-	sp      *spawner
-	sess    harness.Session
 	ep      *endpoint
 	socket  string
-	ctx     context.Context // the harness's lifetime
+	env     []string        // the harness's environment, DEVTOOLS_AI_STATE included
+	cwd     string          // the conversation's directory, the caller's of ai.tool; fixed by Start
+	mcpCmd  string          // the program of the injected MCP server, "" for none (mcpCommand)
+	tools   ToolRunner      // what ai.tool runs
+	ctx     context.Context // the lifetime of every harness of the host
 	cancel  context.CancelFunc
 	sigStop func()
 
-	cmds       chan func()
-	quit       chan struct{} // closed by the stop sequence: the owner ends
-	ownerDone  chan struct{} // closed when the owner goroutine has ended
-	eventsDone chan struct{} // closed when the harness's events have ended
+	summaryWait time.Duration
+	carryRead   int // the bytes of the item log a switch keeps (readLog): carryRead, less in tests
+
+	cmds      chan func()
+	quit      chan struct{} // closed by the stop sequence: the owner ends
+	ownerDone chan struct{} // closed when the owner goroutine has ended
 
 	// Owned by the owner goroutine once Start has returned.
+	cur       *live      // the harness session the conversation runs on
+	sw        *switching // the switch in progress, nil when none
 	rec       store.Record
 	st        conv.State
 	seq       uint64
 	subs      map[*conv.Sub]struct{}
 	running   map[string]bool
-	awaitTurn bool // a message was sent with nothing running; its turn has not started
-	inflight  int  // calls of Send in progress
+	awaitTurn bool           // a message was sent with nothing running; its turn has not started
+	inflight  int            // calls of Send in progress
+	taken     []harness.Held // the messages a switch took back from the outgoing driver, for the next (switch.go)
 	recent    []harness.TurnRef
 	ended     bool
 	logFull   bool
+	idleWait  chan struct{} // closed and cleared when the status changes, for a switch that waits
 
 	mu    sync.Mutex
 	final *conv.State // the last state, once the owner has ended
+	// Under mu: what the stop sequence, the run file and ai.hello read.
+	harness    harness.Name  // the harness of the live segment
+	curLive    *live         // the live the conversation runs on, as install last set it
+	lives      []*live       // every harness session that may run: the live one, and during a switch the outgoing or the incoming one
+	runSp      *spawner      // the spawner of the newest harness process, which the run file names
+	stopped    bool          // the stop sequence has taken the lives; no harness starts after it
+	switchDone chan struct{} // closed when the switch in progress has ended; nil when none runs
 
 	stopOnce sync.Once
 	stopping chan struct{} // closed when the stop sequence begins
@@ -208,19 +339,20 @@ type Host struct {
 // of its harness.
 func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	h := &Host{
-		o:          o,
-		pid:        os.Getpid(),
-		now:        o.Now,
-		logf:       o.Log,
-		budget:     o.Budget,
-		cmds:       make(chan func()),
-		quit:       make(chan struct{}),
-		ownerDone:  make(chan struct{}),
-		eventsDone: make(chan struct{}),
-		subs:       map[*conv.Sub]struct{}{},
-		running:    map[string]bool{},
-		stopping:   make(chan struct{}),
-		done:       make(chan struct{}),
+		o:           o,
+		pid:         os.Getpid(),
+		now:         o.Now,
+		logf:        o.Log,
+		budget:      o.Budget,
+		cmds:        make(chan func()),
+		quit:        make(chan struct{}),
+		ownerDone:   make(chan struct{}),
+		subs:        map[*conv.Sub]struct{}{},
+		running:     map[string]bool{},
+		stopping:    make(chan struct{}),
+		done:        make(chan struct{}),
+		summaryWait: o.SummaryWait,
+		carryRead:   carryRead,
 	}
 	if h.now == nil {
 		h.now = time.Now
@@ -231,6 +363,9 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	}
 	if h.budget == (proc.Budget{}) {
 		h.budget = proc.DefaultBudget
+	}
+	if h.summaryWait <= 0 {
+		h.summaryWait = DefaultSummaryWait
 	}
 
 	// 1. The signals, before anything else is started. Until Start
@@ -258,8 +393,17 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		}
 		return context.Canceled
 	}
+	// The adoption lock is released last, after a failed start has
+	// discarded its record: an adoption that waits for it then finds the
+	// session's conversation as it stands.
+	defer func() { h.adopt.Release() }()
 	defer func() {
 		if err != nil {
+			if h.created && h.lock != nil {
+				if derr := h.dir.Discard(h.id); derr != nil {
+					h.logf("the record of %s, whose start failed: %v", h.id, derr)
+				}
+			}
 			h.release()
 		}
 	}()
@@ -272,6 +416,29 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	}
 	if err := h.dir.Make(); err != nil {
 		return nil, err
+	}
+	if o.Resume && o.Adopt != nil {
+		return nil, errors.New("host: a resume cannot adopt a session")
+	}
+	if a := o.Adopt; a != nil {
+		if err := a.valid(); err != nil {
+			return nil, err
+		}
+		if h.adopt, err = h.dir.LockAdoption(a.Harness, a.Session); err != nil {
+			if errors.Is(err, store.ErrBusy) {
+				return nil, &BusyError{}
+			}
+			return nil, err
+		}
+		owner, err := h.dir.Owner(a.Harness, a.Session)
+		if err != nil {
+			return nil, err
+		}
+		if owner != "" {
+			h.logf("%s session %s is conversation %s: resuming it", a.Harness, a.Session, owner)
+			o.ID, o.Resume, o.Adopt = owner, true, nil
+			h.o = o
+		}
 	}
 	h.id = o.ID
 	switch {
@@ -290,6 +457,9 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		wait = store.ResumeWait
 	}
 	if h.lock, err = h.dir.LockWait(h.id, wait); err != nil {
+		if errors.Is(err, store.ErrBusy) {
+			return nil, &BusyError{ID: h.id}
+		}
 		return nil, err
 	}
 	if h.ctx.Err() != nil {
@@ -339,10 +509,11 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		}
 	}
 
-	// The history a view draws, from the item log of earlier runs.
+	// The history a view draws, from the item log of earlier runs, with
+	// the segments it falls into.
+	var entries []store.Entry
 	if o.Resume {
-		entries, err := h.dir.ReadItems(h.id, store.ReadBack)
-		if err != nil {
+		if entries, err = h.dir.ReadItems(h.id, store.ReadBack); err != nil {
 			h.logf("the item log of %s: %v", h.id, err)
 		}
 		for _, e := range entries {
@@ -350,30 +521,44 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		}
 		h.st.History = len(h.st.Items)
 	}
+	h.st.ID = h.id
+	h.st.Title = h.rec.Title
+	h.st.Status = conv.Idle
+	for i, sg := range h.rec.Segments {
+		at := 0
+		for at < len(entries) && entries[at].Segment < i {
+			at++
+		}
+		h.st.AddSegment(conv.Segment{Harness: sg.Harness, Model: sg.Model, AtItem: at})
+	}
 	if h.items, err = h.dir.OpenItemLog(h.id); err != nil {
 		h.logf("the item log of %s: %v", h.id, err)
 		h.items = nil
 	}
 
 	// 5. The harness. The spawner writes the run file as soon as the
-	// process exists; the driver's handshake comes after.
+	// process exists; the driver's handshake comes after. A resume whose
+	// last segment had no turn starts what a switch to its harness would.
 	env := o.Env
 	if env == nil {
 		env = os.Environ()
 	}
-	env = append(slices.Clone(env), h.dir.Env())
-	h.sp = &spawner{started: func() {
-		if err := h.writeRunFile(); err != nil {
-			h.logf("the run file of %s: %v", h.id, err)
-		}
-	}}
-	cwd := h.rec.Cwd
-	h.sess, err = h.driver(seg.Harness, env).Start(h.ctx, h.sp, harness.Options{
-		Cwd:    cwd,
-		Resume: seg.HarnessSession,
-		Model:  seg.Model,
-		Effort: o.Effort,
-	})
+	h.env = append(slices.Clone(env), h.dir.Env())
+	h.cwd = h.rec.Cwd
+	h.mcpCmd = h.mcpCommand()
+	h.tools = o.Tools
+	if h.tools == nil {
+		h.tools = h.defaultTools()
+	}
+	last := len(h.rec.Segments) - 1
+	opts := harness.Options{Cwd: h.rec.Cwd, Resume: seg.HarnessSession, Model: seg.Model, Effort: o.Effort}
+	if o.Resume && !hasTurns(&h.rec, last, usersOf(entries)) {
+		c := carryFor(&h.rec, h.readLog(), seg.Harness)
+		opts.Resume = c.resume
+		c.options(&opts)
+		h.logf("the last segment of %s had no turn: starting %s with %d items carried", h.id, seg.Harness, len(c.items))
+	}
+	l, err := h.startLive(seg.Harness, opts)
 	if h.ctx.Err() != nil {
 		return nil, cut() // release closes a session that started
 	}
@@ -382,13 +567,8 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	}
 	w.end() // a signal from here on waits in sigs for watchSignals
 
-	h.harness = seg.Harness
-	h.st.ID = h.id
-	h.st.Harness = seg.Harness
-	h.st.Session = h.sess.Info()
-	h.st.Title = h.rec.Title
-	h.st.Status = conv.Idle
-	go h.own(h.sess.Events())
+	h.install(l, last)
+	go h.own()
 	go h.watchSignals(sigs)
 	if h.ep != nil {
 		go h.ep.serve()
@@ -398,6 +578,9 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 
 // loadRecord reads the record on a resume, or makes the record of a new
 // conversation, and returns the segment the harness starts: the last one.
+// A new conversation that adopts a session (Options.Adopt) has that
+// session as its first segment, marked adopted, in the session's cwd and
+// with its title, so the harness starts by resuming it.
 func (h *Host) loadRecord() (store.Segment, error) {
 	o := h.o
 	if o.Resume {
@@ -426,10 +609,21 @@ func (h *Host) loadRecord() (store.Segment, error) {
 	if name == "" {
 		name = harness.Claude
 	}
+	cwd := o.Cwd
+	var seg store.Segment
+	if a := o.Adopt; a != nil {
+		if err := a.valid(); err != nil {
+			return store.Segment{}, err
+		}
+		name = a.Harness
+		if a.Cwd != "" {
+			cwd = a.Cwd
+		}
+		seg = store.Segment{HarnessSession: a.Session, Adopted: true}
+	}
 	if !name.Valid() {
 		return store.Segment{}, fmt.Errorf("host: no harness %q", name)
 	}
-	cwd := o.Cwd
 	if cwd == "" {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -442,16 +636,29 @@ func (h *Host) loadRecord() (store.Segment, error) {
 		machine, _ = os.Hostname()
 	}
 	now := h.now()
-	seg := store.Segment{Harness: name, Model: o.Model}
+	seg.Harness, seg.Model = name, o.Model
 	h.rec = store.Record{
 		ID: h.id, Machine: machine, Cwd: cwd, Origin: store.OriginTUI,
 		Created: now, Updated: now, StatusLast: string(conv.Idle),
 		Segments: []store.Segment{seg},
 	}
-	if r, err := h.dir.ReadRecord(h.id); err == nil {
+	if o.Adopt != nil {
+		h.rec.Title = titleOf(strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+				return ' '
+			}
+			return r
+		}, o.Adopt.Title))
+	}
+	r, err := h.dir.ReadRecord(h.id)
+	switch {
+	case err == nil:
 		// A conversation started again under the id of one that exists
-		// (a spawn retried): keep counting its generations.
+		// (a spawn retried): keep counting its generations, and keep its
+		// record should this start fail.
 		h.gen = r.EndpointGen
+	case errors.Is(err, os.ErrNotExist):
+		h.created = true
 	}
 	return seg, nil
 }
@@ -460,13 +667,21 @@ func (h *Host) loadRecord() (store.Segment, error) {
 // left: it ends the harness a run file names when it is still the process
 // the run file recorded, by its start time and its command line
 // (proc.EndLeftover), removes that host's socket by its own generation's
-// name, and removes the run file. The lock is held, so every such host is
-// gone. The generation is taken past every one seen.
+// name, and removes the run file; then it removes the files the harness
+// sessions of such a host left in <state>/ai/mcp. The lock is held, so
+// every such host is gone. The generation is taken past every one seen.
 func (h *Host) endLeftovers() error {
 	runs, err := h.dir.RunFiles(h.id)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if n, err := h.dir.RemoveSessionFiles(h.id); err != nil {
+			h.logf("the leftover session files of %s: %v", h.id, err)
+		} else if n > 0 {
+			h.logf("removed %d leftover session files of %s", n, h.id)
+		}
+	}()
 	for _, r := range runs {
 		h.gen = max(h.gen, r.Gen)
 		if r.HarnessPid > 0 && len(r.HarnessArgv) > 0 {
@@ -493,13 +708,15 @@ func (h *Host) endLeftovers() error {
 	return nil
 }
 
-// writeRunFile writes this host's run file as things stand.
+// writeRunFile writes this host's run file as things stand: it names the
+// newest harness process, the one a switch started last.
 func (h *Host) writeRunFile() error {
 	rf := store.RunFile{ID: h.id, Key: h.key, Gen: h.gen, Socket: h.socket, HostStart: h.start}
-	if h.sp != nil {
-		if p, start := h.sp.processStart(); p != nil {
-			rf.HarnessPid, rf.HarnessStart, rf.HarnessArgv = p.Pid(), start, p.Argv()
-		}
+	h.mu.Lock()
+	sp := h.runSp
+	h.mu.Unlock()
+	if p, start := sp.processStart(); p != nil {
+		rf.HarnessPid, rf.HarnessStart, rf.HarnessArgv = p.Pid(), start, p.Argv()
 	}
 	return h.dir.WriteRunFile(h.pid, rf)
 }
@@ -524,8 +741,13 @@ func (h *Host) release() {
 	if h.cancel != nil {
 		h.cancel() // kills a harness that started (proc)
 	}
-	if h.sess != nil {
-		h.closeSession(h.sp.process())
+	h.mu.Lock()
+	h.stopped = true
+	lives := slices.Clone(h.lives)
+	h.mu.Unlock()
+	for _, l := range lives {
+		h.closeSession(l)
+		l.files.Remove()
 	}
 	if h.ep != nil {
 		h.ep.stopAccepting()
@@ -554,7 +776,10 @@ func (h *Host) Socket() string { return h.socket }
 // HarnessPid returns the harness's pid, 0 when the driver started no
 // process (a test's fake driver).
 func (h *Host) HarnessPid() int {
-	if p := h.sp.process(); p != nil {
+	h.mu.Lock()
+	sp := h.runSp
+	h.mu.Unlock()
+	if p := sp.process(); p != nil {
 		return p.Pid()
 	}
 	return 0
@@ -586,17 +811,80 @@ func (h *Host) stop() {
 	if h.ep != nil {
 		h.ep.stopAccepting()
 	}
-	// 2. The harness: EOF, SIGTERM and SIGKILL within the budget.
-	var exit error
-	p := h.sp.process()
-	if p != nil {
-		exit = proc.Stop(p, h.budget)
+	// 2. Every harness that runs: EOF, SIGTERM and SIGKILL within the
+	// budget, all at once, so that the budget holds however many there
+	// are. Once stopped is set no harness starts (startLive), and a
+	// process a driver spawned after the lives were taken is killed by the
+	// end of its live's context.
+	h.mu.Lock()
+	h.stopped = true
+	lives := slices.Clone(h.lives)
+	switched := h.switchDone
+	h.mu.Unlock()
+	exits := make(map[*live]error, len(lives))
+	var emu sync.Mutex
+	var wg sync.WaitGroup
+	for _, l := range lives {
+		p := l.sp.process()
+		if p == nil {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			err := proc.Stop(p, h.budget)
+			emu.Lock()
+			exits[l] = err
+			emu.Unlock()
+		}()
 	}
-	h.closeSession(p)
-	select {
-	case <-h.eventsDone:
-	case <-time.After(eventsGrace):
-		h.logf("the events of the harness of %s did not end within %v", h.id, eventsGrace)
+	wg.Wait()
+	for _, l := range lives {
+		l.cancel()
+	}
+	// A switch in progress sees the stop at its next step and ends: its
+	// harnesses are stopped already, so none of its steps waits long.
+	if switched != nil {
+		select {
+		case <-switched:
+		case <-time.After(2*eventsGrace + time.Second):
+			h.logf("the switch of harness of %s did not end within %v", h.id, 2*eventsGrace+time.Second)
+		}
+	}
+	h.mu.Lock()
+	cur := h.curLive
+	h.mu.Unlock()
+	exit := exits[cur]
+	for _, l := range lives {
+		if l != cur {
+			l.drain() // the owner reads only the events of cur
+		}
+	}
+	for _, l := range lives {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.closeSession(l)
+		}()
+	}
+	wg.Wait()
+	// Their events end, within one grace for all of them.
+	grace, cancel := context.WithTimeout(context.Background(), eventsGrace)
+	for _, l := range lives {
+		if l.session() == nil {
+			continue // its driver never returned a session, so it has no events
+		}
+		select {
+		case <-l.eventsDone:
+		case <-grace.Done():
+			h.logf("the events of the %s of %s did not end within %v", l.name, h.id, eventsGrace)
+		}
+	}
+	cancel()
+	for _, l := range lives {
+		if err := l.files.Remove(); err != nil {
+			h.logf("the session files of %s: %v", h.id, err)
+		}
 	}
 	// 3. The last state, to every view, and the record.
 	h.do(context.Background(), func() {
@@ -628,17 +916,23 @@ func (h *Host) stop() {
 	close(h.done)
 }
 
-// closeSession closes the harness's session within bounds: it waits
+// closeSession closes the session of l within bounds: it waits
 // eventsGrace for Session.Close, which returns once the driver has read
 // the harness's stdout and stderr to their end; then it closes the read
-// ends of the pipes of p, the harness's process (nil when the driver
+// ends of the pipes of the harness's process (none when the driver
 // started none), which ends those reads, and waits eventsGrace again. A
 // session still not closed is left to its goroutine: the host goes on
-// stopping and releases the lock.
-func (h *Host) closeSession(p *proc.Process) {
+// stopping and releases the lock. A live whose driver returned no session
+// has nothing to close.
+func (h *Host) closeSession(l *live) {
+	sess := l.session()
+	if sess == nil {
+		return
+	}
+	p := l.sp.process()
 	closed := make(chan struct{})
 	go func() {
-		h.sess.Close()
+		sess.Close()
 		close(closed)
 	}()
 	t := time.NewTimer(eventsGrace)
@@ -675,20 +969,23 @@ func (h *Host) do(ctx context.Context, fn func()) error {
 	return nil
 }
 
-// own is the owner goroutine: it folds the harness's events in and runs
-// what do hands it, until the stop sequence closes quit.
-func (h *Host) own(events <-chan harness.Event) {
+// own is the owner goroutine: it folds the events of the live the
+// conversation runs on in and runs what do hands it, until the stop
+// sequence closes quit.
+func (h *Host) own() {
 	defer close(h.ownerDone)
 	for {
+		var events <-chan harness.Event
+		if c := h.cur; !c.ended {
+			events = c.events
+		}
 		select {
 		case ev, ok := <-events:
 			if !ok {
-				events = nil
-				close(h.eventsDone)
-				h.Stop() // the harness ended by itself, or is being stopped
+				h.liveEnded(h.cur)
 				continue
 			}
-			h.apply(ev)
+			h.fromLive(h.cur, ev)
 		case fn := <-h.cmds:
 			fn()
 		case <-h.quit:
@@ -697,21 +994,35 @@ func (h *Host) own(events <-chan harness.Event) {
 	}
 }
 
-// apply folds one event of the harness in and passes it on.
-func (h *Host) apply(ev harness.Event) {
+// liveEnded is the end of the events of l, the live the conversation runs
+// on. It is the end of the host, unless a switch is closing l.
+func (h *Host) liveEnded(l *live) {
+	l.ended = true
+	l.eventsEnded()
+	if !l.retired.Load() {
+		h.Stop() // the harness ended by itself, or is being stopped
+	}
+}
+
+// fromLive routes one event of l: to the hidden turn of a switch that
+// asked l for a summary, or folded in.
+func (h *Host) fromLive(l *live, ev harness.Event) {
+	if l.hidden != nil {
+		select {
+		case l.hidden <- ev:
+		default: // the summary reads the items' last snapshots; a lost event is no loss
+		}
+		return
+	}
+	h.apply(l, ev)
+}
+
+// apply folds one event of the harness of l in and passes it on.
+func (h *Host) apply(l *live, ev harness.Event) {
 	h.st.Apply(ev)
 	switch {
 	case ev.Session != nil:
-		seg := &h.rec.Segments[len(h.rec.Segments)-1]
-		if ev.Session.ID != "" && ev.Session.ID != seg.HarnessSession || ev.Session.Model != "" && ev.Session.Model != seg.Model {
-			if ev.Session.ID != "" {
-				seg.HarnessSession = ev.Session.ID
-			}
-			if ev.Session.Model != "" {
-				seg.Model = ev.Session.Model
-			}
-			h.writeRecord()
-		}
+		h.noteSession(l, *ev.Session)
 	case ev.Turn != nil && ev.Turn.Phase == harness.TurnStarted:
 		h.running[ev.Turn.ID] = true
 		h.awaitTurn = false
@@ -725,15 +1036,36 @@ func (h *Host) apply(ev harness.Event) {
 			h.seen(r)
 			h.dequeue(r)
 		}
+		h.rec.Turns++
+		h.writeRecord()
 	case ev.Item != nil && ev.Item.State != harness.ItemRunning:
-		h.logItem(*ev.Item)
+		h.logItem(l, *ev.Item)
 	case ev.Notice != nil && ev.Notice.Ref != "":
 		// The driver dropped a message it held: its turn never starts.
 		h.seen(ev.Notice.Ref)
 		h.dequeue(ev.Notice.Ref)
+	case ev.Usage != nil && ev.Usage.ContextMax > 0:
+		if seg := &h.rec.Segments[l.seg]; seg.ContextMax != ev.Usage.ContextMax {
+			seg.ContextMax = ev.Usage.ContextMax
+			h.writeRecord()
+		}
 	}
 	h.emit(conv.Event{Kind: conv.KindHarness, Harness: &ev})
 	h.updateStatus()
+}
+
+// noteSession writes what a Session event of l says into l's segment.
+func (h *Host) noteSession(l *live, info harness.SessionInfo) {
+	seg := &h.rec.Segments[l.seg]
+	if info.ID != "" && info.ID != seg.HarnessSession || info.Model != "" && info.Model != seg.Model {
+		if info.ID != "" {
+			seg.HarnessSession = info.ID
+		}
+		if info.Model != "" {
+			seg.Model = info.Model
+		}
+		h.writeRecord()
+	}
 }
 
 // seen remembers the ref of a turn that started or ended, for a Send that
@@ -801,12 +1133,12 @@ func titleOf(text string) string {
 	return ""
 }
 
-// logItem appends a final item to the item log.
-func (h *Host) logItem(it harness.Item) {
+// logItem appends a final item of l's segment to the item log.
+func (h *Host) logItem(l *live, it harness.Item) {
 	if h.items == nil || h.logFull {
 		return
 	}
-	err := h.items.Append(store.Entry{Segment: len(h.rec.Segments) - 1, At: h.now(), Item: it})
+	err := h.items.Append(store.Entry{Segment: l.seg, At: h.now(), Item: it})
 	if errors.Is(err, store.ErrLogFull) {
 		h.logFull = true
 		h.logf("the item log of %s is full", h.id)
@@ -826,7 +1158,8 @@ func (h *Host) emit(ev conv.Event) {
 }
 
 // updateStatus works the status out, and passes a change on to the views
-// and the record.
+// and the record. It runs after everything that may change the status,
+// so it also wakes a switch that waits for the turn to end (idleWait).
 func (h *Host) updateStatus() {
 	s := conv.Idle
 	switch {
@@ -836,6 +1169,12 @@ func (h *Host) updateStatus() {
 		s = conv.Blocked
 	case len(h.running) > 0 || h.awaitTurn || h.inflight > 0 || len(h.st.Queue) > 0:
 		s = conv.Working
+	}
+	if h.idleWait != nil {
+		// Whatever changed, a switch waiting for the end of the turn looks
+		// again.
+		close(h.idleWait)
+		h.idleWait = nil
 	}
 	if s == h.st.Status {
 		return
@@ -883,6 +1222,8 @@ func (s *spawner) Start(ctx context.Context, argv, env []string, dir string) (ha
 	return p, nil
 }
 
+// process returns the process; nil for a nil spawner or before the
+// driver started one.
 func (s *spawner) process() *proc.Process {
 	p, _ := s.processStart()
 	return p
@@ -896,4 +1237,129 @@ func (s *spawner) processStart() (*proc.Process, int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.p, s.start
+}
+
+// live is one harness session of the host: the driver's session, the
+// spawner of its process, the files written for it and the end of the
+// context its process runs under, which the stop sequence and a switch
+// that drops it call. The first is started by Start, each next one by a
+// switch, which retires the one before.
+type live struct {
+	name   harness.Name
+	cred   string // the credential of its MCP server, "" when it has none
+	sp     *spawner
+	files  *store.SessionFiles
+	cancel context.CancelFunc
+
+	mu     sync.Mutex
+	sess   harness.Session // set once the driver's Start has returned it
+	events <-chan harness.Event
+
+	// eventsDone is closed once the session's events have been read to
+	// their end, by the owner or by drain.
+	eventsDone chan struct{}
+	doneOnce   sync.Once
+	draining   atomic.Bool
+
+	retired atomic.Bool // a switch is past its point of no return and closes it; its end is not the host's
+
+	// Owned by the owner goroutine.
+	seg    int                // the index of its segment in the record
+	ended  bool               // its events have ended
+	hidden chan harness.Event // set by a switch that asks it for a summary: its events go there, not to the views
+}
+
+// session returns the driver's session, nil before Start returned one.
+func (l *live) session() harness.Session {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sess
+}
+
+func (l *live) eventsEnded() { l.doneOnce.Do(func() { close(l.eventsDone) }) }
+
+// drain reads the events of l to their end and drops them, once; for a
+// live the owner does not read, so that its driver never blocks on events
+// nobody reads.
+func (l *live) drain() {
+	if l.session() == nil || !l.draining.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		for range l.events {
+		}
+		l.eventsEnded()
+	}()
+}
+
+// startLive starts a harness session of name with o, through a fresh
+// spawner whose process the run file names from then on, files of its own
+// (o.Files) and the devtools MCP server with a new credential (o.MCP),
+// which the endpoint takes once install has made l the live the
+// conversation runs on. It refuses once the stop sequence has begun: the
+// sequence has taken the lives it ends, and a harness started after it
+// would be left running. Nobody reads the session's events before
+// install; the driver buffers what its handshake emits.
+func (h *Host) startLive(name harness.Name, o harness.Options) (*live, error) {
+	files, err := h.dir.SessionFiles(h.id)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(h.ctx)
+	l := &live{name: name, files: files, cancel: cancel, eventsDone: make(chan struct{}), seg: -1}
+	if o.MCP = h.mcpServers(newCredential()); len(o.MCP) > 0 {
+		l.cred = o.MCP[0].Env[wire.EnvCred]
+	}
+	l.sp = &spawner{started: func() {
+		if err := h.writeRunFile(); err != nil {
+			h.logf("the run file of %s: %v", h.id, err)
+		}
+	}}
+	h.mu.Lock()
+	if h.stopped {
+		h.mu.Unlock()
+		cancel()
+		return nil, conv.ErrEnded
+	}
+	h.lives = append(h.lives, l)
+	h.runSp = l.sp
+	h.mu.Unlock()
+
+	o.Files = files
+	sess, err := h.driver(name, h.env).Start(ctx, l.sp, o)
+	if err != nil {
+		cancel() // kills a harness that started (proc)
+		h.dropLive(l)
+		return nil, err
+	}
+	l.mu.Lock()
+	l.sess, l.events = sess, sess.Events()
+	l.mu.Unlock()
+	return l, nil
+}
+
+// dropLive forgets l, whose harness has ended or never started, and
+// removes its files.
+func (h *Host) dropLive(l *live) {
+	h.mu.Lock()
+	h.lives = slices.DeleteFunc(h.lives, func(x *live) bool { return x == l })
+	h.mu.Unlock()
+	if err := l.files.Remove(); err != nil {
+		h.logf("the session files of %s: %v", h.id, err)
+	}
+}
+
+// install makes l the live the conversation runs on and its segment the
+// one at index seg of the record. It runs on the owner goroutine, or in
+// Start before the owner runs.
+func (h *Host) install(l *live, seg int) {
+	l.seg = seg
+	h.cur = l
+	info := l.session().Info()
+	h.st.Harness = l.name
+	h.st.Session = info
+	h.mu.Lock()
+	h.harness, h.curLive = l.name, l
+	h.mu.Unlock()
+	h.noteSession(l, info)
 }

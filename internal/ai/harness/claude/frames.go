@@ -33,11 +33,25 @@ func (h head) kind() string {
 }
 
 // systemInit is system/init, sent at the start of every turn.
+// MCPServers is the state of every MCP server of the session, the
+// injected ones among them (P0: {"name":"p0","status":"connected",
+// "source":"dynamic"}).
 type systemInit struct {
-	SessionID string `json:"session_id"`
-	Cwd       string `json:"cwd"`
-	Model     string `json:"model"`
-	Version   string `json:"claude_code_version"`
+	SessionID  string      `json:"session_id"`
+	Cwd        string      `json:"cwd"`
+	Model      string      `json:"model"`
+	Version    string      `json:"claude_code_version"`
+	MCPServers []mcpStatus `json:"mcp_servers"`
+}
+
+// mcpStatus is one server of system/init's mcp_servers. Status is
+// "connected" once the server answered initialize and "pending" while it
+// starts; P0 saw only connected. Claude Code's other states for a server
+// that did not come up ("failed", "needs-auth") are taken from its SDK
+// types and are provisional.
+type mcpStatus struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
 }
 
 // streamFrame is a stream_event: one raw Messages API event.

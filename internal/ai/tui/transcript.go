@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"hash/fnv"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -103,15 +105,44 @@ type entry struct {
 
 // transcript holds the entries of the items of a conversation and is the
 // widget.Items of its scroll view.
+//
+// The rows of the scroll view are the line about the omitted items, when
+// there are any, then the items, with the divider of a switch of harness
+// before the first item of each segment but the first held (section 5,
+// step 5): it names the harness and the model taking over. The carried
+// context is not drawn again; the items before the divider show it. A
+// divider whose segment began before the first item held goes at the top,
+// and one whose segment has no item yet goes at the bottom. The rows are
+// worked out again whenever the items' count, the omitted count or the
+// segments change (sync); an item that changes in place leaves them as
+// they are.
 type transcript struct {
 	items   []harness.Item // the items as the state has them, in order
 	entries map[string]*entry
 	omitted int // items dropped from the front of the state
+	segs    []conv.Segment
+	rows    []row // the rows of the scroll view, in order
 	vers    uint64
 	st      *styles
 	now     func() time.Time
 	frame   int // the spinner's frame
 }
+
+// row is one row of the transcript's scroll view: the line about the
+// omitted items, an item (i into items), or the divider of a segment (i
+// into segs).
+type row struct {
+	kind rowKind
+	i    int
+}
+
+type rowKind uint8
+
+const (
+	rowItem rowKind = iota
+	rowOmitted
+	rowDivider
+)
 
 func newTranscript(st *styles, now func() time.Time) *transcript {
 	return &transcript{entries: map[string]*entry{}, st: st, now: now}
@@ -127,6 +158,8 @@ func (t *transcript) bump(e *entry) {
 // for a changed one; the entries of items that are gone are dropped.
 func (t *transcript) sync(s *conv.State) {
 	t.items, t.omitted = s.Items, s.Omitted
+	t.segs = slices.Clone(s.Segments)
+	t.layoutRows()
 	seen := make(map[string]bool, len(s.Items))
 	for _, it := range s.Items {
 		seen[it.ID] = true
@@ -230,42 +263,88 @@ func (t *transcript) close() {
 	}
 }
 
-// Len, Key, Version and Element make transcript a widget.Items. A
-// conversation that dropped items from its front shows a line about them
-// first.
-func (t *transcript) Len() int { return len(t.items) + t.head() }
-
-func (t *transcript) head() int {
+// layoutRows works the rows out from the items, the omitted count and the
+// segments. The first segment held starts the transcript and has no
+// divider; when MaxSegments dropped older ones, the switch to it loses its
+// divider too, which is a thousand switches back.
+func (t *transcript) layoutRows() {
+	t.rows = t.rows[:0]
 	if t.omitted > 0 {
-		return 1
+		t.rows = append(t.rows, row{kind: rowOmitted})
 	}
-	return 0
+	s := 1
+	for i := range t.items {
+		for ; s < len(t.segs) && t.segs[s].AtItem-t.omitted <= i; s++ {
+			t.rows = append(t.rows, row{kind: rowDivider, i: s})
+		}
+		t.rows = append(t.rows, row{kind: rowItem, i: i})
+	}
+	for ; s < len(t.segs); s++ {
+		t.rows = append(t.rows, row{kind: rowDivider, i: s})
+	}
 }
 
+// Len, Key, Version and Element make transcript a widget.Items, one row
+// each.
+func (t *transcript) Len() int { return len(t.rows) }
+
 func (t *transcript) Key(i int) string {
-	if i < t.head() {
+	r := t.rows[i]
+	switch r.kind {
+	case rowOmitted:
 		return keyOmitted
+	case rowDivider:
+		return t.dividerKey(r.i)
 	}
-	return t.items[i-t.head()].ID
+	return t.items[r.i].ID
+}
+
+// dividerKey is the key of the divider of segment s: the item it goes
+// before, and how many segments before it begin at that item too. Its
+// version is a hash of its label, so a key that names another divider
+// after older segments were dropped is laid out again.
+func (t *transcript) dividerKey(s int) string {
+	n := 0
+	for j := s - 1; j >= 0 && t.segs[j].AtItem == t.segs[s].AtItem; j-- {
+		n++
+	}
+	return keyDivider + strconv.Itoa(t.segs[s].AtItem) + "/" + strconv.Itoa(n)
+}
+
+// dividerLabel is the label of the divider of segment s.
+func (t *transcript) dividerLabel(s int) string {
+	return ui.AI("switched", string(t.segs[s].Harness), t.segs[s].Model)
 }
 
 func (t *transcript) Version(i int) uint64 {
-	if i < t.head() {
+	r := t.rows[i]
+	switch r.kind {
+	case rowOmitted:
 		return uint64(t.omitted)<<1 | 1 ^ t.st.gen
+	case rowDivider:
+		h := fnv.New64a()
+		h.Write([]byte(t.dividerLabel(r.i)))
+		return h.Sum64() | 1 ^ t.st.gen
 	}
-	if e := t.entries[t.items[i-t.head()].ID]; e != nil {
+	if e := t.entries[t.items[r.i].ID]; e != nil {
 		return e.ver ^ t.st.gen
 	}
 	return 1
 }
 
 func (t *transcript) Element(i int) *widget.Element {
-	if i < t.head() {
+	r := t.rows[i]
+	switch r.kind {
+	case rowOmitted:
 		el := widget.Label(ui.AI("omitted", strconv.Itoa(t.omitted)), t.st.muted)
 		el.Key, el.Version = keyOmitted, t.Version(i)
 		return el
+	case rowDivider:
+		el := t.dividerElement(t.dividerLabel(r.i))
+		el.Key, el.Version = t.Key(i), t.Version(i)
+		return el
 	}
-	it := t.items[i-t.head()]
+	it := t.items[r.i]
 	e := t.entries[it.ID]
 	if e == nil {
 		e = t.put(it)

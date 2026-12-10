@@ -2,5 +2,6 @@
   "t": "ai.switch",
   "id": 8,
   "harness": "codex",
-  "model": "gpt-6-luna"
+  "model": "gpt-6-luna",
+  "interrupt": true
 }

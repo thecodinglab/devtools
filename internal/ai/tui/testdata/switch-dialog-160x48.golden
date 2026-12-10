@@ -1,0 +1,64 @@
+size 160x48 cursor 0,0 hidden
+|
+ › Write a parser for the config format.|
+|
+ ● Reading the format first.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+                                                  ╭─ Switch to Codex ────────────────────────────────────────╮|
+                                                  │ A turn is running. Wait for it to end, or interrupt it?  │|
+                                                  │  Wait for the turn   Interrupt it                        │|
+                                                  │ left and right choose, enter switches, esc cancels       │|
+                                                  ╰──────────────────────────────────────────────────────────╯|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message to send after this turn. Esc interrupts.                                                                                                   │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
+ ● working · Claude Code · claude-opus-5-5 · high effort                                      ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+styles
+21 50 60 p3
+22 50 1 p3
+22 109 1 p3
+23 50 1 p3
+23 52 19 bold reverse
+23 109 1 p3
+24 50 1 p3
+24 109 1 p3
+25 50 60 p3
+45 2 1 p4
+47 1 9 p4
+47 13 11 bold
+47 94 2 p4
+47 140 19 p8

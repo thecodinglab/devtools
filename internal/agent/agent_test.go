@@ -644,15 +644,17 @@ func TestIsAIMatchesOnlyHostInvocations(t *testing.T) {
 		{"devtools ai with a prompt after --", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--", "list", "the files"}}, true},
 		{"devtools ai with the root flag before it", Proc{Name: "devtools", Args: []string{"devtools", "--root", "/src", "ai"}}, true},
 		{"devtools ai resume <id>", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume", aiID}}, true},
+		{"devtools ai resume without an id: the picker, then the host of the pick", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume"}}, true},
 		{"the Nix wrapper's program", Proc{Name: ".devtools-wrapped", Args: []string{bin, "ai"}}, true},
 		{"the Nix wrapper's program, its name cut by Linux", Proc{Name: ".devtools-wrapp", Args: []string{bin, "ai", "resume", aiID}}, true},
 		{"the Nix wrapper's program, its name cut by macOS", Proc{Name: ".devtools-wrappe", Args: []string{bin, "ai"}}, true},
 		{"a wrapper that keeps argv[0]", Proc{Name: "2.1.0", Args: []string{bin, "ai"}}, true},
 		{"a name given as a path", Proc{Name: bin, Args: []string{bin, "ai", "hello"}}, true},
 
-		// No subcommand but resume is registered yet (P1): devtools ai list
-		// the files is a prompt, as the command line reads it.
-		{"devtools ai with a prompt that starts with a later subcommand", Proc{Name: "devtools", Args: []string{"devtools", "ai", "list", "the", "files"}}, true},
+		// Only resume, list, search and read are registered yet (P2):
+		// devtools ai send the files is a prompt, as the command line reads
+		// it.
+		{"devtools ai with a prompt that starts with a later subcommand", Proc{Name: "devtools", Args: []string{"devtools", "ai", "send", "the", "files"}}, true},
 		{"devtools ai help is a prompt", Proc{Name: "devtools", Args: []string{"devtools", "ai", "help"}}, true},
 		{"devtools ai resume -- <id>", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume", "--", aiID}}, true},
 		{"devtools ai resume <id> --", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume", aiID, "--"}}, true},
@@ -667,7 +669,6 @@ func TestIsAIMatchesOnlyHostInvocations(t *testing.T) {
 		{"devtools ai resume --help", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume", aiID, "-h"}}, false},
 		{"devtools -- ai", Proc{Name: "devtools", Args: []string{"devtools", "--", "ai"}}, false},
 		{"devtools ai help", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--help"}}, false},
-		{"devtools ai resume without an id", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume"}}, false},
 		{"devtools ai with a flag it does not know", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--verbose"}}, false},
 		{"devtools ai --harness without its value", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--harness"}}, false},
 		{"devtools attach", Proc{Name: "devtools", Args: []string{"devtools", "attach"}}, false},
@@ -696,8 +697,9 @@ func TestIsAIMatchesOnlyHostInvocations(t *testing.T) {
 
 // A subcommand of devtools ai, once registered (aiCommands), runs no host.
 func TestIsAINeverMatchesASubcommandOfAi(t *testing.T) {
-	aiCommands["list"] = true
-	defer delete(aiCommands, "list")
+	if !aiCommands["list"] {
+		t.Fatal("devtools ai list is not among the registered subcommands")
+	}
 	for _, args := range [][]string{
 		{"devtools", "ai", "list"},
 		{"devtools", "ai", "--harness", "codex", "list", "x"},

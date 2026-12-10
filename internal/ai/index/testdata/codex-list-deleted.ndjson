@@ -1,0 +1,19 @@
+# The app-server of a directory scope at a deleted worktree, asked with both spellings of it.
+# {{LINK}} is a symlink to {{REAL}}, made by the test; the worktree {{REAL}}/proj/gone is deleted.
+# Codex matches the cwd of a deleted directory only as written (P0, thread-list-cwd), so the thread
+# started under the link's spelling comes back only for that spelling, and the one started under the
+# real spelling only for the real one. The listing of every cwd after them holds both and one thread
+# elsewhere, which the scope leaves out.
+# Built from the 0.174.0 schema and the shape of thread-list.ndjson of internal/ai/harness/codex.
+# {"argv":["codex","app-server"]}
+> {"id":1,"method":"initialize","params":{"clientInfo":{"name":"devtools","version":"dev"},"capabilities":{"experimentalApi":true}}}
+< {"id":1,"result":{"userAgent":"devtools/0.174.0 (Mac OS 27.2.1; arm64) xterm-256color (devtools; dev)","codexHome":"/Users/user/.codex","platformFamily":"unix","platformOs":"macos"}}
+> {"method":"initialized"}
+> {"id":2,"method":"thread/list","params":{"cwd":"{{REAL}}/proj/gone","limit":100}}
+< {"id":2,"result":{"data":[{"id":"00000000-0000-4000-8000-000000000001","preview":"Started under the real spelling","name":null,"createdAt":1767225600,"updatedAt":1767225700,"path":null,"cwd":"{{REAL}}/proj/gone","turns":[]}],"nextCursor":null,"backwardsCursor":null}}
+> {"id":3,"method":"thread/list","params":{"cwd":"{{LINK}}/proj/gone","limit":100}}
+< {"id":3,"result":{"data":[{"id":"00000000-0000-4000-8000-000000000002","preview":"Started under the link","name":null,"createdAt":1767225600,"updatedAt":1767225800,"path":null,"cwd":"{{LINK}}/proj/gone","turns":[]}],"nextCursor":null,"backwardsCursor":null}}
+> {"id":4,"method":"thread/list","params":{"limit":100}}
+< {"id":4,"result":{"data":[{"id":"00000000-0000-4000-8000-000000000002","preview":"Started under the link","name":null,"createdAt":1767225600,"updatedAt":1767225800,"path":null,"cwd":"{{LINK}}/proj/gone","turns":[]},{"id":"00000000-0000-4000-8000-000000000001","preview":"Started under the real spelling","name":null,"createdAt":1767225600,"updatedAt":1767225700,"path":null,"cwd":"{{REAL}}/proj/gone","turns":[]},{"id":"00000000-0000-4000-8000-000000000003","preview":"Elsewhere","name":null,"createdAt":1767225600,"updatedAt":1767225900,"path":null,"cwd":"/elsewhere","turns":[]}],"nextCursor":null,"backwardsCursor":null}}
+# {"eof":true}
+# {"exit":0}

@@ -59,6 +59,9 @@ func (s *Session) onItem(n itemNote, completed bool) {
 		t = s.beginTurn(n.TurnID)
 	}
 	it := mapItem(n.Item, n.TurnID, completed)
+	if it.Type == harness.ItemUser {
+		it.Text = t.userText(it.ID, it.Text)
+	}
 	t.items.Put(it)
 	s.emitItem(it)
 }

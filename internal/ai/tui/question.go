@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"devtools/internal/ai/harness"
-	"devtools/internal/screen"
 	"devtools/internal/ui"
 	"devtools/internal/widget"
 )
@@ -381,15 +380,7 @@ func (c *card) decisionBody(room int, st *styles) (*widget.Element, string) {
 	row := widget.RowOf()
 	row.Gap = 1
 	for i, d := range r.Decisions {
-		style := st.muted
-		if i == c.sel {
-			style = st.strong
-			style.Attrs |= screen.Reverse
-			if st.theme.HasGround(ui.GroundRaised) {
-				style = widget.RoleStyle(st.theme, ui.RoleStrong, ui.GroundRaised)
-			}
-		}
-		b := widget.Label(" "+d+" ", style)
+		b := widget.Label(" "+d+" ", buttonStyle(i == c.sel, st))
 		b.Key = keyCard + keyButton + strconv.Itoa(i)
 		row.Children = append(row.Children, b)
 	}

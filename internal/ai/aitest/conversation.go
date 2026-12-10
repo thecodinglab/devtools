@@ -34,6 +34,7 @@ type ConvCall struct {
 	RequestID    string         // Answer
 	Answer       harness.Answer // Answer
 	CancelQueued bool           // Interrupt
+	Switch       conv.SwitchTo  // Switch
 	ItemID       string         // Item
 }
 
@@ -47,7 +48,8 @@ func NewConversation(st conv.State) *Conversation {
 
 // Push numbers ev, folds it into the snapshot and hands it to every
 // subscriber. A harness event is applied with State.Apply; a status, title
-// or queue event sets that part of the snapshot.
+// or queue event sets that part of the snapshot, and a segment event is
+// folded in with State.AddSegment.
 func (c *Conversation) Push(ev conv.Event) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -67,6 +69,8 @@ func (c *Conversation) Push(ev conv.Event) {
 		c.st.Title = ev.Title
 	case conv.KindQueue:
 		c.st.Queue = slices.Clone(ev.Queue)
+	case conv.KindSegment:
+		c.st.AddSegment(*ev.Segment)
 	}
 	for sub := range c.subs {
 		sub.Push(ev)
@@ -116,8 +120,8 @@ func (c *Conversation) End() {
 	}
 }
 
-// FailNext makes the next call of method ("Send", "Answer", "Interrupt")
-// return err instead of being recorded.
+// FailNext makes the next call of method ("Send", "Answer", "Interrupt",
+// "Switch", "Item") return err instead of being recorded.
 func (c *Conversation) FailNext(method string, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -194,9 +198,12 @@ func (c *Conversation) Interrupt(ctx context.Context, cancelQueued bool) error {
 	return c.record(ctx, ConvCall{Method: "Interrupt", CancelQueued: cancelQueued})
 }
 
-// Switch is P2, as it is for a host.
-func (c *Conversation) Switch(ctx context.Context, to harness.Name, model string) error {
-	return conv.ErrUnsupported
+// Switch records what the user chose. It switches nothing: a test pushes
+// the segment event a host would send.
+func (c *Conversation) Switch(ctx context.Context, to conv.SwitchTo) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.record(ctx, ConvCall{Method: "Switch", Switch: to})
 }
 
 func (c *Conversation) Item(ctx context.Context, id string) (harness.Item, error) {

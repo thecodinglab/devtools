@@ -1,6 +1,24 @@
 package claude
 
-import "devtools/internal/ai/harness"
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"devtools/internal/ai/harness"
+)
+
+// Paths names the files a claude session reads by path, both written by
+// the host through harness.Options.Files: SystemPrompt the text appended
+// to claude's system prompt, MCPConfig the MCP servers. "" leaves the flag
+// out.
+type Paths struct {
+	SystemPrompt string
+	MCPConfig    string
+}
 
 // Argv returns the command line of a claude session (section 1 of the
 // plan):
@@ -9,6 +27,7 @@ import "devtools/internal/ai/harness"
 //	  --include-partial-messages --permission-prompt-tool stdio
 //	  --permission-mode bypassPermissions --replay-user-messages
 //	  [--resume <id>] [--model <model>]
+//	  [--append-system-prompt-file <path>] [--mcp-config <path>] [--strict-mcp-config]
 //
 // The permission mode is always passed, so the user's own default mode
 // changes nothing (section 4, Permissions); --permission-prompt-tool stdio
@@ -18,8 +37,15 @@ import "devtools/internal/ai/harness"
 // takes the message into a request; the P0 recordings of command_lifecycle
 // all ran with it, so it is kept, and the driver ignores the echoes.
 //
-// Fork, Effort, MCP and Instructions add nothing in P1.
-func Argv(program string, o harness.Options) []string {
+// The appended system prompt and the MCP config go by path only, never as
+// inline text or JSON: argv is visible to every process of the user, and
+// the config holds the credential (section 3, Injection). Files writes
+// them; Argv only names them. --append-system-prompt-file is left out on
+// a resume even when p names a file, since claude keeps the system prompt
+// of the session's first request and silently ignores another (P0).
+// --strict-mcp-config, set by o.StrictMCP, keeps the user's own MCP
+// servers out (section 11).
+func Argv(program string, o harness.Options, p Paths) []string {
 	argv := []string{
 		program, "-p",
 		"--input-format", "stream-json",
@@ -36,5 +62,121 @@ func Argv(program string, o harness.Options) []string {
 	if o.Model != "" {
 		argv = append(argv, "--model", o.Model)
 	}
+	if p.SystemPrompt != "" && o.Resume == "" {
+		argv = append(argv, "--append-system-prompt-file", p.SystemPrompt)
+	}
+	if p.MCPConfig != "" {
+		argv = append(argv, "--mcp-config", p.MCPConfig)
+	}
+	if o.StrictMCP {
+		argv = append(argv, "--strict-mcp-config")
+	}
 	return argv
+}
+
+// mcpConfig is the JSON of a --mcp-config file.
+type mcpConfig struct {
+	MCPServers map[string]mcpServer `json:"mcpServers"`
+}
+
+type mcpServer struct {
+	Type    string            `json:"type"`
+	Command string            `json:"command"`
+	Args    []string          `json:"args"`
+	Env     map[string]string `json:"env"`
+}
+
+// MCPConfig returns the --mcp-config file of servers:
+//
+//	{"mcpServers":{"<name>":{"type":"stdio","command":"...","args":[...],"env":{...}}}}
+//
+// env holds the server's variables, the credential among them, so that
+// only the server sees them and not the commands claude runs (section 3,
+// Credential). A server without a name or a command, and two servers of
+// one name, are errors. A tool timeout has no place in the file; claude
+// takes it from MCP_TOOL_TIMEOUT (Env).
+func MCPConfig(servers []harness.MCPServer) ([]byte, error) {
+	cfg := mcpConfig{MCPServers: map[string]mcpServer{}}
+	for _, m := range servers {
+		if m.Name == "" || m.Command == "" {
+			return nil, fmt.Errorf("claude: the MCP server %q has no name or no command", m.Name)
+		}
+		if _, dup := cfg.MCPServers[m.Name]; dup {
+			return nil, fmt.Errorf("claude: two MCP servers are named %q", m.Name)
+		}
+		s := mcpServer{Type: "stdio", Command: m.Command, Args: m.Args, Env: m.Env}
+		if s.Args == nil {
+			s.Args = []string{}
+		}
+		if s.Env == nil {
+			s.Env = map[string]string{}
+		}
+		cfg.MCPServers[m.Name] = s
+	}
+	return json.Marshal(cfg)
+}
+
+// mcpTimeoutVar is the variable claude reads its MCP tool timeout from, in
+// milliseconds, for every server alike.
+const mcpTimeoutVar = "MCP_TOOL_TIMEOUT"
+
+// Env returns claude's environment for servers: base with MCP_TOOL_TIMEOUT
+// set to the largest ToolTimeout of the servers in milliseconds, replacing
+// any the base has, since claude has one timeout for every server and the
+// devtools tools that wait must not be cut by a shorter one (section 7,
+// Timeouts). With no timeout among the servers base is returned as it is.
+// The credential is not added: it is in the config file's env only.
+func Env(base []string, servers []harness.MCPServer) []string {
+	var longest int64
+	for _, m := range servers {
+		longest = max(longest, m.ToolTimeout.Milliseconds())
+	}
+	if longest <= 0 {
+		return base
+	}
+	env := slices.DeleteFunc(slices.Clone(base), func(kv string) bool {
+		return strings.HasPrefix(kv, mcpTimeoutVar+"=")
+	})
+	return append(env, mcpTimeoutVar+"="+strconv.FormatInt(longest, 10))
+}
+
+// errNoFiles is the error of a session that needs files and has no
+// harness.Options.Files to write them.
+var errNoFiles = errors.New("claude: the session needs files for its instructions or MCP servers, and Options.Files is nil")
+
+// writeFiles writes the files of a session through o.Files and returns
+// their paths: the appended system prompt of a new session with
+// Instructions or a Preamble, and the MCP config of a session with
+// servers.
+func writeFiles(o harness.Options) (Paths, error) {
+	var p Paths
+	prompt := o.StartInstructions()
+	if prompt == "" && len(o.MCP) == 0 {
+		return p, nil
+	}
+	if o.Files == nil {
+		return p, errNoFiles
+	}
+	var cfg []byte
+	if len(o.MCP) > 0 {
+		var err error
+		if cfg, err = MCPConfig(o.MCP); err != nil { // before any file is written
+			return p, err
+		}
+	}
+	if prompt != "" {
+		path, err := o.Files.Write(harness.FileInstructions, []byte(prompt))
+		if err != nil {
+			return p, fmt.Errorf("claude: writing the instructions: %w", err)
+		}
+		p.SystemPrompt = path
+	}
+	if cfg != nil {
+		path, err := o.Files.Write(harness.FileMCPConfig, cfg)
+		if err != nil {
+			return p, fmt.Errorf("claude: writing the MCP config: %w", err)
+		}
+		p.MCPConfig = path
+	}
+	return p, nil
 }

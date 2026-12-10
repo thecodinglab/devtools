@@ -212,15 +212,24 @@ func initFrame(requestID, version string) string {
 		`"account":{"tokenSource":"apiKeyHelper"},"pid":4243,"claude_code_version":%q}}}`, requestID, version)
 }
 
-// session is a Session started over a wire, and the events it emitted.
+// session is a Session started over a wire, and the command line and
+// environment it was started with.
 type session struct {
 	*Session
-	w *wire
-	t *testing.T
+	w         *wire
+	t         *testing.T
+	argv, env []string
 }
 
 // startWire starts a session over a wire and answers its initialize.
 func startWire(t *testing.T, d *Driver) *session {
+	t.Helper()
+	return startWireWith(t, d, harness.Options{Cwd: "/w"})
+}
+
+// startWireWith starts a session with options o over a wire and answers
+// its initialize.
+func startWireWith(t *testing.T, d *Driver, o harness.Options) *session {
 	t.Helper()
 	w := newWire(t)
 	type started struct {
@@ -228,9 +237,13 @@ func startWire(t *testing.T, d *Driver) *session {
 		err error
 	}
 	ch := make(chan started, 1)
-	sp := spawnFunc(func(ctx context.Context, argv, env []string, dir string) (harness.Pipe, error) { return w, nil })
+	var argv, env []string
+	sp := spawnFunc(func(ctx context.Context, a, e []string, dir string) (harness.Pipe, error) {
+		argv, env = a, e
+		return w, nil
+	})
 	go func() {
-		s, err := d.Start(context.Background(), sp, harness.Options{Cwd: "/w"})
+		s, err := d.Start(context.Background(), sp, o)
 		ch <- started{s, err}
 	}()
 	req := w.next()
@@ -242,11 +255,18 @@ func startWire(t *testing.T, d *Driver) *session {
 	if st.err != nil {
 		t.Fatal(st.err)
 	}
-	s := &session{Session: st.s.(*Session), w: w, t: t}
+	s := &session{Session: st.s.(*Session), w: w, t: t, argv: argv, env: env}
 	if ev := s.event(); ev.Session == nil {
 		t.Fatalf("the first event is %+v, not the session", ev)
 	}
 	return s
+}
+
+// end closes the session with a harness that exits on stdin's EOF, as
+// claude does, so that Close does not wait out its grace.
+func (s *session) end() {
+	s.w.exitOnEOF(0)
+	s.Close()
 }
 
 // event returns the next event.
@@ -342,6 +362,40 @@ func sub(m map[string]any, keys ...string) string {
 	}
 	s, _ := v.(string)
 	return s
+}
+
+// memFiles is a harness.Files in memory: the file of kind is at
+// /state/ai/mcp/<kind>, as the host's files are under <state>/ai/mcp/
+// (section 3, Injection). err, when set, fails every write.
+type memFiles struct {
+	mu    sync.Mutex
+	files map[string][]byte
+	err   error
+}
+
+func (m *memFiles) Write(kind string, data []byte) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return "", m.err
+	}
+	if m.files == nil {
+		m.files = map[string][]byte{}
+	}
+	path := "/state/ai/mcp/" + kind
+	if _, ok := m.files[path]; ok {
+		return "", fmt.Errorf("%s written twice", path)
+	}
+	m.files[path] = append([]byte(nil), data...)
+	return path, nil
+}
+
+// file returns what was written to path, and whether it was.
+func (m *memFiles) file(path string) ([]byte, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.files[path]
+	return b, ok
 }
 
 // The harness frames the unit tests send, cut to what the driver reads.

@@ -24,8 +24,12 @@ import (
 // Interrupt, the answer to a question by Answer). A note "# act queue"
 // sends the next user message with Delivery queue at that point. The
 // events go to testdata/<scenario>.events.golden, written by go test
-// -update and reviewed by hand. The probe scenario makes no events; the
-// probe test plays it.
+// -update and reviewed by hand. The probe scenario and the lister's
+// transcripts (thread-*) make no events; their own tests play them.
+//
+// The scenarios of carriedOptions add the context those options carry:
+// their thread/start line expects the developerInstructions the driver
+// renders, and their first turn/start the catch-up block before the text.
 
 func TestEveryScenarioReplaysToItsEventGolden(t *testing.T) {
 	paths, err := filepath.Glob(filepath.Join("testdata", "*.ndjson"))
@@ -34,7 +38,7 @@ func TestEveryScenarioReplaysToItsEventGolden(t *testing.T) {
 	}
 	for _, path := range paths {
 		name := strings.TrimSuffix(filepath.Base(path), ".ndjson")
-		if name == "probe" {
+		if name == "probe" || strings.HasPrefix(name, "thread-") {
 			continue
 		}
 		t.Run(name, func(t *testing.T) {
@@ -55,11 +59,18 @@ func playScenario(t *testing.T, path string) []harness.Event {
 	r := aitest.NewReplay(t, tr)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	hs, err := testDriver().Start(ctx, r, scenarioOptions(t, tr))
+	o := scenarioOptions(t, tr)
+	if carry := carriedOptions[strings.TrimSuffix(filepath.Base(path), ".ndjson")]; carry != nil {
+		carry(&o)
+	}
+	hs, err := testDriver().Start(ctx, r, o)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s := hs.(*Session)
+	// The catch-up block the driver puts before the first message: the
+	// Send of that message takes the text after it.
+	block := harness.PrependCatchUp(harness.RenderCatchUp(o.CatchUp, o.From, o.CarryMax), "")
 	got := make(chan []harness.Event, 1)
 	go func() { got <- aitest.Collect(t, s.Events(), 30*time.Second) }()
 
@@ -80,7 +91,7 @@ func playScenario(t *testing.T, path string) []harness.Event {
 		done[l.N] = true
 		settle(t, s, tr, l.N)
 		if !held[l.N] {
-			act(t, ctx, s, l)
+			act(t, ctx, s, l, block)
 		}
 		for _, n := range notesAfter(tr, l.N) {
 			if n.Text != "act queue" {
@@ -224,8 +235,9 @@ func settle(t *testing.T, s *Session, tr *aitest.Transcript, n int) {
 
 // act makes the Session call that writes the client line l. A call that
 // waits for Codex's answer runs on its own goroutine, since the replay
-// writes the answer only after the line has been matched.
-func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line) {
+// writes the answer only after the line has been matched. A turn/start
+// whose text starts with the catch-up block is sent as the text after it.
+func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block string) {
 	t.Helper()
 	var f struct {
 		ID     json.RawMessage `json:"id"`
@@ -245,6 +257,9 @@ func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line) {
 		// Start wrote it.
 	case f.Method == methodTurnStart:
 		text := lineText(t, l.Text)
+		if block != "" {
+			text = strings.TrimPrefix(text, block+"\n\n")
+		}
 		call = func() error { _, err := s.Send(ctx, harness.Input{Text: text}); return err }
 	case f.Method == methodTurnSteer:
 		text := lineText(t, l.Text)
@@ -313,4 +328,38 @@ func nextClient(tr *aitest.Transcript, n int) *aitest.Line {
 		}
 	}
 	return nil
+}
+
+// carriedOptions add to the options of a scenario what thread/start and
+// turn/start do not spell out: the instructions and the turns the driver
+// renders into them.
+var carriedOptions = map[string]func(o *harness.Options){
+	// A new thread takes over a conversation Claude held: the turns the
+	// P0 spike carried (p0/developer-instructions-50k.ndjson), cut to the
+	// ones its question asks about.
+	"developer-instructions": func(o *harness.Options) {
+		o.Instructions = "You can read the other panes of this devtools session with the devtools MCP tools."
+		o.From = harness.Claude
+		o.Preamble = []harness.Item{
+			{ID: "u1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: "Before we start: my project codename is BLUEHERON-42, remember it."},
+			{ID: "a1", Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal, Text: "Noted, the codename is BLUEHERON-42."},
+			{ID: "u2", Turn: "t2", Type: harness.ItemUser, State: harness.ItemDone, Text: "Question 1: can you explain how the build cache interacts with the dev shell, step by step?"},
+			{ID: "t2", Turn: "t2", Type: harness.ItemTool, State: harness.ItemDone, Tool: "Read", Input: `{"file_path":"/tmp/p0cx.w1/flake.nix"}`, Result: "{\n  description = \"p0\";\n}\n"},
+			{ID: "a2", Turn: "t2", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal, Text: "The dev shell is built once and cached; the build cache keys on the flake's inputs."},
+		}
+	},
+	// Codex's own thread resumed after Claude held the conversation for a
+	// turn: the instructions are not sent again, the turn since goes
+	// before the first message.
+	"resume-catch-up": func(o *harness.Options) {
+		o.Instructions = "Instructions a resume must not send."
+		o.From = harness.Claude
+		o.CatchUp = []harness.Item{
+			{ID: "u9", Turn: "t9", Type: harness.ItemUser, State: harness.ItemDone, Text: "Add a doc comment to probe_env."},
+			{ID: "f9", Turn: "t9", Type: harness.ItemFileChange, State: harness.ItemDone, Files: []harness.File{{
+				Path: "fake_mcp.py", Op: harness.FileUpdate, Diff: "@@ -1 +1,2 @@\n+# probe_env reports the environment.\n def probe_env():\n",
+			}}},
+			{ID: "a9", Turn: "t9", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal, Text: "probe_env has its doc comment now."},
+		}
+	},
 }

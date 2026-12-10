@@ -116,10 +116,17 @@ type Driver interface {
 	Start(ctx context.Context, sp Spawner, o Options) (Session, error)
 }
 
-// Options describes the session a Driver starts. Cwd, Resume, Model and
-// Effort are used from P1 on; Fork, MCP, Instructions, Preamble and CatchUp
-// are used from P2 on (harness switching, forking and the devtools tools)
-// and are ignored by the drivers of P1.
+// Options describes the session a Driver starts. Fork is not used yet
+// (thread/fork and --fork-session come with forking), and StrictMCP is
+// claude's alone; both drivers honour every other field.
+//
+// What a resumed session takes differs from a new one (section 5, steps 3
+// and 4): Instructions and Preamble go in as instructions, which claude
+// freezes on the session's first request (a different appended text on
+// --resume is silently ignored, P0) and which codex might duplicate when
+// sent again on thread/resume (not tested in P0). So both drivers use them
+// for a new session only and drop them when Resume is set; CatchUp is the
+// only way to bring a resumed session up to date.
 type Options struct {
 	Cwd    string // the working directory of the harness
 	Resume string // the harness session to resume: a claude session id or a codex thread id
@@ -129,22 +136,73 @@ type Options struct {
 
 	// MCP lists the stdio servers injected into the session, today only
 	// the devtools server: a --mcp-config file for claude, dotted
-	// mcp_servers keys on thread/start and thread/resume for codex.
+	// mcp_servers keys on thread/start and thread/resume for codex. Both
+	// get them again on every resume, since neither keeps them (P0).
 	MCP []MCPServer
 
+	// StrictMCP keeps the user's own MCP servers out of a claude session
+	// (--strict-mcp-config), for the conversations devtools spawns
+	// (section 11). It is false for the conversations the user starts,
+	// which keep the user's servers. Codex has no such switch; it ignores
+	// the field.
+	StrictMCP bool
+
 	// Instructions are appended to the harness's own: claude
-	// --append-system-prompt-file, codex developerInstructions.
+	// --append-system-prompt-file, codex developerInstructions. They are
+	// used for a new session only.
 	Instructions string
 
 	// Preamble is the context carried over from another harness when this
-	// session is new (section 5); the driver renders it into Instructions.
+	// session is new (section 5): the driver renders it with
+	// RenderPreamble and appends it to Instructions. It is dropped when
+	// Resume is set.
 	Preamble []Item
 
 	// CatchUp holds the turns since this harness last held the
-	// conversation. It goes in as a fenced, untrusted block before the
-	// first user message after the resume, never as instructions.
+	// conversation. The driver renders it with RenderCatchUp and puts the
+	// block before the text of the first message it writes after the
+	// start, never into the instructions. A Send that fails before its
+	// message is written keeps the block for the next one.
 	CatchUp []Item
+
+	// From names the harness that held the turns of Preamble and CatchUp,
+	// so the carried text can say whose they were. "" or an unknown name
+	// says "another assistant".
+	From Name
+
+	// CarryMax bounds each of the rendered Preamble and CatchUp, in bytes
+	// of text; 0 is DefaultCarryMax. The host sets it to a share of the
+	// new model's context window (section 5).
+	CarryMax int
+
+	// Files writes the files a driver hands to its harness by path:
+	// claude's instructions and its MCP config. It is needed by a claude
+	// session with MCP servers, or new with Instructions or a Preamble;
+	// Start fails without it then. The drivers open no files themselves
+	// (import rule 15).
+	Files Files
 }
+
+// Files writes the files a driver passes to its harness by path, so that
+// text that may be long or secret never goes onto argv (section 3,
+// Injection; section 9). The host implements it: Write creates a new file
+// of mode 0600, in a directory of mode 0700 that only devtools uses,
+// holding exactly data, and returns its absolute path; the host removes
+// every file it wrote for a session when that session ends. kind is one
+// of the File kinds, for the file's name and the host's log; a session may
+// write each kind once.
+type Files interface {
+	Write(kind string, data []byte) (path string, err error)
+}
+
+// The kinds of file a driver asks Files to write.
+const (
+	// FileInstructions holds claude's appended system prompt: the
+	// Instructions and the rendered Preamble.
+	FileInstructions = "instructions"
+	// FileMCPConfig holds claude's --mcp-config, the credential among it.
+	FileMCPConfig = "mcp-config"
+)
 
 // MCPServer is one stdio MCP server injected into a session. Env holds
 // variables the server needs, the credential among them: claude gets them
@@ -171,6 +229,16 @@ type Session interface {
 	// Interrupt ends the running turn. cancelQueued also drops the
 	// messages the driver holds (the second esc of section 8).
 	Interrupt(ctx context.Context, cancelQueued bool) error
+	// Withdraw takes back every message the driver holds and has not
+	// written yet, in order, each with the ref Send returned and the
+	// input as it was sent, images included; none of them runs. The
+	// running turn goes on untouched. It takes them in the same step that
+	// would otherwise start the first of them, so that a turn ending at
+	// the same moment never starts one: a switch of harness (section 5)
+	// hands them to the next session. A Send still in progress may hold a
+	// message after Withdraw returns; the caller withdraws with none in
+	// progress. It returns ErrClosed once the session has ended.
+	Withdraw() ([]Held, error)
 	// Answer answers the Request with this id.
 	Answer(ctx context.Context, requestID string, a Answer) error
 	SetModel(ctx context.Context, model, effort string) error
@@ -206,6 +274,13 @@ const (
 
 // Valid reports whether d is one of the three deliveries.
 func (d Delivery) Valid() bool { return d == Queue || d == Steer || d == Now }
+
+// Held is a message a driver held when Withdraw took it back: the ref
+// Send returned for it and the input as it was sent.
+type Held struct {
+	Ref   TurnRef
+	Input Input
+}
 
 // Input is a user message.
 type Input struct {

@@ -116,7 +116,27 @@ func (d Dir) RunFiles(id string) ([]Run, error) {
 	if err := checkID(id); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(d.Run())
+	all, err := d.Runs()
+	if err != nil {
+		return nil, err
+	}
+	var out []Run
+	for _, r := range all {
+		if r.ID == id {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+// Runs returns every run file of the run directory, of any conversation,
+// looking at no more than maxRunFiles names of it: the index reads them
+// once to tell which conversations are live. Files that cannot be read or
+// parsed, that are not regular files (never opened in a way that blocks),
+// and names that are not <pid>.json, are skipped. A run directory that
+// does not exist has no run files.
+func (d Dir) Runs() ([]Run, error) {
+	f, err := openDir(d.Run())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -139,7 +159,7 @@ func (d Dir) RunFiles(id string) ([]Run, error) {
 			continue
 		}
 		rf, err := ReadRunFile(d.RunPath(pid))
-		if err != nil || rf.ID != id {
+		if err != nil {
 			continue
 		}
 		out = append(out, Run{Pid: pid, RunFile: rf})
