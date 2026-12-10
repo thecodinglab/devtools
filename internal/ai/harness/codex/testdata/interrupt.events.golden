@@ -1,0 +1,11 @@
+{"seq":1,"kind":"session","session":{"harness":"codex","id":"00000000-0000-4000-8000-000000000001","version":"0.174.0","pid":4000,"cwd":"/tmp/p0cx.w1","model":"gpt-6-luna","effort":"low"}}
+{"seq":2,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000002","ref":"00000000-0000-4000-8000-000000000002","phase":"started"}}
+{"seq":3,"kind":"status","status":{"state":"working","text":"active"}}
+{"seq":4,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000003","turn":"00000000-0000-4000-8000-000000000002","type":"user","state":"running","text":"Call the sleep tool of the devtools MCP server with seconds=30, then also run the shell command `sleep 40; echo late > late.txt`, then say done."}}
+{"seq":5,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000003","turn":"00000000-0000-4000-8000-000000000002","type":"user","state":"done","text":"Call the sleep tool of the devtools MCP server with seconds=30, then also run the shell command `sleep 40; echo late > late.txt`, then say done."}}
+{"seq":6,"kind":"usage","usage":{"in":13754,"out":41,"context_used":13795,"context_max":258400}}
+{"seq":7,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000002","type":"mcp","state":"running","server":"devtools","tool":"sleep","input":"{\"seconds\":30}"}}
+{"seq":8,"kind":"usage","usage":{"in":27644,"cached_in":13568,"out":84,"context_used":13933,"context_max":258400}}
+{"seq":9,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":10,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000002","type":"mcp","state":"interrupted","server":"devtools","tool":"sleep","input":"{\"seconds\":30}"}}
+{"seq":11,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000002","ref":"00000000-0000-4000-8000-000000000002","phase":"ended","status":"interrupted","duration":31042000000}}

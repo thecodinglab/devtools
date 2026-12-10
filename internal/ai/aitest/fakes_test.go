@@ -1,0 +1,241 @@
+package aitest
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"devtools/internal/ai/harness"
+	"devtools/internal/ai/proc"
+	"devtools/internal/testkit"
+)
+
+// The test binary is the fakes when it is started as claude or codex.
+func TestMain(m *testing.M) {
+	if run, ok := Fakes()[filepath.Base(os.Args[0])]; ok {
+		os.Exit(run(os.Args[1:]))
+	}
+	testkit.RunHelper()
+	os.Exit(m.Run())
+}
+
+// fakeRun is one fake started as a process.
+type fakeRun struct {
+	p   *proc.Process
+	out *bufio.Reader
+	log string
+}
+
+// startFake writes the transcript, links the fakes and starts the fake of
+// name with the modes.
+func startFake(t *testing.T, name harness.Name, transcript string, modes ...string) *fakeRun {
+	t.Helper()
+	bin, files := t.TempDir(), t.TempDir()
+	Link(t, bin)
+	path := filepath.Join(files, "t.ndjson")
+	if err := os.WriteFile(path, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(files, "fake.log")
+	env := cleanEnv(t, "PATH="+bin, TranscriptVar(name)+"="+path, LogVar+"="+log,
+		ModeVar+"="+strings.Join(modes, ","))
+	p, err := proc.Start(context.Background(), []string{string(name), "--any", "args"}, env, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		p.Kill()
+		p.Wait()
+		p.Close()
+	})
+	return &fakeRun{p: p, out: bufio.NewReader(p), log: log}
+}
+
+// line reads a line of the fake's stdout, failing after ten seconds.
+func (f *fakeRun) line(t *testing.T) string {
+	t.Helper()
+	got := make(chan string, 1)
+	go func() {
+		s, _ := f.out.ReadString('\n')
+		got <- s
+	}()
+	select {
+	case s := <-got:
+		return strings.TrimSuffix(s, "\n")
+	case <-time.After(10 * time.Second):
+		t.Fatal("no line from the fake within 10s")
+		return ""
+	}
+}
+
+func (f *fakeRun) write(t *testing.T, s string) {
+	t.Helper()
+	if _, err := io.WriteString(f.p, s+"\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// exit waits at most ten seconds for the fake's exit code.
+func (f *fakeRun) exit(t *testing.T) int {
+	t.Helper()
+	select {
+	case <-f.p.Exited():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake did not exit within 10s")
+	}
+	var ee *harness.ExitError
+	switch err := f.p.Wait(); {
+	case err == nil:
+		return 0
+	case errors.As(err, &ee) && ee.Signal == "":
+		return ee.Code
+	default:
+		t.Fatalf("the fake ended with %v", err)
+		return 0
+	}
+}
+
+const greeting = `# A greeting with a client id.
+> {"type":"hello","request_id":"req_0001"}
+# stderr greeted
+< {"type":"welcome","request_id":"req_0001"}
+> {"type":"bye"}
+# {"eof":true}
+# {"exit":7}
+`
+
+func TestTheFakePlaysATranscriptAndExitsWithItsCode(t *testing.T) {
+	f := startFake(t, harness.Codex, `# {"pace":"60ms"}`+"\n"+greeting)
+	start := time.Now()
+	f.write(t, `{"type":"hello","request_id":"r-42"}`)
+	if got := f.line(t); got != `{"type":"welcome","request_id":"r-42"}` {
+		t.Fatalf("the fake answered %s, want the client's id in its line", got)
+	}
+	if took := time.Since(start); took < 60*time.Millisecond {
+		t.Fatalf("the line came after %v, before its pace of 60ms", took)
+	}
+	f.write(t, `{"type":"bye"}`)
+	f.p.CloseWrite()
+	if code := f.exit(t); code != 7 {
+		t.Fatalf("exit code %d, want 7", code)
+	}
+	if errOut, _ := io.ReadAll(f.p.Stderr()); string(errOut) != "greeted\n" {
+		t.Fatalf("stderr %q", errOut)
+	}
+	if l := FakeLog(t, f.log); l != "" {
+		t.Fatalf("the fake logged %q", l)
+	}
+}
+
+func TestTheFakeFailsOnALineItDoesNotExpect(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		act  func(t *testing.T, f *fakeRun)
+		want string
+	}{
+		{"a wrong line", func(t *testing.T, f *fakeRun) {
+			f.write(t, `{"type":"goodbye"}`)
+		}, `t.ndjson:2: the client wrote a line the transcript does not expect`},
+		{"a line where stdin should end", func(t *testing.T, f *fakeRun) {
+			f.write(t, `{"type":"hello","request_id":"r-1"}`)
+			f.line(t)
+			f.write(t, `{"type":"bye"}`)
+			f.write(t, `{"type":"bye"}`)
+		}, `t.ndjson:6: the client wrote a line where its stdin should end`},
+		{"stdin ending early", func(t *testing.T, f *fakeRun) {
+			f.write(t, `{"type":"hello","request_id":"r-1"}`)
+			f.line(t)
+			f.p.CloseWrite()
+		}, `t.ndjson:5: stdin ended (EOF) while the transcript expects`},
+		{"an id bound to another value", func(t *testing.T, f *fakeRun) {
+			f.write(t, `{"type":"hello","request_id":"r-1"}`)
+			f.line(t)
+			f.write(t, `{"type":"hello","request_id":"r-2"}`)
+		}, `t.ndjson:5: the client wrote a line the transcript does not expect`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tr := greeting
+			if c.name == "an id bound to another value" {
+				tr = strings.Replace(greeting, `> {"type":"bye"}`, `> {"type":"hello","request_id":"req_0001"}`, 1)
+			}
+			f := startFake(t, harness.Claude, tr)
+			c.act(t, f)
+			if code := f.exit(t); code != FakeFailed {
+				t.Fatalf("exit code %d, want %d", code, FakeFailed)
+			}
+			l := FakeLog(t, f.log)
+			if !strings.HasPrefix(l, "fake-claude: ") || !strings.Contains(l, c.want) || strings.Count(l, "\n") != 1 {
+				t.Fatalf("the log holds %q, want one line with %q", l, c.want)
+			}
+		})
+	}
+}
+
+func TestTheFakeFailsWithoutAnAbsoluteTranscript(t *testing.T) {
+	bin, files := t.TempDir(), t.TempDir()
+	Link(t, bin)
+	log := filepath.Join(files, "fake.log")
+	for _, path := range []string{"", "t.ndjson", filepath.Join(files, "missing.ndjson")} {
+		env := cleanEnv(t, "PATH="+bin, TranscriptVar(harness.Codex)+"="+path, LogVar+"="+log)
+		p, err := proc.Start(context.Background(), []string{"codex", "app-server"}, env, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f := &fakeRun{p: p}
+		if code := f.exit(t); code != FakeFailed {
+			t.Fatalf("%q: exit code %d, want %d", path, code, FakeFailed)
+		}
+		p.Close()
+	}
+	if l := FakeLog(t, log); strings.Count(l, "fake-codex: ") != 3 {
+		t.Fatalf("the log holds %q, want three failures", l)
+	}
+}
+
+func TestAFakeThatIgnoresEOFAndSIGTERMEndsOnlyBySIGKILL(t *testing.T) {
+	f := startFake(t, harness.Claude, greeting, ModeIgnoreEOF, ModeIgnoreTerm)
+	f.write(t, `{"type":"hello","request_id":"r-1"}`)
+	f.line(t) // by now the fake ignores SIGTERM
+	f.write(t, `{"type":"bye"}`)
+	start := time.Now()
+	err := proc.Stop(f.p, proc.DefaultBudget)
+	var ee *harness.ExitError
+	if !errors.As(err, &ee) || ee.Signal != "killed" {
+		t.Fatalf("Stop: %v, want the fake killed", err)
+	}
+	if took := time.Since(start); took < proc.DefaultBudget.EOF+proc.DefaultBudget.Term {
+		t.Fatalf("the fake ended after %v, before both waits of the stop", took)
+	}
+	if l := FakeLog(t, f.log); l != "" {
+		t.Fatalf("the fake logged %q", l)
+	}
+}
+
+func TestLinkPutsBothFakesInTheDirectory(t *testing.T) {
+	dir := t.TempDir()
+	Link(t, dir)
+	exe, _ := os.Executable()
+	for _, name := range []string{"claude", "codex"} {
+		target, err := os.Readlink(filepath.Join(dir, name))
+		if err != nil || target != exe {
+			t.Fatalf("%s links to %q (%v), want the test binary %s", name, target, err, exe)
+		}
+		if Fakes()[name] == nil {
+			t.Fatalf("no fake named %s", name)
+		}
+	}
+}
+
+// cleanEnv is testkit.CleanEnv in a fresh home, for a fake. The race
+// runtime of a test binary built with -race sleeps a second at exit
+// (GORACE atexit_sleep_ms); it is turned off, so that a fake exits as soon
+// as the harness it stands for would.
+func cleanEnv(t *testing.T, extra ...string) []string {
+	return testkit.CleanEnv(t.TempDir(), append([]string{"GORACE=atexit_sleep_ms=0"}, extra...)...)
+}

@@ -1,0 +1,20 @@
+{"seq":1,"kind":"session","session":{"harness":"claude","version":"2.1.336","pid":4000,"cwd":"/tmp/p0claude-w1","commands":[{"name":"clear","description":"Start a new session with empty context; loops carry over, and the old one stays in /resume","args":"[name]"},{"name":"compact","description":"Free up context by summarizing the conversation so far","args":"<optional custom summarization instructions>"},{"name":"model","description":"Set the AI model for Claude Code","args":"<model>"}]}}
+{"seq":2,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001001","ref":"00000000-0000-4000-8000-000000001001","phase":"started"}}
+{"seq":3,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000001001","turn":"00000000-0000-4000-8000-000000001001","type":"user","state":"done","text":"Run the Bash command `sleep 10; echo first-done` (foreground, not in background), then tell me what it printed."}}
+{"seq":4,"kind":"session","session":{"harness":"claude","id":"00000000-0000-4000-8000-000000000004","version":"2.1.336","pid":4000,"cwd":"/private/tmp/p0claude-w1","model":"claude-haiku-5-5","commands":[{"name":"clear","description":"Start a new session with empty context; loops carry over, and the old one stays in /resume","args":"[name]"},{"name":"compact","description":"Free up context by summarizing the conversation so far","args":"<optional custom summarization instructions>"},{"name":"model","description":"Set the AI model for Claude Code","args":"<model>"}]}}
+{"seq":5,"kind":"item","item":{"id":"toolu_0014","turn":"00000000-0000-4000-8000-000000001001","type":"command","state":"running"}}
+{"seq":6,"kind":"item","item":{"id":"toolu_0014","turn":"00000000-0000-4000-8000-000000001001","type":"command","state":"running","command":"sleep 10; echo first-done"}}
+{"seq":7,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000001002","turn":"00000000-0000-4000-8000-000000001001","type":"user","state":"done","text":"New instruction: after the command finishes, reply with only the word STEERED."}}
+{"seq":8,"kind":"item","item":{"id":"toolu_0014","turn":"00000000-0000-4000-8000-000000001001","type":"command","state":"done","command":"sleep 10; echo first-done","output":"first-done"}}
+{"seq":9,"kind":"usage","usage":{"in":21333,"cached_in":15289,"out":93,"context_used":21426,"context_max":1000000,"cost_usd":0.00095484}}
+{"seq":10,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001001","ref":"00000000-0000-4000-8000-000000001001","phase":"ended","status":"interrupted","duration":11097000000}}
+{"seq":11,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001002","ref":"00000000-0000-4000-8000-000000001002","phase":"started"}}
+{"seq":12,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000001002","turn":"00000000-0000-4000-8000-000000001002","type":"user","state":"done","text":"New instruction: after the command finishes, reply with only the word STEERED."}}
+{"seq":13,"kind":"item","item":{"id":"msg_0045/thinking","turn":"00000000-0000-4000-8000-000000001002","type":"reasoning","state":"running"}}
+{"seq":14,"kind":"item","item":{"id":"msg_0045/thinking","turn":"00000000-0000-4000-8000-000000001002","type":"reasoning","state":"done"}}
+{"seq":15,"kind":"item","item":{"id":"msg_0045","turn":"00000000-0000-4000-8000-000000001002","type":"agent","state":"running"}}
+{"seq":16,"kind":"delta","delta":{"item":"msg_0045","field":"text","text":"STEERED"}}
+{"seq":17,"kind":"item","item":{"id":"msg_0045","turn":"00000000-0000-4000-8000-000000001002","type":"agent","state":"running","text":"STEERED"}}
+{"seq":18,"kind":"item","item":{"id":"msg_0045","turn":"00000000-0000-4000-8000-000000001002","type":"agent","state":"done","text":"STEERED","phase":"final"}}
+{"seq":19,"kind":"usage","usage":{"in":21484,"cached_in":21331,"out":67,"reasoning_out":61,"context_used":21551,"context_max":1000000,"cost_usd":0.000265885}}
+{"seq":20,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001002","ref":"00000000-0000-4000-8000-000000001002","phase":"ended","status":"ok","duration":1177000000}}

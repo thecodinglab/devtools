@@ -15,7 +15,8 @@ import (
 	"testing"
 )
 
-// The import rules of 5.2 that are held as data: rules 1 to 8, 12 and 13.
+// The import rules of 5.2 that are held as data: rules 1 to 8 and 12 to 15
+// (14 and 15 from section 6 of docs/ai-plan.md).
 // Rules 9 to 11 and the second half of rule 13 are source-level tests of
 // internal/srccheck (7.4).
 //
@@ -56,6 +57,7 @@ var testOnly = []pattern{
 	"devtools/internal/integration/...",
 	"devtools/internal/e2e/...",
 	"devtools/internal/srccheck/...",
+	"devtools/internal/ai/aitest/...",
 }
 
 var bubbletea = []pattern{"charm.land/bubbletea/v2/...", "github.com/charmbracelet/bubbletea/..."}
@@ -161,6 +163,19 @@ var rules = []rule{
 		ID: "13", Text: "internal/tmux and internal/herdr are imported only by internal/backend",
 		In: all, Of: []pattern{"devtools/internal/tmux/...", "devtools/internal/herdr/..."},
 		Only: []pattern{"devtools/internal/backend"},
+	},
+	{
+		ID: "14", Text: "nothing under internal/ai imports mux, backend, the server, the client or the hub",
+		In: []pattern{"devtools/internal/ai/..."},
+		Deny: []pattern{
+			"devtools/internal/mux/...", "devtools/internal/backend/...", "devtools/internal/server/...",
+			"devtools/internal/client/...", "devtools/internal/hub/...",
+		},
+	},
+	{
+		ID: "15", Text: "internal/ai/harness and its drivers import the standard library, internal/session and internal/ai/harness only",
+		In:    []pattern{"devtools/internal/ai/harness/..."},
+		Allow: []pattern{"devtools/internal/session", "devtools/internal/ai/harness"},
 	},
 }
 
@@ -444,6 +459,10 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 	write("internal/deps/deps.go", "//go:build tools\n\npackage deps\nimport _ \"github.com/creack/pty\"\n")
 	write("internal/hub/testdata/x.go", "package x\nimport _ \"devtools/internal/server\"\n")
 	write("internal/mux/m.go", "package mux\nimport _ \"devtools/internal/client/guard\"\n")
+	// A driver imports the harness and session, and aitest, test-only, the
+	// harness and testkit.
+	write("internal/ai/harness/claude/c.go", "package claude\nimport (\n\t_ \"devtools/internal/ai/harness\"\n\t_ \"devtools/internal/session\"\n\t_ \"encoding/json\"\n)\n")
+	write("internal/ai/aitest/a.go", "package aitest\nimport (\n\t_ \"devtools/internal/ai/harness\"\n\t_ \"devtools/internal/testkit/golden\"\n)\n")
 	// The one forbidden import: the server names the client (rule 1).
 	write("internal/server/b.go", "package server\nimport (\n\t\"fmt\"\n\t\"devtools/internal/client/chrome\"\n)\nvar _ = fmt.Sprint\nvar _ = chrome.X\n")
 
@@ -497,6 +516,12 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 		{"internal/mux/b.go", "package mux\nimport _ \"devtools/internal/backend\"\n", "12"},
 		{"internal/hub/m.go", "package hub\nimport _ \"devtools/internal/mux\"\n", "12"},
 		{"internal/remote/r.go", "package remote\nimport _ \"devtools/internal/herdr\"\n", "13"},
+		{"internal/ai/host/h.go", "package host\nimport _ \"devtools/internal/server\"\n", "14"},
+		{"internal/ai/aitest/a.go", "package aitest\nimport _ \"devtools/internal/client\"\n", "14"},
+		{"internal/ai/harness/h.go", "package harness\nimport _ \"devtools/internal/proto\"\n", "15"},
+		{"internal/ai/harness/codex/c.go", "package codex\nimport _ \"devtools/internal/ai/proc\"\n", "15"},
+		{"internal/ai/harness/claude/c.go", "package claude\nimport _ \"github.com/charmbracelet/x/ansi\"\n", "15"},
+		{"internal/cli/a.go", "package cli\nimport _ \"devtools/internal/ai/aitest\"\n", "8"},
 	} {
 		dir := t.TempDir()
 		root = dir

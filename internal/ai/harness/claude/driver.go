@@ -1,0 +1,210 @@
+// Package claude drives Claude Code through its stream-json and control
+// protocol (section 4 of docs/ai-plan.md, "Claude"; docs/ai-p0-results.md):
+// NDJSON frames in both directions over the harness's stdin and stdout,
+// with control_request and control_response frames for initialize,
+// interrupt, set_model and the harness's own can_use_tool and elicitation
+// requests. It is a codec over a harness.Pipe: it starts no process and
+// reads no file, so every behaviour is tested against recorded transcripts.
+//
+// What the driver does, by the verified behaviour of Claude Code 2.1.336:
+//
+//   - Probe and the session's first SessionInfo come from the answer to
+//     initialize (claude_code_version, pid, models, commands). system/init
+//     arrives at the start of every turn, never at startup, and only
+//     updates the SessionInfo.
+//   - Every user message carries a uuid the driver makes, which is its
+//     TurnRef. A turn is done when its uuid is listed in a result's
+//     user_message_uuids: one result can cover several messages, and a
+//     message steered in while text streams becomes the next turn instead.
+//   - Queued messages are held by the driver and written only after the
+//     running turn's result, since claude takes in anything written to
+//     stdin mid-turn.
+//   - Every start passes --permission-mode bypassPermissions explicitly; an
+//     approval that arrives anyway is shown with the options claude offers,
+//     never answered by the driver, and counted.
+package claude
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"devtools/internal/ai/harness"
+)
+
+// MinVersion is the oldest Claude Code the driver accepts, and
+// TestedVersion the newest it was tested with; a newer one is used and
+// marked provisional. Both are the version P0 verified the protocol with.
+const (
+	MinVersion    = "2.1.336"
+	TestedVersion = "2.1.336"
+)
+
+// Program is the binary the driver starts, looked up on PATH by the
+// spawner.
+const Program = "claude"
+
+// The bounds of a probe and a session start. Claude answers initialize in
+// about 0.25 s after the user's SessionStart hooks have run (P0); a minute
+// leaves room for slow hooks and still ends a harness that never answers.
+// Claude exits within milliseconds of stdin EOF; exitGrace is how long the
+// driver waits for that before it kills the process.
+const (
+	initTimeout = time.Minute
+	exitGrace   = 5 * time.Second
+)
+
+// Driver is the harness.Driver of Claude Code. The zero value is not
+// ready; New returns one.
+type Driver struct {
+	// Program is the binary to start; New sets Program.
+	Program string
+	// Env is the complete environment of the harness; nil lets the
+	// spawner use its own.
+	Env []string
+	// ProbeDir is the working directory of a probe; "" lets the spawner
+	// choose. A probe runs the user's SessionStart hooks there.
+	ProbeDir string
+	// IDs makes the request ids and the uuids of user messages; New sets
+	// harness.RandomIDs, the codec tests harness.CountingIDs.
+	IDs harness.IDs
+	// Now stamps the events; nil is time.Now.
+	Now func() time.Time
+	// Debug keeps the unknown frames in a ring as well as counting them;
+	// New sets it from DEVTOOLS_AI_DEBUG.
+	Debug bool
+}
+
+// New returns the driver of the claude on PATH.
+func New() *Driver {
+	return &Driver{Program: Program, IDs: harness.RandomIDs(), Debug: harness.Debug()}
+}
+
+var _ harness.Driver = (*Driver)(nil)
+
+// Name returns harness.Claude.
+func (d *Driver) Name() harness.Name { return harness.Claude }
+
+func (d *Driver) ids() harness.IDs {
+	if d.IDs == nil {
+		return harness.RandomIDs()
+	}
+	return d.IDs
+}
+
+func (d *Driver) program() string {
+	if d.Program == "" {
+		return Program
+	}
+	return d.Program
+}
+
+// Probe starts claude once, asks initialize, and reports the version, the
+// login and the models. A version below MinVersion is refused with a
+// *harness.VersionError; one newer than TestedVersion is reported with
+// Info.Provisional set. The process is ended by closing its stdin, and
+// killed when it has not exited exitGrace later.
+func (d *Driver) Probe(ctx context.Context, sp harness.Spawner) (harness.Info, error) {
+	p, err := sp.Start(ctx, Argv(d.program(), harness.Options{}), d.Env, d.ProbeDir)
+	if err != nil {
+		return harness.Info{}, err
+	}
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		if r := p.Stderr(); r != nil {
+			io.Copy(io.Discard, r)
+		}
+	}()
+	init, perr := probeInitialize(p, d.ids()())
+	p.CloseWrite()
+	stdoutDone := make(chan struct{})
+	go func() {
+		defer close(stdoutDone)
+		io.Copy(io.Discard, p)
+	}()
+	select {
+	case <-stdoutDone:
+	case <-time.After(exitGrace):
+		p.Kill()
+		<-stdoutDone
+	}
+	<-stderrDone
+	p.Wait() // the probe has what it needs; how claude exits does not matter
+	if perr != nil {
+		return harness.Info{}, perr
+	}
+	_, provisional, err := harness.CheckVersion(harness.Claude, init.Version, MinVersion, TestedVersion)
+	if err != nil {
+		return harness.Info{}, err
+	}
+	return harness.Info{
+		Version:     init.Version,
+		LoggedIn:    init.loggedIn(),
+		Models:      init.models(),
+		Provisional: provisional,
+	}, nil
+}
+
+// probeInitialize writes initialize and reads stdout until its answer;
+// every other frame before it (the SessionStart hooks) is skipped.
+func probeInitialize(p harness.Pipe, id string) (initResponse, error) {
+	line, err := controlRequestLine(id, "initialize", nil)
+	if err != nil {
+		return initResponse{}, err
+	}
+	if _, err := p.Write(line); err != nil {
+		return initResponse{}, fmt.Errorf("claude: writing initialize: %w", err)
+	}
+	lr := harness.NewLineReader(p, 0)
+	for {
+		raw, err := lr.Next()
+		var long *harness.LineTooLongError
+		if errors.As(err, &long) {
+			continue
+		}
+		if err != nil {
+			return initResponse{}, fmt.Errorf("claude: the harness ended before it answered initialize: %w", err)
+		}
+		var f controlResponseFrame
+		if json.Unmarshal(raw, &f) != nil || f.Type != "control_response" || f.Response.RequestID != id {
+			continue
+		}
+		return parseInitialize(f.Response)
+	}
+}
+
+// Start starts a session: it spawns claude in o.Cwd, asks initialize and
+// returns once claude has answered, with the first Session event emitted.
+// The spawner kills the harness when ctx ends, so ctx must last as long as
+// the session. A version below MinVersion ends the session and returns a
+// *harness.VersionError.
+//
+// P1 uses o.Cwd, o.Resume and o.Model. o.Effort, o.Fork, o.MCP,
+// o.Instructions, o.Preamble and o.CatchUp are ignored until P2, which adds
+// --mcp-config with MCP_TOOL_TIMEOUT, --append-system-prompt-file and the
+// catch-up block.
+func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Options) (harness.Session, error) {
+	p, err := sp.Start(ctx, Argv(d.program(), o), d.Env, o.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	s := newSession(d, p, o)
+	ictx, cancel := context.WithTimeout(ctx, initTimeout)
+	defer cancel()
+	if _, err := s.control(ictx, s.initID, "initialize", nil); err != nil {
+		s.kill()
+		return nil, err
+	}
+	s.mu.Lock()
+	verr := s.versionErr
+	s.mu.Unlock()
+	if verr != nil {
+		s.kill()
+		return nil, verr
+	}
+	return s, nil
+}

@@ -1,0 +1,997 @@
+package codex
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"devtools/internal/ai/harness"
+)
+
+// Session is one running app-server with one thread: a harness.Session
+// over its pipe.
+//
+// Four goroutines serve it, as they serve a claude session. The reader
+// reads stdout through the bounded line reader and handles each message
+// under mu, so the state of the turn and the order of the events follow
+// the order of the messages; a response is handed to its call there too.
+// The stderr drainer keeps stderr in a ring of harness.StderrRing bytes
+// and shows each line as a debug notice: it is where Codex reports the
+// commands its exec policy refused, which reach the wire as nothing at all
+// (P0). The writer is the only goroutine that writes stdin, one whole line
+// at a time, in the order the lines were queued. The pump hands the queued
+// events to the harness.Emitter.
+//
+// The methods queue their line and their events under mu and then wait
+// for the response only, never for the consumer of Events: events go into
+// a queue that only the reader waits on, when it holds more than
+// eventQueue events.
+type Session struct {
+	pipe   harness.Pipe
+	ids    harness.IDs
+	em     *harness.Emitter
+	frames *harness.Frames
+	stderr *harness.Ring
+
+	// handled counts the stdout lines handled so far, for the codec tests
+	// to know when the session has taken in what the replay wrote.
+	handled atomic.Int64
+
+	emu      sync.Mutex
+	econd    *sync.Cond
+	evq      []harness.Event
+	evClosed bool // the reader has finished; the pump closes the Emitter once evq is empty
+	stopping bool // Close is ending the session; the reader no longer waits on the queue
+
+	wmu   sync.Mutex
+	wcond *sync.Cond
+	wq    []write
+	werr  error // the first write error, or ErrClosed after stdin was closed
+
+	mu         sync.Mutex
+	info       harness.SessionInfo
+	model      string // sent on every turn/start when set
+	effort     string // sent on every turn/start when set
+	nextID     int64
+	calls      map[int64]*call
+	cur        *turn
+	starting   *starting // a turn/start is written and its turn has not begun
+	held       []heldMsg // messages that wait for the running turn to end
+	requests   map[string]*openRequest
+	approvals  int
+	status     harness.StatusState
+	statusText string
+	started    bool        // the Session event is out; a Status before it waits for it
+	total      tokenCounts // the thread's token total as last reported
+	lastDiff   TurnDiff
+	ended      bool
+	closing    bool // Close has half-closed stdin, so an exit is expected
+
+	closeOnce  sync.Once
+	killed     atomic.Bool // the driver killed the harness; its exit is no crash
+	done       chan struct{}
+	stderrDone chan struct{}
+}
+
+var _ harness.Session = (*Session)(nil)
+
+// eventQueue bounds the events the reader queues before it waits for the
+// consumer.
+const eventQueue = harness.EventBuffer
+
+// noticeText bounds the text of a notice made from what Codex wrote.
+const noticeText = 1 << 10
+
+// The codes of the notices the driver adds to those of the harness
+// package.
+const (
+	// NoticeExited is the error notice of an app-server that ended
+	// unexpectedly: with an exit other than 0, or while a turn ran and the
+	// driver had not closed its stdin.
+	NoticeExited = "exited"
+	// NoticeError carries an error notification of Codex's: a warning
+	// when Codex retries, an error otherwise.
+	NoticeError = "error"
+	// NoticeSystemError is a thread whose status became systemError.
+	NoticeSystemError = "system_error"
+	// NoticeHeldFailed is a held message whose turn/start Codex refused;
+	// the message is dropped, the notice carries its ref, and the next one
+	// is tried.
+	NoticeHeldFailed = "held_failed"
+)
+
+// turn is the running turn.
+type turn struct {
+	id  string // Codex's turn id, the TurnRef of a message that started it at once
+	ref string // the ref Send returned for the message that started it, or ""
+
+	items        harness.Items
+	covers       []harness.TurnRef // refs of the messages steered into it
+	base         tokenCounts       // the thread's token total when it began
+	interrupting bool
+	diff         string // the last turn/diff/updated
+}
+
+// starting is a turn/start the driver has written whose turn has not
+// begun: ref is the ref Send returned for its message ("" when Send
+// returns the turn's id), interrupt that an Interrupt came meanwhile.
+type starting struct {
+	ref       string
+	interrupt bool
+}
+
+// heldMsg is a message the driver holds until the running turn ends.
+type heldMsg struct {
+	ref string
+	in  harness.Input
+}
+
+// TurnDiff is the unified diff of a turn's changes, as the last
+// turn/diff/updated of the turn gave it.
+type TurnDiff struct {
+	Turn string
+	Diff string
+}
+
+func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
+	s := &Session{
+		pipe:       p,
+		ids:        d.ids(),
+		em:         harness.NewEmitter(d.Now),
+		frames:     harness.NewFrames(d.Debug),
+		stderr:     harness.NewRing(harness.StderrRing),
+		calls:      map[int64]*call{},
+		requests:   map[string]*openRequest{},
+		done:       make(chan struct{}),
+		stderrDone: make(chan struct{}),
+		model:      o.Model,
+		effort:     o.Effort,
+		info: harness.SessionInfo{
+			Harness: harness.Codex, ID: o.Resume, Cwd: o.Cwd, Model: o.Model, Effort: o.Effort, Pid: p.Pid(),
+		},
+	}
+	s.econd = sync.NewCond(&s.emu)
+	s.wcond = sync.NewCond(&s.wmu)
+	go s.pump()
+	go s.writer()
+	go s.drainStderr()
+	go s.read()
+	return s
+}
+
+// Events returns the session's events; the channel is closed after the
+// harness has ended and every event has been delivered.
+func (s *Session) Events() <-chan harness.Event { return s.em.Events() }
+
+// Info returns what is known of the session so far.
+func (s *Session) Info() harness.SessionInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.info
+}
+
+// Frames returns the counts of the messages read, by kind (the method of
+// a request or notification, "response <method>" for a response), known
+// and unknown. The notifications the driver ignores count as unknown.
+func (s *Session) Frames() harness.FrameCounts { return s.frames.Counts() }
+
+// UnknownFrames returns the unknown messages kept under
+// DEVTOOLS_AI_DEBUG, one per line, or nil.
+func (s *Session) UnknownFrames() []byte { return s.frames.Kept() }
+
+// Stderr returns the newest bytes Codex wrote to stderr, at most
+// harness.StderrRing.
+func (s *Session) Stderr() []byte { return s.stderr.Bytes() }
+
+// Approvals counts the approvals Codex asked for despite approvalPolicy
+// never. P0 saw none; each one is shown, never answered by the driver, and
+// counted here for the debug view.
+func (s *Session) Approvals() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.approvals
+}
+
+// Diff returns the diff of the running turn, or of the last one when none
+// runs: section 4 keeps the diff of turn/diff/updated for the turn.
+func (s *Session) Diff() TurnDiff {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t := s.cur; t != nil {
+		return TurnDiff{Turn: t.id, Diff: t.diff}
+	}
+	return s.lastDiff
+}
+
+// emit queues an event for the pump. It never blocks.
+func (s *Session) emit(ev harness.Event) {
+	s.emu.Lock()
+	defer s.emu.Unlock()
+	if s.evClosed {
+		return
+	}
+	s.evq = append(s.evq, ev)
+	s.econd.Broadcast()
+}
+
+func (s *Session) emitItem(it harness.Item) { s.emit(harness.Event{Item: &it}) }
+
+// notice emits a notice whose text, from Codex, is cut to noticeText bytes
+// at a rune boundary.
+func (s *Session) notice(level harness.NoticeLevel, code, text string) {
+	s.emit(harness.Event{Notice: &harness.Notice{Level: level, Code: code, Text: noticeCut(text)}})
+}
+
+// noticeCut cuts text to noticeText bytes at a rune boundary.
+func noticeCut(text string) string {
+	if len(text) > noticeText {
+		cut := noticeText
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut] + "…"
+	}
+	return text
+}
+
+// pump hands the queued events to the Emitter, which blocks while the
+// consumer lags, and closes it once the reader has finished and every
+// event is out.
+func (s *Session) pump() {
+	for {
+		s.emu.Lock()
+		for len(s.evq) == 0 && !s.evClosed {
+			s.econd.Wait()
+		}
+		if len(s.evq) == 0 {
+			s.emu.Unlock()
+			s.em.Close()
+			return
+		}
+		batch := s.evq
+		s.evq = nil
+		s.econd.Broadcast()
+		s.emu.Unlock()
+		for _, ev := range batch {
+			s.em.Emit(ev)
+		}
+	}
+}
+
+// backpressure waits while the event queue is full, until Close.
+func (s *Session) backpressure() {
+	s.emu.Lock()
+	defer s.emu.Unlock()
+	for len(s.evq) >= eventQueue && !s.stopping {
+		s.econd.Wait()
+	}
+}
+
+// wait waits for a queued write.
+func (s *Session) wait(ctx context.Context, done chan error) error {
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("codex: writing to the harness: %w", err)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// read handles every line of stdout, then finishes the session.
+func (s *Session) read() {
+	defer close(s.done)
+	lr := harness.NewLineReader(s.pipe, 0)
+	for {
+		line, err := lr.Next()
+		var long *harness.LineTooLongError
+		if errors.As(err, &long) {
+			s.notice(harness.NoticeWarn, harness.NoticeLineTooLong, err.Error())
+			s.handled.Add(1)
+			continue
+		}
+		if err != nil {
+			break
+		}
+		s.handle(line)
+		s.handled.Add(1)
+		s.backpressure()
+	}
+	s.finish()
+}
+
+// drainStderr keeps what Codex writes to stderr in the ring and shows each
+// line as a debug notice. A line longer than the ring is skipped and noted
+// in it.
+func (s *Session) drainStderr() {
+	defer close(s.stderrDone)
+	r := s.pipe.Stderr()
+	if r == nil {
+		return
+	}
+	lr := harness.NewLineReader(r, harness.StderrRing)
+	for {
+		line, err := lr.Next()
+		var long *harness.LineTooLongError
+		if errors.As(err, &long) {
+			fmt.Fprintf(s.stderr, "[%s]\n", err)
+			continue
+		}
+		if err != nil {
+			return
+		}
+		s.stderr.Write(line)
+		s.stderr.Write([]byte{'\n'})
+		s.notice(harness.NoticeDebug, harness.NoticeStderr, string(line))
+	}
+}
+
+// finish runs once stdout has ended: it waits for stderr and the exit,
+// ends what is still open, tells a crash from an expected exit, and lets
+// the pump close the events. Codex exits with code 0 on stdin EOF, within
+// about 40 ms even mid-turn, and records a turn cut that way as
+// interrupted (P0); so after Close a running turn ends interrupted, and
+// any other end of a running turn is a failure.
+func (s *Session) finish() {
+	select {
+	case <-s.stderrDone:
+	case <-time.After(exitGrace):
+		s.kill()
+		<-s.stderrDone
+	}
+	exit := s.pipe.Wait()
+
+	s.mu.Lock()
+	s.ended = true
+	running := s.cur != nil || s.starting != nil
+	closing := s.closing
+	if t := s.cur; t != nil {
+		for _, it := range t.items.EndTurn() {
+			s.emitItem(it)
+		}
+		status, errText := harness.TurnInterrupted, ""
+		if !closing {
+			status = harness.TurnFailed
+			if exit != nil {
+				errText = exit.Error()
+			}
+		}
+		s.emit(harness.Event{Turn: &harness.Turn{
+			ID: t.id, Ref: harness.TurnRef(t.ref), Phase: harness.TurnEnded, Covers: t.covers,
+			Status: status, Err: errText,
+		}})
+		s.lastDiff = TurnDiff{Turn: t.id, Diff: t.diff}
+		s.cur = nil
+	}
+	s.starting = nil
+	for _, id := range slices.Sorted(maps.Keys(s.requests)) {
+		s.emit(harness.Event{Resolved: &harness.Resolved{ID: id}})
+	}
+	s.requests = map[string]*openRequest{}
+	for id, c := range s.calls {
+		r := callResult{err: harness.ErrClosed}
+		if c.then != nil {
+			c.then(nil, r.err)
+		}
+		c.done <- r
+		delete(s.calls, id)
+	}
+	s.held = nil
+	switch {
+	case exit != nil && !s.killed.Load():
+		s.notice(harness.NoticeError, NoticeExited, exit.Error())
+	case exit == nil && running && !closing:
+		s.notice(harness.NoticeError, NoticeExited, "")
+	}
+	s.mu.Unlock()
+
+	s.wmu.Lock()
+	if s.werr == nil {
+		s.werr = harness.ErrClosed
+	}
+	s.wmu.Unlock()
+	s.enqueueWrite(write{}) // stops the writer after the lines before it
+
+	s.emu.Lock()
+	s.evClosed = true
+	s.econd.Broadcast()
+	s.emu.Unlock()
+}
+
+// kill ends the harness at once; its exit is then no crash.
+func (s *Session) kill() {
+	s.killed.Store(true)
+	s.pipe.Kill()
+}
+
+// handle handles one line of stdout. A message the driver does not know,
+// or knows and leaves alone, is counted and, under DEVTOOLS_AI_DEBUG,
+// kept; a line that is not the JSON it should be is shown as a notice.
+// Neither ends the session.
+func (s *Session) handle(line []byte) {
+	if len(line) == 0 {
+		return
+	}
+	var m rpcMessage
+	if err := json.Unmarshal(line, &m); err != nil {
+		s.badFrame(line, err)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case m.Method != "" && len(m.ID) > 0:
+		s.onServerRequest(m, line)
+	case m.Method != "":
+		known, err := s.onNotification(m)
+		switch {
+		case err != nil:
+			s.badFrame(line, err)
+		case known:
+			s.frames.Known(m.Method)
+		default:
+			s.frames.Unknown(m.Method, line)
+		}
+	case len(m.ID) > 0:
+		s.onResponse(m, line)
+	default:
+		s.badFrame(line, errors.New("neither a request, a notification nor a response"))
+	}
+}
+
+// badFrame reports a line that is not the message it claims to be.
+func (s *Session) badFrame(line []byte, err error) {
+	s.frames.Unknown("bad", line)
+	text := string(line)
+	if err != nil {
+		text = err.Error() + ": " + text
+	}
+	s.notice(harness.NoticeWarn, harness.NoticeBadFrame, text)
+}
+
+// onNotification handles a notification under mu. It reports whether the
+// driver knows it, and the error of one whose params do not decode. The
+// notifications of ignoredNotes, like any other the driver does not know,
+// are reported unknown.
+func (s *Session) onNotification(m rpcMessage) (bool, error) {
+	decode := func(v any) error { return json.Unmarshal(m.Params, v) }
+	switch m.Method {
+	case noteThreadStarted:
+		// thread/start and thread/resume answer with the same thread.
+	case noteThreadStatus:
+		var n statusNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		s.onStatus(n.Status)
+	case noteTurnStarted:
+		var n turnNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		s.beginTurn(n.Turn.ID)
+	case noteTurnCompleted:
+		var n turnNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		s.onTurnCompleted(n.Turn)
+	case noteTurnDiff:
+		var n diffNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		if t := s.cur; t != nil && t.id == n.TurnID {
+			t.diff = n.Diff
+		} else if s.lastDiff.Turn == n.TurnID {
+			s.lastDiff.Diff = n.Diff
+		}
+	case noteItemStarted, noteItemCompleted:
+		var n itemNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		s.onItem(n, m.Method == noteItemCompleted)
+	case noteAgentDelta, notePlanDelta, noteCommandDelta, noteFileChangeDelta, noteReasoningDelta, noteSummaryDelta:
+		var n deltaNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		s.emit(harness.Event{Delta: &harness.Delta{Item: n.ItemID, Field: deltaField(m.Method), Text: n.Delta}})
+	case noteTokenUsage:
+		var n tokenUsageNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		s.onTokenUsage(n.TokenUsage)
+	case noteRequestResolved:
+		var n resolvedNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		if id := requestKey(n.RequestID); s.requests[id] != nil {
+			delete(s.requests, id)
+			s.emit(harness.Event{Resolved: &harness.Resolved{ID: id}})
+		}
+	case noteError:
+		var n errorNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		text := n.Error.Message
+		if d := n.Error.AdditionalDetails; d != nil && *d != "" {
+			text += ": " + *d
+		}
+		if n.WillRetry {
+			s.setStatus(harness.StatusRetrying, noteError)
+			s.notice(harness.NoticeWarn, NoticeError, text)
+		} else {
+			s.notice(harness.NoticeError, NoticeError, text)
+		}
+	default:
+		return false, nil
+	}
+	return true, nil
+}
+
+// deltaField is the field a delta notification appends to.
+func deltaField(method string) harness.DeltaField {
+	switch method {
+	case noteCommandDelta, noteFileChangeDelta:
+		return harness.FieldOutput
+	case noteReasoningDelta, noteSummaryDelta:
+		return harness.FieldThinking
+	}
+	return harness.FieldText
+}
+
+// onStatus turns the thread's status into a Status event when the
+// normalized state changes: idle, working, or waiting on the user while a
+// question or an approval is open.
+func (s *Session) onStatus(st threadStatus) {
+	switch st.Type {
+	case "idle":
+		s.setStatus(harness.StatusIdle, st.Type)
+	case "active":
+		for _, f := range st.ActiveFlags {
+			if f == "waitingOnUserInput" || f == "waitingOnApproval" {
+				s.setStatus(harness.StatusWaiting, f)
+				return
+			}
+		}
+		s.setStatus(harness.StatusWorking, st.Type)
+	case "systemError":
+		s.setStatus(harness.StatusIdle, st.Type)
+		s.notice(harness.NoticeError, NoticeSystemError, "")
+	}
+}
+
+// setStatus emits a Status when the state changes. Before the Session
+// event, which a resume's first thread/status/changed precedes, the state
+// is only kept, and emitted after the Session event.
+func (s *Session) setStatus(state harness.StatusState, text string) {
+	if state == s.status {
+		return
+	}
+	s.status, s.statusText = state, text
+	if s.started {
+		s.emit(harness.Event{Status: &harness.Status{State: state, Text: text}})
+	}
+}
+
+// onTokenUsage reports the usage of the running turn: the growth of the
+// thread's total since the turn began, the context the last request took
+// of the model's window, and no cost, which Codex does not report. An
+// update while no turn runs (after a resume) reports the context only;
+// one before the Session event only sets the total.
+func (s *Session) onTokenUsage(u tokenUsage) {
+	s.total = u.Total
+	if !s.started {
+		return
+	}
+	usage := harness.Usage{ContextUsed: u.Last.Total}
+	if u.ContextWindow != nil {
+		usage.ContextMax = *u.ContextWindow
+	}
+	if t := s.cur; t != nil {
+		usage.In = max(u.Total.Input-t.base.Input, 0)
+		usage.CachedIn = max(u.Total.Cached-t.base.Cached, 0)
+		usage.Out = max(u.Total.Output-t.base.Output, 0)
+		usage.ReasoningOut = max(u.Total.Reasoning-t.base.Reasoning, 0)
+	}
+	s.emit(harness.Event{Usage: &usage})
+}
+
+// beginTurn makes a turn the running one and emits its start, once: the
+// turn/start answer and turn/started both begin it, whichever comes first.
+// A turn the driver did not start gets no ref. mu is held.
+func (s *Session) beginTurn(id string) *turn {
+	if t := s.cur; t != nil {
+		if t.id == id {
+			return t
+		}
+		// Codex runs one turn of a thread at a time; a new one ends the
+		// old, which can only have been cut.
+		s.endTurn(t, harness.TurnInterrupted, "", 0)
+	}
+	ref, interrupt := "", false
+	if st := s.starting; st != nil {
+		ref, interrupt = st.ref, st.interrupt
+		if ref == "" {
+			ref = id
+		}
+		s.starting = nil
+	}
+	t := &turn{id: id, ref: ref, base: s.total}
+	s.cur = t
+	s.emit(harness.Event{Turn: &harness.Turn{ID: id, Ref: harness.TurnRef(ref), Phase: harness.TurnStarted}})
+	if interrupt {
+		t.interrupting = true
+		s.startCall(methodTurnInterrupt, turnInterruptParams{ThreadID: s.info.ID, TurnID: id}, nil)
+	}
+	return t
+}
+
+// onTurnCompleted ends the running turn with the status Codex gives it,
+// and starts the next held message. A completion of a turn other than the
+// running one is stale and dropped. mu is held.
+func (s *Session) onTurnCompleted(e turnEntry) {
+	t := s.cur
+	switch {
+	case t == nil:
+		t = s.beginTurn(e.ID)
+	case t.id != e.ID:
+		return
+	}
+	var status harness.TurnStatus
+	errText := ""
+	switch e.Status {
+	case turnCompleted:
+		status = harness.TurnOK
+	case turnInterrupted:
+		status = harness.TurnInterrupted
+	default:
+		status = harness.TurnFailed
+		errText = e.Status
+		if e.Error != nil {
+			errText = e.Error.Message
+			if d := e.Error.AdditionalDetails; d != nil && *d != "" {
+				errText += ": " + *d
+			}
+		}
+	}
+	var d time.Duration
+	if e.DurationMs != nil {
+		d = time.Duration(*e.DurationMs) * time.Millisecond
+	}
+	s.endTurn(t, status, errText, d)
+	s.advance()
+}
+
+// endTurn closes the items the turn left running, which an interrupt
+// leaves without item/completed (P0), and the requests of the turn, and
+// emits its end. mu is held.
+func (s *Session) endTurn(t *turn, status harness.TurnStatus, errText string, d time.Duration) {
+	for _, it := range t.items.EndTurn() {
+		s.emitItem(it)
+	}
+	s.closeRequests(t.id)
+	s.emit(harness.Event{Turn: &harness.Turn{
+		ID: t.id, Ref: harness.TurnRef(t.ref), Phase: harness.TurnEnded, Covers: t.covers,
+		Status: status, Err: errText, Duration: d,
+	}})
+	s.lastDiff = TurnDiff{Turn: t.id, Diff: t.diff}
+	if s.cur == t {
+		s.cur = nil
+	}
+}
+
+// advance starts the first held message once no turn runs or starts.
+// mu is held.
+func (s *Session) advance() {
+	if s.cur != nil || s.starting != nil || len(s.held) == 0 || s.ended {
+		return
+	}
+	h := s.held[0]
+	s.held = s.held[1:]
+	if _, err := s.startTurn(h.ref, h.in); err != nil {
+		s.heldFailed(h.ref, err)
+		s.advance()
+	}
+}
+
+// heldFailed tells that the held message with this ref was dropped: the
+// notice carries the ref, so that the host takes the message out of its
+// queue. mu is held.
+func (s *Session) heldFailed(ref string, err error) {
+	s.emit(harness.Event{Notice: &harness.Notice{
+		Level: harness.NoticeError, Code: NoticeHeldFailed, Text: noticeCut(err.Error()), Ref: harness.TurnRef(ref),
+	}})
+}
+
+// startTurn writes a turn/start for a message: approvalPolicy never and
+// the sandboxPolicy dangerFullAccess on every one (section 4,
+// Permissions), and the model and effort when set. ref is the ref Send
+// returned for the message, "" when Send returns the turn's id. When Codex
+// refuses the turn/start, a held message is dropped with a notice and the
+// next one is tried. mu is held.
+func (s *Session) startTurn(ref string, in harness.Input) (*call, error) {
+	params := turnStartParams{
+		ThreadID: s.info.ID, Input: userInputs(in), Model: s.model, Effort: s.effort,
+		ApprovalPolicy: approvalNever, SandboxPolicy: sandboxPolicy{Type: sandboxPolicyFull},
+	}
+	s.starting = &starting{ref: ref}
+	c, err := s.startCall(methodTurnStart, params, func(result json.RawMessage, err error) {
+		if err != nil {
+			s.starting = nil
+			if ref != "" && !s.ended {
+				s.heldFailed(ref, err)
+			}
+			s.advance()
+			return
+		}
+		var r turnResponse
+		if json.Unmarshal(result, &r) == nil && r.Turn.ID != "" {
+			s.beginTurn(r.Turn.ID)
+		}
+	})
+	if err != nil {
+		s.starting = nil
+	}
+	return c, err
+}
+
+// userInputs is the input of a user message: its text, then its images,
+// which Codex reads by path.
+func userInputs(in harness.Input) []userInput {
+	var out []userInput
+	if in.Text != "" {
+		out = append(out, userInput{Type: inputText, Text: in.Text, TextElements: &[]textElement{}})
+	}
+	for _, im := range in.Images {
+		out = append(out, userInput{Type: inputLocalImage, Path: im.Path})
+	}
+	return out
+}
+
+// Send delivers a user message (section 4, "What every driver does"):
+//
+//   - with no turn running or starting, it writes turn/start, waits for
+//     the answer and returns the new turn's id, whatever the delivery;
+//   - Queue during a turn holds the message; the driver starts it as the
+//     next turn once turn/completed has ended the running one, one held
+//     message per turn. Send returns at once with a ref the driver makes,
+//     which the Turn events of that turn carry;
+//   - Steer during a turn writes turn/steer, which 0.174.0's schema
+//     offers (not exercised in P0), and returns the running turn's id; the
+//     turn's end lists it in Covers when that turn started with another
+//     ref;
+//   - Now during a turn holds the message first in line and interrupts the
+//     running turn, so it runs next: "interrupt and send".
+//
+// A message sent while a turn/start is in flight is held, whatever its
+// delivery.
+func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
+	if !in.Delivery.Valid() {
+		return "", fmt.Errorf("codex: unknown delivery %q", in.Delivery)
+	}
+	if in.Text == "" && len(in.Images) == 0 {
+		return "", errors.New("codex: an empty message")
+	}
+	for _, im := range in.Images {
+		if im.Path == "" {
+			return "", errors.New("codex: an image without a path; codex reads images by path")
+		}
+	}
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return "", harness.ErrClosed
+	}
+	switch t := s.cur; {
+	case t == nil && s.starting == nil:
+		c, err := s.startTurn("", in)
+		s.mu.Unlock()
+		if err != nil {
+			return "", err
+		}
+		raw, err := s.await(ctx, c)
+		if err != nil {
+			return "", err
+		}
+		var r turnResponse
+		if err := json.Unmarshal(raw, &r); err != nil || r.Turn.ID == "" {
+			return "", fmt.Errorf("codex: turn/start answered without a turn: %s", raw)
+		}
+		return harness.TurnRef(r.Turn.ID), nil
+	case t != nil && in.Delivery == harness.Steer:
+		c, err := s.startCall(methodTurnSteer, turnSteerParams{ThreadID: s.info.ID, ExpectedTurnID: t.id, Input: userInputs(in)}, nil)
+		s.mu.Unlock()
+		if err != nil {
+			return "", err
+		}
+		raw, err := s.await(ctx, c)
+		if err != nil {
+			return "", err
+		}
+		var r turnSteerResponse
+		if err := json.Unmarshal(raw, &r); err != nil || r.TurnID == "" {
+			return "", fmt.Errorf("codex: turn/steer answered without a turn: %s", raw)
+		}
+		ref := harness.TurnRef(r.TurnID)
+		s.mu.Lock()
+		if s.cur == t && string(ref) != t.ref && !slices.Contains(t.covers, ref) {
+			t.covers = append(t.covers, ref)
+		}
+		s.mu.Unlock()
+		return ref, nil
+	case t != nil && in.Delivery == harness.Now:
+		ref := s.ids()
+		s.held = append([]heldMsg{{ref: ref, in: in}}, s.held...)
+		var c *call
+		var err error
+		if !t.interrupting {
+			t.interrupting = true
+			c, err = s.startCall(methodTurnInterrupt, turnInterruptParams{ThreadID: s.info.ID, TurnID: t.id}, nil)
+		}
+		s.mu.Unlock()
+		if err == nil && c != nil {
+			_, err = s.await(ctx, c)
+		}
+		return harness.TurnRef(ref), err
+	default:
+		ref := s.ids()
+		s.held = append(s.held, heldMsg{ref: ref, in: in})
+		s.mu.Unlock()
+		return harness.TurnRef(ref), nil
+	}
+}
+
+// Interrupt asks Codex to end the running turn with turn/interrupt and
+// waits for the answer; the turn then ends with turn/completed{status:
+// interrupted}, and its running items end interrupted. cancelQueued also
+// drops the held messages; without it the first of them starts once the
+// interrupted turn has completed. A turn/start still in flight is
+// interrupted as soon as its turn begins. With no turn nothing is sent.
+func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return harness.ErrClosed
+	}
+	if cancelQueued {
+		s.held = nil
+	}
+	t := s.cur
+	if t == nil {
+		if s.starting != nil {
+			s.starting.interrupt = true
+		}
+		s.mu.Unlock()
+		return nil
+	}
+	t.interrupting = true
+	c, err := s.startCall(methodTurnInterrupt, turnInterruptParams{ThreadID: s.info.ID, TurnID: t.id}, nil)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	_, err = s.await(ctx, c)
+	return err
+}
+
+// Answer answers one of Codex's open requests (items.go has the forms).
+// The request stays open until Codex sends serverRequest/resolved for it,
+// or its turn ends; answering it twice is an error.
+func (s *Session) Answer(ctx context.Context, requestID string, a harness.Answer) error {
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return harness.ErrClosed
+	}
+	req := s.requests[requestID]
+	if req == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("codex: no open request %q", requestID)
+	}
+	if req.answered {
+		s.mu.Unlock()
+		return fmt.Errorf("codex: the request %q is answered already", requestID)
+	}
+	result, err := req.answer(a)
+	var line []byte
+	if err == nil {
+		line, err = resultLine(req.rawID, result)
+	}
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	req.answered = true
+	done := s.enqueue(line)
+	s.mu.Unlock()
+	return s.wait(ctx, done)
+}
+
+// SetModel sets the model and the effort of the next turns: turn/start
+// carries both, and Codex keeps them for the turns after (schema of
+// 0.174.0), so nothing is written now. "" keeps the current value.
+func (s *Session) SetModel(ctx context.Context, model, effort string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return harness.ErrClosed
+	}
+	info := s.info
+	if model != "" {
+		s.model, info.Model = model, model
+	}
+	if effort != "" {
+		s.effort, info.Effort = effort, effort
+	}
+	if info.Model != s.info.Model || info.Effort != s.info.Effort {
+		s.info = info
+		s.emit(harness.Event{Session: &info})
+	}
+	return nil
+}
+
+// Compact asks Codex to compact the thread with thread/compact/start
+// (provisional: in 0.174.0's schema, not exercised in P0); the compaction
+// arrives as a contextCompaction item.
+func (s *Session) Compact(ctx context.Context) error {
+	s.mu.Lock()
+	thread := s.info.ID
+	s.mu.Unlock()
+	_, err := s.callWait(ctx, methodCompact, compactParams{ThreadID: thread}, nil)
+	return err
+}
+
+// Command is not served: the app-server has no slash commands; what the
+// TUI offers as commands (/model, /compact) maps onto SetModel and
+// Compact.
+func (s *Session) Command(ctx context.Context, name, args string) error {
+	return fmt.Errorf("codex: running /%s: %w", name, errors.ErrUnsupported)
+}
+
+// Complete is not served in P1: the app-server's fuzzyFileSearch was not
+// exercised in P0.
+func (s *Session) Complete(ctx context.Context, prefix string) ([]string, error) {
+	return nil, fmt.Errorf("codex: completing files: %w", errors.ErrUnsupported)
+}
+
+// Close ends the session: stdin is closed after the lines already queued,
+// Codex ends by itself, and is killed when it has not within exitGrace.
+// Close returns once the reader has finished; the events still queued are
+// delivered while the consumer reads them. Close may be called more than
+// once.
+func (s *Session) Close() error {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		if !s.ended {
+			s.closing = true
+			s.enqueueWrite(write{closeWrite: true})
+		}
+		s.mu.Unlock()
+		s.emu.Lock()
+		s.stopping = true
+		s.econd.Broadcast()
+		s.emu.Unlock()
+		select {
+		case <-s.done:
+		case <-time.After(exitGrace):
+			s.kill()
+			<-s.done
+		}
+	})
+	return nil
+}

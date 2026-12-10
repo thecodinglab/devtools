@@ -56,6 +56,7 @@ var testOnly = []string{
 	"devtools/internal/integration",
 	"devtools/internal/e2e",
 	"devtools/internal/srccheck",
+	"devtools/internal/ai/aitest",
 }
 
 // under reports whether pkg is base or a package below it.

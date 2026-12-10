@@ -1,0 +1,710 @@
+package claude
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unicode/utf8"
+
+	"devtools/internal/ai/harness"
+)
+
+// Session is one running claude: a harness.Session over its pipe.
+//
+// Four goroutines serve it. The reader reads stdout through the bounded
+// line reader and handles each frame under mu, so the state of the turn
+// and the order of the events follow the order of the frames. The stderr
+// drainer keeps stderr in a ring of harness.StderrRing bytes and shows each
+// line as a debug notice. The writer is the only goroutine that writes to
+// stdin, one whole line at a time, in the order the lines were queued. The
+// pump hands the queued events to the harness.Emitter.
+//
+// The methods queue their line and their events under mu as well and then
+// wait for the write only, never for the consumer of Events: events go
+// into a queue that only the reader waits on, when it holds more than
+// eventQueue events, so a consumer that lags slows the reading of the
+// harness and not the caller of Send.
+type Session struct {
+	pipe   harness.Pipe
+	ids    harness.IDs
+	em     *harness.Emitter
+	frames *harness.Frames
+	stderr *harness.Ring
+	initID string // the request id of initialize
+
+	// handled counts the stdout lines handled so far, for the codec tests
+	// to know when the session has taken in what the replay wrote.
+	handled atomic.Int64
+
+	emu      sync.Mutex
+	econd    *sync.Cond
+	evq      []harness.Event
+	evClosed bool // the reader has finished; the pump closes the Emitter once evq is empty
+	stopping bool // Close is ending the session; the reader no longer waits on the queue
+
+	wmu   sync.Mutex
+	wcond *sync.Cond
+	wq    []write
+	werr  error // the first write error, or ErrClosed after stdin was closed
+
+	mu         sync.Mutex
+	info       harness.SessionInfo
+	versionErr error
+	cur        *turn
+	pending    []pendingMsg // written messages no result has covered yet, in write order
+	held       []heldMsg    // queued messages not written yet
+	requests   map[string]*openRequest
+	waiters    map[string]chan controlResponse
+	lastStatus harness.TurnStatus // how the last turn ended
+	ended      bool
+	approvals  int
+	ctxUsed    int64    // the context the last message took
+	lastTotal  *float64 // the last result's total_cost_usd
+
+	closeOnce  sync.Once
+	killed     atomic.Bool // the driver killed the harness; its exit is no crash
+	done       chan struct{}
+	stderrDone chan struct{}
+}
+
+var _ harness.Session = (*Session)(nil)
+
+// eventQueue bounds the events the reader queues before it waits for the
+// consumer.
+const eventQueue = harness.EventBuffer
+
+// noticeText bounds the text of a notice made from what claude wrote.
+const noticeText = 1 << 10
+
+// NoticeExited is the code of the error notice of a harness that ended
+// unexpectedly: an exit other than code 1 after an interrupted turn, or an
+// exit while a turn ran.
+const NoticeExited = "exited"
+
+// write is one line for the writer, or the closing of stdin.
+type write struct {
+	line       []byte
+	closeWrite bool
+	done       chan error // buffered; nil when nobody waits
+}
+
+// pendingMsg is a written user message no result has covered yet. item is
+// its user item, emitted again with the turn it runs in when it starts one.
+type pendingMsg struct {
+	ref  string
+	item harness.Item
+}
+
+// heldMsg is a queued message the driver has not written yet.
+type heldMsg struct {
+	ref string
+	in  harness.Input
+}
+
+// openRequest is a request of claude's that waits for Answer.
+type openRequest struct {
+	kind      harness.RequestKind
+	input     json.RawMessage // can_use_tool: the tool's input
+	questions []harness.Question
+	decisions []string
+}
+
+func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
+	s := &Session{
+		pipe:       p,
+		ids:        d.ids(),
+		em:         harness.NewEmitter(d.Now),
+		frames:     harness.NewFrames(d.Debug),
+		stderr:     harness.NewRing(harness.StderrRing),
+		requests:   map[string]*openRequest{},
+		waiters:    map[string]chan controlResponse{},
+		done:       make(chan struct{}),
+		stderrDone: make(chan struct{}),
+		info:       harness.SessionInfo{Harness: harness.Claude, ID: o.Resume, Cwd: o.Cwd, Model: o.Model, Pid: p.Pid()},
+	}
+	s.econd = sync.NewCond(&s.emu)
+	s.wcond = sync.NewCond(&s.wmu)
+	s.initID = s.ids()
+	go s.pump()
+	go s.writer()
+	go s.drainStderr()
+	go s.read()
+	return s
+}
+
+// Events returns the session's events; the channel is closed after the
+// harness has ended and every event has been delivered.
+func (s *Session) Events() <-chan harness.Event { return s.em.Events() }
+
+// Info returns what is known of the session so far.
+func (s *Session) Info() harness.SessionInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.info
+}
+
+// Frames returns the counts of the frames read, by kind, known and
+// unknown.
+func (s *Session) Frames() harness.FrameCounts { return s.frames.Counts() }
+
+// UnknownFrames returns the unknown frames kept under DEVTOOLS_AI_DEBUG,
+// one per line, or nil.
+func (s *Session) UnknownFrames() []byte { return s.frames.Kept() }
+
+// Stderr returns the newest bytes claude wrote to stderr, at most
+// harness.StderrRing.
+func (s *Session) Stderr() []byte { return s.stderr.Bytes() }
+
+// Approvals counts the approvals claude asked for despite
+// bypassPermissions. P0 saw none; each one is shown, never answered by the
+// driver, and counted here for the debug view.
+func (s *Session) Approvals() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.approvals
+}
+
+// emit queues an event for the pump. It never blocks.
+func (s *Session) emit(ev harness.Event) {
+	s.emu.Lock()
+	defer s.emu.Unlock()
+	if s.evClosed {
+		return
+	}
+	s.evq = append(s.evq, ev)
+	s.econd.Broadcast()
+}
+
+func (s *Session) emitItem(it harness.Item) { s.emit(harness.Event{Item: &it}) }
+
+// notice emits a notice whose text, from claude, is cut to noticeText bytes
+// at a rune boundary.
+func (s *Session) notice(level harness.NoticeLevel, code, text string) {
+	if len(text) > noticeText {
+		cut := noticeText
+		for cut > 0 && !utf8.RuneStart(text[cut]) {
+			cut--
+		}
+		text = text[:cut] + "…"
+	}
+	s.emit(harness.Event{Notice: &harness.Notice{Level: level, Code: code, Text: text}})
+}
+
+// pump hands the queued events to the Emitter, which blocks while the
+// consumer lags, and closes it once the reader has finished and every
+// event is out.
+func (s *Session) pump() {
+	for {
+		s.emu.Lock()
+		for len(s.evq) == 0 && !s.evClosed {
+			s.econd.Wait()
+		}
+		if len(s.evq) == 0 {
+			s.emu.Unlock()
+			s.em.Close()
+			return
+		}
+		batch := s.evq
+		s.evq = nil
+		s.econd.Broadcast()
+		s.emu.Unlock()
+		for _, ev := range batch {
+			s.em.Emit(ev)
+		}
+	}
+}
+
+// backpressure waits while the event queue is full, until Close.
+func (s *Session) backpressure() {
+	s.emu.Lock()
+	defer s.emu.Unlock()
+	for len(s.evq) >= eventQueue && !s.stopping {
+		s.econd.Wait()
+	}
+}
+
+// enqueue queues a line for the writer and returns the channel its write
+// error arrives on. It never blocks, so it may be called under mu.
+func (s *Session) enqueue(line []byte) chan error {
+	return s.enqueueWrite(write{line: line, done: make(chan error, 1)})
+}
+
+func (s *Session) enqueueWrite(w write) chan error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	s.wq = append(s.wq, w)
+	s.wcond.Broadcast()
+	return w.done
+}
+
+// writer writes the queued lines to stdin, in order. After a write error,
+// or once stdin is closed, every later line fails with that error.
+func (s *Session) writer() {
+	for {
+		s.wmu.Lock()
+		for len(s.wq) == 0 {
+			s.wcond.Wait()
+		}
+		w := s.wq[0]
+		s.wq = s.wq[1:]
+		err := s.werr
+		s.wmu.Unlock()
+		if w.line == nil && !w.closeWrite {
+			return // the stop marker of finish
+		}
+		if err == nil {
+			if w.closeWrite {
+				err = s.pipe.CloseWrite()
+			} else {
+				_, err = s.pipe.Write(w.line)
+			}
+			s.wmu.Lock()
+			switch {
+			case err != nil && s.werr == nil:
+				s.werr = err
+			case w.closeWrite && s.werr == nil:
+				s.werr = harness.ErrClosed
+			}
+			s.wmu.Unlock()
+		}
+		if w.done != nil {
+			w.done <- err
+		}
+	}
+}
+
+// wait waits for a queued write.
+func (s *Session) wait(ctx context.Context, done chan error) error {
+	select {
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("claude: writing to the harness: %w", err)
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// read handles every line of stdout, then finishes the session.
+func (s *Session) read() {
+	defer close(s.done)
+	lr := harness.NewLineReader(s.pipe, 0)
+	for {
+		line, err := lr.Next()
+		var long *harness.LineTooLongError
+		if errors.As(err, &long) {
+			s.notice(harness.NoticeWarn, harness.NoticeLineTooLong, err.Error())
+			s.handled.Add(1)
+			continue
+		}
+		if err != nil {
+			break
+		}
+		s.handle(line)
+		s.handled.Add(1)
+		s.backpressure()
+	}
+	s.finish()
+}
+
+// drainStderr keeps what claude writes to stderr in the ring and shows
+// each line as a debug notice. A line longer than the ring is skipped and
+// noted in it.
+func (s *Session) drainStderr() {
+	defer close(s.stderrDone)
+	r := s.pipe.Stderr()
+	if r == nil {
+		return
+	}
+	lr := harness.NewLineReader(r, harness.StderrRing)
+	for {
+		line, err := lr.Next()
+		var long *harness.LineTooLongError
+		if errors.As(err, &long) {
+			fmt.Fprintf(s.stderr, "[%s]\n", err)
+			continue
+		}
+		if err != nil {
+			return
+		}
+		s.stderr.Write(line)
+		s.stderr.Write([]byte{'\n'})
+		s.notice(harness.NoticeDebug, harness.NoticeStderr, string(line))
+	}
+}
+
+// finish runs once stdout has ended: it waits for stderr and the exit,
+// ends what is still open, tells a crash from an expected exit, and lets
+// the pump close the events.
+func (s *Session) finish() {
+	select {
+	case <-s.stderrDone:
+	case <-time.After(exitGrace):
+		s.kill()
+		<-s.stderrDone
+	}
+	exit := s.pipe.Wait()
+
+	s.mu.Lock()
+	s.ended = true
+	lastStatus := s.lastStatus
+	running := s.cur != nil
+	if t := s.cur; t != nil {
+		for _, it := range t.items.EndTurn() {
+			s.emitItem(it)
+		}
+		// The turn fails; its error is the exit's, and NoticeExited
+		// below says what happened.
+		errText := ""
+		if exit != nil {
+			errText = exit.Error()
+		}
+		s.emit(harness.Event{Turn: &harness.Turn{
+			ID: t.id, Ref: harness.TurnRef(t.ref), Phase: harness.TurnEnded,
+			Status: harness.TurnFailed, Err: errText,
+		}})
+		s.cur = nil
+	}
+	for _, id := range slices.Sorted(maps.Keys(s.requests)) {
+		s.emit(harness.Event{Resolved: &harness.Resolved{ID: id}})
+	}
+	s.requests = map[string]*openRequest{}
+	for id, ch := range s.waiters {
+		close(ch)
+		delete(s.waiters, id)
+	}
+	s.pending, s.held = nil, nil
+	switch {
+	case crashed(exit, running, lastStatus, s.killed.Load()):
+		s.notice(harness.NoticeError, NoticeExited, exit.Error())
+	case exit == nil && running:
+		s.notice(harness.NoticeError, NoticeExited, "")
+	}
+	s.mu.Unlock()
+
+	s.wmu.Lock()
+	if s.werr == nil {
+		s.werr = harness.ErrClosed
+	}
+	s.wmu.Unlock()
+	s.enqueueWrite(write{}) // stops the writer after the lines before it
+
+	s.emu.Lock()
+	s.evClosed = true
+	s.econd.Broadcast()
+	s.emu.Unlock()
+}
+
+// crashed tells whether an exit is a crash. A harness the driver killed
+// did not crash. Claude exits with code 1 on stdin EOF when its last turn
+// was interrupted (P0), so that exit is expected too, unless a turn was
+// still running.
+func crashed(exit error, running bool, last harness.TurnStatus, killed bool) bool {
+	if exit == nil || killed {
+		return false
+	}
+	var ee *harness.ExitError
+	if !running && last == harness.TurnInterrupted && errors.As(exit, &ee) && ee.Code == 1 {
+		return false
+	}
+	return true
+}
+
+// kill ends the harness at once; its exit is then no crash.
+func (s *Session) kill() {
+	s.killed.Store(true)
+	s.pipe.Kill()
+}
+
+// control sends a control_request and waits for its answer: the body of a
+// success, or the error claude gave.
+func (s *Session) control(ctx context.Context, id, subtype string, fields map[string]any) (json.RawMessage, error) {
+	line, err := controlRequestLine(id, subtype, fields)
+	if err != nil {
+		return nil, err
+	}
+	ch := make(chan controlResponse, 1)
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return nil, harness.ErrClosed
+	}
+	s.waiters[id] = ch
+	done := s.enqueue(line)
+	s.mu.Unlock()
+	forget := func() {
+		s.mu.Lock()
+		delete(s.waiters, id)
+		s.mu.Unlock()
+	}
+	if err := s.wait(ctx, done); err != nil {
+		forget()
+		return nil, err
+	}
+	select {
+	case r, ok := <-ch:
+		if !ok {
+			return nil, harness.ErrClosed
+		}
+		if r.Subtype != "success" {
+			return nil, fmt.Errorf("claude: %s failed: %s", subtype, r.Error)
+		}
+		return r.Response, nil
+	case <-ctx.Done():
+		forget()
+		return nil, ctx.Err()
+	}
+}
+
+// Send writes a user message, or holds it (section 4, "What every driver
+// does"):
+//
+//   - with no turn running, the message is written and starts a turn,
+//     whatever its delivery;
+//   - Queue during a turn holds it; the driver writes it after the result
+//     that ends the running turn, one held message per turn;
+//   - Steer during a turn writes it as a plain message, which claude takes
+//     in after the next tool result, or runs as the next turn;
+//   - Now during a turn writes it with priority "now": claude ends the
+//     running turn at its next safe point and runs the message as a new
+//     turn.
+//
+// The TurnRef is the uuid the driver sets on the message. Send returns
+// once the message is written, or at once when it is held.
+func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
+	if !in.Delivery.Valid() {
+		return "", fmt.Errorf("claude: unknown delivery %q", in.Delivery)
+	}
+	if in.Text == "" && len(in.Images) == 0 {
+		return "", errors.New("claude: an empty message")
+	}
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return "", harness.ErrClosed
+	}
+	ref := s.ids()
+	var done chan error
+	var err error
+	switch {
+	case s.cur == nil:
+		done, err = s.writeUser(ref, in)
+	case in.Delivery == harness.Queue:
+		s.held = append(s.held, heldMsg{ref: ref, in: in})
+	default:
+		priority := ""
+		if in.Delivery == harness.Now {
+			priority = "now"
+		}
+		var line []byte
+		line, err = encodeUser(ref, in, priority)
+		if err == nil {
+			it := userItem(ref, s.cur.id, in)
+			s.emitItem(it)
+			s.pending = append(s.pending, pendingMsg{ref: ref, item: it})
+			done = s.enqueue(line)
+		}
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	if done == nil {
+		return harness.TurnRef(ref), nil
+	}
+	return harness.TurnRef(ref), s.wait(ctx, done)
+}
+
+// writeUser writes a message while no turn runs: it starts the message's
+// turn and emits its user item. mu is held.
+func (s *Session) writeUser(ref string, in harness.Input) (chan error, error) {
+	line, err := encodeUser(ref, in, "")
+	if err != nil {
+		return nil, err
+	}
+	s.startTurn(ref, ref)
+	it := userItem(ref, ref, in)
+	s.emitItem(it)
+	s.pending = append(s.pending, pendingMsg{ref: ref, item: it})
+	return s.enqueue(line), nil
+}
+
+func userItem(ref, turnID string, in harness.Input) harness.Item {
+	return harness.Item{
+		ID: ref, Turn: turnID, Type: harness.ItemUser, State: harness.ItemDone,
+		Text: in.Text, Images: len(in.Images),
+	}
+}
+
+// Interrupt asks claude to end the running turn. cancelQueued also drops
+// the messages the driver holds; without it the first of them is written
+// once the interrupted turn's result has arrived. With no turn running
+// nothing is sent.
+func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return harness.ErrClosed
+	}
+	if cancelQueued {
+		s.held = nil
+	}
+	t := s.cur
+	if t != nil {
+		t.interrupting = true
+	}
+	id := s.ids()
+	s.mu.Unlock()
+	if t == nil {
+		return nil
+	}
+	_, err := s.control(ctx, id, "interrupt", nil)
+	return err
+}
+
+// The answers to a can_use_tool that are not an allow. The message goes
+// to the model, which is told to stop and wait.
+const (
+	denyApproval = "The user denied this tool call."
+	denyQuestion = "The user declined to answer."
+)
+
+// Answer answers one of claude's open requests and resolves it:
+//
+//   - a question (AskUserQuestion) with allow and updatedInput: its
+//     questions as claude sent them and answers, mapping each question's
+//     text to the chosen label; an Answer without answers declines it;
+//   - an approval with exactly one of the decisions it offered, allow
+//     (with the tool's input unchanged) or deny;
+//   - an elicitation with its action, accept, decline or cancel, and the
+//     content an accept carries.
+func (s *Session) Answer(ctx context.Context, requestID string, a harness.Answer) error {
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return harness.ErrClosed
+	}
+	req := s.requests[requestID]
+	if req == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("claude: no open request %q", requestID)
+	}
+	body, err := answerBody(req, a)
+	var line []byte
+	if err == nil {
+		line, err = controlResponseLine(requestID, body)
+	}
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	delete(s.requests, requestID)
+	s.emit(harness.Event{Resolved: &harness.Resolved{ID: requestID}})
+	done := s.enqueue(line)
+	s.mu.Unlock()
+	return s.wait(ctx, done)
+}
+
+func answerBody(req *openRequest, a harness.Answer) (any, error) {
+	switch req.kind {
+	case harness.RequestQuestion:
+		if len(a.Answers) == 0 {
+			return map[string]any{"behavior": "deny", "message": denyQuestion}, nil
+		}
+		updated, err := questionAnswer(req.input, req.questions, a)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"behavior": "allow", "updatedInput": updated}, nil
+	case harness.RequestApproval:
+		switch a.Decision {
+		case "allow":
+			input := req.input
+			if len(input) == 0 {
+				input = json.RawMessage("{}")
+			}
+			return map[string]any{"behavior": "allow", "updatedInput": input}, nil
+		case "deny":
+			return map[string]any{"behavior": "deny", "message": denyApproval}, nil
+		}
+	case harness.RequestElicitation:
+		if slices.Contains(req.decisions, a.Decision) {
+			body := map[string]any{"action": a.Decision}
+			if a.Decision == "accept" && len(a.Content) > 0 {
+				body["content"] = a.Content
+			}
+			return body, nil
+		}
+	}
+	return nil, fmt.Errorf("claude: %q is not one of the decisions %q", a.Decision, req.decisions)
+}
+
+// SetModel switches the model with set_model and reports the new model in
+// a Session event. Claude 2.1.336's control protocol has no request for
+// the effort that P0 verified, so effort is ignored in P1.
+func (s *Session) SetModel(ctx context.Context, model, effort string) error {
+	if _, err := s.control(ctx, s.ids(), "set_model", map[string]any{"model": model}); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.info.Model != model {
+		s.info.Model = model
+		info := s.info
+		s.emit(harness.Event{Session: &info})
+	}
+	return nil
+}
+
+// Compact runs claude's /compact.
+func (s *Session) Compact(ctx context.Context) error { return s.Command(ctx, "compact", "") }
+
+// Command runs one of claude's slash commands. Slash commands go in as
+// plain user messages, queued like one.
+func (s *Session) Command(ctx context.Context, name, args string) error {
+	text := "/" + name
+	if args != "" {
+		text += " " + args
+	}
+	_, err := s.Send(ctx, harness.Input{Text: text})
+	return err
+}
+
+// Complete is not served in P1: claude's file_suggestions request was not
+// recorded in P0, so its shape is unknown.
+func (s *Session) Complete(ctx context.Context, prefix string) ([]string, error) {
+	return nil, fmt.Errorf("claude: completing files: %w", errors.ErrUnsupported)
+}
+
+// Close ends the session: stdin is closed after the lines already queued,
+// claude ends by itself, and is killed when it has not within exitGrace.
+// Close returns once the reader has finished; the events still queued are
+// delivered while the consumer reads them. Close may be called more than
+// once.
+func (s *Session) Close() error {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		if !s.ended {
+			s.enqueueWrite(write{closeWrite: true})
+		}
+		s.mu.Unlock()
+		s.emu.Lock()
+		s.stopping = true
+		s.econd.Broadcast()
+		s.emu.Unlock()
+		select {
+		case <-s.done:
+		case <-time.After(exitGrace):
+			s.kill()
+			<-s.done
+		}
+	})
+	return nil
+}

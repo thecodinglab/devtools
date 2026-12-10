@@ -4,7 +4,7 @@ import "testing"
 
 // execAllowed are the packages whose non-test files may import os/exec
 // (import rule 9, SEC6, N10): ssh, git, the pane's program, the service
-// restart, tmux and herdr.
+// restart, tmux, herdr and the harnesses of devtools ai.
 var execAllowed = []string{
 	"devtools/internal/remote",
 	"devtools/internal/devgit",
@@ -12,6 +12,7 @@ var execAllowed = []string{
 	"devtools/internal/platform",
 	"devtools/internal/tmux",
 	"devtools/internal/herdr",
+	"devtools/internal/ai/proc",
 }
 
 // onlyAllowedImportOsExec finds a non-test file of a product package outside
@@ -36,7 +37,7 @@ func onlyAllowedImportOsExec(files []srcFile) []string {
 	return sorted(vs)
 }
 
-// TestOnlyAllowedPackagesImportOsExec (N10): os/exec is imported by the six
+// TestOnlyAllowedPackagesImportOsExec (N10): os/exec is imported by the seven
 // packages that run a program and by no other non-test file. The fzf picker
 // of internal/picker and the ssh switch of internal/cli/remote.go are what
 // it keeps out.

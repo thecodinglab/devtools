@@ -1,0 +1,260 @@
+// Package aitest holds what the tests of devtools ai share: the transcript
+// format of the recorded harness sessions, the structural JSON matcher that
+// binds the recordings' normalized ids to the ids a driver really uses, the
+// Replay spawner that plays a transcript to a driver in memory, and the
+// helper that compares a session's events with a golden file (section 4 of
+// docs/ai-plan.md, Tests and protocol drift).
+//
+// It is a test-only package (import rule 8): no non-test package imports
+// it.
+package aitest
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"devtools/internal/ai/harness"
+)
+
+// A transcript is one recorded harness process, one line per frame:
+//
+//	> {...}   a frame the client wrote to the harness's stdin
+//	< {...}   a frame the harness wrote to its stdout
+//	# text    a note
+//
+// Some notes are directives, a JSON object of known keys after "# ":
+//
+//	# {"argv":[...],"cwd":"..."}  how the harness was started
+//	# {"exit":1}                  the exit code, at the end
+//	# {"pace":"5ms"}              wait this long before each following < line
+//	# {"pause":"100ms"}           wait this long once, here
+//	# {"eof":true}                the client closes stdin here
+//
+// and "# stderr <text>" is a line the harness wrote to stderr. Any other
+// note, JSON or not, is a comment. Blank lines are skipped. The frames of
+// > and < lines must be valid JSON.
+
+// Kind is the kind of a transcript line.
+type Kind int
+
+const (
+	Note    Kind = iota // a comment
+	Client              // > : the client wrote Text
+	Harness             // < : the harness wrote Text
+	Argv                // how the harness was started: Argv, Cwd
+	Exit                // the exit code: Code
+	Pace                // the delay before each following harness line: Delay
+	Pause               // a delay here: Delay
+	EOF                 // the client closes stdin here
+	Stderr              // the harness wrote Text to stderr
+)
+
+func (k Kind) String() string {
+	switch k {
+	case Client:
+		return ">"
+	case Harness:
+		return "<"
+	case Argv:
+		return "argv"
+	case Exit:
+		return "exit"
+	case Pace:
+		return "pace"
+	case Pause:
+		return "pause"
+	case EOF:
+		return "eof"
+	case Stderr:
+		return "stderr"
+	}
+	return "#"
+}
+
+// Line is one line of a transcript.
+type Line struct {
+	N    int // the line number in the file, from 1
+	Kind Kind
+	Text string // the frame of a > or < line, the text of a note or of stderr
+
+	Argv  []string
+	Cwd   string
+	Code  int
+	Delay time.Duration
+}
+
+// Transcript is a parsed transcript file.
+type Transcript struct {
+	Name  string // the file it came from, for messages
+	Lines []Line
+
+	// Argv and Cwd come from the argv directive and Code from the exit
+	// directive, the last of each; Code is 0 without one.
+	Argv []string
+	Cwd  string
+	Code int
+}
+
+// Count returns how many lines are of kind k.
+func (t *Transcript) Count(k Kind) int {
+	n := 0
+	for _, l := range t.Lines {
+		if l.Kind == k {
+			n++
+		}
+	}
+	return n
+}
+
+// MaxTranscript bounds the size of a transcript file Load reads.
+const MaxTranscript = 64 << 20
+
+// Load reads and parses a transcript file of at most MaxTranscript bytes.
+func Load(path string) (*Transcript, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, MaxTranscript+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > MaxTranscript {
+		return nil, fmt.Errorf("%s: longer than %d bytes", path, MaxTranscript)
+	}
+	return Parse(filepath.Base(path), bytes.NewReader(b))
+}
+
+// Parse parses a transcript. name is used in messages only.
+func Parse(name string, r io.Reader) (*Transcript, error) {
+	t := &Transcript{Name: name}
+	lr := harness.NewLineReader(r, harness.MaxLine)
+	for n := 1; ; n++ {
+		raw, err := lr.Next()
+		if errors.Is(err, io.EOF) {
+			return t, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", name, n, err)
+		}
+		text := string(raw)
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		l, err := parseLine(n, text)
+		if err != nil {
+			return nil, fmt.Errorf("%s:%d: %w", name, n, err)
+		}
+		switch l.Kind {
+		case Argv:
+			t.Argv, t.Cwd = l.Argv, l.Cwd
+		case Exit:
+			t.Code = l.Code
+		}
+		t.Lines = append(t.Lines, l)
+	}
+}
+
+func parseLine(n int, text string) (Line, error) {
+	l := Line{N: n}
+	switch text[0] {
+	case '>', '<':
+		l.Kind = Client
+		if text[0] == '<' {
+			l.Kind = Harness
+		}
+		frame := strings.TrimSpace(text[1:])
+		if !json.Valid([]byte(frame)) {
+			return l, fmt.Errorf("the frame of a %s line is not valid JSON", l.Kind)
+		}
+		l.Text = frame
+		return l, nil
+	case '#':
+		body := strings.TrimSpace(text[1:])
+		if rest, ok := strings.CutPrefix(body, "stderr "); ok || body == "stderr" {
+			l.Kind, l.Text = Stderr, rest
+			return l, nil
+		}
+		l.Kind, l.Text = Note, body
+		if strings.HasPrefix(body, "{") {
+			return directive(l, body)
+		}
+		return l, nil
+	}
+	return l, fmt.Errorf("a line starts with neither >, < nor #: %.40q", text)
+}
+
+// directive reads a note that is a JSON object of directive keys. A note
+// that is not an object, or has a key no directive knows, stays a note: the
+// recordings keep other JSON in notes (what an MCP server logged).
+func directive(l Line, body string) (Line, error) {
+	var m map[string]json.RawMessage
+	if json.Unmarshal([]byte(body), &m) != nil {
+		return l, nil
+	}
+	is := func(keys ...string) bool {
+		if _, ok := m[keys[0]]; !ok {
+			return false
+		}
+		for k := range m {
+			found := false
+			for _, want := range keys {
+				found = found || k == want
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	bad := func(err error) (Line, error) {
+		return l, fmt.Errorf("the directive %s: %v", body, err)
+	}
+	switch {
+	case is("argv", "cwd"):
+		l.Kind = Argv
+		if err := json.Unmarshal(m["argv"], &l.Argv); err != nil || len(l.Argv) == 0 {
+			return bad(fmt.Errorf("argv is not a list of at least one string (%v)", err))
+		}
+		if c, ok := m["cwd"]; ok {
+			if err := json.Unmarshal(c, &l.Cwd); err != nil {
+				return bad(err)
+			}
+		}
+	case is("exit"):
+		l.Kind = Exit
+		if err := json.Unmarshal(m["exit"], &l.Code); err != nil {
+			return bad(err)
+		}
+	case is("pace"), is("pause"):
+		l.Kind = Pace
+		key := "pace"
+		if _, ok := m["pause"]; ok {
+			l.Kind, key = Pause, "pause"
+		}
+		var s string
+		if err := json.Unmarshal(m[key], &s); err != nil {
+			return bad(err)
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil || d < 0 {
+			return bad(fmt.Errorf("%q is not a duration of at least zero", s))
+		}
+		l.Delay = d
+	case is("eof"):
+		var on bool
+		if err := json.Unmarshal(m["eof"], &on); err != nil || !on {
+			return bad(errors.New(`eof takes true`))
+		}
+		l.Kind = EOF
+	}
+	return l, nil
+}

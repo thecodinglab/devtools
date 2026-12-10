@@ -1,0 +1,143 @@
+package codex
+
+import (
+	"fmt"
+	"math"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"devtools/internal/ai/harness"
+)
+
+// Codex takes per-thread configuration as dotted keys in the config object
+// of thread/start and thread/resume, and silently ignores a key it does not
+// know (verified in P0), so a misspelt key fails without a trace. The
+// driver therefore sends only the keys listed here, each seen to take
+// effect with the version it names, and a test fails on any other.
+// The nested form ({"mcp_servers": {...}}) is not used: it drops the
+// servers given with -c (P0).
+
+// ConfigKey is one dotted config key the driver sends. <name> stands for
+// the name of an MCP server, a word of letters, digits, '_' and '-'.
+type ConfigKey struct {
+	Key  string
+	Seen string // where it was seen to take effect
+}
+
+// SeenConfigKeys lists every dotted config key the driver sends.
+var SeenConfigKeys = []ConfigKey{
+	{Key: "mcp_servers.<name>.command", Seen: "Seen with Codex 0.174.0"},
+	{Key: "mcp_servers.<name>.args", Seen: "Seen with Codex 0.174.0"},
+	{Key: "mcp_servers.<name>.tool_timeout_sec", Seen: "Seen with Codex 0.174.0"},
+	{Key: "mcp_servers.<name>.env_vars", Seen: "Seen with Codex 0.174.0"},
+	// Provisional (section 11 of the plan): the feature is marked under
+	// development, and Codex warns about it on every thread/start.
+	{Key: featureUserInput, Seen: "Seen with Codex 0.174.0"},
+}
+
+// serverName is the form of an MCP server name in a dotted key.
+var serverName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// KnownConfigKey reports whether key is one of SeenConfigKeys.
+func KnownConfigKey(key string) bool {
+	for _, k := range SeenConfigKeys {
+		prefix, suffix, templ := strings.Cut(k.Key, "<name>")
+		if !templ {
+			if key == k.Key {
+				return true
+			}
+			continue
+		}
+		if name, ok := strings.CutPrefix(key, prefix); ok {
+			if name, ok = strings.CutSuffix(name, suffix); ok && serverName.MatchString(name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// threadConfig returns the config object of thread/start and
+// thread/resume: the question feature, always, and for every MCP server
+// its command, arguments, tool timeout in whole seconds (rounded up, as a
+// timeout must not shrink) and the names of its environment variables.
+// The values of those variables are passed in the app-server's own
+// environment (serverEnv), never in the config, so a credential stays out
+// of the thread's settings (section 9). The config does not persist in a
+// thread (P0), so a resume sends it again.
+func threadConfig(servers []harness.MCPServer) (map[string]any, error) {
+	cfg := map[string]any{featureUserInput: true}
+	seen := map[string]bool{}
+	for _, m := range servers {
+		if !serverName.MatchString(m.Name) {
+			return nil, fmt.Errorf("codex: %q cannot name an MCP server in a config key", m.Name)
+		}
+		if seen[m.Name] {
+			return nil, fmt.Errorf("codex: the MCP server %q is given twice", m.Name)
+		}
+		seen[m.Name] = true
+		key := "mcp_servers." + m.Name + "."
+		cfg[key+"command"] = m.Command
+		args := m.Args
+		if args == nil {
+			args = []string{}
+		}
+		cfg[key+"args"] = args
+		if m.ToolTimeout > 0 {
+			cfg[key+"tool_timeout_sec"] = secondsOf(m.ToolTimeout)
+		}
+		if len(m.Env) > 0 {
+			names := make([]string, 0, len(m.Env))
+			for k := range m.Env {
+				names = append(names, k)
+			}
+			slices.Sort(names)
+			cfg[key+"env_vars"] = names
+		}
+	}
+	return cfg, nil
+}
+
+// envName is the form of an environment variable passed by name.
+var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+// serverEnv returns the environment of the app-server: base with the
+// variables of every MCP server added, a later one replacing an earlier
+// one of the same name. Codex hands each server only the variables its
+// env_vars names (P0). base nil means the spawner's own environment,
+// which the caller resolves.
+func serverEnv(base []string, servers []harness.MCPServer) ([]string, error) {
+	add := map[string]string{}
+	for _, m := range servers {
+		for k, v := range m.Env {
+			if !envName.MatchString(k) {
+				return nil, fmt.Errorf("codex: %q is not the name of an environment variable", k)
+			}
+			add[k] = v
+		}
+	}
+	if len(add) == 0 {
+		return base, nil
+	}
+	env := make([]string, 0, len(base)+len(add))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, ok := add[k]; !ok {
+			env = append(env, kv)
+		}
+	}
+	names := make([]string, 0, len(add))
+	for k := range add {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+	for _, k := range names {
+		env = append(env, k+"="+add[k])
+	}
+	return env, nil
+}
+
+// secondsOf is a tool timeout in whole seconds, rounded up.
+func secondsOf(d time.Duration) int64 { return int64(math.Ceil(d.Seconds())) }

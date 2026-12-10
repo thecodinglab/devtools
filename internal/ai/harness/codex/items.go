@@ -1,0 +1,470 @@
+package codex
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"devtools/internal/ai/harness"
+)
+
+// How Codex's items map to harness items (section 4 of the plan, "Codex"):
+// item/started and item/completed map one to one, with Codex's item id;
+// item/*/delta notifications become Delta events of that id. A started
+// item is running unless its status says otherwise; a completed one takes
+// the state its status gives, done for the types that have none.
+//
+//   - userMessage: user, its text parts joined, its images counted;
+//   - agentMessage: agent, Phase final for the phase final_answer and
+//     commentary for commentary and partial_answer (none: unknown);
+//   - reasoning: reasoning, the summary, or the raw content without one;
+//   - commandExecution: command; fileChange: file_change; mcpToolCall:
+//     mcp; dynamicToolCall: tool; collabAgentToolCall: subagent;
+//     webSearch: web_search; plan: plan; contextCompaction: compaction;
+//   - any other type is a tool item named by the type, so nothing Codex
+//     does is lost from the transcript.
+
+// itemTypes maps Codex's item types to the harness's.
+var itemTypes = map[string]harness.ItemType{
+	"userMessage":         harness.ItemUser,
+	"agentMessage":        harness.ItemAgent,
+	"reasoning":           harness.ItemReasoning,
+	"commandExecution":    harness.ItemCommand,
+	"fileChange":          harness.ItemFileChange,
+	"mcpToolCall":         harness.ItemMCP,
+	"dynamicToolCall":     harness.ItemTool,
+	"collabAgentToolCall": harness.ItemSubagent,
+	"webSearch":           harness.ItemWebSearch,
+	"plan":                harness.ItemPlan,
+	"contextCompaction":   harness.ItemCompaction,
+}
+
+// Joins of the parts of one item's text.
+const (
+	partSeparator = "\n\n"
+	resultJoin    = "\n"
+)
+
+// onItem emits an item/started or item/completed as an Item snapshot and
+// keeps it for the turn's end. An item of a turn that has not begun begins
+// it. mu is held.
+func (s *Session) onItem(n itemNote, completed bool) {
+	t := s.cur
+	if t == nil {
+		t = s.beginTurn(n.TurnID)
+	}
+	it := mapItem(n.Item, n.TurnID, completed)
+	t.items.Put(it)
+	s.emitItem(it)
+}
+
+// mapItem returns the harness item of a Codex item.
+func mapItem(c threadItem, turnID string, completed bool) harness.Item {
+	it := harness.Item{ID: c.ID, Turn: turnID, Type: itemTypes[c.Type], State: itemState(c.Status, completed)}
+	if it.Type == "" {
+		it.Type, it.Tool = harness.ItemTool, c.Type
+	}
+	if c.DurationMs != nil {
+		it.Duration = time.Duration(*c.DurationMs) * time.Millisecond
+	}
+	switch c.Type {
+	case "userMessage":
+		var parts []userInputItem
+		json.Unmarshal(c.Content, &parts) // a content of another form shows no text
+		var texts []string
+		for _, p := range parts {
+			switch p.Type {
+			case inputText:
+				texts = append(texts, p.Text)
+			case "image", inputLocalImage:
+				it.Images++
+			}
+		}
+		it.Text = strings.Join(texts, partSeparator)
+	case "agentMessage":
+		it.Text = c.Text
+		if c.Phase != nil {
+			switch *c.Phase {
+			case "final_answer":
+				it.Phase = harness.PhaseFinal
+			case "commentary", "partial_answer":
+				it.Phase = harness.PhaseCommentary
+			}
+		}
+	case "plan":
+		it.Text = c.Text
+	case "reasoning":
+		it.Text = strings.Join(c.Summary, partSeparator)
+		if it.Text == "" {
+			var content []string
+			json.Unmarshal(c.Content, &content)
+			it.Text = strings.Join(content, partSeparator)
+		}
+	case "commandExecution":
+		it.Command, it.Cwd, it.ExitCode = c.Command, c.Cwd, c.ExitCode
+		if c.Output != nil {
+			it.Output = *c.Output
+		}
+	case "fileChange":
+		for _, ch := range c.Changes {
+			it.Files = append(it.Files, fileOf(ch))
+		}
+	case "mcpToolCall":
+		it.Server, it.Tool, it.Input = c.Server, c.Tool, compactJSON(c.Arguments)
+		if c.Result != nil {
+			var texts []string
+			for _, b := range c.Result.Content {
+				if b.Type == "text" {
+					texts = append(texts, b.Text)
+				}
+			}
+			it.Result = strings.Join(texts, resultJoin)
+		}
+		if c.CallError != nil {
+			it.Err = c.CallError.Message
+		}
+	case "dynamicToolCall":
+		it.Tool, it.Input = c.Tool, compactJSON(c.Arguments)
+		var texts []string
+		for _, o := range c.ContentItems {
+			if o.Type == "inputText" {
+				texts = append(texts, o.Text)
+			}
+		}
+		it.Result = strings.Join(texts, resultJoin)
+	case "collabAgentToolCall":
+		it.Agent = c.Tool
+		if c.Prompt != nil {
+			it.Text = *c.Prompt
+		}
+	case "webSearch":
+		it.Query = c.Query
+	case "imageView":
+		it.Input = c.Path
+	}
+	return it
+}
+
+// itemState is the state of an item: from its status when it has one,
+// otherwise running until item/completed and done after.
+func itemState(status string, completed bool) harness.ItemState {
+	switch status {
+	case "completed":
+		return harness.ItemDone
+	case "failed":
+		return harness.ItemFailed
+	case "declined":
+		return harness.ItemDeclined
+	case "interrupted":
+		return harness.ItemInterrupted
+	}
+	if completed {
+		return harness.ItemDone
+	}
+	return harness.ItemRunning
+}
+
+// fileOf is the File of one change. Codex gives an added file's content
+// and a deleted file's old content rather than a diff; both are turned
+// into a unified diff of additions or removals, so that every File holds
+// a diff (harness.File).
+func fileOf(ch change) harness.File {
+	f := harness.File{Path: ch.Path, Diff: ch.Diff}
+	switch ch.Kind.Type {
+	case "add":
+		f.Op, f.Diff = harness.FileAdd, wholeDiff(ch.Diff, '+')
+	case "delete":
+		f.Op, f.Diff = harness.FileDelete, wholeDiff(ch.Diff, '-')
+	default:
+		f.Op = harness.FileUpdate
+		if ch.Kind.MovePath != nil {
+			f.MovePath = *ch.Kind.MovePath
+		}
+	}
+	return f
+}
+
+// wholeDiff is the unified diff hunk that adds (sign '+') or removes
+// (sign '-') the whole of content.
+func wholeDiff(content string, sign byte) string {
+	if content == "" {
+		return ""
+	}
+	lines := strings.SplitAfter(content, "\n")
+	if lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	var b strings.Builder
+	if sign == '+' {
+		fmt.Fprintf(&b, "@@ -0,0 +1,%d @@\n", len(lines))
+	} else {
+		fmt.Fprintf(&b, "@@ -1,%d +0,0 @@\n", len(lines))
+	}
+	for _, l := range lines {
+		b.WriteByte(sign)
+		b.WriteString(l)
+		if !strings.HasSuffix(l, "\n") {
+			b.WriteString("\n\\ No newline at end of file\n")
+		}
+	}
+	return b.String()
+}
+
+// compactJSON returns raw without insignificant space, "" for nothing or
+// null.
+func compactJSON(raw json.RawMessage) string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return ""
+	}
+	var buf bytes.Buffer
+	if json.Compact(&buf, raw) != nil {
+		return string(raw)
+	}
+	return buf.String()
+}
+
+// openRequest is a request of Codex's that waits for Answer, and then for
+// serverRequest/resolved.
+type openRequest struct {
+	kind      harness.RequestKind
+	method    string
+	rawID     json.RawMessage // the id as Codex sent it, for the answer
+	turn      string          // the turn it belongs to, "" when unknown
+	questions []harness.Question
+	decisions []string                   // as the Request shows them
+	raw       map[string]json.RawMessage // an approval's decision as Codex spelt it, by the name shown
+	asked     json.RawMessage            // the permissions a permissions approval asks for
+	answered  bool
+}
+
+// The decisions of the approvals that do not list their own, from the
+// schema of 0.174.0, and of an elicitation (MCP).
+var (
+	commandDecisions     = []string{"accept", "acceptForSession", "decline", "cancel"}
+	fileDecisions        = []string{"accept", "acceptForSession", "decline", "cancel"}
+	legacyDecisions      = []string{"approved", "approved_for_session", "abort"}
+	permissionDecisions  = []string{"accept", "decline"}
+	elicitationDecisions = []string{"accept", "decline", "cancel"}
+)
+
+// onServerRequest turns a request of Codex's into a Request event, or
+// refuses one the driver does not serve so that Codex does not wait for
+// it. mu is held.
+//
+//   - item/tool/requestUserInput is a question. It arrives only with the
+//     feature default_mode_request_user_input (or in plan mode, which the
+//     driver does not use). A non-blocking one (isBlocking false) is shown
+//     the same way; the turn goes on meanwhile.
+//   - every approval is one that arrived despite approvalPolicy never: it
+//     is shown with exactly the decisions Codex offers (its
+//     availableDecisions, or those its schema allows), never answered by
+//     the driver, and counted.
+//   - mcpServer/elicitation/request, from an MCP server, is shown with the
+//     actions of an MCP elicitation (provisional: none arrived in P0).
+func (s *Session) onServerRequest(m rpcMessage, line []byte) {
+	id := requestKey(m.ID)
+	decode := func(v any) bool {
+		if err := json.Unmarshal(m.Params, v); err != nil {
+			s.refuse(m.ID, "devtools ai could not read the request")
+			s.badFrame(line, err)
+			return false
+		}
+		return true
+	}
+	req := &openRequest{method: m.Method, rawID: append(json.RawMessage(nil), m.ID...)}
+	ev := harness.Request{ID: id}
+	switch m.Method {
+	case requestUserInput:
+		var p userInputParams
+		if !decode(&p) {
+			return
+		}
+		req.kind, req.turn = harness.RequestQuestion, p.TurnID
+		for _, q := range p.Questions {
+			hq := harness.Question{
+				ID: q.ID, Header: q.Header, Text: q.Question,
+				Other: q.IsOther, Secret: q.IsSecret, Blocking: p.IsBlocking,
+			}
+			for _, o := range q.Options {
+				hq.Options = append(hq.Options, harness.Option{Label: o.Label, Description: o.Description})
+			}
+			req.questions = append(req.questions, hq)
+		}
+		ev.Item, ev.Questions = p.ItemID, req.questions
+	case requestCommandApproval:
+		var p commandApprovalParams
+		if !decode(&p) {
+			return
+		}
+		req.turn, ev.Item = p.TurnID, p.ItemID
+		ev.Title, ev.Text = deref(p.Command), deref(p.Reason)
+		if p.Decisions != nil {
+			req.raw = map[string]json.RawMessage{}
+			for _, d := range p.Decisions {
+				name := decisionName(d)
+				if name == "" {
+					continue
+				}
+				req.decisions = append(req.decisions, name)
+				req.raw[name] = d
+			}
+		} else {
+			req.decisions = commandDecisions
+		}
+	case requestFileApproval:
+		var p fileApprovalParams
+		if !decode(&p) {
+			return
+		}
+		req.turn, ev.Item, ev.Text, req.decisions = p.TurnID, p.ItemID, deref(p.Reason), fileDecisions
+	case requestPermissions:
+		var p permissionsApprovalParams
+		if !decode(&p) {
+			return
+		}
+		req.turn, ev.Item, ev.Text, req.decisions = p.TurnID, p.ItemID, deref(p.Reason), permissionDecisions
+		req.asked = p.Permissions
+		ev.Title = compactJSON(p.Permissions)
+	case requestApplyPatch:
+		var p applyPatchParams
+		if !decode(&p) {
+			return
+		}
+		ev.Item, ev.Text, req.decisions = p.CallID, deref(p.Reason), legacyDecisions
+	case requestExecCommand:
+		var p execCommandParams
+		if !decode(&p) {
+			return
+		}
+		ev.Item, ev.Title, ev.Text, req.decisions = p.CallID, strings.Join(p.Command, " "), deref(p.Reason), legacyDecisions
+	case requestElicitation:
+		var p elicitationParams
+		if !decode(&p) {
+			return
+		}
+		req.kind, req.turn, req.decisions = harness.RequestElicitation, deref(p.TurnID), elicitationDecisions
+		ev.Title, ev.Text = p.ServerName, p.Message
+		if p.URL != "" {
+			ev.Text = strings.TrimSpace(p.Message + "\n" + p.URL)
+		}
+		ev.Schema = compactJSON(p.Schema)
+	default:
+		s.refuse(m.ID, "devtools ai does not serve "+m.Method)
+		s.frames.Unknown(m.Method, line)
+		return
+	}
+	if req.kind == "" {
+		req.kind = harness.RequestApproval
+		s.approvals++
+	}
+	ev.Kind, ev.Decisions = req.kind, req.decisions
+	s.requests[id] = req
+	s.frames.Known(m.Method)
+	s.emit(harness.Event{Request: &ev})
+}
+
+// decisionName is the name a decision is shown by: a plain decision is its
+// string; one with a payload, such as acceptWithExecpolicyAmendment, is
+// the single key of its object.
+func decisionName(d json.RawMessage) string {
+	var s string
+	if json.Unmarshal(d, &s) == nil {
+		return s
+	}
+	var o map[string]json.RawMessage
+	if json.Unmarshal(d, &o) == nil && len(o) == 1 {
+		for k := range o {
+			return k
+		}
+	}
+	return ""
+}
+
+func deref(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// refuse answers a request of Codex's with an error. mu is held.
+func (s *Session) refuse(id json.RawMessage, msg string) {
+	if line, err := errorLine(id, codeMethodNotFound, msg); err == nil {
+		s.enqueue(line)
+	}
+}
+
+// closeRequests resolves the requests of a turn that has ended: an answer
+// after the end of its turn has nowhere to go. A request Codex resolves
+// itself is gone by then (serverRequest/resolved comes before
+// turn/completed). mu is held.
+func (s *Session) closeRequests(turnID string) {
+	for _, id := range slices.Sorted(maps.Keys(s.requests)) {
+		if s.requests[id].turn == turnID {
+			delete(s.requests, id)
+			s.emit(harness.Event{Resolved: &harness.Resolved{ID: id}})
+		}
+	}
+}
+
+// answer returns the result that answers the request:
+//
+//   - a question: {answers: {<question id>: {answers: [<label or free
+//     text>]}}}, by the ids of its questions (verified in P0); an Answer
+//     without answers sends an empty map, which declines;
+//   - an approval: {decision: <one of its decisions, as Codex spelt it>},
+//     or for a permissions approval {permissions, scope: "turn"} with the
+//     permissions it asked for when accepted and none when declined;
+//   - an elicitation: {action, content}, the content only on accept.
+func (r *openRequest) answer(a harness.Answer) (any, error) {
+	switch r.kind {
+	case harness.RequestQuestion:
+		out := userInputResponse{Answers: map[string]inputAnswer{}}
+		for qid, answers := range a.Answers {
+			if !slices.ContainsFunc(r.questions, func(q harness.Question) bool { return q.ID == qid }) {
+				return nil, fmt.Errorf("codex: the request asks no question %q", qid)
+			}
+			if answers == nil {
+				answers = []string{}
+			}
+			out.Answers[qid] = inputAnswer{Answers: answers}
+		}
+		return out, nil
+	case harness.RequestElicitation:
+		if !slices.Contains(r.decisions, a.Decision) {
+			break
+		}
+		out := elicitationResponse{Action: a.Decision}
+		if a.Decision == "accept" && len(a.Content) > 0 {
+			out.Content = a.Content
+		}
+		return out, nil
+	case harness.RequestApproval:
+		if !slices.Contains(r.decisions, a.Decision) {
+			break
+		}
+		if r.method == requestPermissions {
+			granted := json.RawMessage("{}")
+			if a.Decision == "accept" && len(r.asked) > 0 {
+				granted = r.asked
+			}
+			return permissionsResponse{Permissions: granted, Scope: "turn"}, nil
+		}
+		raw, ok := r.raw[a.Decision]
+		if !ok {
+			var err error
+			if raw, err = json.Marshal(a.Decision); err != nil {
+				return nil, err
+			}
+		}
+		return decisionResponse{Decision: raw}, nil
+	default:
+		return nil, errors.New("codex: a request of no known kind")
+	}
+	return nil, fmt.Errorf("codex: %q is not one of the decisions %q", a.Decision, r.decisions)
+}

@@ -1,0 +1,181 @@
+package harness
+
+import "time"
+
+// Item is a full snapshot of one thing in a turn: a message, a piece of
+// reasoning, a tool call and its result. Every Item event replaces what
+// the consumer holds for that ID; Delta events in between append to it.
+// Which fields are set depends on Type, as the comments say.
+type Item struct {
+	ID    string    `json:"id"`
+	Turn  string    `json:"turn,omitempty"`
+	Type  ItemType  `json:"type"`
+	State ItemState `json:"state"`
+
+	// Text is the text of a user, agent, reasoning or plan item, the
+	// summary of a compaction and the task of a subagent.
+	Text string `json:"text,omitempty"`
+	// Phase is set for agent items: the final answer of the turn or
+	// commentary before it.
+	Phase AgentPhase `json:"phase,omitempty"`
+	// Images counts the images of a user item.
+	Images int `json:"images,omitempty"`
+
+	// Command, Cwd, Output and ExitCode are set for command items. Output
+	// is stdout and stderr as the harness gave them, ANSI colours kept.
+	Command  string `json:"command,omitempty"`
+	Cwd      string `json:"cwd,omitempty"`
+	Output   string `json:"output,omitempty"`
+	ExitCode *int   `json:"exit_code,omitempty"`
+
+	// Files is set for file_change items.
+	Files []File `json:"files,omitempty"`
+
+	// Server, Tool, Input, Result and Err are set for mcp and tool items
+	// (Server only for mcp); Input is the JSON of the arguments, Result the
+	// text of the result. Err is the error of a failed item of any type.
+	Server string `json:"server,omitempty"`
+	Tool   string `json:"tool,omitempty"`
+	Input  string `json:"input,omitempty"`
+	Result string `json:"result,omitempty"`
+	Err    string `json:"err,omitempty"`
+
+	// Query is set for web_search items.
+	Query string `json:"query,omitempty"`
+
+	// Steps is set for plan items: the checklist as it stands.
+	Steps []Step `json:"steps,omitempty"`
+
+	// Agent names the subagent of a subagent item.
+	Agent string `json:"agent,omitempty"`
+
+	// Duration is how long the item ran, once it has ended; for a running
+	// item it is the elapsed time of the last heartbeat (claude
+	// tool_progress).
+	Duration time.Duration `json:"duration,omitempty"`
+}
+
+// ItemType is the type of an Item.
+type ItemType string
+
+const (
+	ItemUser       ItemType = "user"
+	ItemAgent      ItemType = "agent"
+	ItemReasoning  ItemType = "reasoning"
+	ItemCommand    ItemType = "command"
+	ItemFileChange ItemType = "file_change"
+	ItemMCP        ItemType = "mcp"
+	ItemTool       ItemType = "tool"
+	ItemWebSearch  ItemType = "web_search"
+	ItemPlan       ItemType = "plan"
+	ItemCompaction ItemType = "compaction"
+	ItemSubagent   ItemType = "subagent"
+)
+
+// ItemState is the state of an Item. Every state but running is final.
+type ItemState string
+
+const (
+	ItemRunning     ItemState = "running"
+	ItemDone        ItemState = "done"
+	ItemFailed      ItemState = "failed"
+	ItemDeclined    ItemState = "declined"
+	ItemInterrupted ItemState = "interrupted"
+)
+
+// AgentPhase tells the final answer of a turn from the commentary before
+// it (codex phase final_answer; for claude the text of the turn's result).
+type AgentPhase string
+
+const (
+	PhaseFinal      AgentPhase = "final"
+	PhaseCommentary AgentPhase = "commentary"
+)
+
+// File is one file of a file_change item. Diff is a unified diff of the
+// change; a created file is all additions. MovePath is the new path of a
+// moved file.
+type File struct {
+	Path     string `json:"path"`
+	Op       FileOp `json:"op"`
+	MovePath string `json:"move_path,omitempty"`
+	Diff     string `json:"diff,omitempty"`
+}
+
+// FileOp is what a file_change did to a file.
+type FileOp string
+
+const (
+	FileAdd    FileOp = "add"
+	FileUpdate FileOp = "update"
+	FileDelete FileOp = "delete"
+)
+
+// Step is one entry of a plan.
+type Step struct {
+	Text   string     `json:"text"`
+	Status StepStatus `json:"status"`
+}
+
+// StepStatus is the state of a Step.
+type StepStatus string
+
+const (
+	StepPending    StepStatus = "pending"
+	StepInProgress StepStatus = "in_progress"
+	StepCompleted  StepStatus = "completed"
+)
+
+// CloseRunningItems returns the items of items that are still running, in
+// their order, each with State interrupted. A turn's end leaves no item
+// running: Codex sends no item/completed for the item a turn/interrupt cut
+// (verified in P0), and a harness that dies mid-turn completes nothing.
+// items itself is not changed.
+func CloseRunningItems(items []Item) []Item {
+	var out []Item
+	for _, it := range items {
+		if it.State == ItemRunning {
+			it.State = ItemInterrupted
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// Items holds the latest snapshot of every item of the running turn, in
+// the order they were first seen, for a driver to close at the turn's end.
+// The zero value is ready to use. It is not safe for concurrent use: it
+// belongs to the goroutine that reads the harness.
+type Items struct {
+	order []string
+	byID  map[string]Item
+}
+
+// Put records the latest snapshot of an item.
+func (s *Items) Put(it Item) {
+	if s.byID == nil {
+		s.byID = make(map[string]Item)
+	}
+	if _, ok := s.byID[it.ID]; !ok {
+		s.order = append(s.order, it.ID)
+	}
+	s.byID[it.ID] = it
+}
+
+// Get returns the latest snapshot of an item.
+func (s *Items) Get(id string) (Item, bool) {
+	it, ok := s.byID[id]
+	return it, ok
+}
+
+// EndTurn returns the items still running as interrupted snapshots, for
+// the driver to emit before the Turn event that ends the turn, and forgets
+// every item of the turn.
+func (s *Items) EndTurn() []Item {
+	items := make([]Item, 0, len(s.order))
+	for _, id := range s.order {
+		items = append(items, s.byID[id])
+	}
+	s.order, s.byID = nil, nil
+	return CloseRunningItems(items)
+}
