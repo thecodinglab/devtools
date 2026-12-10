@@ -10,10 +10,10 @@ import (
 	"devtools/internal/client"
 	"devtools/internal/client/chrome"
 	"devtools/internal/client/clienttest"
-	"devtools/internal/client/screen"
 	"devtools/internal/fleet"
 	"devtools/internal/hub"
 	"devtools/internal/proto"
+	"devtools/internal/screen"
 	"devtools/internal/session"
 	"devtools/internal/ui"
 )

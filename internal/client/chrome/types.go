@@ -14,7 +14,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"devtools/internal/client/screen"
+	"devtools/internal/screen"
 	"devtools/internal/session"
 	"devtools/internal/ui"
 )

@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"devtools/internal/client/copymode"
-	"devtools/internal/client/screen"
 	"devtools/internal/proto"
+	"devtools/internal/screen"
 )
 
 // Screen is what copy mode reads (5.3.7).

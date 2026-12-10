@@ -20,7 +20,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
-	"devtools/internal/client/screen"
+	"devtools/internal/screen"
 	"devtools/internal/ui"
 )
 

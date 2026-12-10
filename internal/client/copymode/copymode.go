@@ -13,7 +13,7 @@
 // Search is not built (F31).
 package copymode
 
-import "devtools/internal/client/screen"
+import "devtools/internal/screen"
 
 // Source is the pane as copy mode sees it; panes.Screen satisfies it.
 type Source interface {

@@ -10,8 +10,8 @@ import (
 	"unicode/utf8"
 
 	"devtools/internal/client/rowfilter"
-	"devtools/internal/client/screen"
 	"devtools/internal/proto"
+	"devtools/internal/screen"
 	"github.com/charmbracelet/x/ansi"
 )
 

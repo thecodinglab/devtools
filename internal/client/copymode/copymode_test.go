@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"devtools/internal/client/screen"
+	"devtools/internal/screen"
 )
 
 // TestMain keeps the tests hermetic: nothing of the developer's environment

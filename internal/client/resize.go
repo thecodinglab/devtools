@@ -11,7 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"devtools/internal/client/screen"
+	"devtools/internal/screen"
 )
 
 const resizeEvery = 50 * time.Millisecond

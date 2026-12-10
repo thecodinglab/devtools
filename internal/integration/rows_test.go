@@ -19,7 +19,7 @@ import (
 	"unicode/utf8"
 
 	"devtools/internal/client/rowfilter"
-	"devtools/internal/client/screen"
+	"devtools/internal/screen"
 	"devtools/internal/vt"
 )
 

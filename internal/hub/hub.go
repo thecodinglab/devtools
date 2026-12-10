@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"devtools/internal/client/chrome"
-	"devtools/internal/client/screen"
 	"devtools/internal/devgit"
+	"devtools/internal/screen"
 	"devtools/internal/session"
 	"devtools/internal/ui"
 

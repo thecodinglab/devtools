@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"devtools/internal/client/keys"
-	"devtools/internal/client/screen"
 	"devtools/internal/config"
+	"devtools/internal/screen"
 	"devtools/internal/testkit/golden"
 	"devtools/internal/ui"
 )

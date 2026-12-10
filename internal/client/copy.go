@@ -20,8 +20,8 @@ import (
 	"devtools/internal/client/copymode"
 	"devtools/internal/client/keys"
 	"devtools/internal/client/panes"
-	"devtools/internal/client/screen"
 	"devtools/internal/proto"
+	"devtools/internal/screen"
 	"devtools/internal/ui"
 )
 

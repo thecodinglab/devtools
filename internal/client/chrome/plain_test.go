@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"devtools/internal/client/screen"
+	"devtools/internal/screen"
 	"devtools/internal/testkit/golden"
 )
 

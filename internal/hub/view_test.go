@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"devtools/internal/client/screen"
+	"devtools/internal/screen"
 	"devtools/internal/session"
 	"devtools/internal/testkit/golden"
 	"devtools/internal/ui"

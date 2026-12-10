@@ -21,8 +21,8 @@ import (
 	"slices"
 
 	"devtools/internal/client/rowfilter"
-	"devtools/internal/client/screen"
 	"devtools/internal/proto"
+	"devtools/internal/screen"
 )
 
 // Errors a frame can be refused with. Every refusal wraps errInvalid, so a

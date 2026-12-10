@@ -17,10 +17,10 @@ import (
 	"devtools/internal/client/chrome"
 	"devtools/internal/client/keys"
 	"devtools/internal/client/panes"
-	"devtools/internal/client/screen"
 	"devtools/internal/config"
 	"devtools/internal/fleet"
 	"devtools/internal/proto"
+	"devtools/internal/screen"
 	"devtools/internal/session"
 	"devtools/internal/ui"
 )

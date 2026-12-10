@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"slices"
 
-	"devtools/internal/client/screen"
 	"devtools/internal/proto"
+	"devtools/internal/screen"
 )
 
 // Set is the panes of the tab the client displays, in the tab's order (the

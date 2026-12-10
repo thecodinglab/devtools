@@ -14,10 +14,10 @@ import (
 	"time"
 
 	"devtools/internal/client/rowfilter"
-	"devtools/internal/client/screen"
 	"devtools/internal/pane"
 	"devtools/internal/proto"
 	"devtools/internal/proto/prototest"
+	"devtools/internal/screen"
 	"devtools/internal/server/boot"
 	"devtools/internal/testkit"
 	"devtools/internal/testkit/golden"

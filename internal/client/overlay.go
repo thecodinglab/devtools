@@ -12,8 +12,8 @@ package client
 import (
 	tea "charm.land/bubbletea/v2"
 
-	"devtools/internal/client/screen"
 	"devtools/internal/fleet"
+	"devtools/internal/screen"
 	"devtools/internal/session"
 )
 

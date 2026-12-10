@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"devtools/internal/client/screen"
 	"devtools/internal/proto"
+	"devtools/internal/screen"
 )
 
 // twoPanes is a set showing tab t1 with p1 and p2 split as given, after a

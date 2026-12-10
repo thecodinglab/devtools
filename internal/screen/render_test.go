@@ -15,7 +15,7 @@ import (
 )
 
 // rowsDir holds the example rows of 4.2.5 shared with the row filter.
-var rowsDir = filepath.Join("..", "..", "proto", "testdata", "rows")
+var rowsDir = filepath.Join("..", "proto", "testdata", "rows")
 
 // readRows reads one file of example rows: one Go-quoted string per line.
 func readRows(t *testing.T, name string) []string {

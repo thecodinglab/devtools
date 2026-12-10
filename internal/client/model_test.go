@@ -13,8 +13,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"devtools/internal/client/chrome"
-	"devtools/internal/client/screen"
 	"devtools/internal/config"
+	"devtools/internal/screen"
 )
 
 // RunForTest is Run with the terminal check replaced and extra options for

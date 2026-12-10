@@ -85,9 +85,12 @@ var all = []pattern{"devtools/..."}
 
 var rules = []rule{
 	{
-		ID: "1", Text: "nothing under internal/server imports the client, the hub, the fleet or remote",
+		ID: "1", Text: "nothing under internal/server imports the client, the canvas, the hub, the fleet, remote or ai",
 		In: []pattern{"devtools/internal/server/..."}, NotTestOnly: true,
-		Deny: []pattern{"devtools/internal/client/...", "devtools/internal/hub/...", "devtools/internal/fleet/...", "devtools/internal/remote/..."},
+		Deny: []pattern{
+			"devtools/internal/client/...", "devtools/internal/screen", "devtools/internal/hub/...",
+			"devtools/internal/fleet/...", "devtools/internal/remote/...", "devtools/internal/ai/...",
+		},
 	},
 	{
 		ID: "2", Text: "nothing under internal/client imports the server, internal/pane or internal/vt",
@@ -124,6 +127,10 @@ var rules = []rule{
 	{
 		ID: "6", Text: "internal/ui imports no devtools package",
 		In: []pattern{"devtools/internal/ui/..."}, Allow: []pattern{}, AllowAll: true,
+	},
+	{
+		ID: "6", Text: "internal/screen imports no devtools package",
+		In: []pattern{"devtools/internal/screen"}, Allow: []pattern{}, AllowAll: true,
 	},
 	{
 		ID: "7", Text: "the look goes hub -> chrome -> (screen, session, ui): chrome imports neither the fleet nor agent nor the hub",
@@ -438,7 +445,7 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 	write("internal/hub/testdata/x.go", "package x\nimport _ \"devtools/internal/server\"\n")
 	write("internal/mux/m.go", "package mux\nimport _ \"devtools/internal/client/guard\"\n")
 	// The one forbidden import: the server names the client (rule 1).
-	write("internal/server/b.go", "package server\nimport (\n\t\"fmt\"\n\t\"devtools/internal/client/screen\"\n)\nvar _ = fmt.Sprint\nvar _ = screen.X\n")
+	write("internal/server/b.go", "package server\nimport (\n\t\"fmt\"\n\t\"devtools/internal/client/chrome\"\n)\nvar _ = fmt.Sprint\nvar _ = chrome.X\n")
 
 	files, err := scan(root)
 	if err != nil {
@@ -452,16 +459,16 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 		t.Fatalf("got %d violations, want 1: %v", len(vs), vs)
 	}
 	v := vs[0]
-	if v.Rule != "1" || v.File != "internal/server/b.go" || v.Imp != "devtools/internal/client/screen" {
+	if v.Rule != "1" || v.File != "internal/server/b.go" || v.Imp != "devtools/internal/client/chrome" {
 		t.Fatalf("violation %v", v)
 	}
-	if s := v.String(); !strings.Contains(s, "devtools/internal/client/screen") || !strings.Contains(s, "internal/server/b.go") {
+	if s := v.String(); !strings.Contains(s, "devtools/internal/client/chrome") || !strings.Contains(s, "internal/server/b.go") {
 		t.Fatalf("the failure does not name the offending import: %s", s)
 	}
 
 	// An exception covers its import, and one that no import uses is named.
 	ex := []exception{
-		{Pkg: "devtools/internal/server", Files: []string{"b.go"}, Imports: []string{"devtools/internal/client/screen"}, Until: "test"},
+		{Pkg: "devtools/internal/server", Files: []string{"b.go"}, Imports: []string{"devtools/internal/client/chrome"}, Until: "test"},
 		{Pkg: "devtools/internal/cli", Imports: []string{"devtools/internal/tmux"}, Until: "gone"},
 	}
 	vs, unused = check(files, rules, ex)
@@ -474,6 +481,8 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 
 	// Every other kind of rule catches its import too.
 	for _, c := range []struct{ rel, src, rule string }{
+		{"internal/server/s.go", "package server\nimport _ \"devtools/internal/screen\"\n", "1"},
+		{"internal/server/x/x.go", "package x\nimport _ \"devtools/internal/ai/host\"\n", "1"},
 		{"internal/client/x/x.go", "package x\nimport _ \"devtools/internal/vt\"\n", "2"},
 		{"internal/picker/p.go", "package picker\nimport _ \"charm.land/bubbletea/v2\"\n", "3"},
 		{"internal/fleet/f.go", "package fleet\nimport _ \"os/exec\"\n", "4"},
@@ -482,6 +491,7 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 		{"internal/proto/x.go", "package proto\nimport _ \"github.com/charmbracelet/x/ansi\"\n", "6"},
 		{"internal/agent/a.go", "package agent\nimport _ \"devtools/internal/proto\"\n", "6"},
 		{"internal/ui/u.go", "package ui\nimport _ \"devtools/internal/session\"\n", "6"},
+		{"internal/screen/s.go", "package screen\nimport _ \"devtools/internal/ui\"\n", "6"},
 		{"internal/client/chrome/c.go", "package chrome\nimport _ \"devtools/internal/agent\"\n", "7"},
 		{"internal/cli/t.go", "package cli\nimport _ \"devtools/internal/proto/prototest\"\n", "8"},
 		{"internal/mux/b.go", "package mux\nimport _ \"devtools/internal/backend\"\n", "12"},

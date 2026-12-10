@@ -16,8 +16,8 @@ import (
 
 	"devtools/internal/client/chrome"
 	"devtools/internal/client/panes"
-	"devtools/internal/client/screen"
 	"devtools/internal/proto"
+	"devtools/internal/screen"
 	"devtools/internal/session"
 )
 

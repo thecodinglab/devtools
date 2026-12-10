@@ -4,7 +4,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"devtools/internal/client/screen"
+	"devtools/internal/screen"
 )
 
 // cell is the cell at p, and whether its line is shown. A line that is not
