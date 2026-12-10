@@ -16,6 +16,8 @@
 //     TurnRef. A turn is done when its uuid is listed in a result's
 //     user_message_uuids: one result can cover several messages, and a
 //     message steered in while text streams becomes the next turn instead.
+//     Which written message the next turn runs is the one whose
+//     command_lifecycle "started" comes after the result.
 //   - Queued messages are held by the driver and written only after the
 //     running turn's result, since claude takes in anything written to
 //     stdin mid-turn.
@@ -76,6 +78,10 @@ type Driver struct {
 	// Debug keeps the unknown frames in a ring as well as counting them;
 	// New sets it from DEVTOOLS_AI_DEBUG.
 	Debug bool
+
+	// initTimeout and exitGrace replace the constants of the same names
+	// when set, for the tests.
+	initTimeout, exitGrace time.Duration
 }
 
 // New returns the driver of the claude on PATH.
@@ -95,6 +101,20 @@ func (d *Driver) ids() harness.IDs {
 	return d.IDs
 }
 
+func (d *Driver) initWait() time.Duration {
+	if d.initTimeout > 0 {
+		return d.initTimeout
+	}
+	return initTimeout
+}
+
+func (d *Driver) exitWait() time.Duration {
+	if d.exitGrace > 0 {
+		return d.exitGrace
+	}
+	return exitGrace
+}
+
 func (d *Driver) program() string {
 	if d.Program == "" {
 		return Program
@@ -105,13 +125,18 @@ func (d *Driver) program() string {
 // Probe starts claude once, asks initialize, and reports the version, the
 // login and the models. A version below MinVersion is refused with a
 // *harness.VersionError; one newer than TestedVersion is reported with
-// Info.Provisional set. The process is ended by closing its stdin, and
-// killed when it has not exited exitGrace later.
+// Info.Provisional set. The process is killed, and its pipes are closed,
+// when it has not answered initialize within initTimeout. Otherwise it is
+// ended by closing its stdin, killed when it has not closed its output and
+// exited exitGrace later, and when another exitGrace passes without that
+// (a process it started holds a pipe), the pipes are closed. The pipes are
+// closed in the end in every case.
 func (d *Driver) Probe(ctx context.Context, sp harness.Spawner) (harness.Info, error) {
 	p, err := sp.Start(ctx, Argv(d.program(), harness.Options{}), d.Env, d.ProbeDir)
 	if err != nil {
 		return harness.Info{}, err
 	}
+	defer p.Close()
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
@@ -119,21 +144,23 @@ func (d *Driver) Probe(ctx context.Context, sp harness.Spawner) (harness.Info, e
 			io.Copy(io.Discard, r)
 		}
 	}()
-	init, perr := probeInitialize(p, d.ids()())
-	p.CloseWrite()
-	stdoutDone := make(chan struct{})
-	go func() {
-		defer close(stdoutDone)
-		io.Copy(io.Discard, p)
-	}()
-	select {
-	case <-stdoutDone:
-	case <-time.After(exitGrace):
+	timer := time.AfterFunc(d.initWait(), func() {
 		p.Kill()
-		<-stdoutDone
+		p.Close() // a process the harness started may hold its stdout
+	})
+	init, perr := probeInitialize(p, d.ids()())
+	if !timer.Stop() && perr != nil {
+		perr = fmt.Errorf("claude: no answer to initialize within %v: %w", d.initWait(), perr)
 	}
-	<-stderrDone
-	p.Wait() // the probe has what it needs; how claude exits does not matter
+	p.CloseWrite()
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		io.Copy(io.Discard, p)
+		<-stderrDone
+		p.Wait() // the probe has what it needs; how claude exits does not matter
+	}()
+	endWithin(exited, d.exitWait(), func() { p.Kill() }, p)
 	if perr != nil {
 		return harness.Info{}, perr
 	}
@@ -147,6 +174,36 @@ func (d *Driver) Probe(ctx context.Context, sp harness.Spawner) (harness.Info, e
 		Models:      init.models(),
 		Provisional: provisional,
 	}, nil
+}
+
+// endWithin waits for done, the end of a harness's output and exit, in
+// bounded steps: grace for the harness to end by itself, then a kill and
+// grace again, then the parent's ends of the pipes are closed, which ends
+// the reads a process the harness started, and that outlived it, still
+// holds open. Kill does nothing once the harness is reaped, so only
+// closing the pipes wakes those reads.
+func endWithin(done <-chan struct{}, grace time.Duration, kill func(), p harness.Pipe) {
+	if within(done, grace) {
+		return
+	}
+	kill()
+	if within(done, grace) {
+		return
+	}
+	p.Close()
+	<-done
+}
+
+// within waits at most d for done and reports whether it was closed.
+func within(done <-chan struct{}, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 // probeInitialize writes initialize and reads stdout until its answer;
@@ -193,9 +250,9 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 		return nil, err
 	}
 	s := newSession(d, p, o)
-	ictx, cancel := context.WithTimeout(ctx, initTimeout)
+	ictx, cancel := context.WithTimeout(ctx, d.initWait())
 	defer cancel()
-	if _, err := s.control(ictx, s.initID, "initialize", nil); err != nil {
+	if _, err := s.control(ictx, s.initID, "initialize", nil, nil); err != nil {
 		s.kill()
 		return nil, err
 	}

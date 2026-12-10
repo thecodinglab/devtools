@@ -170,14 +170,14 @@ func (f *Fake) Command(ctx context.Context, name, args string) error {
 
 func (f *Fake) Complete(ctx context.Context, prefix string) ([]string, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	if err := f.record(ctx, Call{Method: CallComplete, Prefix: prefix}); err != nil {
+	err := f.record(ctx, Call{Method: CallComplete, Prefix: prefix})
+	complete := f.complete
+	f.mu.Unlock()
+	if err != nil || complete == nil {
 		return nil, err
 	}
-	if f.complete == nil {
-		return nil, nil
-	}
-	return f.complete(prefix), nil
+	// Called without the lock, so that it may look at the Fake.
+	return complete(prefix), nil
 }
 
 func (f *Fake) Info() SessionInfo {
@@ -191,11 +191,16 @@ func (f *Fake) Info() SessionInfo {
 func (f *Fake) Close() error {
 	f.mu.Lock()
 	err := f.record(context.Background(), Call{Method: CallClose})
+	if err == nil {
+		// Ended under the same lock, so that a Close racing this one
+		// finds it ended.
+		f.ended = true
+	}
 	f.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	f.End()
+	f.em.Close()
 	return nil
 }
 

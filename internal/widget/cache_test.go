@@ -105,3 +105,27 @@ func TestADeltaLaysOutOnlyTheLastParagraph(t *testing.T) {
 		t.Errorf("a resize wrapped %d paragraphs of %d", w, tr.stream.Paragraphs())
 	}
 }
+
+func TestAFittedBoxIsNotTakenForAnExactHeight(t *testing.T) {
+	row := func() *Element {
+		return &Element{Key: "row", Version: 1, Dir: Row, MinH: 4, Children: []*Element{
+			{Key: "fill", H: Fill(1), Spans: []Span{{Text: "one line"}}},
+		}}
+	}
+	p := NewPainter(paletteTheme)
+	fit := p.Layout(row(), 20, -1)
+	if _, h := fit.Size(); h != 4 || fit.Rects()["fill"].H != 1 {
+		t.Fatalf("the fitted row: height %d, the fill %+v", h, fit.Rects()["fill"])
+	}
+	want := NewPainter(paletteTheme).Layout(row(), 20, 4).Rects()["fill"]
+	if want.H != 4 {
+		t.Fatalf("uncached, the fill at height 4 is %+v", want)
+	}
+	if got := p.Layout(row(), 20, 4).Rects()["fill"]; got != want {
+		t.Errorf("after a fitted layout the fill at height 4 is %+v, want %+v", got, want)
+	}
+	// and the exact box does not answer for the fitted one either
+	if got := p.Layout(row(), 20, -1).Rects()["fill"]; got.H != 1 {
+		t.Errorf("after an exact layout the fitted fill is %+v", got)
+	}
+}

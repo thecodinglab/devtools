@@ -45,10 +45,13 @@ const heightWidths = 4
 // Heights of items not on screen come from a cache per width (for each
 // item, the last heightWidths widths and its version), or from an
 // estimate. After a resize only the items on screen are laid out at the
-// new width, and the reader's anchor line is mapped to the new wrapping in
-// proportion; Measure, which the caller runs between frames, lays out the
-// rest in slices of a time budget, since a full pass over thousands of
-// items takes longer than a frame.
+// new width, and the reader's anchor line is mapped to the new wrapping:
+// the line that starts with the same character of the same paragraph, or
+// the same proportion of a part of the item that is not text; Measure,
+// which the caller runs between frames, lays out the rest in slices of a
+// time budget, since a full pass over thousands of items takes longer than
+// a frame. Scrolling far past items whose heights are known lays none of
+// them out.
 type Scroll struct {
 	// Estimate is the height taken for an item not measured at the
 	// current width; 0 is the mean of the items measured at that width,
@@ -163,8 +166,16 @@ func (s *Scroll) Position() (top, total int) {
 // last call stopped, until budget has passed: at least one per call, so a
 // budget of 0 measures one. It reports whether items are left. The boxes it
 // makes are not cached; only the heights are kept.
+//
+// It goes round the items from where it stopped, so an item that changed
+// (or came) behind that point is found too: it reports no items left only
+// after a whole round without one, which looks up every item's height.
 func (s *Scroll) Measure(budget time.Duration) (more bool) {
 	if s.items == nil || s.p == nil {
+		return false
+	}
+	n := s.items.Len()
+	if n == 0 {
 		return false
 	}
 	p := s.p
@@ -172,8 +183,12 @@ func (s *Scroll) Measure(budget time.Duration) (more bool) {
 	defer func() { p.measuring = false }()
 	start := time.Now()
 	did := false
-	for n := s.items.Len(); s.next < n; s.next++ {
+	for k := 0; k < n; k++ {
+		if s.next >= n {
+			s.next = 0
+		}
 		if _, ok := s.known(s.next, s.w); ok {
+			s.next++
 			continue
 		}
 		if did && time.Since(start) >= budget {
@@ -184,6 +199,7 @@ func (s *Scroll) Measure(budget time.Duration) (more bool) {
 		s.record(el.Key, el.Version, s.w, b.h)
 		p.stats.Measured++
 		did = true
+		s.next++
 	}
 	return false
 }
@@ -243,6 +259,15 @@ func (s *Scroll) record(key string, v uint64, w, h int) {
 	hs[0] = itemHeight{w: w, v: v, h: h, set: true}
 }
 
+// height is the height of item i at width w: the one known for its version,
+// else laid out and recorded. Items passed over are not built.
+func (s *Scroll) height(i, w int) int {
+	if h, ok := s.known(i, w); ok {
+		return h
+	}
+	return s.item(i, w).h
+}
+
 // item lays out item i at width w with its own height and records it.
 func (s *Scroll) item(i, w int) *Box {
 	el := s.items.Element(i)
@@ -285,6 +310,11 @@ func (s *Scroll) layout(p *Painter, items Items, w, h, ox, oy int) []kid {
 	}
 	n := s.items.Len()
 	s.shown = s.shown[:0]
+	if h <= 0 || w <= 0 {
+		// no rows to show, for now: the reader's place is kept for when
+		// the view has rows again, at the width it had
+		return nil
+	}
 	if w != s.w {
 		s.resize(w)
 	}
@@ -292,7 +322,7 @@ func (s *Scroll) layout(p *Painter, items Items, w, h, ox, oy int) []kid {
 	if len(s.heights) > 2*n+256 {
 		s.prune()
 	}
-	if n == 0 || h <= 0 || w <= 0 {
+	if n == 0 {
 		s.top = anchor{}
 		return nil
 	}
@@ -307,8 +337,8 @@ func (s *Scroll) layout(p *Painter, items Items, w, h, ox, oy int) []kid {
 }
 
 // resize moves to width w: the anchor's line is mapped from the width the
-// reader chose it at to the new wrapping of its item, in proportion, and
-// Measure starts over.
+// reader chose it at to the new wrapping of its item (mapRow), and Measure
+// starts over.
 func (s *Scroll) resize(w int) {
 	s.w, s.next, s.sum, s.n = w, 0, 0, 0
 	if s.follow || s.top.ow == 0 || s.items.Len() == 0 {
@@ -322,10 +352,62 @@ func (s *Scroll) resize(w int) {
 	if i < 0 {
 		return
 	}
-	if oh, ok := s.known(i, s.top.ow); ok && oh > 0 {
-		nh := s.item(i, w).h
-		s.top.line = s.top.oline * nh / oh
+	el := s.items.Element(i)
+	ob := s.p.layout(el, s.top.ow, -1)
+	nb := s.item(i, w)
+	if ob.h > 0 && nb.h > 0 {
+		s.top.line = min(mapRow(ob, nb, s.top.oline), nb.h-1)
 	}
+}
+
+// mapRow returns the row of nb that shows what row y of ob showed, ob and
+// nb being one element laid out at two widths. In text it is the line that
+// holds the first character of ob's line y, so the reader sees the same
+// words at the top; elsewhere it goes down to the innermost box at y that
+// both have, and takes the same proportion of it.
+func mapRow(ob, nb *Box, y int) int {
+	if y <= 0 {
+		return 0
+	}
+	if len(ob.lines) > 0 && len(nb.lines) > 0 {
+		top := ob.el.insets().Top
+		if li := y - top; li >= 0 && li < len(ob.lines) {
+			at := ob.lines[li]
+			k := 0
+			for j, l := range nb.lines {
+				if l.para > at.para || (l.para == at.para && l.start > at.start) {
+					break
+				}
+				k = j
+			}
+			return top + k
+		}
+	}
+	if len(ob.kids) == len(nb.kids) {
+		// the first child at y, one with content of its own rather than a
+		// spacer beside it when a row has both
+		pick := -1
+		for i, k := range ob.kids {
+			if y < k.y || y >= k.y+k.b.h {
+				continue
+			}
+			if pick < 0 {
+				pick = i
+			}
+			if len(k.b.lines) > 0 || len(k.b.kids) > 0 {
+				pick = i
+				break
+			}
+		}
+		if pick >= 0 {
+			k, nk := ob.kids[pick], nb.kids[pick]
+			return nk.y + min(mapRow(k.b, nk.b, y-k.y), max(nk.b.h-1, 0))
+		}
+	}
+	if ob.h <= 0 {
+		return 0
+	}
+	return y * nb.h / ob.h
 }
 
 // prune drops the heights of items that are gone.
@@ -353,13 +435,15 @@ func (s *Scroll) fromTop(w, h, ox, oy int) []kid {
 	i0, line0 := i, s.top.line
 	line := s.top.line + s.delta
 	s.delta = 0
+	// the items scrolled past are not shown: their known heights are
+	// enough, and only those not known are laid out
 	for line < 0 && i > 0 {
 		i--
-		line += s.item(i, w).h
+		line += s.height(i, w)
 	}
 	line = max(line, 0)
 	for i < n {
-		hh := s.item(i, w).h
+		hh := s.height(i, w)
 		if line < hh {
 			break
 		}

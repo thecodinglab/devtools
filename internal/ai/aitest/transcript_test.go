@@ -53,6 +53,7 @@ func TestTheTranscriptFormatKnowsItsDirectives(t *testing.T) {
 		`# {"pause":"1s"}`,
 		`# {"event":"start","pid":4000}`,
 		`# {"eof":true}`,
+		`# {"barrier":true}`,
 		`# {"exit":3}`,
 	}, "\n")
 	tr, err := Parse("t.ndjson", strings.NewReader(src))
@@ -63,7 +64,7 @@ func TestTheTranscriptFormatKnowsItsDirectives(t *testing.T) {
 	for _, l := range tr.Lines {
 		kinds = append(kinds, l.Kind.String())
 	}
-	if got := strings.Join(kinds, " "); got != "# argv > pace < stderr pause # eof exit" {
+	if got := strings.Join(kinds, " "); got != "# argv > pace < stderr pause # eof barrier exit" {
 		t.Fatalf("kinds %s", got)
 	}
 	if tr.Argv[1] != "app-server" || tr.Cwd != "/w" || tr.Code != 3 {
@@ -87,6 +88,7 @@ func TestTheTranscriptFormatKnowsItsDirectives(t *testing.T) {
 		`# {"pace":"soon"}`,
 		`# {"argv":[]}`,
 		`# {"eof":false}`,
+		`# {"barrier":1}`,
 	} {
 		if _, err := Parse("bad.ndjson", strings.NewReader("# ok\n"+bad+"\n")); err == nil || !strings.Contains(err.Error(), "bad.ndjson:2") {
 			t.Errorf("%q: %v, want an error at line 2", bad, err)

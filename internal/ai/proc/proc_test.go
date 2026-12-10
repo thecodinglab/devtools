@@ -216,3 +216,44 @@ func TestAHarnessThatCannotStartIsAnErrorAndNoPipe(t *testing.T) {
 		t.Fatalf("Start with an ended context: %v", err)
 	}
 }
+
+func TestAProgramThisProcessMayNotRunDoesNotHideOneLaterOnThePath(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root may run a file with any execute bit")
+	}
+	// (Not claude: the test binary started as claude is the fake.) The
+	// first some-harness has execute bits for its group and others only:
+	// its owner, this process, may not run it.
+	first, second := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(first, "some-harness"), []byte("#!/bin/sh\nexit 9\n"), 0o611); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(first, "some-harness"), 0o611); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(exe, filepath.Join(second, "some-harness")); err != nil {
+		t.Fatal(err)
+	}
+	path := "PATH=" + first + ":" + second
+	if got, err := lookPath("some-harness", []string{path}); err != nil || got != filepath.Join(second, "some-harness") {
+		t.Fatalf("lookPath: %q, %v, want the some-harness this process may run", got, err)
+	}
+	argv, env := testkit.HelperCommand("exit", "0")
+	argv[0] = "some-harness"
+	p, err := Start(context.Background(), argv, cleanEnv(t, append(env, path)...), "")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer p.Close()
+	if err := p.Wait(); err != nil {
+		t.Fatalf("the some-harness found ended with %v", err)
+	}
+	// Alone on the PATH, it is not found at all.
+	if _, err := lookPath("some-harness", []string{"PATH=" + first}); !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("a program this process may not run was found: %v", err)
+	}
+}

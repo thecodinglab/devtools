@@ -1,0 +1,20 @@
+{
+  "terminal": "ghostty 1.4.0",
+  "cols": 120,
+  "rows": 40,
+  "items": 5000,
+  "deltas_per_second": 200,
+  "seconds": 10.001134417,
+  "writes": 579,
+  "answered": 579,
+  "bytes_mean": 3292,
+  "bytes_p95": 3862,
+  "write_us_p50": 172,
+  "write_us_p95": 383,
+  "write_us_max": 1168,
+  "answer_us_p50": 500,
+  "answer_us_p95": 844,
+  "answer_us_p99": 1374,
+  "answer_us_max": 2099,
+  "cpu_percent": 31.738869488689126
+}

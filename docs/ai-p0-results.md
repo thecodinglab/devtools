@@ -8,7 +8,7 @@ Four spikes ran on one machine, a Darwin 27.2 arm64 laptop with 48 GiB of memory
 - `lifecycle`: the host and harness process lifecycle, with a Go prototype host and a stand-in harness in a real pty.
 - `render`: the widget layer, the bubbletea output stage, kitty graphics, the canvas move, and tree-sitter.
 
-Linux was not run; the Linux notes below are inferred from code. All spike code was throwaway; the wire samples that later phases need are kept as goldens (see "Goldens").
+Linux was not run in P0; P1 ran the lifecycle checks on Linux afterwards (section 2, "Host lifecycle on Linux (P1)"). All spike code was throwaway; the wire samples that later phases need are kept as goldens (see "Goldens").
 
 ## 1. The (U) items of the plan
 
@@ -75,6 +75,18 @@ Linux was not run; the Linux notes below are inferred from code. All spike code 
 - **Under a shell, the host gets only SIGHUP.** That covers a user typing `devtools ai` in a pane and every resumed pane, because `server/resume.go` runs `<shell> -i -c '<cmd> || true; exec <shell> -l'`. The shell is reaped within 5 ms, `Pane.Close` returns, and no SIGTERM or SIGKILL ever reaches the host's group; in the test the host went on for 800 ms and stopped its harness by itself. A cold restart can therefore find the old host still stopping when `devtools ai resume <id>` runs in the new pane.
 - `kill(-pgid)` returned EPERM once while the group's only member was exiting; ESRCH and EPERM both mean "gone or going".
 - **Unix socket paths: at most 103 bytes on macOS** (104 with the NUL). `XDG_RUNTIME_DIR` is unset on macOS, and `$TMPDIR` (48 bytes here) is longer than `<state>/ai/run/` (44 bytes). With a UUID id and a 6-digit generation, the state-dir path fits only while the state dir is at most 47 bytes, which means a HOME of about 25 bytes.
+
+### Host lifecycle on Linux (P1)
+
+Run on 2026-12-10 in a NixOS VM (`darwin.linux-builder` of nixpkgs under qemu with hvf on the same laptop: Linux 6.18.66, aarch64, 8 vCPUs, 12 GiB, systemd and logind, `XDG_RUNTIME_DIR=/run/user/1000`), in the dev shell of the flake with Go 1.26.11 and libghostty-vt built for aarch64-linux. x86_64 Linux was not run; nothing in these paths differs by architecture.
+- **The pty e2e tests of P1 pass on Linux unchanged**: `go test -run TestAi ./internal/e2e`, three runs in a row. They cover a chat, a question and an interrupt outside devtools, quitting ending the host and its harness, the view in a devtools pane, resize, paste and click, and the cold restart, in which the host, a job of the pane's shell, gets only its hangup. That test now also checks that the old host and its harness end and that the host removes its run file by itself.
+- **`go test ./internal/ai/...` found one difference of the platform.** A host that refuses a peer (another uid) closes the connection without reading its hello; on Linux the unix socket then resets the client (`ECONNRESET`), where macOS ends it with EOF. The wire client reported the reset as an error of its own instead of `wire.ErrClosed`, and `TestAPeerOfAnotherUidIsRefused` failed on every run. The client now treats a reset as the end of the connection (`TestAHostThatClosesWithTheRequestUnreadEndsTheClientWithErrClosed`).
+- **`Pdeathsig` is set and works**: a harness that ignores EOF and SIGTERM is killed by the kernel as soon as a host that started it through `proc.Start` is killed outright (`TestOnLinuxAHarnessThatIgnoresEOFAndSIGTERMDiesWithAHostKilledOutright`, `internal/ai/proc`). On Linux a host killed outright therefore leaves no harness for `EndLeftover`; the run file check stays for macOS.
+- **The socket fallback to `$XDG_RUNTIME_DIR/devtools/ai` works**: with a state directory too long for 107 bytes, a real host makes both directories 0700, listens there, names the socket in its run file, answers `ai.hello` over it and removes it when it stops (`TestOnLinuxASocketTooLongForTheStateDirectoryGoesToTheRuntimeDirectory`, `internal/ai/host`).
+- **The stop sequence passes its tests, but `Pane.Close`'s deadline is not verified on Linux.** The stop tests of `internal/ai/proc` and the SIGHUP tests of `internal/ai/host` pass with their macOS limits, which are looser than that deadline: `Stop` of a harness that ignores EOF and SIGTERM may take up to 600 ms (its budget of 2 × 200 ms plus 200 ms of slack), and the host's stop after its SIGHUP up to 1.4 s. No test runs a host as the pane leader under `Pane.Close`'s escalation (SIGTERM after 250 ms, SIGKILL after 500 ms), and the cold restart test runs it under a shell, which gets only the SIGHUP. That a host leading its pane finishes its stop before the SIGKILL rests on the macOS prototype of P0 (section 2) and the budget, not on a Linux run.
+- **Keep-awake**: the inhibition and sleep-guard tests of `internal/platform` and `internal/server` pass, against the `systemd-inhibit` argv; they run stand-ins, not a real inhibitor lock.
+- Two tests of P1 were flaky, on Linux more than on macOS, and were fixed as tests: `TestAViewThatFallsBehindIsToldToResync` (about 1 run in 8 on Linux; its "fast" view had a producer of its own that could run a whole queue ahead) and `TestAClientThatStopsReadingItsEventsStillGetsItsRepliesAndCloses` (about 1 in 13 on macOS; its second burst raced the test's first read). `TestTheStartTimeOfAProcessStaysAndALaterOneStartedLater` started `/bin/sleep`, which NixOS and the Linux build sandbox do not have.
+- Under `-race`, `internal/ai/tui` reports a data race inside `muesli/cancelreader` v0.2.2 on Linux (its epoll reader calls `File.Fd` while bubbletea's shutdown closes the file), in two of six runs of the whole package. It is in the library's Linux reader only and was left alone; the suite does not run with `-race`.
 
 ### Rendering spike
 
@@ -146,6 +158,25 @@ Long sessions grow; that was not measured. The host and the `devtools ai mcp` pr
 | ghostty engine taking in one frame, p50 / p95 | 178 / 319 µs | 476 / 625 µs |
 | full height pass at a new width | 37 to 41 ms | 37 to 41 ms |
 
+### Frame times in Ghostty and kitty windows (P1, by hand)
+
+Measured on 2026-12-10 on the same laptop (a 1920x1080 display) in Ghostty 1.4.0, with the user's config at font size 14 and 10, and in kitty 0.51.1 from nixpkgs with `--config NONE`, one window per row, by `TestFrameTimesInThisTerminal` (`internal/ai/tui/frames_test.go`). It runs the view of P1 itself, `tui.Run` with its pacer and bubbletea at 60 fps, on the window's `/dev/tty`, while the last of 5,000 items streams 200 deltas per second for 10 s. Every write is followed by a cursor position query (DSR 6), which a terminal answers only once it has parsed every byte before it; "answer" is the time from the start of the write to that answer, the time the terminal took to take the frame in. It does not include drawing the window, which both terminals do on a renderer thread of their own at most once per display refresh. The reports are in `internal/ai/tui/testdata/frames/`, and `TestTheFrameTimesOfGhosttyAndKittyAreRecordedInTheResults` checks that this table quotes them. Durations are µs.
+
+| Report | Terminal | Size | Writes | Bytes per write, mean (p95) | Write call, p50 / p95 / max | Answer, p50 / p95 / p99 / max | CPU |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| ghostty-120x40 | ghostty 1.4.0 | 120x40 | 579 (57.9/s) | 3,292 (3,862) | 172 / 383 / 1,168 | 500 / 844 / 1,374 / 2,099 | 32 % |
+| ghostty-240x70 | ghostty 1.4.0 | 240x70 | 580 (58.0/s) | 6,328 (7,720) | 225 / 735 / 2,242 | 640 / 1,208 / 1,873 / 2,599 | 42 % |
+| kitty-120x40 | xterm-kitty | 120x40 | 585 (58.5/s) | 3,292 (3,857) | 157 / 294 / 1,496 | 4,182 / 4,647 / 5,322 / 7,821 | 29 % |
+| kitty-240x70 | xterm-kitty | 240x70 | 579 (57.9/s) | 6,327 (7,728) | 229 / 475 / 2,357 | 4,340 / 4,802 / 6,243 / 8,408 | 43 % |
+
+- **Both terminals keep up at 60 fps at both sizes.** Every write of the 10 s was answered and none backed up: 58 writes per second, the pacer's rate, and the slowest answer, 8.4 ms in kitty at 240x70, is half a frame.
+- **Ghostty takes a frame in within 0.5 to 0.64 ms at p50** and 0.8 to 1.2 ms at p95, about three times the ghostty engine of a devtools pane on the spike's smaller frames (section "Frame times", above).
+- **kitty answers after 4.2 to 4.3 ms at p50 at either size**, because it waits `input_delay` (3 ms by default) after a read before it parses. The same run at 120x40 with `-o input_delay=0` answered after 1.1 ms p50 and 2.4 ms p95. The delay is kitty's own batching, not the cost of the frame; it adds about 3 ms to every frame and every echo of a key there, which the view cannot change and need not.
+- The write call itself takes 0.16 to 0.23 ms at p50 and at most 2.4 ms: the copy into the pty.
+- A frame of the P1 view is 3.3 KB at 120x40 and 6.3 KB at 240x70, against the spike's 1.9 and 5.0 KB: the view draws cards, a status bar and the colours of a truecolor terminal, where the spike ran under `xterm-256color`. It was not broken down further.
+- CPU is that of the test process (the view and the fake conversation): 22 to 32 % at 120x40 across the runs in Ghostty and kitty, and 42 to 43 % at 240x70, against the spike's 19 % and 36 % under a pty. Other work ran on the machine during the runs, so these are upper bounds; the host of a real conversation runs in a process of its own.
+- The windows ran unattended: nobody looked at them, and a window that is covered may draw less often, which these numbers would not show. Visual correctness in either terminal is still unchecked (section 6).
+
 ### tree-sitter
 
 | | Go, 1,992 lines (62.6 KB) | Python, 2,000 lines (74 KB) |
@@ -198,10 +229,10 @@ The full JSON schema bundle of Codex 0.174.0 (`codex app-server generate-json-sc
 
 ## 6. Still unknown
 
-- **Linux.** No part of the lifecycle spike ran on Linux: terminal SIGHUP, `Pane.Close`, socket paths with `XDG_RUNTIME_DIR`, `systemd-inhibit`, and whether `Pdeathsig` is worth setting on the harness.
+- **Linux, in part.** The lifecycle checks of P1 ran on aarch64 Linux in a VM (section 2). Still unrun there: x86_64, a real terminal emulator's hangup (the tests use a pty), a real `systemd-inhibit` lock, and the pty e2e tests of P3.
 - **The `ai.launch` prototype**: eager start from a pane and from a one-shot caller outside devtools, and the readiness of the new host. It was not built.
-- **Re-attaching a remote view to a headless host**, and a cold restart end to end. Both were covered only by reading code.
-- **Frame times and visual correctness in real Ghostty and kitty windows.** No GUI terminal was available; the ghostty engine replay covers the vt level only.
+- **Re-attaching a remote view to a headless host**, covered only by reading code. (A cold restart end to end is now covered by the pty e2e tests of P1, on macOS and Linux; section 2.)
+- **Visual correctness in real Ghostty and kitty windows.** The frame times there were measured in P1 (section 4), but unattended: nobody has compared what the windows show with the canvas. The ghostty engine replay covers the vt level only.
 - Whether kitty keeps separate image storage for the main and the alternate screen, and whether kitty answers DECRQM 2027.
 - The cause of ultraviolet writing wide-cell rows again, and whether a newer version fixes it.
 - Whether re-sending `developerInstructions` on `thread/resume` duplicates them.

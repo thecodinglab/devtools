@@ -1,0 +1,390 @@
+package wire
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"devtools/internal/ai/conv"
+	"devtools/internal/ai/harness"
+	"devtools/internal/proto"
+	"devtools/internal/testkit"
+	"devtools/internal/testkit/golden"
+)
+
+// example is one message of the family as it goes over the wire: msg is
+// what the code builds, into a fresh value of the type it decodes as.
+type example struct {
+	name string
+	msg  proto.Msg
+	into any
+}
+
+var at = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// itemSum is the sum of a snapshot in the examples of ai.item.
+const itemSum = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+func examples() []example {
+	exit := 0
+	state := conv.State{
+		ID: "0f8e6a3c-2b1d-4c5e-9f70-1a2b3c4d5e6f", Seq: 12, Status: conv.Working, Title: "Fix the flaky test",
+		Harness: harness.Claude,
+		Session: harness.SessionInfo{Harness: harness.Claude, ID: "5d1c", Version: "2.1.336", Model: "claude-haiku-5-5"},
+		Turn:    "t2",
+		Items: []harness.Item{
+			{ID: "u1", Turn: "t2", Type: harness.ItemUser, State: harness.ItemDone, Text: "Run the tests"},
+			{ID: "c1", Turn: "t2", Type: harness.ItemCommand, State: harness.ItemDone, Command: "go test ./...", Output: "ok", ExitCode: &exit},
+		},
+		History: 1,
+		Queue:   []conv.Queued{{Ref: "r3", Text: "then commit"}},
+	}
+	return []example{
+		{"ai.hello", proto.Request(1, Hello{Version: Version, Role: RoleView}), &Hello{}},
+		{"ai.hello-credential", proto.Request(1, Hello{Version: Version, Role: RoleTool, Credential: "c2VjcmV0"}), &Hello{}},
+		{"ai.hello-reply", proto.OKReply(1, Welcome{Version: Version, Conversation: state.ID, Gen: 3, Harness: harness.Claude}), &Welcome{}},
+		{"ai.state", proto.Request(2, State{}), &State{}},
+		{"ai.state-reply", proto.OKReply(2, StateReply{State: state, Cut: []string{"c1"}}), &StateReply{}},
+		{"ai.watch", proto.Request(3, Watch{}), &Watch{}},
+		{"ai.event", proto.Encode(Event{Event: conv.Event{Seq: 13, Kind: conv.KindHarness, Harness: &harness.Event{
+			Seq: 40, At: at, Kind: harness.KindDelta, Delta: &harness.Delta{Item: "a1", Field: harness.FieldText, Text: "Done."}}}}), &Event{}},
+		{"ai.event-truncated", proto.Encode(Event{Event: conv.Event{Seq: 14, Kind: conv.KindHarness, Truncated: true, Harness: &harness.Event{
+			Seq: 41, At: at, Kind: harness.KindItem, Item: &harness.Item{ID: "c1", Type: harness.ItemCommand, State: harness.ItemDone, Output: "the first megabytes"}}}}), &Event{}},
+		{"ai.event-status", proto.Encode(Event{Event: conv.Event{Seq: 15, Kind: conv.KindStatus, Status: conv.Idle}}), &Event{}},
+		{"ai.event-resync", proto.Encode(Event{Event: conv.Event{Kind: conv.KindResync}}), &Event{}},
+		{"ai.send", proto.Request(4, Send{Text: "then commit", Delivery: harness.Queue}), &Send{}},
+		{"ai.send-reply", proto.OKReply(4, SendReply{Ref: "r3"}), &SendReply{}},
+		{"ai.answer", proto.Request(5, Answer{Request: "q1", Answers: map[string][]string{"Which file?": {"main.go"}}}), &Answer{}},
+		{"ai.interrupt", proto.Request(6, Interrupt{CancelQueued: true}), &Interrupt{}},
+		{"ai.item", proto.Request(7, Item{ID: "c1", Offset: 2097152, Sum: itemSum}), &Item{}},
+		{"ai.item-reply", proto.OKReply(7, ItemReply{ID: "c1", Offset: 0, Total: 9, Sum: itemSum, Data: []byte(`{"id":"c`)}), &ItemReply{}},
+		{"ai.switch", proto.Request(8, Switch{Harness: harness.Codex, Model: "gpt-6-luna"}), &Switch{}},
+		{"ai.tool", proto.Request(9, Tool{Name: "conversation_status", Args: json.RawMessage(`{"id":"0f8e6a3c-2b1d-4c5e-9f70-1a2b3c4d5e6f"}`)}), &Tool{}},
+		{"ai.err", proto.ErrReply(8, proto.CodeUnsupported, "switching harness comes in P2"), &struct {
+			Code string `json:"code"`
+			Text string `json:"text"`
+		}{}},
+	}
+}
+
+// TestEveryMessageHasAGoldenExampleThatDecodesBackToIt: one JSON example
+// per message under testdata, written by go test -update.
+func TestEveryMessageHasAGoldenExampleThatDecodesBackToIt(t *testing.T) {
+	for _, ex := range examples() {
+		t.Run(ex.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			if err := json.Indent(&buf, ex.msg.Body, "", "  "); err != nil {
+				t.Fatal(err)
+			}
+			buf.WriteByte('\n')
+			path := filepath.Join("testdata", ex.name+".golden")
+			if golden.Updating() {
+				if err := os.MkdirAll("testdata", 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			want, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("%v (run go test -update to write it); got:\n%s", err, buf.String())
+			}
+			if msg, ok := golden.Diff(string(want), buf.String()); !ok {
+				t.Fatalf("%s: %s", path, msg)
+			}
+
+			// The example reads back as a message of the family, with no
+			// member its struct lacks, and encodes the same again.
+			m, err := proto.ReadMsg(framed(t, want))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m.T != ex.msg.T || m.ID != ex.msg.ID {
+				t.Fatalf("the example reads as %s %d", m.T, m.ID)
+			}
+			var fields map[string]json.RawMessage
+			json.Unmarshal(m.Body, &fields)
+			delete(fields, "t")
+			delete(fields, "id")
+			rest, _ := json.Marshal(fields)
+			dec := json.NewDecoder(bytes.NewReader(rest))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(ex.into); err != nil {
+				t.Fatalf("the example has a member its struct lacks: %v", err)
+			}
+			again, _ := json.Marshal(ex.into)
+			if !sameJSON(t, again, rest) {
+				t.Fatalf("decoded and encoded again:\n%s\nwant\n%s", again, rest)
+			}
+		})
+	}
+}
+
+func framed(t *testing.T, body []byte) *bytes.Buffer {
+	t.Helper()
+	var compact, out bytes.Buffer
+	if err := json.Compact(&compact, body); err != nil {
+		t.Fatal(err)
+	}
+	if err := proto.WriteMsg(&out, proto.Msg{Body: compact.Bytes()}); err != nil {
+		t.Fatal(err)
+	}
+	return &out
+}
+
+func sameJSON(t *testing.T, a, b []byte) bool {
+	t.Helper()
+	var va, vb any
+	if json.Unmarshal(a, &va) != nil || json.Unmarshal(b, &vb) != nil {
+		return false
+	}
+	return reflect.DeepEqual(va, vb)
+}
+
+func TestAnEventLargerThanTheWireLimitIsCutAndMarked(t *testing.T) {
+	big := strings.Repeat("o", proto.MaxMessage+(1<<20))
+	for _, he := range []harness.Event{
+		{Seq: 1, Kind: harness.KindItem, Item: &harness.Item{ID: "c1", Type: harness.ItemCommand, State: harness.ItemDone, Output: big}},
+		{Seq: 2, Kind: harness.KindDelta, Delta: &harness.Delta{Item: "c1", Field: harness.FieldOutput, Text: big}},
+		{Seq: 3, Kind: harness.KindRequest, Request: &harness.Request{ID: "r", Kind: harness.RequestElicitation, Text: big, Schema: big}},
+	} {
+		m := EncodeEvent(conv.Event{Seq: 9, Kind: conv.KindHarness, Harness: &he})
+		if len(m.Body) > proto.MaxMessage {
+			t.Fatalf("%s: %d bytes", he.Kind, len(m.Body))
+		}
+		var ev Event
+		if err := m.Decode(&ev); err != nil {
+			t.Fatal(err)
+		}
+		if !ev.Event.Truncated || ev.Event.Seq != 9 || ev.Event.Harness.Kind != he.Kind {
+			t.Fatalf("%s: the cut event is %+v", he.Kind, ev.Event)
+		}
+	}
+	if len(big) != proto.MaxMessage+(1<<20) {
+		t.Fatal("EncodeEvent changed the event it was given")
+	}
+	small := EncodeEvent(conv.Event{Seq: 1, Kind: conv.KindStatus, Status: conv.Idle})
+	var ev Event
+	small.Decode(&ev)
+	if ev.Event.Truncated {
+		t.Fatal("a small event is marked truncated")
+	}
+}
+
+func TestTheStateReplyCutsItemsThenDropsTheOldestToFit(t *testing.T) {
+	s := conv.State{ID: "x", Items: make([]harness.Item, 0, 200)}
+	for i := range 200 {
+		s.Items = append(s.Items, harness.Item{ID: fmt.Sprintf("i%d", i), Text: strings.Repeat("t", 100<<10)})
+	}
+	s.History = 150
+	m := FitState(5, s)
+	if len(m.Body) > proto.MaxMessage {
+		t.Fatalf("the reply takes %d bytes", len(m.Body))
+	}
+	var r StateReply
+	if err := m.Decode(&r); err != nil {
+		t.Fatal(err)
+	}
+	n := len(r.State.Items)
+	if n == 0 || n == 200 || r.State.Omitted != 200-n || r.State.History != max(0, 150-(200-n)) {
+		t.Fatalf("%d items, %d omitted, history %d", n, r.State.Omitted, r.State.History)
+	}
+	if r.State.Items[n-1].ID != s.Items[199].ID || len(r.Cut) != n || len(r.State.Items[0].Text) >= 100<<10 {
+		t.Fatalf("the reply keeps the wrong items or does not list the cut ones: %d cut", len(r.Cut))
+	}
+	if len(s.Items[0].Text) != 100<<10 {
+		t.Fatal("FitState changed the state it was given")
+	}
+}
+
+func TestAnItemIsReadInChunksThatFitTheWire(t *testing.T) {
+	it := harness.Item{ID: "c1", Type: harness.ItemCommand, Output: strings.Repeat("\x00é", 3<<20)}
+	var all []byte
+	for {
+		r, err := ItemChunkOf(it, int64(len(all)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := proto.OKReply(1, r)
+		if len(m.Body) > proto.MaxMessage {
+			t.Fatalf("a chunk takes %d bytes", len(m.Body))
+		}
+		all = append(all, r.Data...)
+		if int64(len(all)) == r.Total {
+			break
+		}
+	}
+	var got harness.Item
+	if err := json.Unmarshal(all, &got); err != nil || got.Output != it.Output {
+		t.Fatalf("the chunks do not make the item: %v", err)
+	}
+	if _, err := ItemChunkOf(it, -1); err == nil {
+		t.Fatal("a negative offset is taken")
+	}
+}
+
+func TestAQueueLargerThanTheWireLimitIsCutToFitInTheEventAndTheSnapshot(t *testing.T) {
+	// Two messages of just over 2 MiB each, each of which ai.send takes.
+	text := strings.Repeat("q", 2<<20+100)
+	queue := []conv.Queued{{Ref: "r1", Text: text}, {Ref: "r2", Text: "\x01" + text}}
+	m := EncodeEvent(conv.Event{Seq: 7, Kind: conv.KindQueue, Queue: queue})
+	if len(m.Body) > proto.MaxMessage {
+		t.Fatalf("the queue event takes %d bytes", len(m.Body))
+	}
+	var ev Event
+	if err := m.Decode(&ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.Event.Kind != conv.KindQueue || !ev.Event.Truncated || ev.Event.Seq != 7 || len(ev.Event.Queue) != 2 ||
+		ev.Event.Queue[1].Ref != "r2" || !strings.HasPrefix(text, ev.Event.Queue[0].Text) || len(ev.Event.Queue[0].Text) > QueueTextMax {
+		t.Fatalf("the queue event is %s, truncated %v, %d messages", ev.Event.Kind, ev.Event.Truncated, len(ev.Event.Queue))
+	}
+	if len(queue[0].Text) != len(text) {
+		t.Fatal("EncodeEvent changed the queue it was given")
+	}
+
+	r := decodeState(t, FitState(3, conv.State{ID: "x", Queue: queue}))
+	if !r.QueueCut || len(r.State.Queue) != 2 || len(r.State.Queue[1].Text) > QueueTextMax {
+		t.Fatalf("the snapshot holds %d queued messages, cut %v", len(r.State.Queue), r.QueueCut)
+	}
+
+	// So many messages that their refs alone do not fit: the last are
+	// left out of both.
+	many := make([]conv.Queued, 200_000)
+	for i := range many {
+		many[i] = conv.Queued{Ref: harness.TurnRef(fmt.Sprintf("00000000-0000-4000-8000-%012d", i)), Text: "x"}
+	}
+	if m := EncodeEvent(conv.Event{Seq: 8, Kind: conv.KindQueue, Queue: many}); len(m.Body) > proto.MaxMessage {
+		t.Fatalf("a queue event of %d messages takes %d bytes", len(many), len(m.Body))
+	}
+	if r := decodeState(t, FitState(4, conv.State{ID: "x", Queue: many})); !r.QueueCut || len(r.State.Queue) == 0 || r.State.Queue[0].Ref != many[0].Ref {
+		t.Fatalf("the snapshot of %d queued messages keeps %d", len(many), len(r.State.Queue))
+	}
+
+	// Any other event that cannot be cut becomes a resync.
+	m = EncodeEvent(conv.Event{Seq: 9, Kind: conv.KindTitle, Title: strings.Repeat("t", proto.MaxMessage)})
+	if err := m.Decode(&ev); err != nil || ev.Event.Kind != conv.KindResync || len(m.Body) > proto.MaxMessage {
+		t.Fatalf("a title too long for the wire became %s (%v)", ev.Event.Kind, err)
+	}
+}
+
+// decodeState decodes a reply of FitState and checks that it fits.
+func decodeState(t *testing.T, m proto.Msg) StateReply {
+	t.Helper()
+	if len(m.Body) > proto.MaxMessage {
+		t.Fatalf("the state reply takes %d bytes", len(m.Body))
+	}
+	var r StateReply
+	if err := m.Decode(&r); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func TestAClientThatStopsReadingItsEventsStillGetsItsRepliesAndCloses(t *testing.T) {
+	conn, host := net.Pipe()
+	defer host.Close()
+	c := NewClient(conn)
+	burst := func() bool {
+		for i := range 3 * EventBuffer {
+			if proto.WriteMsg(host, EncodeEvent(conv.Event{Seq: uint64(i + 1), Kind: conv.KindStatus, Status: conv.Working})) != nil {
+				return false
+			}
+		}
+		return true
+	}
+	read, sent := make(chan struct{}), make(chan struct{})
+	go func() {
+		// The host answers ai.watch after a burst of events far larger
+		// than the client's buffer, which nobody reads, and sends another
+		// once the test has taken the first event. Sent at once, the
+		// second burst could overflow the buffer while the test takes its
+		// first event, and hand it an event the overflow was dropping
+		// instead of the resync (about one run in thirteen on macOS).
+		m, err := proto.ReadMsg(host)
+		if err != nil || !burst() || proto.WriteMsg(host, proto.OKReply(m.ID, nil)) != nil {
+			return
+		}
+		select {
+		case <-read:
+		case <-time.After(10 * time.Second):
+			return
+		}
+		if burst() {
+			close(sent)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Watch(ctx); err != nil {
+		t.Fatalf("the reply did not come past the unread events: %v", err)
+	}
+	if first := <-c.Events(); first.Kind != conv.KindResync {
+		t.Fatalf("the first event after the overflow is %s, want a resync", first.Kind)
+	}
+	close(read)
+
+	// The second burst overflows the buffer again; Close still ends the
+	// connection.
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Error("the client stopped reading the connection")
+	}
+	c.Close()
+	select {
+	case <-c.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not end a client whose events are not read")
+	}
+	if !errors.Is(c.Err(), ErrClosed) {
+		t.Fatalf("the client ended with %v", c.Err())
+	}
+}
+
+func TestAHostThatClosesWithTheRequestUnreadEndsTheClientWithErrClosed(t *testing.T) {
+	// A host that refuses a peer closes the connection without reading
+	// its hello. On Linux the unix socket then resets the client
+	// (ECONNRESET) instead of ending it with EOF as on macOS; either way
+	// the call ends with ErrClosed.
+	path := filepath.Join(testkit.ShortTempDir(t), "h.sock")
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		// One byte read: the request has arrived, and the rest of it is
+		// still unread when the connection closes.
+		conn.Read(make([]byte, 1))
+		conn.Close()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Hello(ctx); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Hello to a host that closed with it unread = %v, want ErrClosed", err)
+	}
+	if !errors.Is(c.Err(), ErrClosed) {
+		t.Fatalf("the client ended with %v, want ErrClosed", c.Err())
+	}
+}

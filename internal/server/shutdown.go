@@ -56,6 +56,9 @@ func (s *Server) shutdown() {
 	timer := time.NewTimer(stateWait)
 	defer timer.Stop()
 	take := func(c *core) {
+		if fo, ok := c.observer.(FinalObserver); ok {
+			fo.BeforeFinalSave(c)
+		}
 		c.final = true
 		got <- c.model.Save()
 	}
@@ -128,6 +131,14 @@ func waitAll(d time.Duration, n int, f func(i int)) {
 	case <-done:
 	case <-t.C:
 	}
+}
+
+// FinalObserver is what an Observer implements to bring what it records
+// with Core up to date before the stop's synchronous save: BeforeFinalSave
+// runs on the loop right before the state is taken, and returns well
+// within stateWait.
+type FinalObserver interface {
+	BeforeFinalSave(core Core)
 }
 
 // saveFinal is the synchronous save of the stop; the saver writes nothing

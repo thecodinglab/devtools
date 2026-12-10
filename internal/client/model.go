@@ -498,7 +498,7 @@ func (m *Model) chromeTabs() []chrome.Tab {
 	tabs := make([]chrome.Tab, 0, len(v.Tabs))
 	for _, t := range v.Tabs {
 		ct := chrome.Tab{ID: t.ID, Index: t.Index, Current: t.ID == v.Session.Current, Bell: m.bells[t.ID], Zoomed: t.ZoomedPane() != ""}
-		if a, ok := agents[t.Focused]; ok && (a.Kind == proto.AgentClaude || a.Kind == proto.AgentCodex) {
+		if a, ok := agents[t.Focused]; ok && (a.Kind == proto.AgentClaude || a.Kind == proto.AgentCodex || a.Kind == proto.AgentAI) {
 			ct.Title = a.Kind
 		} else if p, ok := m.state.Panes[t.Focused]; ok {
 			ct.Title = session.Sanitize(p.Program, session.MaxLabel)

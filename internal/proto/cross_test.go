@@ -169,3 +169,19 @@ func TestWelcomeInstalledIsOptional(t *testing.T) {
 		t.Fatalf("older receiver: %+v, %v", older, err)
 	}
 }
+
+func TestAnAiAgentSurvivesNormalizeInAnAgentEvent(t *testing.T) {
+	body := `{"t":"event.agent","session":"s4","tab":"t17","pane":"p52","kind":"ai","status":"blocked","title":"fix the parser","shown":false}`
+	m, err := ReadMsg(bytes.NewReader(frameBytes([]byte(body))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got AgentEvent
+	if err := m.Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	want := AgentEvent{Session: "s4", Tab: "t17", Pane: "p52", Kind: AgentAI, Status: StatusBlocked, Title: "fix the parser"}
+	if got != want {
+		t.Fatalf("event.agent of an ai pane decoded as %+v, want %+v", got, want)
+	}
+}

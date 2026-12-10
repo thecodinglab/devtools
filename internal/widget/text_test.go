@@ -275,3 +275,38 @@ func TestWidthsAgreeWithTheCanvas(t *testing.T) {
 		}
 	}
 }
+
+func TestAClusterAcrossTwoSpansStaysWhole(t *testing.T) {
+	bold := screen.Style{Attrs: screen.Bold}
+	const accented = "e\u0301" // e and a combining acute accent: one cluster
+	for _, c := range []struct {
+		name  string
+		spans []Span
+		want  string
+	}{
+		{"same style", []Span{{Text: "e"}, {Text: "\u0301x"}}, accented + "x"},
+		{"another style", []Span{{Text: "e"}, {Text: "\u0301x", Style: bold}}, accented + "x"},
+		{"a mark alone", []Span{{Text: "ae"}, {Text: "\u0301"}, {Text: "x"}}, "a" + accented + "x"},
+	} {
+		p := NewPainter(paletteTheme)
+		el := Text(c.spans...)
+		if n, want := p.natural(el), textWidth(c.want); n != want {
+			t.Errorf("%s: natural width %d, want %d", c.name, n, want)
+		}
+		canvas := paintAt(p, el, 10)
+		if row := plainRows(canvas)[0]; row != c.want {
+			t.Errorf("%s: the row is %q, want %q", c.name, row, c.want)
+		}
+		// the cluster is in the style of the span it starts in
+		x := strings.Index(c.want, "e")
+		if cell := canvas.At(x, 0); cell.S != accented || cell.Style.Attrs&screen.Bold != 0 {
+			t.Errorf("%s: the cell is %+v", c.name, cell)
+		}
+	}
+	// a stream mends a delta in another style the same way
+	s := NewStream(Span{Text: "e"})
+	s.Append(Span{Text: "\u0301x", Style: bold})
+	if got := lineTexts(s.lines(NewPainter(paletteTheme), 10)); len(got) != 1 || got[0] != accented+"x" {
+		t.Errorf("the stream's lines: %q", got)
+	}
+}

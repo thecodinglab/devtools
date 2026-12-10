@@ -7,7 +7,9 @@ import "devtools/internal/screen"
 // before its children and the tree before the overlays, so the last entry
 // that holds a cell is the innermost, topmost element there. Only the part
 // of an element that was on screen holds cells: an item of a scroll view
-// cut by the view's edge takes no clicks beyond it.
+// cut by the view's edge takes no clicks beyond it. An overlay hides what
+// it covers, with a key or without: a cell of it goes to its own elements
+// alone, and to none when it has no key there.
 
 // hit is one element of the hit map.
 type hit struct {
@@ -43,6 +45,19 @@ func (p *Painter) hitAt(x, y, lo int, scroll bool) *hit {
 		}
 	}
 	return nil
+}
+
+// layerAt is the layer the cell x, y shows: the last overlay of layer lo or
+// above painted over it, or lo when none is. Elements of the layers below
+// it are hidden there.
+func (p *Painter) layerAt(x, y, lo int) int {
+	top := lo
+	for _, l := range p.layers {
+		if l.n >= top && l.r.Contains(x, y) {
+			top = l.n
+		}
+	}
+	return top
 }
 
 // focusableAt returns the innermost focusable element at x, y in layer lo

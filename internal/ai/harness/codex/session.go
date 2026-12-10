@@ -23,11 +23,11 @@ import (
 // under mu, so the state of the turn and the order of the events follow
 // the order of the messages; a response is handed to its call there too.
 // The stderr drainer keeps stderr in a ring of harness.StderrRing bytes
-// and shows each line as a debug notice: it is where Codex reports the
-// commands its exec policy refused, which reach the wire as nothing at all
-// (P0). The writer is the only goroutine that writes stdin, one whole line
-// at a time, in the order the lines were queued. The pump hands the queued
-// events to the harness.Emitter.
+// and shows each line as a debug notice while the event queue has room: it
+// is where Codex reports the commands its exec policy refused, which reach
+// the wire as nothing at all (P0). The writer is the only goroutine that
+// writes stdin, one whole line at a time, in the order the lines were
+// queued. The pump hands the queued events to the harness.Emitter.
 //
 // The methods queue their line and their events under mu and then wait
 // for the response only, never for the consumer of Events: events go into
@@ -39,6 +39,7 @@ type Session struct {
 	em     *harness.Emitter
 	frames *harness.Frames
 	stderr *harness.Ring
+	grace  time.Duration // exitGrace, or the driver's own for the tests
 
 	// handled counts the stdout lines handled so far, for the codec tests
 	// to know when the session has taken in what the replay wrote.
@@ -49,6 +50,7 @@ type Session struct {
 	evq      []harness.Event
 	evClosed bool // the reader has finished; the pump closes the Emitter once evq is empty
 	stopping bool // Close is ending the session; the reader no longer waits on the queue
+	skipped  int  // stderr lines not shown since the last shown one; the drainer's own
 
 	wmu   sync.Mutex
 	wcond *sync.Cond
@@ -147,6 +149,7 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
 		em:         harness.NewEmitter(d.Now),
 		frames:     harness.NewFrames(d.Debug),
 		stderr:     harness.NewRing(harness.StderrRing),
+		grace:      d.exitWait(),
 		calls:      map[int64]*call{},
 		requests:   map[string]*openRequest{},
 		done:       make(chan struct{}),
@@ -310,8 +313,8 @@ func (s *Session) read() {
 }
 
 // drainStderr keeps what Codex writes to stderr in the ring and shows each
-// line as a debug notice. A line longer than the ring is skipped and noted
-// in it.
+// line as a debug notice while the event queue has room (emitStderr). A
+// line longer than the ring is skipped and noted in it.
 func (s *Session) drainStderr() {
 	defer close(s.stderrDone)
 	r := s.pipe.Stderr()
@@ -331,8 +334,34 @@ func (s *Session) drainStderr() {
 		}
 		s.stderr.Write(line)
 		s.stderr.Write([]byte{'\n'})
-		s.notice(harness.NoticeDebug, harness.NoticeStderr, string(line))
+		s.emitStderr(string(line))
 	}
+}
+
+// emitStderr queues the debug notice of a line of stderr while the event
+// queue has room, and drops it otherwise: stderr has no backpressure, so
+// that a noisy harness cannot block on it, and the ring keeps every line.
+// The first notice after dropped ones says how many were not shown.
+func (s *Session) emitStderr(line string) {
+	need := 1
+	if s.skipped > 0 {
+		need = 2
+	}
+	s.emu.Lock()
+	room := !s.evClosed && len(s.evq)+need <= eventQueue
+	s.emu.Unlock()
+	if !room {
+		s.skipped++
+		return
+	}
+	if s.skipped > 0 {
+		s.emit(harness.Event{Notice: &harness.Notice{
+			Level: harness.NoticeDebug, Code: harness.NoticeStderr,
+			Text: fmt.Sprintf("[%d lines of stderr not shown]", s.skipped),
+		}})
+		s.skipped = 0
+	}
+	s.notice(harness.NoticeDebug, harness.NoticeStderr, line)
 }
 
 // finish runs once stdout has ended: it waits for stderr and the exit,
@@ -341,14 +370,21 @@ func (s *Session) drainStderr() {
 // about 40 ms even mid-turn, and records a turn cut that way as
 // interrupted (P0); so after Close a running turn ends interrupted, and
 // any other end of a running turn is a failure.
+//
+// Stderr and the exit are waited for in bounded steps (endWithin): a
+// harness that does not close stderr and exit within exitGrace is killed,
+// and the pipes are closed when a process it started still holds stderr
+// exitGrace after that. The pipes are closed in the end in every case.
 func (s *Session) finish() {
-	select {
-	case <-s.stderrDone:
-	case <-time.After(exitGrace):
-		s.kill()
+	var exit error
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
 		<-s.stderrDone
-	}
-	exit := s.pipe.Wait()
+		exit = s.pipe.Wait()
+	}()
+	endWithin(exited, s.grace, s.kill, s.pipe)
+	s.pipe.Close()
 
 	s.mu.Lock()
 	s.ended = true
@@ -506,7 +542,7 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		if err := decode(&n); err != nil {
 			return true, err
 		}
-		s.emit(harness.Event{Delta: &harness.Delta{Item: n.ItemID, Field: deltaField(m.Method), Text: n.Delta}})
+		s.delta(n.ItemID, deltaField(m.Method), n.Delta)
 	case noteTokenUsage:
 		var n tokenUsageNote
 		if err := decode(&n); err != nil {
@@ -541,6 +577,26 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		return false, nil
 	}
 	return true, nil
+}
+
+// delta passes a piece of an item's text or output on, and takes it into
+// the item's snapshot as the consumer does, so that the interrupted
+// snapshot the turn's end makes of a running item keeps what the stream
+// showed. A later item/completed still replaces the snapshot whole. mu is
+// held.
+func (s *Session) delta(id string, field harness.DeltaField, text string) {
+	if t := s.cur; t != nil {
+		if it, ok := t.items.Get(id); ok {
+			switch field {
+			case harness.FieldText, harness.FieldThinking:
+				it.Text += text
+			case harness.FieldOutput:
+				it.Output += text
+			}
+			t.items.Put(it)
+		}
+	}
+	s.emit(harness.Event{Delta: &harness.Delta{Item: id, Field: field, Text: text}})
 }
 
 // deltaField is the field a delta notification appends to.
@@ -776,11 +832,15 @@ func userInputs(in harness.Input) []userInput {
 //     turn's end lists it in Covers when that turn started with another
 //     ref;
 //   - Now during a turn holds the message first in line and interrupts the
-//     running turn, so it runs next: "interrupt and send".
+//     running turn, so it runs next: "interrupt and send". An error means
+//     that the message will not run (interruptAndSend).
 //
 // A message sent while a turn/start is in flight is held, whatever its
-// delivery.
+// delivery. A ctx that has ended already sends nothing.
 func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if !in.Delivery.Valid() {
 		return "", fmt.Errorf("codex: unknown delivery %q", in.Delivery)
 	}
@@ -814,7 +874,19 @@ func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, 
 		}
 		return harness.TurnRef(r.Turn.ID), nil
 	case t != nil && in.Delivery == harness.Steer:
-		c, err := s.startCall(methodTurnSteer, turnSteerParams{ThreadID: s.info.ID, ExpectedTurnID: t.id, Input: userInputs(in)}, nil)
+		// The steered turn's Covers take the ref as the reader handles the
+		// answer, before the notification after it can end the turn.
+		c, err := s.startCall(methodTurnSteer, turnSteerParams{ThreadID: s.info.ID, ExpectedTurnID: t.id, Input: userInputs(in)},
+			func(result json.RawMessage, err error) {
+				var r turnSteerResponse
+				if err != nil || json.Unmarshal(result, &r) != nil || r.TurnID == "" {
+					return
+				}
+				ref := harness.TurnRef(r.TurnID)
+				if s.cur == t && string(ref) != t.ref && !slices.Contains(t.covers, ref) {
+					t.covers = append(t.covers, ref)
+				}
+			})
 		s.mu.Unlock()
 		if err != nil {
 			return "", err
@@ -827,33 +899,73 @@ func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, 
 		if err := json.Unmarshal(raw, &r); err != nil || r.TurnID == "" {
 			return "", fmt.Errorf("codex: turn/steer answered without a turn: %s", raw)
 		}
-		ref := harness.TurnRef(r.TurnID)
-		s.mu.Lock()
-		if s.cur == t && string(ref) != t.ref && !slices.Contains(t.covers, ref) {
-			t.covers = append(t.covers, ref)
-		}
-		s.mu.Unlock()
-		return ref, nil
+		return harness.TurnRef(r.TurnID), nil
 	case t != nil && in.Delivery == harness.Now:
-		ref := s.ids()
-		s.held = append([]heldMsg{{ref: ref, in: in}}, s.held...)
-		var c *call
-		var err error
-		if !t.interrupting {
-			t.interrupting = true
-			c, err = s.startCall(methodTurnInterrupt, turnInterruptParams{ThreadID: s.info.ID, TurnID: t.id}, nil)
-		}
-		s.mu.Unlock()
-		if err == nil && c != nil {
-			_, err = s.await(ctx, c)
-		}
-		return harness.TurnRef(ref), err
+		return s.interruptAndSend(ctx, t, in)
 	default:
 		ref := s.ids()
 		s.held = append(s.held, heldMsg{ref: ref, in: in})
 		s.mu.Unlock()
 		return harness.TurnRef(ref), nil
 	}
+}
+
+// interruptAndSend holds a message first in line and interrupts the
+// running turn t, so that the message runs next. mu is held on entry and
+// released.
+//
+// Send reports an error only when the message will not run: when Codex
+// refuses the interrupt, the message is taken back out of the queue as the
+// reader handles the refusal, before a turn/completed after it can start
+// it, and the turn may be interrupted again. A message that the end of the
+// turn has started meanwhile counts as sent. A ctx that ends before the
+// answer takes the message back too, unless it has started.
+func (s *Session) interruptAndSend(ctx context.Context, t *turn, in harness.Input) (harness.TurnRef, error) {
+	ref := s.ids()
+	s.held = append([]heldMsg{{ref: ref, in: in}}, s.held...)
+	if t.interrupting {
+		s.mu.Unlock()
+		return harness.TurnRef(ref), nil // the interrupt in flight lets it run next
+	}
+	t.interrupting = true
+	var withdrawn bool // set under mu by the reader when the refusal took the message back
+	c, err := s.startCall(methodTurnInterrupt, turnInterruptParams{ThreadID: s.info.ID, TurnID: t.id}, func(_ json.RawMessage, err error) {
+		if err == nil {
+			return
+		}
+		if s.cur == t {
+			t.interrupting = false
+		}
+		withdrawn = s.withdraw(ref)
+	})
+	if err != nil {
+		t.interrupting = false
+		s.withdraw(ref)
+		s.mu.Unlock()
+		return "", err
+	}
+	s.mu.Unlock()
+	_, err = s.await(ctx, c)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case err == nil:
+		return harness.TurnRef(ref), nil
+	case withdrawn || s.withdraw(ref):
+		return "", err
+	}
+	return harness.TurnRef(ref), nil // the message has started; only the interrupt failed
+}
+
+// withdraw takes a held message out of the queue and reports whether it
+// was still there. mu is held.
+func (s *Session) withdraw(ref string) bool {
+	i := slices.IndexFunc(s.held, func(h heldMsg) bool { return h.ref == ref })
+	if i < 0 {
+		return false
+	}
+	s.held = slices.Delete(s.held, i, i+1)
+	return true
 }
 
 // Interrupt asks Codex to end the running turn with turn/interrupt and
@@ -880,7 +992,14 @@ func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
 		return nil
 	}
 	t.interrupting = true
-	c, err := s.startCall(methodTurnInterrupt, turnInterruptParams{ThreadID: s.info.ID, TurnID: t.id}, nil)
+	c, err := s.startCall(methodTurnInterrupt, turnInterruptParams{ThreadID: s.info.ID, TurnID: t.id}, func(_ json.RawMessage, err error) {
+		if err != nil && s.cur == t {
+			t.interrupting = false // a refused interrupt leaves the turn running
+		}
+	})
+	if err != nil {
+		t.interrupting = false
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return err
@@ -970,8 +1089,10 @@ func (s *Session) Complete(ctx context.Context, prefix string) ([]string, error)
 }
 
 // Close ends the session: stdin is closed after the lines already queued,
-// Codex ends by itself, and is killed when it has not within exitGrace.
-// Close returns once the reader has finished; the events still queued are
+// Codex ends by itself, and is killed when it has not within exitGrace;
+// when the reader has still not finished exitGrace after the kill (a
+// process Codex started holds its stdout), the pipes are closed. Close
+// returns once the reader has finished; the events still queued are
 // delivered while the consumer reads them. Close may be called more than
 // once.
 func (s *Session) Close() error {
@@ -986,12 +1107,7 @@ func (s *Session) Close() error {
 		s.stopping = true
 		s.econd.Broadcast()
 		s.emu.Unlock()
-		select {
-		case <-s.done:
-		case <-time.After(exitGrace):
-			s.kill()
-			<-s.done
-		}
+		endWithin(s.done, s.grace, s.kill, s.pipe)
 	})
 	return nil
 }

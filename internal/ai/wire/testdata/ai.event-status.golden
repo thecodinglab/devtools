@@ -1,0 +1,8 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 15,
+    "kind": "status",
+    "status": "idle"
+  }
+}

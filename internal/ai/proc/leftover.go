@@ -13,21 +13,30 @@ import (
 
 // A host killed outright leaves its harness behind when the harness
 // ignores EOF; macOS has no Pdeathsig. The run file records the harness's
-// pid and argv, and the next host of the same conversation ends a harness
-// that is still there (section 2 of the plan). A pid alone is not enough:
-// by then the system may have handed it to another process. So a leftover
-// is a process with the recorded pid whose command line is the recorded
-// one, and nothing else is ever signalled.
+// pid, start time and argv, and the next host of the same conversation ends
+// a harness that is still there (section 2 of the plan). A pid alone is not
+// enough: by then the system may have handed it to another process. Nor is
+// a pid with its argv: every Codex runs "codex app-server", so a pid handed
+// to another conversation's Codex has the recorded argv too. So a leftover
+// is a process with the recorded pid, the recorded start time
+// (platform.StartTime) and the recorded command line, checked again right
+// before every signal, and nothing else is ever signalled.
 
 // pollEvery is how often EndLeftover looks whether the leftover is gone.
 const pollEvery = 10 * time.Millisecond
 
 // FindLeftover looks pid up in the process table (platform.Procs) and
-// reports whether it runs argv, the command line a host started a harness
-// with. See matchArgv for what counts as the same command line.
-func FindLeftover(pid int, argv []string) (platform.Proc, bool, error) {
-	if pid <= 1 || len(argv) == 0 {
+// reports whether it is the process a host started a harness as: started
+// at start (platform.StartTime) and running argv (see matchArgv for what
+// counts as the same command line). A start time of 0, which a host
+// records when it could not read one, names no process: without it a pid
+// reused by a process with the same command line would pass.
+func FindLeftover(pid int, start int64, argv []string) (platform.Proc, bool, error) {
+	if pid <= 1 || start == 0 || len(argv) == 0 {
 		return platform.Proc{}, false, nil
+	}
+	if now, err := platform.StartTime(pid); err != nil || now != start {
+		return platform.Proc{}, false, nil // gone, or another process now
 	}
 	procs, err := platform.Procs()
 	if err != nil {
@@ -55,39 +64,38 @@ func matchArgv(args, argv []string) bool {
 	return filepath.Base(args[off]) == filepath.Base(argv[0]) && slices.Equal(args[off+1:], argv[1:])
 }
 
-// EndLeftover ends the process pid when it runs argv (FindLeftover) and
-// reports whether it did; a process with another command line is left
-// alone. The leftover's stdin is closed already, since its host is gone,
-// so the sequence starts at SIGTERM: to its process group when it leads
-// one (a harness does, from its setsid), to it alone otherwise; then at
-// most b.Term for it to go, then SIGKILL after its command line is checked
-// once more, and at most reapBound for it to go. ESRCH and EPERM from kill
-// mean gone or going.
-func EndLeftover(pid int, argv []string, b Budget) (bool, error) {
-	pr, ok, err := FindLeftover(pid, argv)
-	if err != nil || !ok {
-		return false, err
-	}
-	signal := func(sig syscall.Signal) error {
+// EndLeftover ends the process pid when it is the harness started at
+// start with argv (FindLeftover) and reports whether it did; any other
+// process is left alone. The leftover's stdin is closed already, since its
+// host is gone, so the sequence starts at SIGTERM: to its process group
+// when it leads one (a harness does, from its setsid), to it alone
+// otherwise; then at most b.Term for it to go, then SIGKILL, and at most
+// reapBound for it to go. The process is looked up again right before
+// each signal, since the pid may have been handed out anew in between.
+// ESRCH and EPERM from kill mean gone or going.
+func EndLeftover(pid int, start int64, argv []string, b Budget) (bool, error) {
+	signal := func(sig syscall.Signal) (bool, error) {
+		pr, ok, err := FindLeftover(pid, start, argv)
+		if err != nil || !ok {
+			return false, err
+		}
 		if pr.Pgid == pid {
-			return signalGroup(pid, sig)
+			return true, signalGroup(pid, sig)
 		}
 		if err := syscall.Kill(pid, sig); err != nil && !goneOrGoing(err) {
-			return fmt.Errorf("proc: %v to %d: %w", sig, pid, err)
+			return true, fmt.Errorf("proc: %v to %d: %w", sig, pid, err)
 		}
-		return nil
+		return true, nil
 	}
-	if err := signal(syscall.SIGTERM); err != nil {
-		return true, err
+	if ok, err := signal(syscall.SIGTERM); err != nil || !ok {
+		return ok, err
 	}
 	if waitGone(pid, b.Term) {
 		return true, nil
 	}
-	// The wait was long enough for the pid to be reused; look again.
-	if _, ok, err := FindLeftover(pid, argv); err != nil || !ok {
-		return true, err
-	}
-	if err := signal(syscall.SIGKILL); err != nil {
+	if ok, err := signal(syscall.SIGKILL); err != nil || !ok {
+		// Not the leftover any more: it went during the wait, and the pid
+		// belongs to another process now.
 		return true, err
 	}
 	if !waitGone(pid, reapBound) {

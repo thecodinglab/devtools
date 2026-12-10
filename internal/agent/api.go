@@ -4,6 +4,8 @@
 //
 // This file is the contract (P2-00) and is read-only for the package that
 // implements it (P2-05): Tracker, Set, Rank and Rollup are written there.
+// Adding a Kind is the one change it takes from elsewhere: AI came with
+// devtools ai (section 6 of docs/ai-plan.md).
 package agent
 
 import "time"
@@ -14,6 +16,9 @@ type Kind string
 const (
 	Claude Kind = "claude"
 	Codex  Kind = "codex"
+	// AI is the host of a devtools ai conversation (devtools ai, devtools
+	// ai resume <id>). Its status comes from its OSC 7501 reports only.
+	AI Kind = "ai"
 )
 
 // Status is what an agent is doing.

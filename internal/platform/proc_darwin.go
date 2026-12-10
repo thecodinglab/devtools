@@ -43,6 +43,18 @@ func Cwd(pid int) (string, error) {
 	return "", ErrUnsupported
 }
 
+func startTime(pid int) (int64, error) {
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return 0, err
+	}
+	if int(kp.Proc.P_pid) != pid {
+		return 0, unix.ESRCH
+	}
+	tv := kp.Proc.P_starttime
+	return int64(tv.Sec)*1_000_000 + int64(tv.Usec), nil
+}
+
 func parentOf(pid int) (int, error) {
 	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
 	if err != nil {

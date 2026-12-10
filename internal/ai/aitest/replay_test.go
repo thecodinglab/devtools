@@ -372,3 +372,124 @@ func ownIDs(t *testing.T, p *Pipe, recorded, line string, renamed map[string]boo
 	walk(n, false)
 	return n.json()
 }
+
+func TestABarrierHoldsTheNextClientLineBackUntilTheLinesAboveArePlayed(t *testing.T) {
+	lines := []string{
+		`> {"type":"user","message":{"content":"first"}}`,
+		`# {"pause":"50ms"}`,
+		`< {"type":"result"}`,
+		`# {"barrier":true}`,
+		`< {"type":"command_lifecycle","state":"completed"}`,
+		`> {"type":"user","message":{"content":"queued"}}`,
+		`< {"type":"result"}`,
+	}
+	both := `{"type":"user","message":{"content":"first"}}` + "\n" + `{"type":"user","message":{"content":"queued"}}` + "\n"
+
+	// A driver that writes the queued message with the first one, before
+	// the result, fails at the barrier.
+	rec := &recorder{TB: t}
+	p := start(t, NewReplay(rec, parse(t, lines...)))
+	if _, err := io.WriteString(p, both); !errors.Is(err, ErrBroken) {
+		t.Fatalf("writing past the barrier = %v, want ErrBroken", err)
+	}
+	if msg := rec.messages(); !strings.Contains(msg, "test.ndjson:4: the client wrote line 6 before the harness reached the barrier") {
+		t.Fatalf("the failure does not name the barrier:\n%s", msg)
+	}
+
+	// One that writes it after reading the result passes.
+	p = start(t, NewReplay(t, parse(t, lines...)))
+	io.WriteString(p, `{"type":"user","message":{"content":"first"}}`+"\n")
+	br := bufio.NewReader(p)
+	if got := readLine(t, br); got != `{"type":"result"}` {
+		t.Fatalf("first line %s", got)
+	}
+	if _, err := io.WriteString(p, `{"type":"user","message":{"content":"queued"}}`+"\n"); err != nil {
+		t.Fatalf("writing after the result: %v", err)
+	}
+	p.CloseWrite()
+	io.ReadAll(br)
+	if err := p.Wait(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without the barrier, the client may write ahead, as to a real stdin.
+	var free []string
+	for _, l := range lines {
+		if !strings.Contains(l, "barrier") {
+			free = append(free, l)
+		}
+	}
+	p = start(t, NewReplay(t, parse(t, free...)))
+	if _, err := io.WriteString(p, both); err != nil {
+		t.Fatalf("writing ahead without a barrier: %v", err)
+	}
+	p.CloseWrite()
+	io.ReadAll(p)
+	if err := p.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestABrokenReplayEndsAtOnceDuringAPause(t *testing.T) {
+	waitBriefly := func(t *testing.T, what string, f func() error) error {
+		t.Helper()
+		ch := make(chan error, 1)
+		go func() { ch <- f() }()
+		select {
+		case err := <-ch:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s still waits for the pause", what)
+		}
+		return nil
+	}
+	for _, c := range []struct {
+		name    string
+		breakIt func(p *Pipe)
+	}{
+		{"an unexpected line", func(p *Pipe) {
+			if _, err := io.WriteString(p, "{\"b\":2}\n"); !errors.Is(err, ErrBroken) {
+				t.Fatalf("Write = %v, want ErrBroken", err)
+			}
+		}},
+		{"stdin closed early", func(p *Pipe) { p.CloseWrite() }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rec := &recorder{TB: t}
+			p := start(t, NewReplay(rec, parse(t, `# {"pause":"1h"}`, `# stderr later`, `< {"x":1}`, `> {"a":1}`)))
+			c.breakIt(p)
+			var exit *harness.ExitError
+			if err := waitBriefly(t, "Wait", p.Wait); !errors.As(err, &exit) || exit.Code != 1 || exit.Signal != "" {
+				t.Fatalf("Wait = %v, want exit code 1, not killed", err)
+			}
+			if err := waitBriefly(t, "the stderr reader", func() error {
+				_, err := io.ReadAll(p.Stderr())
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !rec.Failed() {
+				t.Fatal("the broken replay did not fail the test")
+			}
+		})
+	}
+}
+
+func TestClosingStdinAfterAnUnterminatedLineFails(t *testing.T) {
+	rec := &recorder{TB: t}
+	p := start(t, NewReplay(rec, parse(t, `> {"a":1}`, `< {"ok":1}`)))
+	if _, err := io.WriteString(p, "{\"a\":1}\n{\"extra\":1}"); err != nil {
+		t.Fatal(err)
+	}
+	p.CloseWrite()
+	io.ReadAll(p)
+	if err := p.Wait(); err == nil {
+		t.Fatal("Wait reports success after trailing input")
+	}
+	if msg := rec.messages(); !strings.Contains(msg, `closed stdin after a line without a newline:`) || !strings.Contains(msg, `{"extra":1}`) {
+		t.Fatalf("the failure does not name the trailing input:\n%s", msg)
+	}
+	if w := p.Written(); len(w) != 2 || w[1] != `{"extra":1}` {
+		t.Fatalf("written %q", w)
+	}
+}

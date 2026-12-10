@@ -42,7 +42,10 @@ var ErrNotReaped = errors.New("proc: the harness was not reaped after SIGKILL")
 //     reapBound.
 //
 // Each step is skipped once the harness is reaped. ESRCH and EPERM from
-// kill mean "gone or going" and the reap decides. Stop returns what Wait
+// kill mean "gone or going" and the reap decides. However the harness
+// ends, the processes it left in its group are sent SIGKILL before it is
+// reaped (see reap), so none of them outlives Stop holding its stdout or
+// stderr open. Stop returns what Wait
 // returns: nil for exit code 0, a *harness.ExitError otherwise, so the
 // caller can tell a harness that ended on EOF from one that had to be
 // killed.

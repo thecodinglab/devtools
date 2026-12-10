@@ -9,10 +9,13 @@
 // also reaches the processes the harness started in it (its MCP servers).
 // The host decides when the harness ends, with the bounded sequence of Stop.
 //
-// A Process is reaped by a goroutine of its own as soon as it exits, and
-// from then on its group is never signalled again: the pid is free for the
-// system to hand out, and a signal to the group of that id could reach a
-// process that is not ours.
+// A Process is watched by a goroutine of its own. When the harness exits,
+// the goroutine kills what is left of its group (an MCP server that
+// ignores the harness's end and would hold its stdout or stderr open) while
+// the harness is a zombie that keeps the group's id taken, and then reaps
+// it, under the same lock as every signal. From then on the group is never
+// signalled again: the pid is free for the system to hand out, and a
+// signal to the group of that id could reach a process that is not ours.
 package proc
 
 import (
@@ -26,6 +29,8 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 
 	"devtools/internal/ai/harness"
 )
@@ -135,7 +140,8 @@ func Start(ctx context.Context, argv, env []string, dir string) (*Process, error
 
 // lookPath finds a program named without a slash in the PATH of env (the
 // last PATH entry of env wins, as exec does), or in the host's PATH when env
-// is nil. A name with a slash is returned as it is.
+// is nil: the first that this process may execute. A name with a slash is
+// returned as it is.
 func lookPath(file string, env []string) (string, error) {
 	if strings.Contains(file, "/") {
 		return file, nil
@@ -154,11 +160,23 @@ func lookPath(file string, env []string) (string, error) {
 			continue
 		}
 		p := filepath.Join(dir, file)
-		if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0 {
+		if executable(p) {
 			return p, nil
 		}
 	}
 	return "", fmt.Errorf("proc: %s: %w", file, exec.ErrNotFound)
+}
+
+// executable reports whether path is a regular file this process may
+// execute: an execute bit for another owner or group is not enough, so a
+// file only they may run does not hide a working program later on PATH.
+// The check uses the effective ids (AT_EACCESS), as exec.LookPath does.
+func executable(path string) bool {
+	st, err := os.Stat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Mode()&0o111 == 0 {
+		return false
+	}
+	return unix.Faccessat(unix.AT_FDCWD, path, unix.X_OK, unix.AT_EACCESS) == nil
 }
 
 // Process is a started harness, a harness.Pipe.
@@ -173,8 +191,9 @@ type Process struct {
 	reaped chan struct{} // closed once the process is reaped and exit is set
 	exit   error         // what Wait returns; written before reaped is closed
 
-	// mu orders the signals against the reap: gone is set, under mu, right
-	// after the reap, and no signal is sent once it is set.
+	// mu orders the signals against the reap: the reap happens under mu
+	// and sets gone, and no signal is sent once it is set, so a signal
+	// never goes out while the group's id is free.
 	mu   sync.Mutex
 	gone bool
 
@@ -184,13 +203,37 @@ type Process struct {
 
 var _ harness.Pipe = (*Process)(nil)
 
-// reap waits for the process to exit, records how it ended, and stops the
-// context's watch.
+// reapHook, when set by a test, runs under mu between the exit of the
+// harness and its reap.
+var reapHook func(pid int)
+
+// reap waits for the process to exit, kills what is left of its group,
+// reaps it, records how it ended, and stops the context's watch.
+//
+// The harness's exit is seen without reaping it (waitExited): as a zombie
+// it keeps its pid, and with it the group's id, from being handed out, so
+// the SIGKILL to the group reaches only the processes the harness left in
+// it. The reap and gone follow under the same lock, so no Signal falls
+// between them. Where the exit cannot be seen that way, the process is
+// reaped first, and gone is set right after.
 func (p *Process) reap(stopWatch func() bool) {
-	err := p.cmd.Wait()
-	p.mu.Lock()
-	p.gone = true
-	p.mu.Unlock()
+	var err error
+	if waitExited(p.pid) {
+		p.mu.Lock()
+		// The harness is gone; what it started in its group goes with it.
+		signalGroup(p.pid, syscall.SIGKILL)
+		if reapHook != nil {
+			reapHook(p.pid)
+		}
+		err = p.cmd.Wait()
+		p.gone = true
+		p.mu.Unlock()
+	} else {
+		err = p.cmd.Wait()
+		p.mu.Lock()
+		p.gone = true
+		p.mu.Unlock()
+	}
 	stopWatch()
 	p.exit = exitError(err)
 	close(p.reaped)

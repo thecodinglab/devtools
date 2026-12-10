@@ -89,6 +89,10 @@ type Driver struct {
 	// Debug keeps the unknown messages in a ring as well as counting
 	// them; New sets it from DEVTOOLS_AI_DEBUG.
 	Debug bool
+
+	// initTimeout and exitGrace replace the constants of the same names
+	// when set, for the tests.
+	initTimeout, exitGrace time.Duration
 }
 
 // New returns the driver of the codex on PATH.
@@ -106,6 +110,20 @@ func (d *Driver) ids() harness.IDs {
 		return harness.RandomIDs()
 	}
 	return d.IDs
+}
+
+func (d *Driver) initWait() time.Duration {
+	if d.initTimeout > 0 {
+		return d.initTimeout
+	}
+	return initTimeout
+}
+
+func (d *Driver) exitWait() time.Duration {
+	if d.exitGrace > 0 {
+		return d.exitGrace
+	}
+	return exitGrace
 }
 
 func (d *Driver) program() string {
@@ -135,14 +153,18 @@ func (d *Driver) initializeParams() initializeParams {
 // account/read, and reports the version, the login and the models with
 // their efforts (hidden models left out). A version below MinVersion is
 // refused with a *harness.VersionError; one newer than TestedVersion is
-// reported with Info.Provisional set. The process is ended by closing its
-// stdin, and killed when it has not exited exitGrace later or the probe
-// took longer than initTimeout.
+// reported with Info.Provisional set. A probe that takes longer than
+// initTimeout kills the process and closes its pipes. Otherwise the
+// process is ended by closing its stdin and is given exitGrace to close
+// its output and exit; then it is killed, and when another exitGrace
+// passes without that (a process it started holds a pipe), the pipes are
+// closed. The pipes are closed in the end in every case.
 func (d *Driver) Probe(ctx context.Context, sp harness.Spawner) (harness.Info, error) {
 	p, err := sp.Start(ctx, Argv(d.program()), d.Env, d.ProbeDir)
 	if err != nil {
 		return harness.Info{}, err
 	}
+	defer p.Close()
 	stderrDone := make(chan struct{})
 	go func() {
 		defer close(stderrDone)
@@ -150,24 +172,54 @@ func (d *Driver) Probe(ctx context.Context, sp harness.Spawner) (harness.Info, e
 			io.Copy(io.Discard, r)
 		}
 	}()
-	timer := time.AfterFunc(initTimeout, func() { p.Kill() })
-	info, perr := d.probe(p)
-	timer.Stop()
-	p.CloseWrite()
-	stdoutDone := make(chan struct{})
-	go func() {
-		defer close(stdoutDone)
-		io.Copy(io.Discard, p)
-	}()
-	select {
-	case <-stdoutDone:
-	case <-time.After(exitGrace):
+	timer := time.AfterFunc(d.initWait(), func() {
 		p.Kill()
-		<-stdoutDone
+		p.Close() // a process the harness started may hold its stdout
+	})
+	info, perr := d.probe(p)
+	if !timer.Stop() && perr != nil {
+		perr = fmt.Errorf("codex: no answer within %v: %w", d.initWait(), perr)
 	}
-	<-stderrDone
-	p.Wait() // the probe has what it needs; how codex exits does not matter
+	p.CloseWrite()
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		io.Copy(io.Discard, p)
+		<-stderrDone
+		p.Wait() // the probe has what it needs; how codex exits does not matter
+	}()
+	endWithin(exited, d.exitWait(), func() { p.Kill() }, p)
 	return info, perr
+}
+
+// endWithin waits for done, the end of a harness's output and exit, in
+// bounded steps: exitGrace for the harness to end by itself, then a kill
+// and exitGrace again, then the parent's ends of the pipes are closed,
+// which ends the reads a process the harness started, and that outlived
+// it, still holds open. Kill does nothing once the harness is reaped, so
+// only closing the pipes wakes those reads.
+func endWithin(done <-chan struct{}, grace time.Duration, kill func(), p harness.Pipe) {
+	if within(done, grace) {
+		return
+	}
+	kill()
+	if within(done, grace) {
+		return
+	}
+	p.Close()
+	<-done
+}
+
+// within waits at most d for done and reports whether it was closed.
+func within(done <-chan struct{}, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 // probe is the conversation of a probe, one call at a time.
@@ -306,7 +358,7 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 		return nil, err
 	}
 	s := newSession(d, p, o)
-	ictx, cancel := context.WithTimeout(ctx, initTimeout)
+	ictx, cancel := context.WithTimeout(ctx, d.initWait())
 	defer cancel()
 	fail := func(err error) (harness.Session, error) {
 		s.kill()

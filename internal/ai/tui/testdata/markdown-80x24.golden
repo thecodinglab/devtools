@@ -1,0 +1,43 @@
+size 80x24 cursor 0,0 hidden
+   ──────────────────────|
+   small │ 1.2ms  │ 0.8ms|
+   large │ 140ms  │ 61ms|
+|
+   · fewer allocations|
+   · one pass|
+     · nested item|
+|
+   go|
+    // Parse reads a config.|
+    func Parse(src string) (*Config, error) {|
+        if src == "" {|
+            return nil, errEmpty|
+        }|
+        return parse(src, 0)|
+    }|
+|
+   ────────────────────────────────────────────────────────────────────────────|
+|
+   Done.|
+╭──────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message. Enter sends it, shift+enter starts a new line.            │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5            ──────── 21% context · $0.42|
+styles
+8 3 2 p8
+9 4 24 p8
+10 4 4 p4
+10 9 5 bold
+10 19 6 italic p4
+10 29 6 italic p4
+10 37 5 italic p4
+11 8 2 p4
+11 18 2 bold
+12 12 6 p4
+12 19 3 p3
+14 8 6 p4
+14 15 5 bold
+14 26 1 p3
+21 2 1 p4
+23 10 11 bold
+23 51 2 p4

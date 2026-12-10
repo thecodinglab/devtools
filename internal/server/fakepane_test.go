@@ -426,6 +426,15 @@ func setProcs(t *testing.T, procs ...platform.Proc) {
 	})
 }
 
+// fakeStart is the start time of a process (procStart): one of its own
+// for every pid of the fake table, the real one for any other.
+func fakeStart(pid int) (int64, error) {
+	if pid >= fakePidBase {
+		return int64(pid)*1000 + 7, nil
+	}
+	return platform.StartTime(pid)
+}
+
 func tableReads() int {
 	fakeTable.mu.Lock()
 	defer fakeTable.mu.Unlock()

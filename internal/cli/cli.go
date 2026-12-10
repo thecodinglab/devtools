@@ -108,6 +108,7 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 		serverCommand(a, stdout),
 		bridgeCommand(),
 		versionCommand(stdout),
+		aiCommand(a),
 	)
 	return cmd
 }

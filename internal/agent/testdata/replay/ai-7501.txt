@@ -1,0 +1,34 @@
+# fixture ai-7501: the host of devtools ai in a pane, as internal/ai/tui
+# writes its status (OSC 7501 state=working, state=blocked:kind=question
+# and state=idle through bubbletea's ProgramStatus, the title with OSC 2).
+# Synthetic: the reports are those the view writes for a conversation with
+# one turn, a question it asks, a second turn and the view quitting; the
+# times are typical of the fake harness of the e2e tests, not a recording.
+# Columns: ms, input kind, value, expected tracker status after the input.
+# The title never moves the status of an ai pane: reports are its only
+# source, from the view's first frame on.
+0      proc    devtools [devtools ai]                         unknown
+5      title   "devtools ai"                                   unknown
+5      report  idle/                                           idle
+1200   report  working/                                        working
+1210   title   "fix the parser"                                working
+2400   report  blocked/question                                blocked
+2410   title   "◐ fix the parser"                              blocked
+3100   report  working/                                        working
+4000   report  idle/                                           working
+4500   tick    -                                               done
+5000   report  working/                                        working
+5800   report  idle/                                           working
+6000   report  working/                                        working
+7000   report  idle/                                           working
+7500   tick    -                                               done
+8000   report  idle/                                           done
+8100   proc    (no match)                                      done
+9100   proc    (no match)                                      gone
+# The same conversation resumed after a restart, by the command the
+# server's resume runs in the pane's shell.
+10000  proc    devtools [devtools ai resume 6f1c2b9e-3d4a-4f5b-8c6d-7e8f9a0b1c2d]   unknown
+10005  report  idle/                                           idle
+11000  report  working/                                        working
+11500  report  blocked/question                                blocked
+12000  proc    devtools [devtools ai resume 6f1c2b9e-3d4a-4f5b-8c6d-7e8f9a0b1c2d]   blocked

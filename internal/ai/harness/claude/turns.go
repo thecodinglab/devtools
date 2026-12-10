@@ -21,6 +21,12 @@ type turn struct {
 	blocks       map[int]string // the stream's content blocks by index: "text", "thinking" or a tool_use id
 	streamMsg    string         // the id of the message being streamed
 	interrupting bool           // the driver has sent interrupt during this turn
+
+	// streamed holds, by item, the text the consumer has from the last
+	// snapshot and the deltas after it, for the items whose deltas came
+	// after their last snapshot; a snapshot takes it in (current), so
+	// that it never drops text the consumer already shows.
+	streamed map[string][]byte
 }
 
 // message is one assistant message of the turn.
@@ -44,19 +50,94 @@ func (t *turn) msg(id string) *message {
 
 // startTurn starts a turn and emits its start. mu is held.
 func (s *Session) startTurn(id, ref string) *turn {
-	s.cur = &turn{id: id, ref: ref, msgs: map[string]*message{}, blocks: map[int]string{}}
+	s.cur = &turn{id: id, ref: ref, msgs: map[string]*message{}, blocks: map[int]string{}, streamed: map[string][]byte{}}
 	s.emit(harness.Event{Turn: &harness.Turn{ID: id, Ref: harness.TurnRef(ref), Phase: harness.TurnStarted}})
 	return s.cur
 }
 
-// running returns the running turn. Content that arrives while none runs,
-// which no recording shows, gets a turn of its own without a ref, so that
-// no item is left outside a turn. mu is held.
+// running returns the running turn. Content that arrives while none runs
+// belongs to the message claude runs next: the first pending one when its
+// command_lifecycle "started" did not come first. Content with no message
+// pending, which no recording shows, gets a turn of its own without a
+// ref, so that no item is left outside a turn. mu is held.
 func (s *Session) running() *turn {
 	if s.cur == nil {
+		if len(s.pending) > 0 {
+			return s.promote(0)
+		}
 		return s.startTurn(s.ids(), "")
 	}
 	return s.cur
+}
+
+// busy tells whether claude runs a turn or has written messages to run.
+// mu is held.
+func (s *Session) busy() bool { return s.cur != nil || len(s.pending) > 0 }
+
+// turnID is the turn a message written now joins: the running one, or the
+// one claude runs next, where promote moves it should claude run another
+// first. mu is held and busy is true.
+func (s *Session) turnID() string {
+	if s.cur != nil {
+		return s.cur.id
+	}
+	return s.pending[0].ref
+}
+
+// promote starts the turn of the pending message at i, which claude has
+// started: its id is the message's uuid, unless an earlier turn of that id
+// ended without it. Every pending user item moves to that turn. mu is
+// held.
+func (s *Session) promote(i int) *turn {
+	p := s.pending[i]
+	id := p.ref
+	if p.ran {
+		id = s.ids()
+	}
+	t := s.startTurn(id, p.ref)
+	t.interrupting = s.interruptNext
+	s.interruptNext = false
+	for i := range s.pending {
+		s.pending[i].item.Turn = t.id
+		s.emitItem(s.pending[i].item)
+	}
+	return t
+}
+
+// current returns the snapshot of an item with the text the consumer has
+// from its deltas taken in, and records it. mu is held.
+func (t *turn) current(id string) (harness.Item, bool) {
+	it, ok := t.items.Get(id)
+	if !ok {
+		return it, false
+	}
+	if b, ok := t.streamed[id]; ok {
+		it.Text = string(b)
+		delete(t.streamed, id)
+		t.items.Put(it)
+	}
+	return it, true
+}
+
+// fold takes the streamed text of every item into its snapshot, before
+// the turn's end closes them. mu is held.
+func (s *Session) fold(t *turn) {
+	for _, id := range slices.Sorted(maps.Keys(t.streamed)) {
+		t.current(id)
+	}
+}
+
+// delta passes a piece of streamed text on and keeps it with its item,
+// whose snapshots then carry it. mu is held.
+func (s *Session) delta(t *turn, id string, field harness.DeltaField, text string) {
+	if it, ok := t.items.Get(id); ok {
+		b, ok := t.streamed[id]
+		if !ok {
+			b = []byte(it.Text)
+		}
+		t.streamed[id] = append(b, text...)
+	}
+	s.emit(harness.Event{Delta: &harness.Delta{Item: id, Field: field, Text: text}})
 }
 
 // handle handles one line of stdout. Frames the driver does not know, or
@@ -206,9 +287,12 @@ func (s *Session) onControlResponse(r controlResponse) {
 	if r.RequestID == s.initID {
 		s.onInitialize(r)
 	}
-	if ch := s.waiters[r.RequestID]; ch != nil {
+	if w := s.waiters[r.RequestID]; w != nil {
 		delete(s.waiters, r.RequestID)
-		ch <- r
+		if w.apply != nil && r.Subtype == "success" {
+			w.apply(r.Response)
+		}
+		w.ch <- r
 	}
 }
 
@@ -269,7 +353,7 @@ func (s *Session) onStream(f streamFrame) {
 		case "text":
 			s.ensureAgent(t, m)
 			if m.streamTexts > 0 {
-				s.emit(harness.Event{Delta: &harness.Delta{Item: m.id, Field: harness.FieldText, Text: textSeparator}})
+				s.delta(t, m.id, harness.FieldText, textSeparator)
 			}
 			m.streamTexts++
 			t.blocks[ev.Index] = "text"
@@ -290,9 +374,9 @@ func (s *Session) onStream(f streamFrame) {
 		}
 		switch {
 		case d.Type == "text_delta" && d.Text != "" && t.blocks[ev.Index] == "text":
-			s.emit(harness.Event{Delta: &harness.Delta{Item: msgID, Field: harness.FieldText, Text: d.Text}})
+			s.delta(t, msgID, harness.FieldText, d.Text)
 		case d.Type == "thinking_delta" && d.Thinking != "" && t.blocks[ev.Index] == "thinking":
-			s.emit(harness.Event{Delta: &harness.Delta{Item: reasoningID(msgID), Field: harness.FieldThinking, Text: d.Thinking}})
+			s.delta(t, reasoningID(msgID), harness.FieldThinking, d.Thinking)
 		}
 	case "content_block_stop":
 		if msgID == "" {
@@ -335,7 +419,7 @@ func (s *Session) ensureReasoning(t *turn, m *message) {
 		s.emitItem(it)
 		return
 	}
-	if it, ok := t.items.Get(reasoningID(m.id)); ok && it.State == harness.ItemDone {
+	if it, ok := t.current(reasoningID(m.id)); ok && it.State == harness.ItemDone {
 		it.State = harness.ItemRunning
 		t.items.Put(it)
 		s.emitItem(it)
@@ -374,7 +458,7 @@ func (s *Session) finishMessage(t *turn, msgID, stop string) {
 }
 
 func (s *Session) finishItem(t *turn, id string, phase harness.AgentPhase) {
-	it, ok := t.items.Get(id)
+	it, ok := t.current(id)
 	if !ok || it.State != harness.ItemRunning {
 		return
 	}
@@ -415,14 +499,17 @@ func (s *Session) onAssistant(f assistantFrame) {
 	}
 }
 
-// setText sets the whole text of an agent or reasoning item; a snapshot
-// that would change nothing (the empty text of a thinking block) is not
-// emitted.
+// setText sets the whole text of an agent or reasoning item, which
+// replaces what its deltas streamed. A snapshot that would change nothing
+// is not emitted, and neither is an empty text (that of a thinking block),
+// which would drop what the stream showed.
 func (s *Session) setText(t *turn, id, text string) {
 	it, ok := t.items.Get(id)
-	if !ok || it.Text == text {
+	_, streamed := t.streamed[id]
+	if !ok || text == "" || it.Text == text && !streamed {
 		return
 	}
+	delete(t.streamed, id)
 	it.Text = text
 	t.items.Put(it)
 	s.emitItem(it)
@@ -471,19 +558,29 @@ func (s *Session) onProgress(f progressFrame) {
 	}
 }
 
-// onLifecycle follows command_lifecycle. A message claude cancels before
-// any result covered it (an interrupt can drop the messages claude holds)
-// will not run: its ref ends here, as an interrupted turn of its own,
-// and the next held message may go. The other states need nothing: the
-// driver started the turn when it wrote the message, and a result, not
-// "completed", ends it, since "completed" can come before the result that
-// covers the message.
+// onLifecycle follows command_lifecycle.
+//
+//   - "started" of a pending message while no turn runs starts that
+//     message's turn: claude runs the messages written during a turn in an
+//     order of its own (priority now first), so the turn after a result is
+//     the one claude starts, not the first one written. During a turn it
+//     means the message was steered into it, which needs nothing.
+//   - A message claude cancels before any result covered it (an interrupt
+//     can drop the messages claude holds) will not run: its ref ends here,
+//     as an interrupted turn of its own, and the next held message may go.
+//
+// The other states need nothing: a result, not "completed", ends a turn,
+// since "completed" can come before the result that covers the message.
 func (s *Session) onLifecycle(f lifecycleFrame) {
-	if f.State != "cancelled" || (s.cur != nil && s.cur.id == f.CommandUUID) {
-		return
-	}
 	i := slices.IndexFunc(s.pending, func(p pendingMsg) bool { return p.ref == f.CommandUUID })
 	if i < 0 {
+		return
+	}
+	switch {
+	case f.State == "started" && s.cur == nil:
+		s.promote(i)
+		return
+	case f.State != "cancelled" || (s.cur != nil && s.cur.ref == f.CommandUUID):
 		return
 	}
 	s.pending = slices.Delete(s.pending, i, i+1)
@@ -494,16 +591,26 @@ func (s *Session) onLifecycle(f lifecycleFrame) {
 }
 
 // onResult ends the running turn. The refs it covers are the uuids the
-// result lists that the driver wrote and no result covered yet, and the
-// turn's own; a message not listed stays pending and runs as the next
-// turn. A result without user_message_uuids (null) covers every pending
-// message, which only the older recordings without uuids need.
+// result lists that the driver wrote and no result covered yet; a message
+// not listed stays pending and runs as a later turn, even the one the
+// driver took the turn for: the turn then ends without its ref, and the
+// message's own turn comes later. A result without user_message_uuids
+// (null) covers every pending message, which only the older recordings
+// without uuids need. A result while no turn runs ends the turn of the
+// first message it lists.
 func (s *Session) onResult(r resultFrame) {
 	usage := s.usage(r)
+	listed := func(ref string) bool {
+		return r.UserMessageUUIDs == nil || slices.Contains(r.UserMessageUUIDs, ref)
+	}
 	t := s.cur
 	if t == nil {
-		s.emit(harness.Event{Usage: &usage})
-		return
+		i := slices.IndexFunc(s.pending, func(p pendingMsg) bool { return listed(p.ref) })
+		if i < 0 {
+			s.emit(harness.Event{Usage: &usage})
+			return
+		}
+		t = s.promote(i)
 	}
 	status, errText := turnStatus(r, t.interrupting)
 	if status == harness.TurnOK {
@@ -511,29 +618,31 @@ func (s *Session) onResult(r resultFrame) {
 			s.finishMessage(t, id, "end_turn") // a stream that ended without a message_delta
 		}
 	}
+	s.fold(t)
 	for _, it := range t.items.EndTurn() {
 		s.emitItem(it)
 	}
-	done := map[string]bool{t.id: true}
-	for _, p := range s.pending {
-		if r.UserMessageUUIDs == nil || slices.Contains(r.UserMessageUUIDs, p.ref) {
-			done[p.ref] = true
-		}
+	ref := t.ref
+	if ref != "" && !listed(ref) {
+		ref = ""
 	}
 	var covers []harness.TurnRef
 	var keep []pendingMsg
 	for _, p := range s.pending {
 		switch {
-		case !done[p.ref]:
+		case !listed(p.ref):
+			if p.ref == t.ref {
+				p.ran = true
+			}
 			keep = append(keep, p)
-		case p.ref != t.id:
+		case p.ref != ref:
 			covers = append(covers, harness.TurnRef(p.ref))
 		}
 	}
 	s.pending = keep
 	s.emit(harness.Event{Usage: &usage})
 	s.emit(harness.Event{Turn: &harness.Turn{
-		ID: t.id, Ref: harness.TurnRef(t.ref), Phase: harness.TurnEnded, Covers: covers,
+		ID: t.id, Ref: harness.TurnRef(ref), Phase: harness.TurnEnded, Covers: covers,
 		Status: status, Err: errText, Duration: time.Duration(r.DurationMS) * time.Millisecond,
 	}})
 	s.cur = nil
@@ -541,22 +650,15 @@ func (s *Session) onResult(r resultFrame) {
 	s.advance()
 }
 
-// advance starts what comes after a turn: a written message no result has
-// covered runs next as a turn of its own (claude runs it next), and its
-// user item, with every other pending one, moves to that turn; otherwise
-// the first held message is written now. mu is held.
+// advance starts what comes after a turn. While written messages wait for
+// claude, their turn starts when claude starts one (onLifecycle) and
+// nothing is written; otherwise the first held message is written now.
+// mu is held.
 func (s *Session) advance() {
-	if s.cur != nil {
+	if s.busy() {
 		return
 	}
-	if len(s.pending) > 0 {
-		t := s.startTurn(s.pending[0].ref, s.pending[0].ref)
-		for i := range s.pending {
-			s.pending[i].item.Turn = t.id
-			s.emitItem(s.pending[i].item)
-		}
-		return
-	}
+	s.interruptNext = false
 	if len(s.held) > 0 {
 		h := s.held[0]
 		s.held = s.held[1:]

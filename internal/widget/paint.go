@@ -2,6 +2,7 @@ package widget
 
 import (
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 
@@ -199,6 +200,22 @@ func (p *Painter) drawLine(c *screen.Canvas, x, y, maxX int, ln line, g screen.S
 // maxX: a cluster that would cross it is left out. It returns the column
 // after the last cluster drawn.
 func (p *Painter) drawText(c *screen.Canvas, x, y, maxX int, s string, st screen.Style) int {
+	return DrawText(c, x, y, maxX, s, st, p.Mode2027)
+}
+
+// DrawText draws text from column x of row y of c in style st, up to maxX,
+// as a painter draws the text of spans: a cluster that would cross maxX is
+// left out (as one that would cross the canvas's right edge), control
+// characters are dropped, and invalid UTF-8, or (unless
+// mode2027: the terminal confirmed mode 2027, as Painter.Mode2027) a
+// cluster whose widths disagree, is drawn as U+FFFD and blanks up to its
+// width. A Draw function that writes text itself draws it with this, so
+// that the terminal puts what follows where the canvas does. It returns
+// the column after the last cluster drawn.
+func DrawText(c *screen.Canvas, x, y, maxX int, s string, st screen.Style, mode2027 bool) int {
+	if cw, _ := c.Size(); maxX > cw {
+		maxX = cw
+	}
 	for len(s) > 0 {
 		cl, w := screen.FirstCluster(s)
 		s = s[len(cl):]
@@ -208,7 +225,7 @@ func (p *Painter) drawText(c *screen.Canvas, x, y, maxX int, s string, st screen
 		if x+w > maxX {
 			break
 		}
-		if !p.Mode2027 && len(cl) > 1 && disagrees(cl, w) {
+		if !utf8.ValidString(cl) || (!mode2027 && len(cl) > 1 && disagrees(cl, w)) {
 			c.Set(x, y, screen.Cell{S: replacement, W: 1, Style: st})
 			for k := 1; k < w; k++ {
 				c.Set(x+k, y, screen.Cell{S: " ", W: 1, Style: st})

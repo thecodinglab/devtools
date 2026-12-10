@@ -9,6 +9,8 @@ import (
 	"devtools/internal/agent"
 	"devtools/internal/agent/resume"
 	"devtools/internal/pane"
+	"devtools/internal/platform"
+	"devtools/internal/proto"
 	"devtools/internal/server/model"
 	"devtools/internal/server/persist"
 )
@@ -148,13 +150,19 @@ func (c *core) startResumed(po *pane.Options, e model.Effect) {
 // the loop.
 type resumeWatch struct {
 	kind     resume.Kind
-	seen     []int     // the processes of the latest poll
-	pid      int       // the process id is of; 0 while none was found
-	id       string    // what was recorded with SetResume ("" for a kind without ids)
-	recorded bool      // id was recorded
-	at       time.Time // when the last lookup started; zero: look up at the next poll
-	running  bool      // a lookup runs on its goroutine
+	res      resume.Resumer   // the Resumer of kind
+	procs    []resume.Process // the processes of the latest poll that are of kind, without Cwd and Start
+	seen     []int            // their pids
+	pid      int              // the process id is of; 0 while none was found
+	id       string           // what was recorded with SetResume ("" for a kind without ids)
+	recorded bool             // id was recorded
+	at       time.Time        // when the last lookup started; zero: look up at the next poll
+	running  bool             // a lookup runs on its goroutine
 }
+
+// procStart reads the start time of a process (resume.Process.Start); the
+// tests replace it.
+var procStart = platform.StartTime
 
 // lookUpConversation keeps the saved record of what a pane runs up to date,
 // from one poll of its foreground group: when the pane runs something that
@@ -174,6 +182,9 @@ func (st *crossState) lookUpConversation(core Core, pane string, group []agent.P
 	if !ok {
 		return
 	}
+	if _, isAI := res.(resume.AI); isAI {
+		res = resume.AI{State: st.aiState}
+	}
 	var procs []resume.Process
 	var pids []int
 	for _, p := range found {
@@ -190,19 +201,16 @@ func (st *crossState) lookUpConversation(core Core, pane string, group []agent.P
 		w = &resumeWatch{kind: kind}
 		st.resumes[pane] = w
 	}
-	w.seen = pids
+	w.res, w.procs, w.seen = res, procs, pids
 	now := agentClock()
 	moved := w.pid != 0 && !slices.Contains(pids, w.pid)
 	if w.running || !w.at.IsZero() && now.Sub(w.at) < resumeRefresh && !moved {
 		return
 	}
-	cwd := paneCwd(core, pane)
-	for i := range procs {
-		procs[i].Cwd = cwd
-	}
+	procs = placed(core, pane, procs)
 	w.running, w.at = true, now
 	go func() {
-		id, pid, ok := resume.Find(res, procs)
+		id, pid, ok := resume.Find(res, started(procs))
 		core.Post(func(core Core) {
 			w.running = false
 			if st.resumes[pane] != w {
@@ -212,24 +220,147 @@ func (st *crossState) lookUpConversation(core Core, pane string, group []agent.P
 				w.at = time.Time{} // about processes that are not the pane's now
 				return
 			}
-			switch {
-			case ok:
-				// Recorded again for a new process even when it holds the
-				// same: a record handed to its start (the pane started
-				// again) is its own then, and the grace does not drop it.
-				if !w.recorded || id != w.id || pid != w.pid {
-					w.id, w.recorded = id, true
-					core.SetResume(pane, string(kind), id)
-				}
-				w.pid = pid
-			case w.pid != 0 && !slices.Contains(pids, w.pid):
-				// Another process now: what the one before held is not
-				// this one's.
-				w.pid, w.id, w.recorded = 0, "", false
-				core.SetResume(pane, "", "")
-			}
+			w.found(core, pane, pids, id, pid, ok)
 		})
 	}()
+}
+
+// found records what a lookup of the processes pids of the pane found.
+func (w *resumeWatch) found(core Core, pane string, pids []int, id string, pid int, ok bool) {
+	switch {
+	case ok:
+		// Recorded again for a new process even when it holds the
+		// same: a record handed to its start (the pane started
+		// again) is its own then, and the grace does not drop it.
+		if !w.recorded || id != w.id || pid != w.pid {
+			w.id, w.recorded = id, true
+			core.SetResume(pane, string(w.kind), id)
+		}
+		w.pid = pid
+	case w.pid != 0 && !slices.Contains(pids, w.pid):
+		// Another process now: what the one before held is not
+		// this one's.
+		w.pid, w.id, w.recorded = 0, "", false
+		core.SetResume(pane, "", "")
+	}
+}
+
+// placed returns procs with the directory of the pane as their Cwd.
+func placed(core Core, pane string, procs []resume.Process) []resume.Process {
+	cwd := paneCwd(core, pane)
+	out := slices.Clone(procs)
+	for i := range out {
+		out[i].Cwd = cwd
+	}
+	return out
+}
+
+// started returns procs with their start times; it reads the process
+// table, off the loop.
+func started(procs []resume.Process) []resume.Process {
+	for i := range procs {
+		procs[i].Start, _ = procStart(procs[i].Pid)
+	}
+	return procs
+}
+
+// finalLookup bounds the lookups of settleConversations, inside the second
+// the stop gives the loop to hand over the state (stateWait).
+const finalLookup = 300 * time.Millisecond
+
+// BeforeFinalSave brings the saved records of what the panes run up to
+// date before the stop's save (FinalObserver).
+func (agentObserver) BeforeFinalSave(core Core) {
+	stateOf(core).settleConversations(core, finalLookup)
+}
+
+// settleConversations looks up once more, at once, what every watched pane
+// holds, so that the stop's save has it. Between two lookups lies
+// resumeRefresh: a conversation whose program the first poll saw before it
+// wrote what Lookup reads (the run file of devtools ai, written once its
+// host has the conversation) would otherwise be saved without its record
+// by a stop within that time, and its pane would come back a plain shell.
+// The lookups run in parallel for at most wait; one that has not answered
+// by then counts for nothing.
+func (st *crossState) settleConversations(core Core, wait time.Duration) {
+	type answer struct {
+		pane string
+		w    *resumeWatch
+		id   string
+		pid  int
+		ok   bool
+	}
+	answers := make(chan answer, len(st.resumes))
+	n := 0
+	for pane, w := range st.resumes {
+		if w.res == nil || len(w.procs) == 0 {
+			continue
+		}
+		n++
+		res, procs := w.res, placed(core, pane, w.procs)
+		go func() {
+			id, pid, ok := resume.Find(res, started(procs))
+			answers <- answer{pane, w, id, pid, ok}
+		}()
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for ; n > 0; n-- {
+		select {
+		case a := <-answers:
+			if st.resumes[a.pane] == a.w {
+				a.w.found(core, a.pane, a.w.seen, a.id, a.pid, a.ok)
+			}
+		case <-timer.C:
+			return
+		}
+	}
+}
+
+// aiStateDir is the state directory of devtools ai for a server of o, the
+// directory the hosts in its panes keep their run files in: the
+// environment the panes inherit decides it as it decides theirs,
+// DEVTOOLS_AI_STATE when that is an absolute path, else (unset or empty)
+// <state>/ai; ""
+// when the server has no state directory (a test's), and nothing is
+// resumed then.
+func aiStateDir(o Options) string {
+	for i := len(o.Env) - 1; i >= 0; i-- {
+		if v, ok := strings.CutPrefix(o.Env[i], proto.EnvAIState+"="); ok {
+			if v == "" {
+				break // set empty is unset, to the hosts as here (store.Resolve)
+			}
+			if filepath.IsAbs(v) {
+				return filepath.Clean(v)
+			}
+			return "" // the hosts refuse a relative one: they run nowhere to be found
+		}
+	}
+	if o.StateDir == "" {
+		return ""
+	}
+	return filepath.Join(o.StateDir, "ai")
+}
+
+// withAIState returns the environment of a pane with DEVTOOLS_AI_STATE set
+// to dir, the state directory of devtools ai the server looks in for the
+// run files of its hosts (aiStateDir), in place of any value env had; env
+// as it is when dir is "". A pane's environment is an allow-list that
+// leaves out XDG_STATE_HOME and DEVTOOLS_AI_STATE (internal/pane), so
+// without it a devtools ai in a pane could keep its run file where the
+// server never looks, and its conversation would not be resumed after a
+// restart.
+func withAIState(env []string, dir string) []string {
+	if dir == "" {
+		return env
+	}
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, proto.EnvAIState+"=") {
+			out = append(out, kv)
+		}
+	}
+	return append(out, proto.EnvAIState+"="+dir)
 }
 
 // paneCwd is the directory of a pane, "" when it is gone.

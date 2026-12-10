@@ -159,9 +159,9 @@ The harness runs in a session of its own (`setsid`), so a hangup of the terminal
 Because the harness is not in the pane's foreground group, the agent tracker sees only `devtools ai`.
 
 If the host is killed outright, the harness sees EOF on its stdin within about 1 ms. Claude then exits, and so does Codex, within about 40 ms (both verified). A harness that ignores EOF is orphaned with no further signal on macOS. As a backstop:
-- The run file records the harness pid. A later host for the same conversation ends a leftover harness after checking its argv (`platform.Procs`).
+- The run file records the harness pid, its start time and its argv, written as soon as the process exists, before the handshake. A later host for the same conversation ends a leftover harness after checking both (`platform.StartTime`, `platform.Procs`): every Codex runs `codex app-server`, so the argv alone would let a pid handed to another conversation's Codex pass.
 - An exclusive `flock` on `<state>/ai/conversations/<id>.lock` lets only one host run per conversation. Views take no lock. The lock is released when its holder dies (verified).
-- On Linux the host may also set `Pdeathsig` on the harness. macOS has no equivalent.
+- On Linux the host also sets `Pdeathsig` on the harness, so the kernel kills it with the host (verified in P1). macOS has no equivalent.
 
 **A host that is still stopping.** After a cold restart the new server's resumed pane may run `devtools ai resume <id>` while the old host still holds the lock. `ai resume` therefore waits up to 2 s for the lock when the conversation has no endpoint, and only then reports the conversation as busy.
 
@@ -183,9 +183,9 @@ The protocol uses the existing framing (`proto.WriteMsg`) with a message family 
 - `ai.switch`
 - `ai.tool`
 
-Events carry item text truncated to fit the 4 MiB wire limit (`proto/limits.go:31`). A full item is read by id.
+Events carry item text truncated to fit the 4 MiB wire limit (`proto/limits.go:31`). A full item is read by id, in chunks of one snapshot named by its SHA-256, so an item that changes during the read is never read half old, half new. The texts of queued messages are cut on the wire too; the host keeps them whole.
 
-A socket path may have at most 103 bytes on macOS and 107 on Linux (verified on macOS). A longer path moves to `$XDG_RUNTIME_DIR/devtools/ai/` on Linux. On macOS that variable is unset and `$TMPDIR` is longer than the state directory, so the fallback is `/tmp/devtools-<uid>/ai/`, checked the way `remote/ssh.go` checks its control path: absolute, `Lstat`, owned by the user, mode 0700. If it is still too long, the conversation has no endpoint and cannot be attached or waited on. Tools say so.
+A socket path may have at most 103 bytes on macOS and 107 on Linux (verified on both, the Linux fallback in P1). A longer path moves to `$XDG_RUNTIME_DIR/devtools/ai/` on Linux. On macOS that variable is unset and `$TMPDIR` is longer than the state directory, so the fallback is `/tmp/devtools-<uid>/ai/`, checked the way `remote/ssh.go` checks its control path: absolute, `Lstat`, owned by the user, mode 0700. If it is still too long, the conversation has no endpoint and cannot be attached or waited on. Tools say so.
 
 ### Concurrency inside the host
 
@@ -702,6 +702,8 @@ The TUI is a full-screen UI with panels, cards, a sidebar and dialogs, not a str
 
 P0 measured the stack with 5,000 transcript items at 120x40 and 240x70: a frame is built (layout, paint and `Canvas.Render`) in about 1.1 to 2.3 ms p50, and tea's diff takes 0.3 to 0.9 ms p50. Rendering the canvas into `tea.View` is new (the hub builds its view from a string), and P0 checked it through the ghostty engine.
 
+In real windows (P1, by hand, 5,000 items at 200 deltas per second) the view keeps 60 fps at 120x40 and 240x70 in Ghostty and in kitty. Ghostty takes a frame in within about 0.5 to 0.6 ms p50; kitty answers after about 4.2 ms, most of it its own `input_delay` of 3 ms (`docs/ai-p0-results.md`, section 4).
+
 **What the output stage needs (verified in P0)**
 - **tea calls `View()` after every message, not once per frame.** Streamed deltas are therefore batched into one message per frame, and `View()` returns its cached string when nothing changed. Batching cut CPU by about 40 %. The frame rate is 60; 120 doubles the writes for nothing.
 - **Widths.** The canvas measures with `ansi.GraphemeWidth`. tea measures the same way only when the terminal reports mode 2027, as the ghostty engine of devtools panes and Ghostty do; otherwise it uses `WcWidth`, and VS16, skin-tone and ZWJ emoji take a different number of cells. When 2027 is not confirmed, `widget` draws a cluster whose two widths differ as `U+FFFD` padded to its canvas width.
@@ -903,8 +905,8 @@ Each result becomes a golden or a "provisional" comment.
 
 **Done on 2026-12-09, on Darwin.** The results are in `docs/ai-p0-results.md`, and the wire recordings in `internal/ai/harness/{claude,codex}/testdata/p0/`. These checks were not done and move to later phases:
 - The `ai.launch` prototype and re-attaching a remote view to a headless host: at the start of P3.
-- The lifecycle checks on Linux: in the pty e2e tests of P1 and P3, on Linux.
-- Frame times directly in Ghostty and kitty windows: by hand in P1. kitty's image storage per screen and its answer to mode 2027: in P4.
+- The lifecycle checks on Linux: in the pty e2e tests of P1 and P3, on Linux. P1's ran on 2026-12-10 in an aarch64 NixOS VM and pass (`docs/ai-p0-results.md`, section 2); P3's are still to run there.
+- Frame times directly in Ghostty and kitty windows: measured by hand in P1 and recorded in `docs/ai-p0-results.md` (section 4); whether those windows draw correctly is still to be looked at. kitty's image storage per screen and its answer to mode 2027: in P4.
 
 **Both harnesses**
 - Handshake, a text turn and interrupt, under bypass.

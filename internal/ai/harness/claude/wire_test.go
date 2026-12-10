@@ -30,14 +30,30 @@ type wire struct {
 	onEOF     *int // the exit code once stdin closes, if set
 	exited    bool
 	exit      chan error
+	// heldOut and heldErr keep stdout and stderr open after the process
+	// exits, as a process it started that outlives it does; closed says
+	// whether the driver closed the pipes.
+	heldOut, heldErr bool
+	closed           bool
 }
 
 func newWire(t *testing.T) *wire {
 	w := &wire{t: t, lines: make(chan string, 256), exit: make(chan error, 1)}
 	w.outR, w.outW = io.Pipe()
 	w.errR, w.errW = io.Pipe()
-	t.Cleanup(func() { w.end(-1) })
+	t.Cleanup(func() {
+		w.end(-1)
+		w.outW.Close()
+		w.errW.Close()
+	})
 	return w
+}
+
+// hold keeps stdout, stderr or both open after the process exits.
+func (w *wire) hold(out, err bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.heldOut, w.heldErr = out, err
 }
 
 func (w *wire) Read(b []byte) (int, error) { return w.outR.Read(b) }
@@ -73,8 +89,19 @@ func (w *wire) CloseWrite() error {
 
 func (w *wire) Close() error {
 	w.CloseWrite()
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
 	w.outR.Close()
+	w.errR.Close()
 	return nil
+}
+
+// isClosed reports whether the driver closed the pipes.
+func (w *wire) isClosed() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.closed
 }
 
 func (w *wire) Stderr() io.Reader { return w.errR }
@@ -99,9 +126,14 @@ func (w *wire) end(code int) {
 		return
 	}
 	w.exited = true
+	heldOut, heldErr := w.heldOut, w.heldErr
 	w.mu.Unlock()
-	w.outW.Close()
-	w.errW.Close()
+	if !heldOut {
+		w.outW.Close()
+	}
+	if !heldErr {
+		w.errW.Close()
+	}
 	switch code {
 	case 0:
 		w.exit <- nil
@@ -327,6 +359,10 @@ func resultFrameText(subtype, terminal string, uuids []string) string {
 	return fmt.Sprintf(`{"type":"result","subtype":%q,"is_error":%v,"terminal_reason":%q,"user_message_uuids":%s,`+
 		`"duration_ms":1200,"total_cost_usd":0.01,"usage":{"input_tokens":3,"output_tokens":5},"result":""}`,
 		subtype, subtype != "success", terminal, list)
+}
+
+func lifecycle(ref harness.TurnRef, state string) string {
+	return fmt.Sprintf(`{"type":"command_lifecycle","command_uuid":%q,"state":%q}`, ref, state)
 }
 
 func toolStart(msgID, toolID, name string) string {

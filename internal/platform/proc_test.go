@@ -136,3 +136,28 @@ func TestProcargs2Layout(t *testing.T) {
 		t.Errorf("a cut buffer gave %q, want [a]", got)
 	}
 }
+
+func TestTheStartTimeOfAProcessStaysAndALaterOneStartedLater(t *testing.T) {
+	self, err := StartTime(os.Getpid())
+	if err != nil || self <= 0 {
+		t.Fatalf("StartTime of this process = %d, %v", self, err)
+	}
+	if again, _ := StartTime(os.Getpid()); again != self {
+		t.Fatalf("the start time of this process went from %d to %d", self, again)
+	}
+	// A process started a little later, on either clock. /bin/sh, not
+	// /bin/sleep: NixOS and the Linux build sandbox have no /bin/sleep.
+	time.Sleep(50 * time.Millisecond)
+	p, err := os.StartProcess("/bin/sh", []string{"sh", "-c", "exec sleep 5"}, &os.ProcAttr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { p.Kill(); p.Wait() }()
+	child, err := StartTime(p.Pid)
+	if err != nil || child <= self {
+		t.Fatalf("the start time of a later process = %d (%v), this one's %d", child, err, self)
+	}
+	if _, err := StartTime(99999998); err == nil {
+		t.Fatal("a pid nobody has has a start time")
+	}
+}

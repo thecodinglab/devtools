@@ -1,0 +1,6 @@
+{
+  "t": "ai.event",
+  "event": {
+    "kind": "resync"
+  }
+}

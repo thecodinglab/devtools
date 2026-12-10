@@ -1,0 +1,157 @@
+package tui
+
+import (
+	"strconv"
+	"strings"
+
+	"devtools/internal/ai/conv"
+	"devtools/internal/ai/harness"
+	"devtools/internal/screen"
+	"devtools/internal/ui"
+	"devtools/internal/widget"
+)
+
+// The status bar, the last line of the screen: on the left the status of
+// the conversation (working, needs you, idle), the harness, the model and
+// its effort; on the right the context gauge, the tokens, the cost where
+// the harness reports one (Claude Code), the messages queued, and the
+// worktree or directory. When the line is too narrow for all of them the
+// least important part goes first (the place, the effort, the tokens, the
+// cost, the model, the gauge, the harness), so the status and the count of
+// queued messages stay as long as anything does; what still does not fit
+// is cut with the ellipsis.
+
+// gaugeCells is the width of the context gauge.
+const gaugeCells = 8
+
+// gaugeWarn is the share of the context window from which the gauge is
+// drawn in the warning colour.
+const gaugeWarn = 80
+
+// barPart is one part of the status bar: its spans, on which side, and how
+// late it goes when the line is too narrow (higher stays longer).
+type barPart struct {
+	spans []widget.Span
+	right bool
+	keep  int
+}
+
+// statusBar builds the status bar of s at width w; place names the
+// worktree or the directory.
+func statusBar(s *conv.State, place string, w int, st *styles) *widget.Element {
+	var parts []barPart
+	add := func(right bool, keep int, spans ...widget.Span) {
+		if len(spans) == 0 || spans[0].Text == "" {
+			return
+		}
+		parts = append(parts, barPart{spans: spans, right: right, keep: keep})
+	}
+	glyph, word, style := statusLook(s.Status, st)
+	add(false, 9, widget.Span{Text: glyph + " " + word, Style: style})
+	h := s.Session.Harness
+	if h == "" {
+		h = s.Harness
+	}
+	add(false, 7, widget.Span{Text: ui.AI("harness", string(h)), Style: st.strong})
+	add(false, 5, widget.Span{Text: s.Session.Model, Style: st.ink})
+	if s.Session.Effort != "" {
+		add(false, 2, widget.Span{Text: ui.AI("effort", s.Session.Effort), Style: st.muted})
+	}
+	if u := s.Usage; u != nil {
+		if u.ContextMax > 0 {
+			add(true, 6, gauge(u.ContextUsed, u.ContextMax, st)...)
+		}
+		if n := u.In + u.Out; n > 0 {
+			add(true, 3, widget.Span{Text: ui.AITokens(n), Style: st.muted})
+		}
+		if u.CostUSD != nil && h == harness.Claude {
+			add(true, 4, widget.Span{Text: ui.AICost(*u.CostUSD), Style: st.muted})
+		}
+	}
+	if n := len(s.Queue); n > 0 {
+		add(true, 8, widget.Span{Text: ui.AI("queued", strconv.Itoa(n)), Style: st.warning})
+	}
+	add(true, 1, widget.Span{Text: place, Style: st.comment})
+
+	sep := widget.Span{Text: " " + st.theme.Glyph(ui.GlyphPad) + " ", Style: st.muted}
+	width := func() int {
+		n, sides := 0, [2]int{}
+		for _, p := range parts {
+			for _, sp := range p.spans {
+				n += ui.Width(sp.Text)
+			}
+			if p.right {
+				sides[1]++
+			} else {
+				sides[0]++
+			}
+		}
+		for _, c := range sides {
+			n += max(c-1, 0) * ui.Width(sep.Text)
+		}
+		return n + 1 // the gap between the halves
+	}
+	for len(parts) > 1 && width() > w-2 {
+		low := 0
+		for i, p := range parts {
+			if p.keep < parts[low].keep {
+				low = i
+			}
+		}
+		parts = append(parts[:low], parts[low+1:]...)
+	}
+
+	var left, right []widget.Span
+	for _, p := range parts {
+		side := &left
+		if p.right {
+			side = &right
+		}
+		if len(*side) > 0 {
+			*side = append(*side, sep)
+		}
+		*side = append(*side, p.spans...)
+	}
+	l := &widget.Element{Spans: left, Truncate: true}
+	r := &widget.Element{Spans: right, Truncate: true}
+	gap := &widget.Element{W: widget.Fill(1), MinW: 1}
+	row := widget.RowOf(l, gap, r)
+	row.Key = keyStatus
+	row.H = widget.Fixed(1)
+	row.Pad = widget.PadXY(1, 0)
+	return row
+}
+
+// statusLook is the mark, the word and the style of a status.
+func statusLook(s conv.Status, st *styles) (string, string, screen.Style) {
+	switch s {
+	case conv.Working:
+		return st.theme.Glyph(ui.GlyphWorking), ui.AgentWord(string(s)), st.accent
+	case conv.Blocked:
+		return st.theme.Glyph(ui.GlyphBlocked), ui.AgentWord(string(s)), st.warning
+	case conv.Ended:
+		return st.theme.Glyph(ui.GlyphIdle), ui.AI("status-ended"), st.muted
+	}
+	return st.theme.Glyph(ui.GlyphIdle), ui.AgentWord(string(conv.Idle)), st.muted
+}
+
+// gauge draws the share of the context window used: gaugeCells cells of
+// the horizontal divider, the used part in the accent colour (the warning
+// colour from gaugeWarn percent), the rest muted, and the percentage.
+func gauge(used, total int64, st *styles) []widget.Span {
+	pct := int(min(max(used*100/max(total, 1), 0), 100))
+	filled := (pct*gaugeCells + 50) / 100
+	if used > 0 {
+		filled = max(filled, 1)
+	}
+	style := st.accent
+	if pct >= gaugeWarn {
+		style = st.warning
+	}
+	line := st.theme.Glyph(ui.GlyphDividerH)
+	return []widget.Span{
+		{Text: strings.Repeat(line, filled), Style: style},
+		{Text: strings.Repeat(line, gaugeCells-filled), Style: st.muted},
+		{Text: " " + ui.AI("context", strconv.Itoa(pct)), Style: st.muted},
+	}
+}

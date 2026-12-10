@@ -57,6 +57,11 @@ func TestMain(m *testing.M) {
 	}
 	terminalIn, terminalOut = devNull, devNull
 	os.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
+	// Nor read the developer's git configuration: a global commit.gpgsign
+	// would make the rebase and the squash of devtools ask a signing agent.
+	if err := testkit.IsolateGit(tmp); err != nil {
+		panic(err)
+	}
 	code := m.Run()
 	os.RemoveAll(tmp)
 	os.Exit(code)

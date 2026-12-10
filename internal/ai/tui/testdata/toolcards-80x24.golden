@@ -1,0 +1,56 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Fix the failing test.|
+ ▸ ✓ Run go test ./internal/config                                         1.4s|
+ ▸ ✗ Run go vet ./...                                               exit 1 3.2s|
+ ▸ ○ WebFetch https://example.com/spec                          interrupted 12s|
+ ▾ ✓ Edit internal/config/parse.go|
+     internal/config/parse.go|
+     @@ -10,4 +10,3 @@|
+      func parse(src string) error {|
+     -    return nil|
+     -    panic("unreachable")|
+     +    return nil|
+      }|
+ ▾ ● Run go test ./...                                                     4.0s|
+     go test ./...|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message to send after this turn. Esc interrupts.                   │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+ ● working · Claude Code · claude-opus-5-5         ──────── 21% context · $0.42|
+styles
+2 3 1 p4
+2 5 3 bold
+3 3 1 p1
+3 5 3 bold
+4 3 1 p3
+4 5 8 bold
+5 3 1 p4
+5 5 4 bold
+6 5 24 bold
+7 5 17 p8
+8 6 4 p4
+8 11 5 bold
+8 21 6 italic p4
+8 29 5 italic p4
+9 5 1 p1
+9 10 6 p4
+9 17 3 p3
+10 5 1 p1
+10 10 5 bold
+10 16 13 bold
+11 5 1 p4
+11 10 6 p4
+11 17 3 p3
+13 3 1 p4
+13 5 3 bold
+14 5 13 bold
+21 2 1 p4
+23 1 9 p4
+23 13 11 bold
+23 51 2 p4

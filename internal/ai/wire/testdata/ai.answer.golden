@@ -1,0 +1,10 @@
+{
+  "t": "ai.answer",
+  "id": 5,
+  "request": "q1",
+  "answers": {
+    "Which file?": [
+      "main.go"
+    ]
+  }
+}

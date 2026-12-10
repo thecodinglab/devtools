@@ -239,3 +239,56 @@ func TestLinkPutsBothFakesInTheDirectory(t *testing.T) {
 func cleanEnv(t *testing.T, extra ...string) []string {
 	return testkit.CleanEnv(t.TempDir(), append([]string{"GORACE=atexit_sleep_ms=0"}, extra...)...)
 }
+
+func TestTheFakeFailsOnALineAfterTheLastInputItExpects(t *testing.T) {
+	// No eof directive: the transcript pauses and exits after its last >
+	// line.
+	const tr = `> {"type":"hello","request_id":"req_0001"}
+< {"type":"welcome","request_id":"req_0001"}
+# {"pause":"300ms"}
+# {"exit":0}
+`
+	for _, c := range []struct {
+		name string
+		act  func(t *testing.T, f *fakeRun)
+		code int
+		want string
+	}{
+		{"an extra line right after the expected one", func(t *testing.T, f *fakeRun) {
+			f.write(t, `{"type":"hello","request_id":"r-1"}`)
+			f.write(t, `{"type":"again"}`)
+		}, FakeFailed, `t.ndjson: the client wrote a line after line 1, the last input the transcript expects`},
+		{"an extra line during the pause", func(t *testing.T, f *fakeRun) {
+			f.write(t, `{"type":"hello","request_id":"r-1"}`)
+			f.line(t)
+			f.write(t, `{"type":"again"}`)
+		}, FakeFailed, `got  {"type":"again"}`},
+		{"stdin ending during the pause", func(t *testing.T, f *fakeRun) {
+			f.write(t, `{"type":"hello","request_id":"r-1"}`)
+			f.line(t)
+			f.p.CloseWrite()
+		}, 0, ""},
+		{"stdin left open", func(t *testing.T, f *fakeRun) {
+			f.write(t, `{"type":"hello","request_id":"r-1"}`)
+			f.line(t)
+		}, 0, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := startFake(t, harness.Codex, tr)
+			c.act(t, f)
+			if code := f.exit(t); code != c.code {
+				t.Fatalf("exit code %d, want %d (log %q)", code, c.code, FakeLog(t, f.log))
+			}
+			l := FakeLog(t, f.log)
+			if c.want == "" {
+				if l != "" {
+					t.Fatalf("the fake logged %q", l)
+				}
+				return
+			}
+			if !strings.HasPrefix(l, "fake-codex: ") || !strings.Contains(l, c.want) || strings.Count(l, "\n") != 1 {
+				t.Fatalf("the log holds %q, want one line with %q", l, c.want)
+			}
+		})
+	}
+}

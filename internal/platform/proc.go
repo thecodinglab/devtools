@@ -1,5 +1,17 @@
 package platform
 
+// StartTime returns when the process pid started, in a unit of the
+// system's own: microseconds since the epoch on macOS (kern.proc.pid),
+// clock ticks since boot on Linux (/proc/<pid>/stat). It does not change
+// while the process lives, and a process that gets the pid once the
+// first has gone started later, so pid and start time together name one
+// process, which pid alone does not once the system hands the pid out
+// again. Compare only values read on the same machine.
+//
+// A zombie still has its start time; a process that is gone, or that this
+// user may not see, is an error.
+func StartTime(pid int) (int64, error) { return startTime(pid) }
+
 // maxAncestors bounds the walk of Ancestors, so a process table that
 // changes under it (a pid reused as its own ancestor) cannot loop.
 const maxAncestors = 4096

@@ -188,6 +188,14 @@ The lock is held by a helper that ends with the server, also when it crashes, an
 programs.devtools.server.environment.DEVTOOLS_INHIBIT_SLEEP = "0";
 ```
 
+## AI conversations
+
+`devtools ai` talks with Claude Code or Codex in a full-screen view of its own: the messages with their markdown (headings, lists, quotes, tables, code highlighted by language), every command, file change and tool call as a card, and the questions the agent asks as cards you answer with the arrow keys and enter. It runs the harness you already have installed, `claude` or `codex`, logged in as you are.
+
+**Both harnesses run with every permission.** Claude Code runs with `--permission-mode bypassPermissions`, Codex with the approval policy `never` and the sandbox `danger-full-access`: nothing asks before a command runs or a file is written, and a conversation can do anything you can do, in any directory, with your credentials. Start one only where you would run the agent that way yourself. An approval the harness asks for anyway is shown with exactly the choices the harness offers, and devtools never answers one by itself.
+
+A conversation works in the directory it was started in and is kept under the state directory (`ai/` in `$XDG_STATE_HOME/devtools`, by default `~/.local/state/devtools/ai`, or `DEVTOOLS_AI_STATE`): a record of its harness, model and directory, and a log of its messages and cards, from which `devtools ai resume <id>` draws it again. Only one `devtools ai` at a time has a conversation open; a second one that resumes it waits two seconds and then says that it is open elsewhere. The conversation runs as long as its view: closing the view, or the terminal, stops the harness, and `devtools ai resume` starts it again where it was. Inside a devtools pane the view reports the conversation as working, waiting on you, or idle, which [the switcher](#the-switcher) shows like any other agent: the pane's row in the agents scope is `ai`, `● working` while a turn runs, `◆ needs you` while a question waits, and `done` or `○ idle` once the turn has ended, and `devtools agents --json` lists it with the kind `ai`. Only `devtools ai` and `devtools ai resume` count as an agent there; the harness runs outside the pane's foreground. After a restart of the server, a reboot or a crash, a pane that had a conversation open runs `devtools ai resume <id>` again from its shell and shows the same conversation, as Claude Code and Codex are resumed.
+
 ## Commands
 
 ### `new`
@@ -391,7 +399,7 @@ The server notices an update itself: every 10 seconds it looks where the devtool
 - the exec of the new build fails, or the new build cannot take over and gives the process back to the old one: the server goes on with the old build and every program still runs (exit 1);
 - neither build can take over: the server starts cold, as after a restart, and the programs start again (exit 1). This is never chosen while the old build can still take the programs back.
 
-`devtools server restart --cold` is the restart of before: it ends every program, after asking when programs are running (`--yes` does not ask). A session survives it as its directory and layout; the programs in it start again. A pane brings back what it ran: Claude Code and Codex resume their conversation (`claude --resume`, `codex resume`; Codex on Linux only), and Neovim starts again, without the files it had open. It does so after a reboot or a crash too, and runs it from the pane's shell, so its startup files and direnv apply first; when it fails, or quits, the pane is that shell. Both restart the service only when the server that answered is the one the service manager runs.
+`devtools server restart --cold` is the restart of before: it ends every program, after asking when programs are running (`--yes` does not ask). A session survives it as its directory and layout; the programs in it start again. A pane brings back what it ran: Claude Code, Codex and `devtools ai` resume their conversation (`claude --resume`, `codex resume`, `devtools ai resume`; Codex on Linux only), and Neovim starts again, without the files it had open. It does so after a reboot or a crash too, and runs it from the pane's shell, so its startup files and direnv apply first; when it fails, or quits, the pane is that shell. Both restart the service only when the server that answered is the one the service manager runs.
 
 What a live upgrade does not carry: the connections of the windows (they reconnect), a connection to the [ssh agent](#the-ssh-agent) of that moment (the socket is listened on again by the new build, and one made in the half second between is refused), the environment of the service (an environment change in `programs.devtools.server.environment` needs `--cold`), a bell or a clipboard write of the moment of the handover, and, on macOS, the last output of a program that ends in the fraction of a second the new build takes to start. The first upgrade from a build without the live upgrade restarts the programs. A libghostty update that changes its snapshot format cannot be taken over live; restart says so and offers `--cold`.
 
@@ -431,6 +439,21 @@ devtools bookmark list
 devtools bookmark remove notes
 devtools switch dotfiles
 ```
+
+### `ai`
+
+Starts a conversation with Claude Code (the default) or Codex in the current directory, in a full-screen view; a prompt given is sent as the first message. `--harness codex` picks Codex, `--model` a model other than the harness's default. Both harnesses run with every permission (Claude Code with `bypassPermissions`, Codex with approval `never` and `danger-full-access`): a conversation can do anything you can. See [AI conversations](#ai-conversations).
+
+```sh
+devtools ai
+devtools ai "why does the parser test fail?"
+devtools ai --harness codex
+devtools ai resume 0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b
+```
+
+Enter sends a message; `shift+enter` or `alt+enter` starts a new line, and the composer grows up to a third of the screen. A message written while the agent works waits in the queue and is sent when the turn ends; the status bar counts it. `esc` interrupts the turn, and a second `esc` within two seconds also drops the queued messages. `ctrl+o`, or a click on its header, opens and closes the last card (a command's output, a file's diff, a tool's arguments and result). `page up` and `page down` or the mouse wheel scroll. `ctrl+c` clears the composer, or closes the view when it is empty, as `ctrl+d` does; `ctrl+h` `ctrl+j` `ctrl+k` `ctrl+l` are left to the panes of the devtools window. The status bar shows the harness, the model and its effort, how full the context window is, the tokens, the cost (Claude Code only; Codex reports none), the queued messages, and the project and worktree.
+
+When the view closes it prints the id; `devtools ai resume <id>` opens the conversation again, with its earlier messages, in a new view. An id that is not one is refused at once; a conversation open in another `devtools ai` is reported after a wait of two seconds. Needs a terminal; reaches no multiplexer.
 
 ## Configuration
 

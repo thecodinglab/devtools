@@ -49,6 +49,9 @@ func (r *Ring) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n := len(p)
+	if n == 0 {
+		return 0, nil
+	}
 	r.total += int64(n)
 	if n >= len(r.buf) {
 		copy(r.buf, p[n-len(r.buf):])
@@ -91,9 +94,10 @@ func (r *Ring) Total() int64 {
 // subtype, codex's method), and the frames it did not know: those are
 // tolerated and counted, never fatal (section 4, What every driver does).
 // Under DebugEnv the unknown frames are kept in a Ring of UnknownRing
-// bytes, one per line. At most maxKinds kinds are counted by name; the
-// rest are counted under "other", so a harness that invents a new kind per
-// frame cannot grow the map. It is safe for concurrent use.
+// bytes, one per line. At most maxKinds kinds of at most maxKindLen bytes
+// are counted by name; the rest, and longer kinds, are counted under
+// "other", so a harness that invents a new kind per frame, or a long one,
+// cannot grow the map. It is safe for concurrent use.
 type Frames struct {
 	mu      sync.Mutex
 	known   int64
@@ -102,8 +106,12 @@ type Frames struct {
 	kept    *Ring
 }
 
-// maxKinds bounds the kinds Frames counts by name.
-const maxKinds = 256
+// maxKinds bounds the kinds Frames counts by name, and maxKindLen the
+// length of a kind it keeps: the kinds come off the wire.
+const (
+	maxKinds   = 256
+	maxKindLen = 128
+)
 
 // NewFrames returns a counter; keep makes it keep the unknown frames.
 func NewFrames(keep bool) *Frames {
@@ -137,6 +145,9 @@ func (f *Frames) Unknown(kind string, line []byte) {
 }
 
 func (f *Frames) count(kind string) {
+	if len(kind) > maxKindLen {
+		kind = "other"
+	}
 	if _, ok := f.kinds[kind]; !ok && len(f.kinds) >= maxKinds {
 		kind = "other"
 	}

@@ -1,0 +1,430 @@
+// Package conv is what a view of devtools ai talks to: the Conversation
+// interface of section 2 of docs/ai-plan.md ("Host and views"), the
+// snapshot a view draws from, and the events that keep the snapshot
+// current. A Conversation has two implementations: the local one, in the
+// process of the host (internal/ai/host), and from P3 on a remote one over
+// the host's unix endpoint (internal/ai/wire). Both look the same to the
+// view.
+//
+// The events of a view wrap the normalized events of the harness
+// (internal/ai/harness) with what only the host knows: its status
+// (working, blocked, idle, ended), the conversation's title and the
+// messages the user has queued. The host numbers them from 1 without gaps,
+// independently of the harness's own numbering, which starts again with
+// every harness session.
+//
+// Every subscriber reads from a bounded queue of its own (Sub). A view
+// that falls behind is never waited for and never makes the host grow:
+// once its queue is full, what it holds is dropped and the view is told to
+// resync, which means taking a new Snapshot and going on from there.
+//
+// The package imports the standard library and internal/ai/harness only.
+package conv
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"slices"
+	"sync"
+	"unicode/utf8"
+
+	"devtools/internal/ai/harness"
+)
+
+// Status is the host's status of a conversation, as OSC 7501 reports it to
+// the pane (section 6, Status) and as the hub shows it.
+type Status string
+
+const (
+	// Working: a turn runs, or a message was sent and its turn has not
+	// started yet, or messages wait in the queue.
+	Working Status = "working"
+	// Blocked: a question or another request waits for the user.
+	Blocked Status = "blocked"
+	// Idle: nothing runs and nothing waits.
+	Idle Status = "idle"
+	// Ended: the harness has ended and the host is gone or going.
+	Ended Status = "ended"
+)
+
+// Queued is one message the user sent with harness.Queue while a turn ran:
+// the driver holds it until the turn ends. Ref is what Send returned for
+// it; the message leaves the queue when a turn starts with that ref or
+// ends covering it, when the driver drops it with a notice that carries
+// the ref (harness.Notice.Ref), or when an interrupt cancels the queue.
+type Queued struct {
+	Ref  harness.TurnRef `json:"ref"`
+	Text string          `json:"text"`
+}
+
+// Conversation is the interface of section 2 the view talks to. Its
+// methods are safe for concurrent use. After the conversation has ended,
+// Subscribe returns an ended Sub, Snapshot the final state, and the other
+// methods ErrEnded.
+type Conversation interface {
+	// Subscribe returns a bounded queue of the events from now on. The
+	// caller closes it when it is done with it.
+	Subscribe() *Sub
+	// Snapshot returns the state with every event up to State.Seq folded
+	// in. A view that subscribed first skips the events with a Seq up to
+	// that one.
+	Snapshot() State
+	// Send delivers a user message (harness.Session.Send).
+	Send(ctx context.Context, in harness.Input) (harness.TurnRef, error)
+	// Answer answers the request with this id.
+	Answer(ctx context.Context, requestID string, a harness.Answer) error
+	// Interrupt ends the running turn; cancelQueued also drops the queue.
+	Interrupt(ctx context.Context, cancelQueued bool) error
+	// Switch moves the conversation to another harness. It returns
+	// ErrUnsupported until P2 (harness switching, section 5).
+	Switch(ctx context.Context, to harness.Name, model string) error
+	// Item returns the whole item with this id, as the host holds it; the
+	// events and the snapshot of a remote view carry items cut to fit the
+	// wire.
+	Item(ctx context.Context, id string) (harness.Item, error)
+}
+
+// Errors of a Conversation.
+var (
+	// ErrUnsupported is what Switch returns until P2.
+	ErrUnsupported = errors.New("conv: not supported yet")
+	// ErrEnded is what the methods of an ended conversation return.
+	ErrEnded = errors.New("conv: the conversation has ended")
+	// ErrNoItem is what Item returns for an id the host does not hold.
+	ErrNoItem = errors.New("conv: no such item")
+)
+
+// EventKind names the payload of an Event.
+type EventKind string
+
+const (
+	KindHarness EventKind = "harness" // Harness: an event of the harness
+	KindStatus  EventKind = "status"  // Status: the host's status changed
+	KindTitle   EventKind = "title"   // Title: the title changed
+	KindQueue   EventKind = "queue"   // Queue: the whole queue as it now is
+	// KindResync carries nothing: the subscriber fell behind, events were
+	// dropped, and it must take a new Snapshot.
+	KindResync EventKind = "resync"
+)
+
+// Event is one event of a conversation. Seq numbers the events of a host
+// from 1 without gaps; a resync has none. Exactly the field Kind names is
+// set. Truncated is set by internal/ai/wire on an event whose item or
+// text it cut to fit the wire; the whole item is read with Item.
+type Event struct {
+	Seq       uint64         `json:"seq,omitempty"`
+	Kind      EventKind      `json:"kind"`
+	Harness   *harness.Event `json:"harness,omitempty"`
+	Status    Status         `json:"status,omitempty"`
+	Title     string         `json:"title,omitempty"`
+	Queue     []Queued       `json:"queue,omitempty"`
+	Truncated bool           `json:"truncated,omitempty"`
+}
+
+// MaxItems bounds the items a State holds. Beyond it the oldest are
+// dropped, a tenth at a time, and counted in Omitted; the item log of the
+// host keeps them on disk.
+const MaxItems = 5000
+
+// State is what a view draws: the conversation as the host knows it after
+// the event Seq.
+type State struct {
+	ID      string              `json:"id"`
+	Seq     uint64              `json:"seq"`
+	Status  Status              `json:"status"`
+	Title   string              `json:"title,omitempty"`
+	Harness harness.Name        `json:"harness"`
+	Session harness.SessionInfo `json:"session"`
+	// Turn is the id of the running turn, "" when none runs.
+	Turn string `json:"turn,omitempty"`
+	// Items holds the latest snapshot of every item, in the order they
+	// were first seen, deltas folded in. The first History of them come
+	// from the item log of earlier runs of the conversation (a resume).
+	Items   []harness.Item `json:"items,omitempty"`
+	History int            `json:"history,omitempty"`
+	// Omitted counts the items dropped from the front of Items (MaxItems).
+	Omitted  int               `json:"omitted,omitempty"`
+	Requests []harness.Request `json:"requests,omitempty"`
+	Queue    []Queued          `json:"queue,omitempty"`
+	Usage    *harness.Usage    `json:"usage,omitempty"`
+
+	index map[string]int // item id -> position in Items; nil until needed
+}
+
+// Clone returns a copy of s that shares nothing that Apply changes.
+func (s *State) Clone() State {
+	c := *s
+	c.Items = slices.Clone(s.Items)
+	c.Requests = slices.Clone(s.Requests)
+	c.Queue = slices.Clone(s.Queue)
+	if s.Usage != nil {
+		u := *s.Usage
+		c.Usage = &u
+	}
+	c.index = nil
+	return c
+}
+
+// Find returns the item with this id.
+func (s *State) Find(id string) (harness.Item, bool) {
+	i, ok := s.lookup(id)
+	if !ok {
+		return harness.Item{}, false
+	}
+	return s.Items[i], true
+}
+
+func (s *State) lookup(id string) (int, bool) {
+	if s.index == nil {
+		s.reindex()
+	}
+	i, ok := s.index[id]
+	return i, ok
+}
+
+func (s *State) reindex() {
+	s.index = make(map[string]int, len(s.Items))
+	for i, it := range s.Items {
+		s.index[it.ID] = i
+	}
+}
+
+// Put puts an item snapshot in: it replaces the item with the same id, or
+// is appended.
+func (s *State) Put(it harness.Item) {
+	if i, ok := s.lookup(it.ID); ok {
+		s.Items[i] = it
+		return
+	}
+	s.Items = append(s.Items, it)
+	s.index[it.ID] = len(s.Items) - 1
+	if len(s.Items) > MaxItems {
+		drop := MaxItems / 10
+		s.Items = slices.Delete(s.Items, 0, drop)
+		s.Omitted += drop
+		s.History = max(0, s.History-drop)
+		s.reindex()
+	}
+}
+
+// Apply folds an event of the harness into s. Status, the title and the
+// queue are the host's and are not changed here.
+func (s *State) Apply(ev harness.Event) {
+	switch {
+	case ev.Session != nil:
+		s.Session = *ev.Session
+	case ev.Turn != nil:
+		if ev.Turn.Phase == harness.TurnStarted {
+			s.Turn = ev.Turn.ID
+		} else if s.Turn == ev.Turn.ID || ev.Turn.ID == "" {
+			s.Turn = ""
+		}
+	case ev.Item != nil:
+		s.Put(*ev.Item)
+	case ev.Delta != nil:
+		i, ok := s.lookup(ev.Delta.Item)
+		if !ok {
+			return // a delta of an item the harness never announced
+		}
+		switch ev.Delta.Field {
+		case harness.FieldText, harness.FieldThinking:
+			s.Items[i].Text += ev.Delta.Text
+		case harness.FieldOutput:
+			s.Items[i].Output += ev.Delta.Text
+		}
+	case ev.Request != nil:
+		s.Requests = slices.DeleteFunc(s.Requests, func(r harness.Request) bool { return r.ID == ev.Request.ID })
+		s.Requests = append(s.Requests, *ev.Request)
+	case ev.Resolved != nil:
+		s.Requests = slices.DeleteFunc(s.Requests, func(r harness.Request) bool { return r.ID == ev.Resolved.ID })
+	case ev.Usage != nil:
+		u := *ev.Usage
+		s.Usage = &u
+	}
+}
+
+// QueueSize is the number of events a Sub holds before it tells its
+// reader to resync. A view drains its queue every frame; a thousand events
+// are a few seconds of the fastest stream seen in P0.
+const QueueSize = 1024
+
+// Sub is the bounded queue of one subscriber. The host pushes and never
+// blocks; the subscriber reads with Next. When a push finds the queue
+// full, everything queued is dropped and the next Next returns one event
+// of KindResync, after which the queue fills again. It is safe for
+// concurrent use.
+type Sub struct {
+	mu     sync.Mutex
+	buf    []Event
+	size   int
+	resync bool
+	ended  bool          // the host will push nothing more
+	closed bool          // the subscriber closed it
+	wake   chan struct{} // capacity 1: something changed
+	cancel func()        // tells the host to forget the Sub; may be nil
+}
+
+// NewSub returns a Sub holding at most size events (QueueSize when size is
+// not positive). cancel, which may be nil, is called once when the
+// subscriber closes the Sub, so the host stops pushing to it.
+func NewSub(size int, cancel func()) *Sub {
+	if size <= 0 {
+		size = QueueSize
+	}
+	return &Sub{size: size, wake: make(chan struct{}, 1), cancel: cancel}
+}
+
+// Push queues ev. It never blocks. A full queue is emptied and armed to
+// resync. Push after End or Close does nothing. It reports whether ev was
+// queued.
+func (s *Sub) Push(ev Event) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended || s.closed {
+		return false
+	}
+	if len(s.buf) >= s.size {
+		s.buf = s.buf[:0]
+		s.resync = true
+		s.poke()
+		return false
+	}
+	s.buf = append(s.buf, ev)
+	s.poke()
+	return true
+}
+
+func (s *Sub) poke() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// End tells the subscriber that no event follows: Next returns what is
+// queued and then io.EOF. It is the host's side of the end.
+func (s *Sub) End() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ended = true
+	s.poke()
+}
+
+// Close is the subscriber's side: it drops what is queued, makes Next
+// return io.EOF, and tells the host to forget the Sub. A second Close does
+// nothing.
+func (s *Sub) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	s.buf = nil
+	cancel := s.cancel
+	s.poke()
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Next returns the next event, waiting for one until ctx ends. After the
+// queue overflowed it returns one event of KindResync first. Once the Sub
+// is ended and drained, or closed, it returns io.EOF.
+func (s *Sub) Next(ctx context.Context) (Event, error) {
+	for {
+		s.mu.Lock()
+		switch {
+		case s.closed:
+			s.mu.Unlock()
+			return Event{}, io.EOF
+		case s.resync:
+			s.resync = false
+			s.mu.Unlock()
+			return Event{Kind: KindResync}, nil
+		case len(s.buf) > 0:
+			ev := s.buf[0]
+			s.buf[0] = Event{}
+			s.buf = s.buf[1:]
+			s.mu.Unlock()
+			return ev, nil
+		case s.ended:
+			s.mu.Unlock()
+			return Event{}, io.EOF
+		}
+		s.mu.Unlock()
+		select {
+		case <-s.wake:
+		case <-ctx.Done():
+			return Event{}, ctx.Err()
+		}
+	}
+}
+
+// Len returns the number of events queued.
+func (s *Sub) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.buf)
+}
+
+// Fit returns it cut so that its JSON encoding takes at most limit bytes,
+// and whether anything was cut. It cuts the longest text field first
+// (the text, the output, the input or result of a tool, an error, a
+// command, a query or a diff), at a UTF-8 boundary, and repeats until the
+// item fits or every such field is empty; an item that still does not fit
+// (a plan of thousands of steps) is returned as far as it was cut, and the
+// caller checks its size. it itself is not changed.
+func Fit(it harness.Item, limit int) (harness.Item, bool) {
+	n := jsonLen(it)
+	if n <= limit {
+		return it, false
+	}
+	it.Files = slices.Clone(it.Files)
+	for n > limit {
+		fields := []*string{&it.Text, &it.Output, &it.Input, &it.Result, &it.Err, &it.Command, &it.Query}
+		for i := range it.Files {
+			fields = append(fields, &it.Files[i].Diff)
+		}
+		longest := fields[0]
+		for _, f := range fields[1:] {
+			if len(*f) > len(*longest) {
+				longest = f
+			}
+		}
+		if len(*longest) == 0 {
+			break
+		}
+		// JSON may spell a byte in up to six; cutting the excess in bytes
+		// is often enough, and the loop cuts again when it is not. Every
+		// round makes the longest field shorter, so the loop ends.
+		keep := min(len(*longest)-(n-limit)-16, len(*longest)-1)
+		*longest = cutUTF8(*longest, max(keep, 0))
+		n = jsonLen(it)
+	}
+	return it, true
+}
+
+// CutText returns s cut to at most n bytes at a UTF-8 boundary.
+func CutText(s string, n int) string { return cutUTF8(s, n) }
+
+func cutUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func jsonLen(v any) int {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	return len(b)
+}

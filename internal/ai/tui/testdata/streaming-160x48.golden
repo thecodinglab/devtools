@@ -1,0 +1,62 @@
+size 160x48 cursor 0,0 hidden
+|
+ › Write a parser for the config format.|
+|
+ ● Here is the plan for the parser. It reads the input once, and keeps the positions of every token so the errors can point at them.|
+|
+   1. Split the input into tokens|
+   2. Build the tree from the tokens|
+|
+   go|
+    func parse(src string) (*Node, error) {|
+        toks := lex(src)|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message to send after this turn. Esc interrupts.                                                                                                   │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
+ ● working · Claude Code · claude-opus-5-5 · high effort                                      ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+styles
+8 3 2 p8
+9 4 4 p4
+9 9 5 bold
+9 19 6 italic p4
+9 29 4 italic p4
+9 35 5 italic p4
+10 16 3 italic p4
+45 2 1 p4
+47 1 9 p4
+47 13 11 bold
+47 94 2 p4
+47 140 19 p8

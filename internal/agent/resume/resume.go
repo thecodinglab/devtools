@@ -4,8 +4,8 @@
 // (Lookup) and saves the answer in state.json with the pane; when the
 // restored pane starts, its shell runs the Resumer's Command first.
 //
-// One Resumer per kind: Claude Code and Codex resume their conversation,
-// Neovim is started again without the files it had open. Adding one is a
+// One Resumer per kind: Claude Code, Codex and devtools ai resume their
+// conversation, Neovim is started again without the files it had open. Adding one is a
 // file implementing Resumer, its line in resumers and, for a program that
 // is not an agent, its rule in Of.
 //
@@ -18,7 +18,8 @@ import (
 )
 
 // Kind is what a pane ran that a restart brings back: the kind of a coding
-// agent (agent.Claude, agent.Codex) or a program that is not an agent.
+// agent (agent.Claude, agent.Codex, agent.AI) or a program that is not an
+// agent.
 type Kind string
 
 // KindNeovim is Neovim.
@@ -47,12 +48,16 @@ type Process struct {
 	Pid  int
 	Args []string // its arguments, argv[0] first; nil when unknown
 	Cwd  string   // the directory of its pane
+	// Start is when it started, as platform.StartTime reads it (a unit of
+	// the system's own); 0 when unknown. With Pid it names one process.
+	Start int64
 }
 
 // resumers are the kinds that can be brought back.
 var resumers = map[Kind]Resumer{
 	Kind(agent.Claude): Claude{},
 	Kind(agent.Codex):  Codex{},
+	Kind(agent.AI):     AI{},
 	KindNeovim:         Neovim{},
 }
 

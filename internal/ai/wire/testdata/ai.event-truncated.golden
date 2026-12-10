@@ -1,0 +1,19 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 14,
+    "kind": "harness",
+    "harness": {
+      "seq": 41,
+      "at": "2026-01-01T00:00:00Z",
+      "kind": "item",
+      "item": {
+        "id": "c1",
+        "type": "command",
+        "state": "done",
+        "output": "the first megabytes"
+      }
+    },
+    "truncated": true
+  }
+}

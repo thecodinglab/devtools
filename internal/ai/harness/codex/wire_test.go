@@ -30,13 +30,21 @@ type wire struct {
 	exitOnEOF bool
 	exited    bool
 	exit      chan error
+	// heldOut and heldErr make a process the harness started keep stdout
+	// or stderr open after the harness exits, until Close.
+	heldOut, heldErr bool
+	closed           bool // Close was called
 }
 
 func newWire(t *testing.T) *wire {
 	w := &wire{t: t, lines: make(chan string, 256), exit: make(chan error, 1), exitOnEOF: true}
 	w.outR, w.outW = io.Pipe()
 	w.errR, w.errW = io.Pipe()
-	t.Cleanup(func() { w.end(-1) })
+	t.Cleanup(func() {
+		w.end(-1)
+		w.outW.Close()
+		w.errW.Close()
+	})
 	return w
 }
 
@@ -74,8 +82,18 @@ func (w *wire) CloseWrite() error {
 
 func (w *wire) Close() error {
 	w.CloseWrite()
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
 	w.outR.Close()
+	w.errR.Close()
 	return nil
+}
+
+func (w *wire) isClosed() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.closed
 }
 
 func (w *wire) Stderr() io.Reader { return w.errR }
@@ -92,9 +110,14 @@ func (w *wire) end(code int) {
 		return
 	}
 	w.exited = true
+	heldOut, heldErr := w.heldOut, w.heldErr
 	w.mu.Unlock()
-	w.outW.Close()
-	w.errW.Close()
+	if !heldOut {
+		w.outW.Close()
+	}
+	if !heldErr {
+		w.errW.Close()
+	}
 	switch code {
 	case 0:
 		w.exit <- nil

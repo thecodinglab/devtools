@@ -27,6 +27,7 @@ func TestATurnIsDoneWhenItsUuidIsInAResultNotAtTheNextResult(t *testing.T) {
 	if end.Ref != one || len(end.Covers) != 0 {
 		t.Fatalf("the first result ended %+v, want %s alone", end, one)
 	}
+	s.w.frame(lifecycle(two, "started"))
 	evs = s.until("the start of the second turn", func(ev harness.Event) bool { return ev.Turn != nil })
 	if start := evs[len(evs)-1].Turn; start.Phase != harness.TurnStarted || start.Ref != two {
 		t.Fatalf("after the first result: %+v, want %s to start", start, two)

@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"devtools/internal/ai/aitest"
+	"devtools/internal/ai/harness"
 	"devtools/internal/platform"
 	"devtools/internal/proto"
 	"devtools/internal/session"
@@ -36,9 +38,27 @@ const (
 )
 
 func init() {
-	fakes[fakeAgentName] = runFakeAgent
+	fakes[fakeAgentName] = runClaudeFake
 	fakes[fakeFloodName] = runFakeFlood
 	fakes[oldDevtools] = runOldDevtools
+	// The fake harnesses of devtools ai (internal/ai/aitest): fake-codex
+	// under its own name, fake-claude through runClaudeFake.
+	for name, run := range aitest.Fakes() {
+		if _, taken := fakes[name]; !taken {
+			fakes[name] = run
+		}
+	}
+}
+
+// runClaudeFake is the program named claude: the fake harness of devtools
+// ai when the environment names a transcript for it (the scenarios of
+// ai_test.go set the variable aitest.TranscriptVar gives), else the fake
+// agent of the tracker scenarios, which reads no transcript.
+func runClaudeFake(args []string) int {
+	if os.Getenv(aitest.TranscriptVar(harness.Claude)) != "" {
+		return aitest.FakeClaude(args)
+	}
+	return runFakeAgent(args)
 }
 
 // theme is the look's theme with the UTF-8 glyphs: every machine of the

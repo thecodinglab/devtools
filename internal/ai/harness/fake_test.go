@@ -3,8 +3,11 @@ package harness
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestTheFakeRecordsEveryCallAndDeliversPushedEvents(t *testing.T) {
@@ -105,5 +108,59 @@ func TestTheFakeDriverHandsOutFakes(t *testing.T) {
 	}
 	if o := d.Options(); len(o) != 2 || o[1].Cwd != "/x" {
 		t.Fatalf("Options = %+v", o)
+	}
+}
+
+func TestACompleteCallbackMayLookAtTheFake(t *testing.T) {
+	f := NewFake(SessionInfo{})
+	f.SetComplete(func(prefix string) []string {
+		return []string{fmt.Sprintf("%s%d", prefix, len(f.Calls()))}
+	})
+	done := make(chan []string, 1)
+	go func() {
+		got, _ := f.Complete(context.Background(), "/c")
+		done <- got
+	}()
+	select {
+	case got := <-done:
+		if len(got) != 1 || got[0] != "/c1" {
+			t.Fatalf("Complete = %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Complete deadlocked on a callback that reads Calls")
+	}
+}
+
+func TestOnlyOneOfTwoConcurrentClosesSucceeds(t *testing.T) {
+	for range 2000 {
+		f := NewFake(SessionInfo{})
+		var wg sync.WaitGroup
+		errs := make(chan error, 2)
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs <- f.Close()
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		ok := 0
+		for err := range errs {
+			if err == nil {
+				ok++
+			} else if !errors.Is(err, ErrClosed) {
+				t.Fatalf("Close = %v", err)
+			}
+		}
+		closes := 0
+		for _, c := range f.Calls() {
+			if c.Method == CallClose {
+				closes++
+			}
+		}
+		if ok != 1 || closes != 1 {
+			t.Fatalf("%d closes succeeded and %d were recorded, want one of each", ok, closes)
+		}
 	}
 }

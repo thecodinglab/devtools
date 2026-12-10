@@ -110,6 +110,13 @@ func (t *Tracker) source() (Status, bool) {
 		if t.titled {
 			return fromCodexTitle(t.title), true
 		}
+	case AI:
+		// The host of devtools ai reports working, blocked and idle with
+		// OSC 7501 from its first frame on; its title is the
+		// conversation's and says nothing of its status.
+		if t.reported {
+			return t.lastState, true
+		}
 	}
 	return "", false
 }
@@ -124,7 +131,7 @@ func (t *Tracker) Title(now time.Time, title string) (changed bool) {
 	}
 	return t.update(now, func() {
 		t.title, t.titled = title, true
-		if t.kind == Claude && t.reported {
+		if t.kind == Claude && t.reported || t.kind == AI {
 			return // once a pane has sent a report, reports are its only source
 		}
 		if s, ok := t.source(); ok {
@@ -137,7 +144,7 @@ func (t *Tracker) Title(now time.Time, title string) (changed bool) {
 func (t *Tracker) Report(now time.Time, r Report) (changed bool) {
 	return t.update(now, func() {
 		t.reported, t.lastState = true, fromReport(r)
-		if t.kind == Claude {
+		if t.kind == Claude || t.kind == AI {
 			t.apply(now, t.lastState)
 		}
 	})

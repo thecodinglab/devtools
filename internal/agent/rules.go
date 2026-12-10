@@ -49,6 +49,8 @@ func kindOf(p Proc) Kind {
 		return Claude
 	case isCodex(p):
 		return Codex
+	case isAI(p):
+		return AI
 	}
 	return ""
 }
@@ -100,6 +102,98 @@ func isCodex(p Proc) bool {
 	}
 	return false
 }
+
+// devtoolsWrapped is the name the Nix wrapper's exec gives devtools, as
+// ".claude-wrapped" is Claude Code's. The kernel keeps only the first 15
+// bytes of a process name on Linux and 16 on macOS, so its cut forms count
+// too, down to 15 bytes.
+const devtoolsWrapped = ".devtools-wrapped"
+
+// isAI is the devtools ai row of the identity table (section 6 of
+// docs/ai-plan.md): a devtools process that runs a conversation's host
+// here, which is devtools ai with no subcommand or with a prompt, and
+// devtools ai resume <id>. The process is named devtools or by its
+// wrapper, or its argv[0] is devtools (a wrapper that keeps argv[0]).
+// Every other devtools ai command (aiCommands) and every other devtools
+// command is not an agent: they come and go without a conversation on the
+// pane's screen. The harness never shows here: it runs in a session of its
+// own, outside the pane's foreground group.
+//
+// The arguments are read as the command line parser of devtools (cobra)
+// reads them, so that what runs a host is matched and nothing else: flags
+// may stand anywhere, before "--", and take their value as the next word
+// or after "="; the first word that is not a flag is the command, ai, and
+// the second, when it is a subcommand of ai, is that; every other word is
+// an argument, the words after "--" too. A flag devtools ai does not know,
+// and help, end the command before it runs a host. A test of internal/cli
+// holds the two together.
+func isAI(p Proc) bool {
+	name := base(p.Name)
+	wrapped := len(name) >= 15 && strings.HasPrefix(devtoolsWrapped, name)
+	if name != "devtools" && !wrapped && (len(p.Args) == 0 || base(p.Args[0]) != "devtools") {
+		return false
+	}
+	if len(p.Args) < 2 {
+		return false
+	}
+	var words []string // the words before "--" that are not flags
+	var rest []string  // the words after "--"
+	aiFlag := false    // a flag of devtools ai itself was given
+	args := p.Args[1:]
+	for len(args) > 0 {
+		a := args[0]
+		args = args[1:]
+		if a == "--" {
+			rest = args
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			words = append(words, a)
+			continue
+		}
+		name, _, inline := strings.Cut(a, "=")
+		switch {
+		case rootFlags[name]:
+		case aiFlags[name]:
+			aiFlag = true
+		default:
+			return false // unknown, or help: no host
+		}
+		if !inline {
+			if len(args) == 0 {
+				return false // a flag without its value
+			}
+			args = args[1:]
+		}
+	}
+	if len(words) == 0 || words[0] != "ai" {
+		return false
+	}
+	switch {
+	case len(words) == 1:
+		return true // devtools ai, devtools ai -- <prompt>
+	case words[1] == "resume":
+		// The flags of devtools ai are not those of its resume.
+		return !aiFlag && len(words)-2+len(rest) == 1
+	case aiCommands[words[1]]:
+		return false
+	}
+	return true // devtools ai <prompt>
+}
+
+// rootFlags are the flags of every devtools command that take a value
+// (cobra's persistent flags of the root command).
+var rootFlags = map[string]bool{"--root": true}
+
+// aiFlags are the flags of devtools ai itself that take a value.
+var aiFlags = map[string]bool{"--harness": true, "--model": true}
+
+// aiCommands are the subcommands of devtools ai, but resume, that do not
+// run a host in the terminal. Only those registered with the command line
+// count: a word that is not one is the start of a prompt. Each subcommand
+// the plan adds (list, search, read, send, harnesses, mcp, host) goes here
+// when it is registered; the test of internal/cli fails until it does.
+var aiCommands = map[string]bool{}
 
 // firstArgs returns at most n arguments after argv[0].
 func firstArgs(args []string, n int) []string {

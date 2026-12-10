@@ -624,3 +624,118 @@ func TestAnExportedSetImportsToTheSameState(t *testing.T) {
 		t.Fatalf("Tick after import %+v %v, want %+v %v", cb, nb, ca, na)
 	}
 }
+
+// The process shapes of devtools ai: the binary as it is installed, and
+// under a Nix wrapper that execs .devtools-wrapped with argv[0] kept.
+const aiID = "6f1c2b9e-3d4a-4f5b-8c6d-7e8f9a0b1c2d"
+
+func TestIsAIMatchesOnlyHostInvocations(t *testing.T) {
+	bin := "/Users/u/.nix-profile/bin/devtools"
+	cases := []struct {
+		what string
+		proc Proc
+		want bool
+	}{
+		{"devtools ai", Proc{Name: "devtools", Args: []string{"devtools", "ai"}}, true},
+		{"devtools ai with a prompt", Proc{Name: "devtools", Args: []string{bin, "ai", "fix the failing test"}}, true},
+		{"devtools ai with a prompt of several words", Proc{Name: "devtools", Args: []string{"devtools", "ai", "fix", "the", "test"}}, true},
+		{"devtools ai with its flags and a prompt", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--harness", "codex", "--model=gpt-6-luna", "hello"}}, true},
+		{"devtools ai with its flags only", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--harness=claude"}}, true},
+		{"devtools ai with a prompt after --", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--", "list", "the files"}}, true},
+		{"devtools ai with the root flag before it", Proc{Name: "devtools", Args: []string{"devtools", "--root", "/src", "ai"}}, true},
+		{"devtools ai resume <id>", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume", aiID}}, true},
+		{"the Nix wrapper's program", Proc{Name: ".devtools-wrapped", Args: []string{bin, "ai"}}, true},
+		{"the Nix wrapper's program, its name cut by Linux", Proc{Name: ".devtools-wrapp", Args: []string{bin, "ai", "resume", aiID}}, true},
+		{"the Nix wrapper's program, its name cut by macOS", Proc{Name: ".devtools-wrappe", Args: []string{bin, "ai"}}, true},
+		{"a wrapper that keeps argv[0]", Proc{Name: "2.1.0", Args: []string{bin, "ai"}}, true},
+		{"a name given as a path", Proc{Name: bin, Args: []string{bin, "ai", "hello"}}, true},
+
+		// No subcommand but resume is registered yet (P1): devtools ai list
+		// the files is a prompt, as the command line reads it.
+		{"devtools ai with a prompt that starts with a later subcommand", Proc{Name: "devtools", Args: []string{"devtools", "ai", "list", "the", "files"}}, true},
+		{"devtools ai help is a prompt", Proc{Name: "devtools", Args: []string{"devtools", "ai", "help"}}, true},
+		{"devtools ai resume -- <id>", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume", "--", aiID}}, true},
+		{"devtools ai resume <id> --", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume", aiID, "--"}}, true},
+		{"devtools ai resume <id> with the root flag after it", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume", aiID, "--root", "/src"}}, true},
+		{"devtools ai with its flag after the prompt", Proc{Name: "devtools", Args: []string{"devtools", "ai", "fix", "it", "--harness", "codex"}}, true},
+		{"devtools ai with its flag before ai", Proc{Name: "devtools", Args: []string{"devtools", "--model", "m", "ai"}}, true},
+		{"devtools ai -- resume <id> is a prompt", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--", "resume", aiID}}, true},
+
+		{"devtools ai resume with two words", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume", aiID, "x"}}, false},
+		{"devtools ai resume with two words, one after --", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume", aiID, "--", "x"}}, false},
+		{"devtools ai resume with a flag of devtools ai", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--harness", "codex", "resume", aiID}}, false},
+		{"devtools ai resume --help", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume", aiID, "-h"}}, false},
+		{"devtools -- ai", Proc{Name: "devtools", Args: []string{"devtools", "--", "ai"}}, false},
+		{"devtools ai help", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--help"}}, false},
+		{"devtools ai resume without an id", Proc{Name: "devtools", Args: []string{"devtools", "ai", "resume"}}, false},
+		{"devtools ai with a flag it does not know", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--verbose"}}, false},
+		{"devtools ai --harness without its value", Proc{Name: "devtools", Args: []string{"devtools", "ai", "--harness"}}, false},
+		{"devtools attach", Proc{Name: "devtools", Args: []string{"devtools", "attach"}}, false},
+		{"devtools server", Proc{Name: "devtools", Args: []string{bin, "server"}}, false},
+		{"devtools without arguments", Proc{Name: "devtools", Args: []string{"devtools"}}, false},
+		{"devtools whose arguments are not known", Proc{Name: "devtools"}, false},
+		{"another program with ai as its argument", Proc{Name: "make", Args: []string{"make", "ai"}}, false},
+		{"a name that only starts with devtools", Proc{Name: "devtoolsd", Args: []string{"devtoolsd", "ai"}}, false},
+		{"a wrapper name cut too short to tell", Proc{Name: ".devtools-w", Args: []string{".devtools-w", "ai"}}, false},
+	}
+	for _, c := range cases {
+		if got := isAI(c.proc); got != c.want {
+			t.Errorf("%s: isAI %v, want %v", c.what, got, c.want)
+		}
+		want := Kind("")
+		if c.want {
+			want = AI
+		}
+		tr := New()
+		tr.Foreground(at(0), []Proc{shell, c.proc})
+		if got := tr.State().Kind; got != want {
+			t.Errorf("%s: kind %q, want %q", c.what, got, want)
+		}
+	}
+}
+
+// A subcommand of devtools ai, once registered (aiCommands), runs no host.
+func TestIsAINeverMatchesASubcommandOfAi(t *testing.T) {
+	aiCommands["list"] = true
+	defer delete(aiCommands, "list")
+	for _, args := range [][]string{
+		{"devtools", "ai", "list"},
+		{"devtools", "ai", "--harness", "codex", "list", "x"},
+		{"devtools", "--root", "/src", "ai", "list"},
+	} {
+		if isAI(Proc{Name: "devtools", Args: args}) {
+			t.Errorf("%q is matched as a host", args)
+		}
+	}
+	if !isAI(Proc{Name: "devtools", Args: []string{"devtools", "ai", "--", "list"}}) {
+		t.Error("devtools ai -- list, a prompt, is not matched")
+	}
+}
+
+// aiHost is devtools ai as a pane's foreground group shows it.
+var aiHost = Proc{Name: "devtools", Args: []string{"devtools", "ai"}}
+
+func TestAiStatusFollowsItsReportsAndNeverItsTitle(t *testing.T) {
+	tr := New()
+	tr.Foreground(at(0), []Proc{aiHost})
+	wantStatus(t, tr, Unknown, "before any report")
+	// The title is the conversation's: a spinner in it says nothing.
+	tr.Title(at(10), "◐ fix the parser")
+	wantStatus(t, tr, Unknown, "a title before any report")
+	tr.Report(at(20), Report{State: "idle"})
+	wantStatus(t, tr, Idle, "idle")
+	tr.Report(at(30), Report{State: "working"})
+	wantStatus(t, tr, Working, "working")
+	tr.Title(at(40), "✳ fix the parser")
+	wantStatus(t, tr, Working, "a resting title while working")
+	tr.Report(at(50), Report{State: "blocked", Kind: "question"})
+	wantStatus(t, tr, Blocked, "a question")
+	tr.Report(at(60), Report{State: "working"})
+	tr.Report(at(70), Report{State: "idle"})
+	wantStatus(t, tr, Working, "idle within the debounce")
+	tr.Tick(at(70).Add(Debounce))
+	wantStatus(t, tr, Done, "idle after the debounce, not seen")
+	if st := tr.State(); st.Kind != AI || st.Title != "✳ fix the parser" {
+		t.Fatalf("state %+v", st)
+	}
+}

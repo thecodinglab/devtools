@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,7 @@ func TestMain(m *testing.M) {
 	}
 	testkit.RegisterHelper(helperSid, runSid)
 	testkit.RegisterHelper(helperStubborn, runStubborn)
+	testkit.RegisterHelper(helperParent, runParent)
 	testkit.RunHelper()
 	os.Exit(m.Run())
 }
@@ -36,6 +38,7 @@ func TestMain(m *testing.M) {
 const (
 	helperSid      = "ai-proc-sid"
 	helperStubborn = "ai-proc-stubborn"
+	helperParent   = "ai-proc-parent"
 )
 
 // runSid prints its pid, its session id and its process group id on one
@@ -61,6 +64,29 @@ func runStubborn(args []string) int {
 	for {
 		time.Sleep(time.Hour)
 	}
+}
+
+// runParent is a harness with an MCP server at its worst: it starts the
+// stubborn helper in its own group, with its own stdout and stderr, prints
+// "child <pid>", and exits with code 0 when its stdin ends, leaving the
+// child, which ignores SIGTERM, holding both pipes. The child prints its
+// "ready" on the same stdout.
+func runParent(args []string) int {
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "executable:", err)
+		return 2
+	}
+	child := exec.Command(exe)
+	child.Env = append(os.Environ(), testkit.HelperVar+"="+helperStubborn)
+	child.Stdout, child.Stderr = os.Stdout, os.Stderr
+	if err := child.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "starting the child:", err)
+		return 2
+	}
+	fmt.Printf("child %d\n", child.Process.Pid)
+	io.Copy(io.Discard, os.Stdin)
+	return 0
 }
 
 // startHelper starts a helper of the test binary through Start, with a

@@ -36,6 +36,8 @@ import (
 //	# {"pace":"5ms"}              wait this long before each following < line
 //	# {"pause":"100ms"}           wait this long once, here
 //	# {"eof":true}                the client closes stdin here
+//	# {"barrier":true}            the client writes the next > line only after
+//	                              the harness has written every line above
 //
 // and "# stderr <text>" is a line the harness wrote to stderr. Any other
 // note, JSON or not, is a comment. Blank lines are skipped. The frames of
@@ -54,6 +56,7 @@ const (
 	Pause               // a delay here: Delay
 	EOF                 // the client closes stdin here
 	Stderr              // the harness wrote Text to stderr
+	Barrier             // the next client line comes only after the lines above
 )
 
 func (k Kind) String() string {
@@ -74,6 +77,8 @@ func (k Kind) String() string {
 		return "eof"
 	case Stderr:
 		return "stderr"
+	case Barrier:
+		return "barrier"
 	}
 	return "#"
 }
@@ -249,12 +254,16 @@ func directive(l Line, body string) (Line, error) {
 			return bad(fmt.Errorf("%q is not a duration of at least zero", s))
 		}
 		l.Delay = d
-	case is("eof"):
-		var on bool
-		if err := json.Unmarshal(m["eof"], &on); err != nil || !on {
-			return bad(errors.New(`eof takes true`))
-		}
+	case is("eof"), is("barrier"):
+		key := "eof"
 		l.Kind = EOF
+		if _, ok := m["barrier"]; ok {
+			key, l.Kind = "barrier", Barrier
+		}
+		var on bool
+		if err := json.Unmarshal(m[key], &on); err != nil || !on {
+			return bad(fmt.Errorf(`%s takes true`, key))
+		}
 	}
 	return l, nil
 }

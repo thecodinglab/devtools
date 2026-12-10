@@ -22,6 +22,9 @@ import (
 // client really used, and from then on holds the client to it and puts it
 // into the harness's later lines. An id first seen in a harness line was
 // chosen by the harness: it binds to itself, so the client must echo it.
+// In a client line only a field that holds an id (idKey) binds: elsewhere,
+// a prompt or a tool argument that looks like an id is compared as it is,
+// with the ids bound so far in place.
 var (
 	uuidForm   = regexp.MustCompile(`^00000000-0000-4000-8000-[0-9]{12}$`)
 	wordForm   = regexp.MustCompile(`^[a-z]+_[0-9]{4}$`)
@@ -30,6 +33,15 @@ var (
 
 // isIDForm reports whether a whole JSON string is a normalized id.
 func isIDForm(s string) bool { return uuidForm.MatchString(s) || wordForm.MatchString(s) }
+
+// idKey reports whether an object key names an id, or a list of them, as
+// the protocols spell it: id, request_id, tool_use_id, uuid, threadId,
+// claudecode/toolUseId, user_message_uuids.
+func idKey(k string) bool {
+	k = strings.TrimSuffix(k, "s")
+	l := strings.ToLower(k)
+	return l == "id" || strings.HasSuffix(l, "_id") || strings.HasSuffix(k, "Id") || strings.HasSuffix(l, "uuid")
+}
 
 // Binder holds the bindings of one transcript. JSON-RPC integer ids live
 // in two spaces: the client numbers its requests (a > line with a method,
@@ -75,10 +87,18 @@ func space(key string) string {
 }
 
 // tx is a set of new bindings that is kept only when a whole line matches.
+// refs are the strings of the line that may refer to its ids, compared
+// once the whole line is bound.
 type tx struct {
-	b   *Binder
-	fwd map[string]string
-	rev map[string]string
+	b    *Binder
+	fwd  map[string]string
+	rev  map[string]string
+	refs []ref
+}
+
+// ref is a string comparison left until the ids of the line are bound.
+type ref struct {
+	path, want, got string
 }
 
 func (b *Binder) begin() *tx {
@@ -144,10 +164,13 @@ func rpcSpace(n *node, fromClient bool) string {
 
 // Match compares what the client wrote (got) with the line the transcript
 // expects (want), structurally: objects by key in any order, arrays by
-// element, numbers by value. A normalized id in want binds to the value at
-// the same place in got, or must equal the value it is bound to; inside a
-// longer string, a bound UUID is replaced before the strings are compared.
-// On a mismatch it returns an error naming the JSON path, and binds nothing.
+// element, numbers by value. A normalized id in want, in a field that holds
+// ids (idKey) or as the integer id of a JSON-RPC frame, binds to the value
+// at the same place in got, or must equal the value it is bound to; the id
+// of a JSON-RPC frame must be an integer or a string. Elsewhere a bound id,
+// whole or a UUID inside a longer string, is replaced before the strings
+// are compared, whichever key of the line binds it. On a mismatch it
+// returns an error naming the JSON path, and binds nothing.
 func (b *Binder) Match(want, got []byte) error {
 	w, err := parseNode(want)
 	if err != nil {
@@ -164,21 +187,60 @@ func (b *Binder) Match(want, got []byte) error {
 		if g.kind != 'o' || gid == nil {
 			return fmt.Errorf("$: the client wrote no id, want one for %s", w.get("id").str)
 		}
+		if !rpcID(gid) {
+			return fmt.Errorf("$.id: want an integer or a string, got %s", gid.json())
+		}
 		if err := t.bind(sp+":"+w.get("id").str, gid.json()); err != nil {
 			return fmt.Errorf("$.id: %v", err)
 		}
 	}
-	if err := t.match("$", w, g, sp != ""); err != nil {
+	if err := t.match("$", "", w, g, sp != ""); err != nil {
 		return err
+	}
+	for _, r := range t.refs {
+		if want := t.resolve(r.want); want != r.got {
+			return fmt.Errorf("%s: want %s, got %s", r.path, quote(want), quote(r.got))
+		}
 	}
 	t.commit()
 	return nil
 }
 
-// match compares w with g at path; skipID leaves out the "id" key of an
-// object, which Match has bound already.
-func (t *tx) match(path string, w, g *node, skipID bool) error {
-	if w.kind == 's' && isIDForm(w.str) {
+// rpcID reports whether a JSON-RPC id is of a form the protocols use: an
+// integer or a string.
+func rpcID(n *node) bool {
+	if n.kind == 's' {
+		return true
+	}
+	if n.kind != 'n' {
+		return false
+	}
+	_, err := strconv.ParseInt(n.str, 10, 64)
+	return err == nil
+}
+
+// resolve returns a string of the transcript as the client is expected to
+// write it: a whole id bound so far is replaced by its value, and so is a
+// bound UUID inside a longer string.
+func (t *tx) resolve(s string) string {
+	if isIDForm(s) {
+		if v, ok := t.lookup("s:" + s); ok {
+			if u, err := strconv.Unquote(v); err == nil {
+				return u
+			}
+		}
+		return s
+	}
+	return t.substituteText(s)
+}
+
+// match compares w with g at path; key is the object key w is under (an
+// array's elements are under the array's), and skipID leaves out the "id"
+// key of an object, which Match has bound already. A string that may
+// refer to an id is put into refs, to be compared once the whole line is
+// bound, so the order of the keys does not matter.
+func (t *tx) match(path, key string, w, g *node, skipID bool) error {
+	if w.kind == 's' && isIDForm(w.str) && idKey(key) {
 		if g.kind != 's' {
 			return fmt.Errorf("%s: want the id %s, got %s", path, w.str, g.json())
 		}
@@ -192,9 +254,10 @@ func (t *tx) match(path string, w, g *node, skipID bool) error {
 	}
 	switch w.kind {
 	case 's':
-		want := t.substituteText(w.str)
-		if want != g.str {
-			return fmt.Errorf("%s: want %s, got %s", path, quote(want), quote(g.str))
+		if isIDForm(w.str) || uuidInText.MatchString(w.str) {
+			t.refs = append(t.refs, ref{path, w.str, g.str})
+		} else if w.str != g.str {
+			return fmt.Errorf("%s: want %s, got %s", path, quote(w.str), quote(g.str))
 		}
 	case 'n':
 		if !sameNumber(w.str, g.str) {
@@ -209,7 +272,7 @@ func (t *tx) match(path string, w, g *node, skipID bool) error {
 			return fmt.Errorf("%s: want %d elements, got %d", path, len(w.elems), len(g.elems))
 		}
 		for i := range w.elems {
-			if err := t.match(fmt.Sprintf("%s[%d]", path, i), w.elems[i], g.elems[i], false); err != nil {
+			if err := t.match(fmt.Sprintf("%s[%d]", path, i), key, w.elems[i], g.elems[i], false); err != nil {
 				return err
 			}
 		}
@@ -222,7 +285,7 @@ func (t *tx) match(path string, w, g *node, skipID bool) error {
 			if gv == nil {
 				return fmt.Errorf("%s: the key %q is missing", path, k)
 			}
-			if err := t.match(path+"."+k, w.vals[i], gv, false); err != nil {
+			if err := t.match(path+"."+k, k, w.vals[i], gv, false); err != nil {
 				return err
 			}
 		}

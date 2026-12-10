@@ -49,11 +49,11 @@ func TestANormalizedIdBindsOnFirstSightAndIsSubstitutedLater(t *testing.T) {
 	for _, c := range []struct{ want, got, says string }{
 		{`{"request_id":"req_0001"}`, `{"request_id":"r-78"}`, `bound to "r-77"`},
 		{`{"session_id":"00000000-0000-4000-8000-000000000004"}`, `{"session_id":"other"}`, "bound to"},
-		{`{"a":"req_0009","b":"x"}`, `{"a":"r-77","b":"x"}`, "used for both"},
-		{`{"a":"req_0010","b":"x"}`, `{"a":"fresh","b":"y"}`, `$.b: want "x"`},
+		{`{"request_id":"req_0009","b":"x"}`, `{"request_id":"r-77","b":"x"}`, "used for both"},
+		{`{"request_id":"req_0010","b":"x"}`, `{"request_id":"fresh","b":"y"}`, `$.b: want "x"`},
 		{`{"a":1}`, `{"a":1,"extra":true}`, `"extra" is not expected`},
 		{`{"a":[1,2]}`, `{"a":[1]}`, "want 2 elements"},
-		{`{"a":"req_0011"}`, `{"a":7}`, "want the id req_0011"},
+		{`{"item_id":"req_0011"}`, `{"item_id":7}`, "want the id req_0011"},
 	} {
 		err := b.Match([]byte(c.want), []byte(c.got))
 		if err == nil || !strings.Contains(err.Error(), c.says) {
@@ -84,5 +84,83 @@ func TestANormalizedIdBindsOnFirstSightAndIsSubstitutedLater(t *testing.T) {
 	}
 	if got := b.SubstituteText(`{"id":3,"method":"turn/interrupt","params":{"r":"req_0001"}}`); got != `{"id":12,"method":"turn/interrupt","params":{"r":"r-77"}}` {
 		t.Fatalf("SubstituteText = %s", got)
+	}
+}
+
+func TestOnlyAFieldThatHoldsAnIdBinds(t *testing.T) {
+	b := NewBinder()
+	// A prompt that looks like an id is compared as it is.
+	err := b.Match([]byte(`{"type":"user","message":{"content":"task_0001"},"uuid":"00000000-0000-4000-8000-000000000001"}`),
+		[]byte(`{"type":"user","message":{"content":"different prompt"},"uuid":"u-1"}`))
+	if err == nil || !strings.Contains(err.Error(), `$.message.content: want "task_0001", got "different prompt"`) {
+		t.Fatalf("an id-shaped prompt matched another: %v", err)
+	}
+	if _, ok := b.Bound("task_0001"); ok {
+		t.Fatal("an id-shaped prompt was bound")
+	}
+	if err := b.Match([]byte(`{"message":{"content":"task_0001"}}`), []byte(`{"message":{"content":"task_0001"}}`)); err != nil {
+		t.Fatalf("the literal prompt: %v", err)
+	}
+	// Every field that holds an id, as the protocols spell it, binds.
+	for _, k := range []string{"id", "request_id", "uuid", "threadId", "claudecode/toolUseId", "session_id", "user_message_uuids"} {
+		if !idKey(k) {
+			t.Errorf("%s does not hold an id", k)
+		}
+	}
+	for _, k := range []string{"content", "text", "model", "command", "status", "path"} {
+		if idKey(k) {
+			t.Errorf("%s holds an id", k)
+		}
+	}
+	// An id bound in an id field is replaced in any other field.
+	if err := b.Match([]byte(`{"request_id":"req_0002","note":"req_0002"}`), []byte(`{"request_id":"r-2","note":"r-2"}`)); err != nil {
+		t.Fatalf("a bound id outside an id field: %v", err)
+	}
+}
+
+func TestAJSONRPCIdMustBeAnIntegerOrAString(t *testing.T) {
+	want := `{"id":1,"method":"initialize","params":{}}`
+	for _, id := range []string{`{}`, `[]`, `null`, `true`, `1.5`} {
+		b := NewBinder()
+		err := b.Match([]byte(want), []byte(`{"id":`+id+`,"method":"initialize","params":{}}`))
+		if err == nil || !strings.Contains(err.Error(), "$.id: want an integer or a string") {
+			t.Errorf("the id %s: %v", id, err)
+		}
+		if _, ok := b.Bound("client:1"); ok {
+			t.Errorf("the id %s was bound", id)
+		}
+	}
+	for _, id := range []string{`7`, `"r-7"`} {
+		b := NewBinder()
+		if err := b.Match([]byte(want), []byte(`{"id":`+id+`,"method":"initialize","params":{}}`)); err != nil {
+			t.Errorf("the id %s: %v", id, err)
+		}
+	}
+}
+
+func TestAStringReferringToAnIdMatchesWhateverTheKeyOrder(t *testing.T) {
+	got := `{"path":"/s/u-9.jsonl","uuid":"u-9"}`
+	for _, want := range []string{
+		`{"uuid":"00000000-0000-4000-8000-000000000009","path":"/s/00000000-0000-4000-8000-000000000009.jsonl"}`,
+		`{"path":"/s/00000000-0000-4000-8000-000000000009.jsonl","uuid":"00000000-0000-4000-8000-000000000009"}`,
+	} {
+		b := NewBinder()
+		if err := b.Match([]byte(want), []byte(got)); err != nil {
+			t.Errorf("Match(%s): %v", want, err)
+		}
+		if v, _ := b.Bound("00000000-0000-4000-8000-000000000009"); v != "u-9" {
+			t.Errorf("Match(%s) bound the uuid to %q", want, v)
+		}
+	}
+	// A path that does not refer to the bound uuid still fails, and binds
+	// nothing.
+	b := NewBinder()
+	err := b.Match([]byte(`{"path":"/s/00000000-0000-4000-8000-000000000009.jsonl","uuid":"00000000-0000-4000-8000-000000000009"}`),
+		[]byte(`{"path":"/s/other.jsonl","uuid":"u-9"}`))
+	if err == nil || !strings.Contains(err.Error(), `$.path: want "/s/u-9.jsonl"`) {
+		t.Fatalf("a wrong path: %v", err)
+	}
+	if _, ok := b.Bound("00000000-0000-4000-8000-000000000009"); ok {
+		t.Fatal("a failed match left a binding behind")
 	}
 }

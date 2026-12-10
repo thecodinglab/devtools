@@ -1,0 +1,651 @@
+package e2e
+
+// The scenarios of devtools ai (section 8 of docs/ai-plan.md, Tests): the
+// real command, its host and its view, against the fake harnesses of
+// internal/ai/aitest. A fake plays one of the paced scenarios of
+// testdata/ai, built from the drivers' recorded transcripts: it writes the
+// harness's lines and holds the client to what the driver must write, word
+// for word, so a scenario that ran to its end is a conversation the driver
+// conducted correctly. Every failure of a fake is appended to its log,
+// which the test reads at its end.
+//
+// Inside a devtools pane: the view streams, the server sees the pane as an
+// agent of the kind ai (working, needs you, idle), a resize reflows, a
+// bracketed paste reaches the composer, a click opens a card, and a cold
+// restart of the server brings the pane back with devtools ai resume.
+// Outside devtools, in a plain terminal: a chat with the fake Codex, a
+// question answered, an interrupt, a resize while streaming, and quitting
+// ends the harness. Nothing here depends on the platform: the lifecycle
+// checks run the same on Linux.
+//
+// Every expected text comes from internal/ui or from the scenario files.
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"devtools/internal/ai/aitest"
+	"devtools/internal/ai/harness"
+	"devtools/internal/platform"
+	"devtools/internal/proto"
+	"devtools/internal/ui"
+)
+
+// recordedCwd is the working directory the Codex scenarios were written
+// with; thread/start carries it, so it is replaced by the directory the
+// conversation really runs in.
+const recordedCwd = "/tmp/p0cx.w1"
+
+// aiFake makes m's harness of name the fake that plays the scenario
+// testdata/ai/<scenario>, with recordedCwd replaced by cwd: it links the
+// fake into m's bin directory, writes the scenario among m's files and
+// names it, and the fakes' log, in every environment of m from now on.
+// The server takes its environment when it starts, and its panes theirs
+// from it, so a scenario for a pane is set before m.Start. It returns the
+// path of the scenario file, which a test may write again for the next
+// start of the harness. The test fails at its end on anything in the log.
+func aiFake(t *testing.T, m *Machine, name harness.Name, scenario, cwd string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "ai", scenario))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := m.fakeDir("ai-" + scenario)
+	if err := os.WriteFile(path, bytes.ReplaceAll(raw, []byte(recordedCwd), []byte(cwd)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log := m.fakeDir("ai-fakes.log")
+	m.link(string(name), self())
+	// A pane's environment is an allow-list (internal/pane); the
+	// variables of the fake reach the panes as the user's own would, by
+	// DEVTOOLS_PASS_ENV.
+	m.AddEnv(aitest.TranscriptVar(name)+"="+path, aitest.LogVar+"="+log,
+		"DEVTOOLS_PASS_ENV="+aitest.TranscriptVar(name)+","+aitest.LogVar)
+	t.Cleanup(func() {
+		if l := aitest.FakeLog(t, log); l != "" {
+			t.Errorf("the fake %s failed:\n%s", name, l)
+		}
+	})
+	return path
+}
+
+// setScenario writes the scenario testdata/ai/<scenario> to path, for the
+// next start of the fake harness.
+func setScenario(t *testing.T, path, scenario string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "ai", scenario))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// realDir is dir with its symlinks resolved: the directory a process
+// started in dir finds with getcwd (/tmp is /private/tmp on macOS).
+func realDir(t *testing.T, dir string) string {
+	t.Helper()
+	r, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// aiRun is what the run file of a host says, read as the server's resumer
+// reads it: <state>/ai/run/<pid>.json of the host's pid.
+type aiRun struct {
+	ID         string `json:"id"`
+	HarnessPid int    `json:"harness_pid"`
+}
+
+// maxRunFile bounds the read of a run file, as the host's own reader does.
+const maxRunFile = 64 << 10
+
+// runFile waits until the host with pid has written its run file with a
+// harness, and returns it.
+func runFile(t *testing.T, m *Machine, pid int) aiRun {
+	t.Helper()
+	path := filepath.Join(m.StateDir, "ai", "run", strconv.Itoa(pid)+".json")
+	var rf aiRun
+	eventually(t, 15*time.Second, "the run file of the host "+strconv.Itoa(pid), func() bool {
+		f, err := os.Open(path)
+		if err != nil {
+			return false
+		}
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, maxRunFile))
+		if err != nil {
+			return false
+		}
+		rf = aiRun{}
+		return json.Unmarshal(b, &rf) == nil && rf.ID != "" && rf.HarnessPid > 0
+	})
+	return rf
+}
+
+// gone reports whether no process has the pid any more.
+func gone(pid int) bool {
+	return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+}
+
+// send types a message into the composer of the view and sends it.
+func send(t *testing.T, x *Term, text string) {
+	t.Helper()
+	x.Type(text)
+	waitText(t, x, 10*time.Second, text)
+	x.Key("enter")
+}
+
+// viewStatus is what the status bar of the view says of the
+// conversation's status: its glyph and its word.
+func viewStatus(status string) string {
+	g := ui.GlyphIdle
+	switch status {
+	case proto.StatusWorking:
+		g = ui.GlyphWorking
+	case proto.StatusBlocked:
+		g = ui.GlyphBlocked
+	}
+	return glyph(g) + " " + ui.AgentWord(status)
+}
+
+// The texts of the scenarios that the view shows.
+const (
+	codexHello  = "Hello from the fake Codex. Ask me anything."
+	codexAnswer = "Spaces it is."
+)
+
+func TestAiOutsideDevtoolsChatsAsksAndInterrupts(t *testing.T) {
+	m := newMachine(t, "desktop")
+	aiFake(t, m, harness.Codex, "codex-chat.ndjson", realDir(t, m.Home))
+	x := Attach(t, m, plain(m, 100, 30), "ai", "--harness", "codex", "--model", "gpt-6-luna")
+	waitText(t, x, 15*time.Second, ui.AI("placeholder"))
+	rf := runFile(t, m, x.Pid())
+
+	// A chat.
+	send(t, x, "Say hello.")
+	waitText(t, x, 15*time.Second, codexHello)
+
+	// A question, answered with the second option.
+	send(t, x, "Ask me: tabs or spaces?")
+	waitText(t, x, 15*time.Second, "Tabs or spaces?")
+	waitText(t, x, 5*time.Second, ui.AI("hint-single"))
+	x.Key("down")
+	x.Key("enter")
+	waitText(t, x, 15*time.Second, codexAnswer)
+
+	// A turn interrupted while it streams.
+	send(t, x, "Count to twenty, slowly.")
+	waitText(t, x, 15*time.Second, "five, six,")
+	x.Key("escape")
+	waitText(t, x, 15*time.Second, ui.AI("interrupted-turn"))
+	waitText(t, x, 15*time.Second, ui.AI("placeholder"))
+
+	// Quitting ends the host and its harness.
+	x.Key("ctrl+d")
+	code, out := x.Exit()
+	if code != 0 {
+		t.Fatalf("devtools ai exited %d:\n%s", code, out)
+	}
+	if !strings.Contains(lines(out), ui.AI("resume-hint", rf.ID)) {
+		t.Fatalf("devtools ai did not say how to resume %s:\n%s", rf.ID, out)
+	}
+	eventually(t, 5*time.Second, "the fake Codex has ended", func() bool { return gone(rf.HarnessPid) })
+	if _, err := os.Stat(filepath.Join(m.StateDir, "ai", "run", strconv.Itoa(x.Pid())+".json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the run file of the host is left: %v", err)
+	}
+}
+
+// foxText is the answer of the streaming scenarios (claude-stream and
+// codex-stream): 30 words, a pause of 2.5 s, and the rest.
+const foxText = "The quick brown fox jumps over the lazy dog while the slow grey cat " +
+	"watches from the warm windowsill, counting every leap and landing. " +
+	"Each time the fox lands it shakes the dust from its tail, looks back " +
+	"at the cat, and runs another lap around the old stone well in the " +
+	"middle of the yard. By the tenth lap the dog is still asleep, the cat " +
+	"has closed its eyes, and only the sparrows on the fence keep score."
+
+// foxBeforePause is the end of what the scenarios stream before their
+// pause: the 26th to the 30th word.
+func foxBeforePause() []string { return strings.Fields(foxText)[25:30] }
+
+// reflowed checks that rows show the whole of foxText, wrapped to the
+// width of the screen and nothing else in between: its words in order,
+// once, each row of it no wider than cols, with nothing left over from
+// the layout at the width before (a repeated or cut word, a stray cell).
+func reflowed(t *testing.T, x *Term, cols int) {
+	t.Helper()
+	want := strings.Fields(foxText)
+	rows := x.Screen()
+	var got []string
+	first, last := -1, -1
+	for i, r := range rows {
+		if strings.Contains(r, want[0]+" "+want[1]+" "+want[2]) {
+			if first >= 0 {
+				t.Fatalf("the answer starts twice, at rows %d and %d; screen:\n%s", first, i, x.Golden().Plain())
+			}
+			first = i
+		}
+	}
+	if first < 0 {
+		t.Fatalf("the answer is not on screen:\n%s", x.Golden().Plain())
+	}
+	for i := first; i < len(rows) && len(got) < len(want); i++ {
+		if n := len([]rune(rows[i])); n > cols {
+			t.Fatalf("row %d is %d cells wide on a screen of %d", i, n, cols)
+		}
+		f := strings.Fields(rows[i])
+		if i == first {
+			f = f[max(slices.Index(f, want[0]), 0):]
+		}
+		got = append(got, f...)
+		last = i
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("rows %d to %d hold\n%q\nwant\n%q\nscreen:\n%s", first, last, strings.Join(got, " "), foxText, x.Golden().Plain())
+	}
+	if last-first+1 < len([]rune(foxText))/cols {
+		t.Fatalf("the answer takes %d rows at %d columns: it is not wrapped to the screen", last-first+1, cols)
+	}
+}
+
+func TestAiOutsideDevtoolsReflowsOnAResizeWhileStreaming(t *testing.T) {
+	m := newMachine(t, "desktop")
+	aiFake(t, m, harness.Codex, "codex-stream.ndjson", realDir(t, m.Home))
+	x := Attach(t, m, plain(m, 100, 30), "ai", "--harness", "codex", "--model", "gpt-6-luna")
+	waitText(t, x, 15*time.Second, ui.AI("placeholder"))
+	send(t, x, "Tell me about the fox.")
+
+	// The pause after the thirtieth word: the turn is still streaming.
+	waitText(t, x, 15*time.Second, strings.Join(foxBeforePause(), " "))
+	waitText(t, x, 5*time.Second, viewStatus(proto.StatusWorking))
+	if strings.Contains(strings.Join(x.Screen(), "\n"), "keep score.") {
+		t.Fatal("the answer was complete before the resize")
+	}
+	x.Resize(60, 30)
+	waitText(t, x, 15*time.Second, "keep score.")
+	waitText(t, x, 15*time.Second, viewStatus(proto.StatusIdle))
+	reflowed(t, x, 60)
+
+	x.Key("ctrl+d")
+	if code, out := x.Exit(); code != 0 {
+		t.Fatalf("devtools ai exited %d:\n%s", code, out)
+	}
+}
+
+// The prompt and the answer of claude-ask.ndjson.
+const (
+	askPrompt   = "Use the AskUserQuestion tool to ask me one question: which colour I prefer, with options Red and Blue. Then reply with only the colour I chose. Do not use any other tool."
+	askQuestion = "Which colour do you prefer?"
+	askAnswer   = "Blue it is: a calm colour for the sky, the sea and the evening, and the one you chose."
+)
+
+// aiPane starts a machine whose claude is the fake harness playing
+// scenario, opens the session of the project alpha in a window of cols x
+// rows and returns the machine, the window and the path of the scenario
+// the fake reads at its start.
+func aiPane(t *testing.T, scenario string, cols, rows int) (*Machine, *Term, string) {
+	t.Helper()
+	m := newMachine(t, "desktop")
+	dir := project(t, m, "alpha")
+	path := aiFake(t, m, harness.Claude, scenario, dir)
+	m.Start()
+	x := openSession(t, m, plain(m, cols, rows), "alpha")
+	return m, x, path
+}
+
+// aiAgent returns the agent of the kind ai in m's state, ok false when
+// there is none.
+func aiAgent(t *testing.T, m *Machine) (proto.Agent, bool) {
+	t.Helper()
+	for _, a := range snapshot(t, m).Agents {
+		if a.Kind == proto.AgentAI {
+			return a, true
+		}
+	}
+	return proto.Agent{}, false
+}
+
+// waitAgent waits until m's server sees the pane's devtools ai with one of
+// statuses.
+func waitAgent(t *testing.T, m *Machine, statuses ...string) proto.Agent {
+	t.Helper()
+	var got proto.Agent
+	eventually(t, 15*time.Second, "the server sees devtools ai "+strings.Join(statuses, " or "), func() bool {
+		a, ok := aiAgent(t, m)
+		got = a
+		return ok && slices.Contains(statuses, a.Status)
+	})
+	return got
+}
+
+// hubStatus is the state cell of a row of the hub: its glyph and word.
+func hubStatus(status string) string {
+	g := ui.GlyphIdle
+	switch status {
+	case proto.StatusWorking:
+		g = ui.GlyphWorking
+	case proto.StatusBlocked:
+		g = ui.GlyphBlocked
+	case proto.StatusDone:
+		g = ui.GlyphDone
+	}
+	return glyph(g) + " " + ui.AgentWord(status)
+}
+
+// The view of devtools ai draws rows that the helpers of the hub in
+// suite_test.go take for the hub's (its messages start with the prompt
+// glyph, its status bar says "● working" as a row of the hub does), so
+// the scenarios in a pane tell the hub by its placeholder and look at
+// the agents scope, whose rows name the pane's tab and the agent's kind.
+
+// agentsHubOpen reports whether the hub shows its agents scope.
+func agentsHubOpen(rows []string) bool {
+	return strings.Contains(strings.Join(rows, "\n"), ui.Placeholder(ui.ScopeAgents, false))
+}
+
+// openAgentsHub opens the hub and tabs to its agents scope.
+func openAgentsHub(t *testing.T, x *Term) {
+	t.Helper()
+	x.Key("prefix+o")
+	waitText(t, x, 10*time.Second, ui.Placeholder(ui.ScopeAll, false))
+	for i := 0; i < 3 && !agentsHubOpen(x.Screen()); i++ {
+		x.Key("tab")
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && !agentsHubOpen(x.Screen()) {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitUntil(t, x, 5*time.Second, "the agents of the hub", agentsHubOpen)
+}
+
+// closeAgentsHub closes the hub with one escape: a second one would reach
+// the view and interrupt its turn.
+func closeAgentsHub(t *testing.T, x *Term) {
+	t.Helper()
+	x.Key("escape")
+	waitUntil(t, x, 10*time.Second, "the hub closes", func(rows []string) bool { return !agentsHubOpen(rows) })
+}
+
+// aiRow reports whether the agents of the hub show the ai agent of the
+// first tab with status.
+func aiRow(rows []string, status string) bool {
+	tab := ui.Number(1) + " " + proto.AgentAI
+	for _, r := range rows[:max(0, len(rows)-1)] {
+		if strings.Contains(r, tab) && strings.Contains(r, hubStatus(status)) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestAiInADevtoolsPaneStreamsAndShowsItsStatusInTheHub(t *testing.T) {
+	m, x, _ := aiPane(t, "claude-ask.ndjson", 120, 36)
+	x.Type("devtools ai '" + askPrompt + "'\r")
+
+	// The turn works for four seconds before its question.
+	waitText(t, x, 15*time.Second, viewStatus(proto.StatusWorking))
+	waitAgent(t, m, proto.StatusWorking)
+	openAgentsHub(t, x)
+	waitUntil(t, x, 10*time.Second, "the hub shows the pane's agent working", func(rows []string) bool {
+		return aiRow(rows, proto.StatusWorking)
+	})
+
+	// The question: the hub says the pane needs you.
+	waitUntil(t, x, 15*time.Second, "the hub shows the pane's agent needing you", func(rows []string) bool {
+		return aiRow(rows, proto.StatusBlocked)
+	})
+	waitAgent(t, m, proto.StatusBlocked)
+	closeAgentsHub(t, x)
+	waitText(t, x, 10*time.Second, askQuestion)
+	x.Key("down")
+	x.Key("enter")
+
+	// The answer streams, a word every 40 ms.
+	words := strings.Fields(askAnswer)
+	waitText(t, x, 15*time.Second, strings.Join(words[:3], " "))
+	if strings.Contains(strings.Join(x.Screen(), "\n"), "and the one you chose.") {
+		t.Errorf("the answer was complete at its first words: no stream seen")
+	}
+	waitText(t, x, 15*time.Second, "and the one you chose.")
+	waitText(t, x, 15*time.Second, viewStatus(proto.StatusIdle))
+
+	// Idle: the turn has ended and the window shows the pane, so it is
+	// seen and not done.
+	waitAgent(t, m, proto.StatusIdle)
+	openAgentsHub(t, x)
+	waitUntil(t, x, 10*time.Second, "the hub shows the pane's agent idle", func(rows []string) bool {
+		return aiRow(rows, proto.StatusIdle)
+	})
+	closeAgentsHub(t, x)
+}
+
+func TestAiInADevtoolsPaneReflowsOnAResizeWhileStreaming(t *testing.T) {
+	_, x, _ := aiPane(t, "claude-stream.ndjson", 100, 30)
+	x.Type("devtools ai 'Tell me about the fox.'\r")
+
+	// The pause after the thirtieth word: the turn is still streaming.
+	waitText(t, x, 15*time.Second, strings.Join(foxBeforePause(), " "))
+	waitText(t, x, 5*time.Second, viewStatus(proto.StatusWorking))
+	if strings.Contains(strings.Join(x.Screen(), "\n"), "keep score.") {
+		t.Fatal("the answer was complete before the resize")
+	}
+	// The window narrows; the server resizes the pane, and the view lays
+	// the answer out again at the new width while it streams on.
+	x.Resize(64, 30)
+	waitText(t, x, 15*time.Second, "keep score.")
+	waitText(t, x, 15*time.Second, viewStatus(proto.StatusIdle))
+	reflowed(t, x, 64)
+}
+
+// scenarioPrompt is the first message the user sends in a Claude scenario:
+// the content of its first user frame from the client.
+func scenarioPrompt(t *testing.T, scenario string) string {
+	t.Helper()
+	tr, err := aitest.Load(filepath.Join("testdata", "ai", scenario))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range tr.Lines {
+		if l.Kind != aitest.Client {
+			continue
+		}
+		var f struct {
+			Type    string `json:"type"`
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(l.Text), &f) == nil && f.Type == "user" && f.Message.Content != "" {
+			return f.Message.Content
+		}
+	}
+	t.Fatalf("%s: no user message", scenario)
+	return ""
+}
+
+// cardHeader returns the row and the column of the header of the card of
+// the command cmd on screen, open telling whether its mark says it is
+// open; ok is false when it is not on screen.
+func cardHeader(rows []string, cmd string) (y, x int, open, ok bool) {
+	run := ui.AI("tool-command") + " " + cmd
+	for i, r := range rows {
+		j := strings.Index(r, run)
+		if j < 0 {
+			continue
+		}
+		before := r[:j]
+		return i, len([]rune(before)), strings.Contains(before, glyph(ui.GlyphDown)), true
+	}
+	return 0, 0, false, false
+}
+
+// click clicks the left button at column x and row y (from 0) with the
+// SGR encoding the view asks for.
+func click(x *Term, col, row int) {
+	x.Type("\x1b[<0;" + strconv.Itoa(col+1) + ";" + strconv.Itoa(row+1) + "M")
+	x.Type("\x1b[<0;" + strconv.Itoa(col+1) + ";" + strconv.Itoa(row+1) + "m")
+}
+
+func TestAiTakesABracketedPasteAndAMouseClick(t *testing.T) {
+	_, x, _ := aiPane(t, "claude-tools.ndjson", 120, 40)
+	x.Type("devtools ai\r")
+	waitText(t, x, 15*time.Second, ui.AI("placeholder"))
+
+	// The prompt arrives as one bracketed paste: it lands in the composer
+	// whole and is not sent; enter sends it.
+	prompt := scenarioPrompt(t, "claude-tools.ndjson")
+	x.Type("\x1b[200~" + prompt + "\x1b[201~")
+	waitText(t, x, 10*time.Second, prompt[:40])
+	time.Sleep(300 * time.Millisecond)
+	if strings.Contains(strings.Join(x.Screen(), "\n"), viewStatus(proto.StatusWorking)) {
+		t.Fatal("the paste was sent without enter")
+	}
+	x.Key("enter")
+
+	// The Bash card, closed; the turn ends.
+	const cmd = "echo hi-from-bash && pwd"
+	waitUntil(t, x, 15*time.Second, "the card of the command", func(rows []string) bool {
+		_, _, _, ok := cardHeader(rows, cmd)
+		return ok
+	})
+	waitText(t, x, 15*time.Second, "Done. All four steps completed")
+	waitText(t, x, 15*time.Second, viewStatus(proto.StatusIdle))
+	output := func(rows []string) bool {
+		for _, r := range rows {
+			if strings.TrimSpace(r) == "hi-from-bash" {
+				return true
+			}
+		}
+		return false
+	}
+	if rows := x.Screen(); output(rows) {
+		t.Fatalf("the closed card shows its output:\n%s", strings.Join(rows, "\n"))
+	}
+
+	// A click on its header opens it: the output shows under it.
+	y, col, open, _ := cardHeader(x.Screen(), cmd)
+	if open {
+		t.Fatal("the card was open before the click")
+	}
+	click(x, col, y)
+	waitUntil(t, x, 10*time.Second, "the card opens and shows the output", func(rows []string) bool {
+		_, _, open, ok := cardHeader(rows, cmd)
+		return ok && open && output(rows)
+	})
+}
+
+// savedAI matches the record of a pane of state.json that resumes a
+// conversation of devtools ai, and its id.
+var savedAI = regexp.MustCompile(`"kind": "ai",\s*"id": "([0-9a-f-]{36})"`)
+
+// savedConversation returns the id of the conversation of devtools ai
+// that m's state.json resumes, "" when none.
+func savedConversation(m *Machine) string {
+	f, err := os.Open(filepath.Join(m.StateDir, "state.json"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return ""
+	}
+	if sm := savedAI.FindSubmatch(b); sm != nil {
+		return string(sm[1])
+	}
+	return ""
+}
+
+// runsResume reports whether a process of m runs devtools ai resume id.
+func runsResume(t *testing.T, m *Machine, id string) bool {
+	t.Helper()
+	procs, err := platform.Procs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range procs {
+		if len(p.Args) == 4 && filepath.Base(p.Args[0]) == devtools && p.Args[1] == "ai" && p.Args[2] == "resume" && p.Args[3] == id {
+			return true
+		}
+	}
+	return false
+}
+
+// hostPids returns the pids of m's hosts that have a run file:
+// <state>/ai/run/<pid>.json.
+func hostPids(t *testing.T, m *Machine) []int {
+	t.Helper()
+	names, err := os.ReadDir(filepath.Join(m.StateDir, "ai", "run"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	var pids []int
+	for _, n := range names {
+		if pid, err := strconv.Atoi(strings.TrimSuffix(n.Name(), ".json")); err == nil && strings.HasSuffix(n.Name(), ".json") {
+			pids = append(pids, pid)
+		}
+	}
+	return pids
+}
+
+func TestAiComesBackAfterAColdServerRestart(t *testing.T) {
+	m, x, scenario := aiPane(t, "claude-text.ndjson", 100, 30)
+	x.Type("devtools ai 'Remember the word heron.'\r")
+	waitText(t, x, 15*time.Second, "I will remember the word heron.")
+	waitText(t, x, 15*time.Second, viewStatus(proto.StatusIdle))
+	waitAgent(t, m, proto.StatusIdle)
+	var id string
+	eventually(t, 15*time.Second, "state.json resumes the conversation", func() bool {
+		id = savedConversation(m)
+		return id != ""
+	})
+
+	var hosts []int
+	eventually(t, 15*time.Second, "one host has a run file", func() bool {
+		hosts = hostPids(t, m)
+		return len(hosts) == 1
+	})
+	rf := runFile(t, m, hosts[0])
+
+	// The next harness is the resumed one: it answers initialize and waits.
+	setScenario(t, scenario, "claude-resumed.ndjson")
+	// The cold restart: the server ends with SIGTERM and the programs of
+	// its panes with it; the host, a job of the pane's shell, gets only
+	// its hangup and stops its harness by itself: it ends, its harness
+	// ends, and it removes its run file, which nothing else does while no
+	// server runs. The new server starts the pane again when the window
+	// shows it, with devtools ai resume <id> first.
+	m.Stop()
+	eventually(t, 5*time.Second, "the host and its harness have ended", func() bool {
+		return gone(hosts[0]) && gone(rf.HarnessPid)
+	})
+	if slices.Contains(hostPids(t, m), hosts[0]) {
+		t.Fatalf("the host %d left its run file: it did not stop by itself on its hangup", hosts[0])
+	}
+	m.Start()
+	eventually(t, 30*time.Second, "the pane runs devtools ai resume "+id, func() bool { return runsResume(t, m, id) })
+	stopped := ui.LocalPhrase("stopped")
+	waitUntil(t, x, 30*time.Second, "the resumed conversation is shown", func(rows []string) bool {
+		all := strings.Join(rows, "\n")
+		return !strings.Contains(all, stopped) && strings.Contains(all, "Remember the word heron.") &&
+			strings.Contains(all, "I will remember the word heron.") && strings.Contains(all, viewStatus(proto.StatusIdle))
+	})
+	waitAgent(t, m, proto.StatusIdle)
+	if got := savedConversation(m); got != id {
+		t.Fatalf("after the restart state.json resumes %q, want %q", got, id)
+	}
+}

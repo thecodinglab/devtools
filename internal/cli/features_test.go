@@ -443,6 +443,9 @@ func TestEveryGatedFeatureOnEveryBackend(t *testing.T) {
 // of P2-08b settles them): each runs with openBackend never called.
 var noMultiplexer = [][]string{
 	{"update"}, {"push"}, {"rebase"}, {"nuke"}, {"list"}, {"status"}, {"help"}, {"completion", "bash"}, {"version"},
+	// a conversation of devtools ai runs its own host and view; this form
+	// refuses the id before it would open one
+	{"ai", "resume", "not-an-id"},
 }
 
 // directiveRows maps each directive of internal/config to its row.

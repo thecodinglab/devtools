@@ -32,7 +32,7 @@ func writeSession(t *testing.T, dir string, pid int, body string) {
 }
 
 func TestClaudeCodexAndNeovimCanBeBroughtBack(t *testing.T) {
-	for _, k := range []Kind{Kind(agent.Claude), Kind(agent.Codex), KindNeovim} {
+	for _, k := range []Kind{Kind(agent.Claude), Kind(agent.Codex), Kind(agent.AI), KindNeovim} {
 		if _, ok := For(k); !ok {
 			t.Errorf("%s has no resumer", k)
 		}

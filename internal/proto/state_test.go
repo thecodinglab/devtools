@@ -164,3 +164,21 @@ func TestSessionViewHoldsTheCurrentTabAndItsPanes(t *testing.T) {
 		t.Fatal("a view of a missing session")
 	}
 }
+
+func TestAnAiAgentSurvivesNormalizeInTheState(t *testing.T) {
+	snap := sampleSnapshot()
+	snap.Agents = append(snap.Agents, Agent{Pane: "p53", Tab: "t17", Session: "s4", Kind: AgentAI, Status: StatusBlocked})
+	s := NewState(snap)
+	if a := s.Agents["p53"]; a.Kind != AgentAI || a.Status != StatusBlocked {
+		t.Fatalf("the ai agent of the snapshot became %+v", a)
+	}
+	d := Delta{Rev: snap.Rev + 1, Changes: []Change{
+		Put(Agent{Pane: "p60", Tab: "t18", Session: "s4", Kind: AgentAI, Status: StatusWorking}),
+	}}
+	if err := s.Apply(d); err != nil {
+		t.Fatal(err)
+	}
+	if a := s.Agents["p60"]; a.Kind != AgentAI || a.Status != StatusWorking {
+		t.Fatalf("the ai agent of the delta became %+v", a)
+	}
+}

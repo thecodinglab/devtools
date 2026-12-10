@@ -2,6 +2,7 @@ package codex
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"slices"
@@ -104,18 +105,26 @@ func threadConfig(servers []harness.MCPServer) (map[string]any, error) {
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // serverEnv returns the environment of the app-server: base with the
-// variables of every MCP server added, a later one replacing an earlier
-// one of the same name. Codex hands each server only the variables its
-// env_vars names (P0). base nil means the spawner's own environment,
-// which the caller resolves.
+// variables of every MCP server added, replacing those of base of the same
+// name. Codex hands each server only the variables its env_vars names
+// (P0), but takes their values from the one environment of the
+// app-server, so two servers that give one variable different values are
+// refused: one of them would get the other's value. The error names the
+// variable and the servers, never a value, which may be a credential.
+// base nil means the spawner's own environment, which the caller resolves.
 func serverEnv(base []string, servers []harness.MCPServer) ([]string, error) {
 	add := map[string]string{}
+	from := map[string]string{} // the server that gave each variable
 	for _, m := range servers {
-		for k, v := range m.Env {
+		for _, k := range slices.Sorted(maps.Keys(m.Env)) {
+			v := m.Env[k]
 			if !envName.MatchString(k) {
 				return nil, fmt.Errorf("codex: %q is not the name of an environment variable", k)
 			}
-			add[k] = v
+			if old, ok := add[k]; ok && old != v {
+				return nil, fmt.Errorf("codex: the MCP servers %q and %q set %s to different values, and codex would pass both the same one", from[k], m.Name, k)
+			}
+			add[k], from[k] = v, m.Name
 		}
 	}
 	if len(add) == 0 {

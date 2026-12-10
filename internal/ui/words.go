@@ -684,3 +684,206 @@ func Message(kind string, args ...string) string {
 	}
 	panic("ui.Message: unknown kind " + strconv.Quote(kind))
 }
+
+// The words of devtools ai (section 8 of docs/ai-plan.md): the TUI of
+// internal/ai/tui and the messages of devtools ai before and after it.
+// Harness names, models, tool names, paths, decisions and questions are the
+// harness's own text and are drawn as they come, without their control
+// characters; every word devtools adds around them is here. The process
+// that runs a conversation is never called a host in these words.
+
+// AI is a text of devtools ai. Kinds and arguments:
+//
+//	placeholder, placeholder-busy, placeholder-ended   the empty composer
+//	harness        the harness's name (claude, codex)
+//	effort         the reasoning effort
+//	context        the percentage of the context window used
+//	queued         the number of messages queued
+//	status-ended   none: the status of an ended conversation
+//	thinking, compacted, plan                           transcript labels
+//	omitted        the number of earlier items not shown
+//	tool-command, tool-add, tool-update, tool-delete, tool-move, tool-search, tool-agent
+//	more-files     the number of files a card does not name
+//	interrupted, declined, failed                       the end of a tool card
+//	exit           the exit code of a command
+//	more-lines     the number of lines a card does not show
+//	question, other, other-hint, answer, answering      the question card
+//	question-of    the number of the question, the number of questions
+//	approval       the harness's name
+//	elicitation    the name of the MCP server that asks
+//	hint-single, hint-multi, hint-approval, hint-other  the hint line of the card
+//	interrupted-turn, queue-dropped, ended              notices
+//	turn-failed, not-sent, not-answered, not-interrupted    notices: the reason
+//	provisional, unreadable                             notices: the harness's name
+//	harness-notice the harness's name, its text
+//	title          none: the window title of a conversation without a title
+//	resume-hint    the conversation's id
+//	not-an-id      the argument
+//	busy, no-record                                     the conversation's id
+//	no-harness     the name asked for
+//	not-started    the harness's name, the reason
+func AI(kind string, args ...string) string {
+	arg := func(i int) string { return need("AI", kind, args, i) }
+	switch kind {
+	case "placeholder":
+		return "Write a message. Enter sends it, shift+enter starts a new line."
+	case "placeholder-busy":
+		return "Write a message to send after this turn. Esc interrupts."
+	case "placeholder-ended":
+		return "The conversation has ended."
+	case "harness":
+		return harnessName(arg(0))
+	case "effort":
+		return oneLine(arg(0)) + " effort"
+	case "context":
+		return arg(0) + "% context"
+	case "queued":
+		return count(arg(0)) + " queued"
+	case "status-ended":
+		return "ended"
+	case "thinking":
+		return "Thinking"
+	case "compacted":
+		return "Conversation compacted"
+	case "plan":
+		return "Plan"
+	case "omitted":
+		if arg(0) == "1" {
+			return "1 earlier item is not shown"
+		}
+		return count(arg(0)) + " earlier items are not shown"
+	case "tool-command":
+		return "Run"
+	case "tool-add":
+		return "Write"
+	case "tool-update":
+		return "Edit"
+	case "tool-delete":
+		return "Delete"
+	case "tool-move":
+		return "Move"
+	case "tool-search":
+		return "Search"
+	case "tool-agent":
+		return "Agent"
+	case "more-files":
+		return "and " + count(arg(0)) + " more"
+	case "interrupted":
+		return "interrupted"
+	case "declined":
+		return "declined"
+	case "failed":
+		return "failed"
+	case "exit":
+		return "exit " + arg(0)
+	case "more-lines":
+		return plural(arg(0), "more line", "more lines")
+	case "question":
+		return "Question"
+	case "question-of":
+		return "Question " + arg(0) + " of " + arg(1)
+	case "other":
+		return "Other"
+	case "other-hint":
+		return "Type your own answer"
+	case "answer":
+		return "Answer"
+	case "answering":
+		return "Answering…"
+	case "approval":
+		return harnessName(arg(0)) + " asks for approval"
+	case "elicitation":
+		return oneLine(arg(0)) + " asks for input"
+	case "hint-single":
+		return "up and down choose, enter answers, esc interrupts"
+	case "hint-multi":
+		return "space selects, enter answers, esc interrupts"
+	case "hint-approval":
+		return "left and right choose, enter answers, esc interrupts"
+	case "hint-other":
+		return "enter answers, up leaves the field"
+	case "interrupted-turn":
+		return "Interrupted"
+	case "queue-dropped":
+		return "Interrupted, and the queued messages were dropped"
+	case "ended":
+		return "The conversation has ended."
+	case "turn-failed":
+		return "The turn failed: " + oneLine(arg(0))
+	case "not-sent":
+		return "Not sent: " + oneLine(arg(0))
+	case "not-answered":
+		return "Not answered: " + oneLine(arg(0))
+	case "not-interrupted":
+		return "Not interrupted: " + oneLine(arg(0))
+	case "provisional":
+		return harnessName(arg(0)) + " is newer than devtools was tested with; some things may not show."
+	case "unreadable":
+		return harnessName(arg(0)) + " sent something devtools could not read."
+	case "harness-notice":
+		return harnessName(arg(0)) + ": " + oneLine(arg(1))
+	case "title":
+		return "devtools ai"
+	case "resume-hint":
+		return "Resume this conversation with devtools ai resume " + arg(0)
+	case "not-an-id":
+		return oneLine(arg(0)) + " is not a conversation id."
+	case "busy":
+		return "Conversation " + arg(0) + " is open in another devtools ai. Close it there first."
+	case "no-record":
+		return "There is no conversation " + arg(0) + " on this machine."
+	case "no-harness":
+		return "There is no harness " + oneLine(arg(0)) + ". Use claude or codex."
+	case "not-started":
+		return harnessName(arg(0)) + " could not be started: " + oneLine(arg(1))
+	}
+	panic("ui.AI: unknown kind " + strconv.Quote(kind))
+}
+
+// harnessName is the name of a harness as the words write it: Claude Code
+// and Codex, any other name as it is.
+func harnessName(name string) string {
+	switch name {
+	case "claude":
+		return "Claude Code"
+	case "codex":
+		return "Codex"
+	}
+	return oneLine(name)
+}
+
+// AIDuration is how long a tool ran or runs: "0.4s" and "9.5s" below ten
+// seconds, "42s" below a minute, "3m 04s" below an hour, "1h 02m" above.
+func AIDuration(d time.Duration) string {
+	d = max(d, 0)
+	switch {
+	case d < 10*time.Second:
+		return strconv.FormatFloat(d.Seconds(), 'f', 1, 64) + "s"
+	case d < time.Minute:
+		return strconv.Itoa(int(d/time.Second)) + "s"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm %02ds", int(d/time.Minute), int(d%time.Minute/time.Second))
+	}
+	return fmt.Sprintf("%dh %02dm", int(d/time.Hour), int(d%time.Hour/time.Minute))
+}
+
+// AITokens is a count of tokens in the status bar: "950 tokens",
+// "12.3k tokens", "1.2M tokens".
+func AITokens(n int64) string {
+	switch {
+	case n < 1000:
+		return Number(max(n, 0)) + " tokens"
+	case n < 1000000:
+		return strconv.FormatFloat(float64(n)/1000, 'f', 1, 64) + "k tokens"
+	}
+	return strconv.FormatFloat(float64(n)/1000000, 'f', 1, 64) + "M tokens"
+}
+
+// AICost is the cost of a conversation in US dollars, as Claude Code
+// reports it: "$0.42", and "<$0.01" for less than a cent.
+func AICost(usd float64) string {
+	if usd < 0.01 {
+		return "<$0.01"
+	}
+	return "$" + strconv.FormatFloat(usd, 'f', 2, 64)
+}

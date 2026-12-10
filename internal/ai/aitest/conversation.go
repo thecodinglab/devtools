@@ -1,0 +1,213 @@
+package aitest
+
+import (
+	"context"
+	"slices"
+	"strconv"
+	"sync"
+
+	"devtools/internal/ai/conv"
+	"devtools/internal/ai/harness"
+)
+
+// Conversation is a scriptable conv.Conversation for the tests of a view
+// (internal/ai/tui), standing in for a remote one: no host and no harness
+// behind it. A test pushes events, which every subscriber receives and the
+// snapshot folds in the way a host would (numbered from 1 without gaps,
+// harness events applied with conv.State.Apply), and reads back every call
+// the view made. It is safe for concurrent use.
+type Conversation struct {
+	mu    sync.Mutex
+	st    conv.State
+	subs  map[*conv.Sub]struct{}
+	calls []ConvCall
+	fail  map[string]error
+	ended bool
+	refs  int
+}
+
+// ConvCall is one recorded call of a Conversation: the method's name and
+// the arguments it set.
+type ConvCall struct {
+	Method       string
+	Input        harness.Input  // Send
+	RequestID    string         // Answer
+	Answer       harness.Answer // Answer
+	CancelQueued bool           // Interrupt
+	ItemID       string         // Item
+}
+
+var _ conv.Conversation = (*Conversation)(nil)
+
+// NewConversation returns a Conversation whose snapshot starts as st; its
+// Seq is where the numbering of pushed events goes on from.
+func NewConversation(st conv.State) *Conversation {
+	return &Conversation{st: st.Clone(), subs: map[*conv.Sub]struct{}{}, fail: map[string]error{}}
+}
+
+// Push numbers ev, folds it into the snapshot and hands it to every
+// subscriber. A harness event is applied with State.Apply; a status, title
+// or queue event sets that part of the snapshot.
+func (c *Conversation) Push(ev conv.Event) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ended {
+		return
+	}
+	if ev.Kind != conv.KindResync {
+		c.st.Seq++
+		ev.Seq = c.st.Seq
+	}
+	switch ev.Kind {
+	case conv.KindHarness:
+		c.st.Apply(*ev.Harness)
+	case conv.KindStatus:
+		c.st.Status = ev.Status
+	case conv.KindTitle:
+		c.st.Title = ev.Title
+	case conv.KindQueue:
+		c.st.Queue = slices.Clone(ev.Queue)
+	}
+	for sub := range c.subs {
+		sub.Push(ev)
+	}
+}
+
+// PushHarness pushes the harness event ev; Kind is filled from its payload.
+func (c *Conversation) PushHarness(ev harness.Event) {
+	if ev.Kind == "" {
+		ev.Kind = kindOf(ev)
+	}
+	c.Push(conv.Event{Kind: conv.KindHarness, Harness: &ev})
+}
+
+// kindOf is the kind of the payload ev carries.
+func kindOf(ev harness.Event) harness.Kind {
+	switch {
+	case ev.Session != nil:
+		return harness.KindSession
+	case ev.Turn != nil:
+		return harness.KindTurn
+	case ev.Item != nil:
+		return harness.KindItem
+	case ev.Delta != nil:
+		return harness.KindDelta
+	case ev.Request != nil:
+		return harness.KindRequest
+	case ev.Resolved != nil:
+		return harness.KindResolved
+	case ev.Usage != nil:
+		return harness.KindUsage
+	case ev.Status != nil:
+		return harness.KindStatus
+	}
+	return harness.KindNotice
+}
+
+// End ends the conversation as a host that stops does: every subscriber is
+// ended, and the methods return conv.ErrEnded.
+func (c *Conversation) End() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ended = true
+	c.st.Status = conv.Ended
+	for sub := range c.subs {
+		sub.End()
+	}
+}
+
+// FailNext makes the next call of method ("Send", "Answer", "Interrupt")
+// return err instead of being recorded.
+func (c *Conversation) FailNext(method string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fail[method] = err
+}
+
+// Calls returns every recorded call, in order.
+func (c *Conversation) Calls() []ConvCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.calls)
+}
+
+// record checks the context, the end and a scripted failure, then records
+// call. The lock is held.
+func (c *Conversation) record(ctx context.Context, call ConvCall) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if c.ended {
+		return conv.ErrEnded
+	}
+	if err, ok := c.fail[call.Method]; ok {
+		delete(c.fail, call.Method)
+		return err
+	}
+	c.calls = append(c.calls, call)
+	return nil
+}
+
+func (c *Conversation) Subscribe() *conv.Sub {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var sub *conv.Sub
+	sub = conv.NewSub(conv.QueueSize, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		delete(c.subs, sub)
+	})
+	if c.ended {
+		sub.End()
+		return sub
+	}
+	c.subs[sub] = struct{}{}
+	return sub
+}
+
+func (c *Conversation) Snapshot() conv.State {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.st.Clone()
+}
+
+// Send records the input and returns the refs "ref-1", "ref-2" and so on.
+func (c *Conversation) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.record(ctx, ConvCall{Method: "Send", Input: in}); err != nil {
+		return "", err
+	}
+	c.refs++
+	return harness.TurnRef("ref-" + strconv.Itoa(c.refs)), nil
+}
+
+func (c *Conversation) Answer(ctx context.Context, requestID string, a harness.Answer) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.record(ctx, ConvCall{Method: "Answer", RequestID: requestID, Answer: a})
+}
+
+func (c *Conversation) Interrupt(ctx context.Context, cancelQueued bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.record(ctx, ConvCall{Method: "Interrupt", CancelQueued: cancelQueued})
+}
+
+// Switch is P2, as it is for a host.
+func (c *Conversation) Switch(ctx context.Context, to harness.Name, model string) error {
+	return conv.ErrUnsupported
+}
+
+func (c *Conversation) Item(ctx context.Context, id string) (harness.Item, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.record(ctx, ConvCall{Method: "Item", ItemID: id}); err != nil {
+		return harness.Item{}, err
+	}
+	it, ok := c.st.Find(id)
+	if !ok {
+		return harness.Item{}, conv.ErrNoItem
+	}
+	return it, nil
+}

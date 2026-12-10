@@ -1,0 +1,20 @@
+{
+  "terminal": "xterm-kitty",
+  "cols": 120,
+  "rows": 40,
+  "items": 5000,
+  "deltas_per_second": 200,
+  "seconds": 10.000946375,
+  "writes": 585,
+  "answered": 585,
+  "bytes_mean": 3292,
+  "bytes_p95": 3857,
+  "write_us_p50": 157,
+  "write_us_p95": 294,
+  "write_us_max": 1496,
+  "answer_us_p50": 4182,
+  "answer_us_p95": 4647,
+  "answer_us_p99": 5322,
+  "answer_us_max": 7821,
+  "cpu_percent": 29.01383420326559
+}

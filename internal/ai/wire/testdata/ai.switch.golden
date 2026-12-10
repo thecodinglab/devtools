@@ -1,0 +1,6 @@
+{
+  "t": "ai.switch",
+  "id": 8,
+  "harness": "codex",
+  "model": "gpt-6-luna"
+}

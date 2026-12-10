@@ -18,7 +18,11 @@ import (
 // transcript's < lines to the driver until the next > line, then waits for
 // the driver to write a line that matches it (Binder.Match) before it goes
 // on. A line the driver writes that the transcript does not expect fails
-// the test and breaks the pipe, so the driver sees its harness end.
+// the test and breaks the pipe, so the driver sees its harness end. The
+// driver may write a client line before the harness lines above it are
+// played, as a real harness's stdin takes it, except past a barrier
+// directive, which holds the next client line back until every line
+// above the barrier has been written.
 //
 // A codec test drives the Session from the transcript: Next tells it which
 // client line comes next once the harness lines before it are read, and so
@@ -122,14 +126,14 @@ type Pipe struct {
 	env  []string
 	dir  string
 	done chan struct{} // closed when play has returned
-	kill chan struct{} // closed by Kill
+	stop chan struct{} // closed by Kill and when the pipe breaks; see stopLocked
 
 	mu        sync.Mutex
 	cond      *sync.Cond
 	bind      *Binder
 	out, err  bytes.Buffer // written by play, not yet read
 	outEOF    bool         // play has written every < line
-	at        int          // the index of the line play is at
+	at        int          // the index of the line play is at: every line before it is played
 	next      int          // the index of the next client line to match
 	partial   []byte       // what the client wrote after its last newline
 	wrote     []string     // every client line, as written
@@ -137,6 +141,7 @@ type Pipe struct {
 	readShut  bool
 	killed    bool
 	broken    bool
+	stopped   bool // stop is closed
 	reported  bool // the remaining client lines were reported
 	stderrR   *stderrReader
 }
@@ -147,7 +152,7 @@ func newPipe(t testing.TB, tr *Transcript, pid int, argv, env []string, dir stri
 	p := &Pipe{
 		t: t, tr: tr, pid: pid,
 		argv: append([]string(nil), argv...), env: append([]string(nil), env...), dir: dir,
-		done: make(chan struct{}), kill: make(chan struct{}),
+		done: make(chan struct{}), stop: make(chan struct{}),
 		bind: NewBinder(),
 	}
 	p.cond = sync.NewCond(&p.mu)
@@ -259,6 +264,7 @@ func (p *Pipe) play() {
 				p.out.Write(line)
 				p.out.WriteByte('\n')
 			}
+			p.at = i + 1 // written, so a barrier right after it is passed
 			p.cond.Broadcast()
 			p.mu.Unlock()
 		case Stderr:
@@ -283,13 +289,15 @@ func (p *Pipe) play() {
 	p.mu.Unlock()
 }
 
-// sleep waits d, or less when the pipe is killed; it reports whether to go
-// on.
+// sleep waits d, or less when the pipe is killed or breaks; it reports
+// whether to go on.
 func (p *Pipe) sleep(d time.Duration) bool {
 	if d > 0 {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
 		select {
-		case <-time.After(d):
-		case <-p.kill:
+		case <-timer.C:
+		case <-p.stop:
 			return false
 		}
 	}
@@ -302,9 +310,24 @@ func (p *Pipe) sleep(d time.Duration) bool {
 func (p *Pipe) fail(format string, args ...any) {
 	p.t.Errorf("aitest: "+format, args...)
 	p.mu.Lock()
-	p.broken = true
-	p.cond.Broadcast()
+	p.breakLocked()
 	p.mu.Unlock()
+}
+
+// breakLocked breaks the pipe: the harness has ended for the driver.
+func (p *Pipe) breakLocked() {
+	p.broken = true
+	p.stopLocked()
+}
+
+// stopLocked wakes play from a pace or a pause, and every reader and
+// waiter, once the pipe is broken or killed.
+func (p *Pipe) stopLocked() {
+	if !p.stopped {
+		p.stopped = true
+		close(p.stop)
+	}
+	p.cond.Broadcast()
 }
 
 // Read reads the harness's stdout.
@@ -364,10 +387,16 @@ func (p *Pipe) Write(b []byte) (int, error) {
 // matchLocked matches one client line; it returns the failure, or "".
 func (p *Pipe) matchLocked(got string) string {
 	// An eof directive since the last client line means stdin should be
-	// closed by now.
+	// closed by now; a barrier not yet reached, that the line is early.
 	for j := min(p.next, len(p.tr.Lines)) - 1; j >= 0 && p.tr.Lines[j].Kind != Client; j-- {
-		if p.tr.Lines[j].Kind == EOF {
+		switch p.tr.Lines[j].Kind {
+		case EOF:
 			return fmt.Sprintf("%s:%d: the client wrote after it should have closed stdin:\n  got  %s", p.tr.Name, p.tr.Lines[j].N, got)
+		case Barrier:
+			if p.at < j {
+				return fmt.Sprintf("%s:%d: the client wrote line %d before the harness reached the barrier:\n  got  %s",
+					p.tr.Name, p.tr.Lines[j].N, p.tr.Lines[p.next].N, got)
+			}
 		}
 	}
 	if p.next >= len(p.tr.Lines) {
@@ -383,8 +412,9 @@ func (p *Pipe) matchLocked(got string) string {
 }
 
 // CloseWrite closes stdin. A client that closes it while the transcript
-// still expects lines from it fails the test and breaks the pipe, so that
-// a driver waiting for its harness to end is not left waiting.
+// still expects lines from it, or after a line it did not end with a
+// newline, fails the test and breaks the pipe, so that a driver waiting
+// for its harness to end is not left waiting.
 func (p *Pipe) CloseWrite() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -392,9 +422,16 @@ func (p *Pipe) CloseWrite() error {
 		return nil
 	}
 	p.stdinShut = true
-	if !p.broken && !p.killed && p.next < len(p.tr.Lines) {
+	switch {
+	case p.broken || p.killed:
+	case len(p.partial) > 0:
+		p.t.Errorf("aitest: %s: the client closed stdin after a line without a newline:\n  got  %s", p.tr.Name, p.partial)
+		p.wrote = append(p.wrote, string(p.partial))
+		p.partial = nil
+		p.breakLocked()
+	case p.next < len(p.tr.Lines):
 		p.reportLocked("closed stdin")
-		p.broken = true
+		p.breakLocked()
 	}
 	p.cond.Broadcast()
 	return nil
@@ -475,9 +512,8 @@ func (p *Pipe) Kill() error {
 	defer p.mu.Unlock()
 	if !p.killed {
 		p.killed = true
-		close(p.kill)
 		p.out.Reset()
-		p.cond.Broadcast()
+		p.stopLocked()
 	}
 	return nil
 }

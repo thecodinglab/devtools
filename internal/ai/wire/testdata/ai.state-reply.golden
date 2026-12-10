@@ -1,0 +1,46 @@
+{
+  "t": "ok",
+  "id": 2,
+  "state": {
+    "id": "0f8e6a3c-2b1d-4c5e-9f70-1a2b3c4d5e6f",
+    "seq": 12,
+    "status": "working",
+    "title": "Fix the flaky test",
+    "harness": "claude",
+    "session": {
+      "harness": "claude",
+      "id": "5d1c",
+      "version": "2.1.336",
+      "model": "claude-haiku-5-5"
+    },
+    "turn": "t2",
+    "items": [
+      {
+        "id": "u1",
+        "turn": "t2",
+        "type": "user",
+        "state": "done",
+        "text": "Run the tests"
+      },
+      {
+        "id": "c1",
+        "turn": "t2",
+        "type": "command",
+        "state": "done",
+        "command": "go test ./...",
+        "output": "ok",
+        "exit_code": 0
+      }
+    ],
+    "history": 1,
+    "queue": [
+      {
+        "ref": "r3",
+        "text": "then commit"
+      }
+    ]
+  },
+  "cut": [
+    "c1"
+  ]
+}

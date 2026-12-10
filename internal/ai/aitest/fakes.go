@@ -40,8 +40,9 @@ import (
 // stdin for every > line and matches it the way Replay does (Binder), waits
 // for stdin to end at an eof directive, and exits with the code of the exit
 // directive. Anything it does not expect (a line that does not match, a
-// line where stdin should end, stdin ending while a line is expected, a
-// transcript it cannot read) fails the fake: it writes one line to its
+// line where stdin should end, a line after the last input the transcript
+// expects while the fake still writes or pauses, stdin ending while a line
+// is expected, a transcript it cannot read) fails the fake: it writes one line to its
 // stderr and appends it to the file LogVar names, and exits with
 // FakeFailed. A test reads that file with FakeLog and fails on anything in
 // it, since a driver that sees its harness exit cannot tell why.
@@ -194,16 +195,63 @@ func (f *fake) play(tr *Transcript, stdin io.Reader) int {
 			lines <- stdinLine{text: string(raw)}
 		}
 	}()
+	// After the last > line or eof directive the transcript expects no
+	// more input: a line that comes then, while the fake still writes or
+	// pauses, fails it, even when the transcript ends without an eof
+	// directive.
+	last := -1
+	for i, l := range tr.Lines {
+		if l.Kind == Client || l.Kind == EOF {
+			last = i
+		}
+	}
+	after := "its start"
+	if last >= 0 {
+		after = fmt.Sprintf("line %d", tr.Lines[last].N)
+	}
+	stdinEnded := false
+	// wait sleeps d; past the last expected input it watches stdin
+	// meanwhile and reports a line that comes as the failure's exit code.
+	wait := func(i int, d time.Duration) (int, bool) {
+		if i <= last || stdinEnded {
+			time.Sleep(d)
+			return 0, false
+		}
+		t := time.NewTimer(d)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				return 0, false
+			case in := <-lines:
+				if in.err == nil {
+					return f.fail("%s: the client wrote a line after %s, the last input the transcript expects:\n  got  %s",
+						tr.Name, after, in.text), true
+				}
+				if !errors.Is(in.err, io.EOF) {
+					return f.fail("%s: after %s, the last input the transcript expects, stdin gave %v",
+						tr.Name, after, in.err), true
+				}
+				stdinEnded = true
+				<-t.C
+				return 0, false
+			}
+		}
+	}
 	bind := NewBinder()
 	var pace time.Duration
-	for _, l := range tr.Lines {
+	for i, l := range tr.Lines {
 		switch l.Kind {
 		case Pace:
 			pace = l.Delay
 		case Pause:
-			time.Sleep(l.Delay)
+			if code, failed := wait(i, l.Delay); failed {
+				return code
+			}
 		case Harness:
-			time.Sleep(pace)
+			if code, failed := wait(i, pace); failed {
+				return code
+			}
 			line, err := bind.Substitute([]byte(l.Text))
 			if err != nil {
 				return f.fail("%s:%d: the harness line cannot take the client's ids: %v", tr.Name, l.N, err)
@@ -234,9 +282,21 @@ func (f *fake) play(tr *Transcript, stdin io.Reader) int {
 			if !errors.Is(in.err, io.EOF) {
 				return f.fail("%s:%d: stdin ended with %v", tr.Name, l.N, in.err)
 			}
+			stdinEnded = true
 			if f.ignoreEOF {
 				f.hang()
 			}
+		}
+	}
+	// A line the client wrote at the very end, read already.
+	if !stdinEnded {
+		select {
+		case in := <-lines:
+			if in.err == nil {
+				return f.fail("%s: the client wrote a line after %s, the last input the transcript expects:\n  got  %s",
+					tr.Name, after, in.text)
+			}
+		default:
 		}
 	}
 	return tr.Code

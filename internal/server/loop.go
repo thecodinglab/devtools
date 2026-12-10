@@ -85,6 +85,7 @@ func newCore(s *Server, m *model.State) *core {
 		lastObserved: map[string]time.Time{},
 	}
 	c.reg.init()
+	stateOf(c).aiState = aiStateDir(s.o)
 	return c
 }
 
@@ -259,7 +260,7 @@ func (c *core) spawn(e model.Effect) {
 	h.setCols(e.Cols)
 	o := c.s.o
 	po, gen := c.paneOptions(h, e.Pane, e.Dir, e.Session, e.Cols, e.Rows)
-	po.Env = paneEnv(o.Env, c.helloEnvCopy(), e.Pane, c.s.socketPath())
+	po.Env = withAIState(paneEnv(o.Env, c.helloEnvCopy(), e.Pane, c.s.socketPath()), stateOf(c).aiState)
 	po.Argv, po.Arg0 = c.shell()
 	if e.Resume != nil {
 		c.startResumed(&po, e)

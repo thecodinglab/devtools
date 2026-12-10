@@ -69,6 +69,7 @@ type crossState struct {
 	timerAt time.Time // when it fires; zero when none is armed
 
 	resumes map[string]*resumeWatch // per agent pane, what is known of its conversation (resume.go)
+	aiState string                  // <state>/ai of devtools ai, where its hosts keep their run files; "" unknown (resume.go)
 }
 
 // crossStates holds the state of every server of the process, by its Core.

@@ -107,10 +107,10 @@ var rules = []rule{
 		Deny: []pattern{"devtools/internal/server/...", "devtools/internal/pane/...", "devtools/internal/vt/..."},
 	},
 	{
-		ID: "3", Text: "bubbletea is imported by internal/client, internal/client/chrome and internal/hub only",
+		ID: "3", Text: "bubbletea is imported by internal/client, internal/client/chrome, internal/hub and internal/ai/tui only",
 		In: all, NotTestOnly: true,
 		Of:   bubbletea,
-		Only: []pattern{"devtools/internal/client", "devtools/internal/client/chrome", "devtools/internal/hub"},
+		Only: []pattern{"devtools/internal/client", "devtools/internal/client/chrome", "devtools/internal/hub", "devtools/internal/ai/tui"},
 	},
 	{
 		ID: "4", Text: "internal/fleet imports no bubbletea, os/exec, server, pane, vt or client",
@@ -142,8 +142,8 @@ var rules = []rule{
 		In: []pattern{"devtools/internal/syntax"}, Allow: []pattern{"devtools/internal/ui"}, AllowAll: true,
 	},
 	{
-		ID: "6", Text: "internal/screen imports no devtools package",
-		In: []pattern{"devtools/internal/screen"}, Allow: []pattern{}, AllowAll: true,
+		ID: "6", Text: "internal/screen imports no devtools package but internal/ui and internal/syntax",
+		In: []pattern{"devtools/internal/screen"}, Allow: []pattern{"devtools/internal/ui", "devtools/internal/syntax"}, AllowAll: true,
 	},
 	{
 		// widget imports no bubbletea either: rule 3 holds that for every
@@ -485,6 +485,10 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 	// harness and testkit.
 	write("internal/ai/harness/claude/c.go", "package claude\nimport (\n\t_ \"devtools/internal/ai/harness\"\n\t_ \"devtools/internal/session\"\n\t_ \"encoding/json\"\n)\n")
 	write("internal/ai/aitest/a.go", "package aitest\nimport (\n\t_ \"devtools/internal/ai/harness\"\n\t_ \"devtools/internal/testkit/golden\"\n)\n")
+	// The view of devtools ai imports bubbletea, the canvas and widget.
+	write("internal/ai/tui/t.go", "package tui\nimport (\n\t_ \"charm.land/bubbletea/v2\"\n\t_ \"devtools/internal/screen\"\n\t_ \"devtools/internal/widget\"\n)\n")
+	// The canvas may share the labels of ui and the highlighting of syntax.
+	write("internal/screen/c.go", "package screen\nimport (\n\t_ \"devtools/internal/syntax\"\n\t_ \"devtools/internal/ui\"\n\t_ \"github.com/charmbracelet/x/ansi\"\n)\n")
 	// The one forbidden import: the server names the client (rule 1).
 	write("internal/server/b.go", "package server\nimport (\n\t\"fmt\"\n\t\"devtools/internal/client/chrome\"\n)\nvar _ = fmt.Sprint\nvar _ = chrome.X\n")
 
@@ -526,6 +530,7 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 		{"internal/server/x/x.go", "package x\nimport _ \"devtools/internal/ai/host\"\n", "1"},
 		{"internal/client/x/x.go", "package x\nimport _ \"devtools/internal/vt\"\n", "2"},
 		{"internal/picker/p.go", "package picker\nimport _ \"charm.land/bubbletea/v2\"\n", "3"},
+		{"internal/ai/host/t.go", "package host\nimport _ \"charm.land/bubbletea/v2\"\n", "3"},
 		{"internal/fleet/f.go", "package fleet\nimport _ \"os/exec\"\n", "4"},
 		{"internal/pane/c.go", "package pane\n// #include <stdio.h>\nimport \"C\"\n", "5"},
 		{"internal/server/pty.go", "package server\nimport _ \"github.com/creack/pty\"\n", "5"},
@@ -533,7 +538,7 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 		{"internal/agent/a.go", "package agent\nimport _ \"devtools/internal/proto\"\n", "6"},
 		{"internal/ui/u.go", "package ui\nimport _ \"devtools/internal/session\"\n", "6"},
 		{"internal/syntax/s.go", "package syntax\nimport _ \"devtools/internal/screen\"\n", "6"},
-		{"internal/screen/s.go", "package screen\nimport _ \"devtools/internal/ui\"\n", "6"},
+		{"internal/screen/s.go", "package screen\nimport _ \"devtools/internal/session\"\n", "6"},
 		{"internal/widget/w.go", "package widget\nimport _ \"devtools/internal/client/chrome\"\n", "6"},
 		{"internal/widget/t.go", "package widget\nimport _ \"charm.land/bubbletea/v2\"\n", "3"},
 		{"internal/client/chrome/c.go", "package chrome\nimport _ \"devtools/internal/agent\"\n", "7"},
@@ -550,6 +555,8 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 		{"internal/ai/harness/codex/c.go", "package codex\nimport _ \"devtools/internal/ai/proc\"\n", "15"},
 		{"internal/ai/harness/claude/c.go", "package claude\nimport _ \"github.com/charmbracelet/x/ansi\"\n", "15"},
 		{"internal/cli/a.go", "package cli\nimport _ \"devtools/internal/ai/aitest\"\n", "8"},
+		{"internal/ai/tui/c.go", "package tui\nimport _ \"devtools/internal/client\"\n", "14"},
+		{"internal/ai/tui/h.go", "package tui\nimport _ \"devtools/internal/hub\"\n", "14"},
 	} {
 		dir := t.TempDir()
 		root = dir

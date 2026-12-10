@@ -61,14 +61,17 @@ func (c *cache) entry(key string, v uint64) *cacheEntry {
 
 // box returns the cached box of key at version v laid out w cells wide and
 // h high, or with its own height for w when h is negative; nil when there
-// is none.
+// is none. The two kinds never stand in for each other.
 func (c *cache) box(key string, v uint64, w, h int) *Box {
 	e := c.peek(key, v)
 	if e == nil {
 		return nil
 	}
 	for _, b := range e.boxes {
-		if b != nil && b.w == w && ((h < 0 && b.fit) || (h >= 0 && b.h == h)) {
+		// a box of the element's own height is not one laid out at a
+		// height that happens to be the same: MinH can make it taller than
+		// its children, and fills share an exact height, not their content
+		if b != nil && b.w == w && b.fit == (h < 0) && (h < 0 || b.h == h) {
 			return b
 		}
 	}

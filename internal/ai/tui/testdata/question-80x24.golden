@@ -1,0 +1,55 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Set up the release.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+╭─ Targets ────────────────────────────────────────────────────────────────────╮|
+│ Which platforms should the release build?                                    │|
+│   ✓ macOS  arm64 and amd64                                                   │|
+│   ○ Linux  glibc and musl                                                    │|
+│   ✓ Windows                                                                  │|
+│ ▌ › Other  FreeBSD                                                           │|
+│   ⏎ Answer                                                                   │|
+│ enter answers, up leaves the field                                           │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+╭──────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message to send after this turn. Esc interrupts.                   │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+ ◆ needs you · Claude Code · claude-opus-5-5       ──────── 21% context · $0.42|
+styles
+11 0 80 p3
+12 0 1 p3
+12 2 41 bold
+12 79 1 p3
+13 0 1 p3
+13 2 1 p4
+13 4 1 p4
+13 79 1 p3
+14 0 1 p3
+14 2 1 p4
+14 79 1 p3
+15 0 1 p3
+15 2 1 p4
+15 4 1 p4
+15 79 1 p3
+16 0 1 p3
+16 2 1 p4
+16 4 1 p4
+16 6 5 bold
+16 79 1 p3
+17 0 1 p3
+17 2 1 p4
+17 79 1 p3
+18 0 1 p3
+18 79 1 p3
+19 0 80 p3
+23 1 11 p3
+23 15 11 bold
+23 51 2 p4

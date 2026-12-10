@@ -1,0 +1,208 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"io"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"devtools/internal/ai/conv"
+	"devtools/internal/screen"
+	"devtools/internal/widget"
+)
+
+// The output stage (section 8 of docs/ai-plan.md, verified in P0):
+// bubbletea calls View after every message, not once per frame, so the
+// events of the conversation reach the model in batches, one message per
+// frame at most, and View returns the string of the last frame unless
+// something changed since. Batching cut the CPU of a stream by about 40 %
+// in P0; frames are coalesced to widget.MaxFPS (60), since 120 doubled the
+// writes for nothing.
+//
+// A frame is the model's element tree laid out and painted by widget onto
+// a screen.Canvas, which renders it into the string of a tea.View; the
+// cells are overwritten in place, never cleared first.
+
+// The keys of the elements the model looks up in the hit map or keeps
+// across frames. They are names, never shown.
+const (
+	keyTranscript   = "transcript"
+	keyComposer     = "composer"
+	keyComposerText = "composer/text"
+	keyStatus       = "status"
+	keyCard         = "card"
+	keyButton       = "/b/"
+	keyField        = "card/field"
+	keyHeader       = "/h"
+	keyOmitted      = "omitted"
+	keyToasts       = "toasts"
+)
+
+// tickEvery is the interval of the animation: the spinner of a running
+// card, its elapsed time, and the toasts that leave. Ticks run only while
+// something animates.
+const tickEvery = 125 * time.Millisecond
+
+// eventsMsg is one frame's batch of the conversation's events. ended says
+// that the conversation ended after them.
+type eventsMsg struct {
+	events []conv.Event
+	ended  bool
+}
+
+// tickMsg is one tick of the animation.
+type tickMsg struct{}
+
+// pacer turns the conversation's queue into one message per frame: it
+// waits for an event, then for the rest of the frame since the last batch,
+// and takes everything queued by then. Only one wait runs at a time: the
+// model asks for the next batch when it has taken the last, so the pacer's
+// state belongs to whichever command runs it.
+type pacer struct {
+	co   *widget.Coalescer
+	now  func() time.Time
+	wait func(ctx context.Context, d time.Duration)
+}
+
+func newPacer(now func() time.Time) *pacer {
+	return &pacer{co: widget.NewCoalescer(widget.MaxFPS), now: now, wait: sleep}
+}
+
+// sleep waits d or until ctx ends.
+func sleep(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
+
+// next returns the next batch of sub's events, or nil once ctx ended.
+func (p *pacer) next(ctx context.Context, sub *conv.Sub) tea.Msg {
+	ev, err := sub.Next(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return eventsMsg{ended: true}
+	}
+	if d, ok := p.co.Want(p.now()); ok && d > 0 {
+		p.wait(ctx, d)
+	}
+	evs, ended := drain(sub, []conv.Event{ev})
+	p.co.Drawn(p.now())
+	return eventsMsg{events: evs, ended: ended}
+}
+
+// drain appends what sub holds to evs without waiting, at most a queue's
+// worth, and reports whether sub has ended.
+func drain(sub *conv.Sub, evs []conv.Event) ([]conv.Event, bool) {
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	for len(evs) < conv.QueueSize {
+		ev, err := sub.Next(done)
+		if err != nil {
+			return evs, errors.Is(err, io.EOF)
+		}
+		evs = append(evs, ev)
+	}
+	return evs, false
+}
+
+// waitEvents is the command that delivers the next batch; nil without a
+// subscription or a pacer (a test that hands the model its events).
+func (m *Model) waitEvents() tea.Cmd {
+	if m.sub == nil || m.pace == nil {
+		return nil
+	}
+	pace, ctx, sub := m.pace, m.ctx, m.sub
+	return func() tea.Msg { return pace.next(ctx, sub) }
+}
+
+// ensureTick starts the tick when something animates and none runs.
+func (m *Model) ensureTick() tea.Cmd {
+	if m.ticking || !m.animating() {
+		return nil
+	}
+	m.ticking = true
+	return tea.Tick(tickEvery, func(time.Time) tea.Msg { return tickMsg{} })
+}
+
+// animating reports whether anything on screen changes with time.
+func (m *Model) animating() bool { return m.tr.running() || len(m.toasts) > 0 }
+
+// render lays the frame out, paints it and keeps its string. It is the
+// only place that paints.
+func (m *Model) render() {
+	m.dirty = false
+	if m.w <= 0 || m.h <= 0 {
+		m.cached, m.cursor = "", nil
+		return
+	}
+	if m.canvas == nil {
+		m.canvas = screen.New(m.w, m.h)
+	} else if w, h := m.canvas.Size(); w != m.w || h != m.h {
+		m.canvas.Resize(m.w, m.h)
+	}
+	root, overlays := m.tree()
+	m.p.Frame(m.canvas, root, overlays...)
+	m.cached = m.canvas.Render()
+	m.renders++
+	m.cursor = m.cursorCell()
+}
+
+// cursorCell is where the terminal's cursor goes: in the composer, or in
+// the free-text field of the card when it has the keys; nil elsewhere.
+func (m *Model) cursorCell() *tea.Cursor {
+	key, ed := keyComposerText, &m.comp
+	switch {
+	case m.card != nil && m.card.onField():
+		key, ed = keyField, &m.card.other
+	case m.card != nil || m.ended:
+		return nil
+	}
+	r, ok := m.p.Rect(key)
+	if !ok || r.W <= 0 {
+		return nil
+	}
+	x, y := ed.cursor(r.W)
+	if y < 0 || y >= r.H {
+		return nil
+	}
+	c := tea.NewCursor(r.X+min(x, r.W-1), r.Y+y)
+	c.Shape = tea.CursorBar
+	c.Blink = false
+	return c
+}
+
+// mouseEvent turns a mouse message of bubbletea into one of widget.
+func mouseEvent(msg tea.MouseMsg) (widget.Mouse, bool) {
+	mm := msg.Mouse()
+	ev := widget.Mouse{X: mm.X, Y: mm.Y}
+	switch mm.Button {
+	case tea.MouseLeft:
+		ev.Button = widget.ButtonLeft
+	case tea.MouseMiddle:
+		ev.Button = widget.ButtonMiddle
+	case tea.MouseRight:
+		ev.Button = widget.ButtonRight
+	case tea.MouseWheelUp:
+		ev.Button = widget.WheelUp
+	case tea.MouseWheelDown:
+		ev.Button = widget.WheelDown
+	}
+	switch msg.(type) {
+	case tea.MouseClickMsg, tea.MouseWheelMsg:
+		ev.Action = widget.Press
+	case tea.MouseReleaseMsg:
+		ev.Action = widget.Release
+	case tea.MouseMotionMsg:
+		ev.Action = widget.Motion
+	default:
+		return ev, false
+	}
+	return ev, true
+}

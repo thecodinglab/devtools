@@ -1,0 +1,30 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Hello.|
+|
+ ● Hello. What should we work on?|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message. Enter sends it, shift+enter starts a new line.            │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Codex · gpt-6-sol · medium effort  ──────── 86% context · 9.0k tokens|
+styles
+3 1 1 p4
+21 2 1 p4
+23 10 5 bold
+23 45 7 p3

@@ -241,3 +241,66 @@ func TestPaintingWritesEveryCellInPlace(t *testing.T) {
 		}
 	}
 }
+
+func TestAnOverlayWithoutAKeyHidesWhatItCovers(t *testing.T) {
+	root := &Element{Key: "root", Dir: Row, Children: []*Element{button("a", "first"), button("b", "second")}}
+	dialog := &Element{Key: "dialog", W: Fixed(20), Border: BorderRounded, Children: []*Element{
+		{Dir: Row, Gap: 2, Children: []*Element{button("ok", "OK"), button("cancel", "Cancel")}},
+	}}
+	p := NewPainter(paletteTheme)
+	c := screen.New(40, 12)
+	p.Frame(c, root, Overlay{El: dialog, Modal: true})
+	ok, _ := p.Rect("ok")
+	a, _ := p.Rect("a")
+	// a notice without a key, painted over the OK button and over a
+	cover := func(x, y int) Overlay {
+		return Overlay{El: Label("notice", screen.Style{}), Place: PlaceAt, X: x, Y: y - 1}
+	}
+	p.Frame(c, root, Overlay{El: dialog, Modal: true}, cover(ok.X, ok.Y))
+	if c.At(ok.X, ok.Y).S != "n" || c.At(ok.X+1, ok.Y).S != "o" {
+		t.Fatalf("the notice is not over OK: %q", plainRows(c)[ok.Y])
+	}
+	if r := p.Handle(Mouse{X: ok.X, Y: ok.Y, Button: ButtonLeft}); r.Target == "ok" {
+		t.Errorf("a click on the notice over OK reached it: %+v", r)
+	}
+	if r := p.Handle(Mouse{X: ok.X, Y: ok.Y, Action: Motion}); r.Target != "" || p.Hovered() != "" {
+		t.Errorf("motion on the notice over OK: %+v, hovered %q", r, p.Hovered())
+	}
+	// without a modal overlay as well
+	p.Frame(c, root, cover(a.X, a.Y))
+	if r := p.Handle(Mouse{X: a.X + 1, Y: a.Y, Button: ButtonLeft}); r.Target != "" || p.Focused() == "a" {
+		t.Errorf("a click on the notice over a: %+v, focus %q", r, p.Focused())
+	}
+	if r := p.Handle(Mouse{X: a.X + 7, Y: a.Y, Button: ButtonLeft}); r.Target != "b" {
+		t.Errorf("a click beside the notice: %+v", r)
+	}
+}
+
+func TestAClickAboveAModalKeepsTheFocusInIt(t *testing.T) {
+	root := &Element{Key: "root", Dir: Row, Children: []*Element{button("a", "first")}}
+	dialog := &Element{Key: "dialog", W: Fixed(20), Border: BorderRounded, Children: []*Element{button("ok", "OK")}}
+	toast := &Element{Key: "toast", Dir: Row, Children: []*Element{Label("saved ", screen.Style{}), button("dismiss", "Dismiss")}}
+	p := NewPainter(paletteTheme)
+	c := screen.New(40, 12)
+	p.Frame(c, root, Overlay{El: dialog, Modal: true}, Overlay{El: toast, Place: PlaceBottomRight})
+	if p.Focused() != "ok" {
+		t.Fatalf("the dialog has not the focus: %q", p.Focused())
+	}
+	d, _ := p.Rect("dismiss")
+	// the click reaches the toast's button, the focus stays in the dialog
+	if r := p.Handle(Mouse{X: d.X, Y: d.Y, Button: ButtonLeft}); r.Target != "dismiss" || r.Outside {
+		t.Errorf("a click on dismiss: %+v", r)
+	}
+	if p.Focused() != "ok" {
+		t.Errorf("a click on dismiss moved the focus to %q", p.Focused())
+	}
+	if r := p.Handle(Paste{Text: "pasted"}); r.Target != "ok" {
+		t.Errorf("a paste after the click went to %+v", r)
+	}
+	// with no modal open, the toast's button takes the focus
+	p.Frame(c, root, Overlay{El: toast, Place: PlaceBottomRight})
+	p.Handle(Mouse{X: d.X, Y: d.Y, Button: ButtonLeft})
+	if p.Focused() != "dismiss" {
+		t.Errorf("without a dialog a click on dismiss focused %q", p.Focused())
+	}
+}

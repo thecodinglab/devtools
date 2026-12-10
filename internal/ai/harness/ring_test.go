@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -94,5 +95,51 @@ func TestDebugIsOnForAnyValueButEmptyAndZero(t *testing.T) {
 		if Debug() != want {
 			t.Errorf("%s=%q: Debug() = %v", DebugEnv, v, !want)
 		}
+	}
+}
+
+func TestAZeroByteWriteLeavesTheRingAsItWas(t *testing.T) {
+	r := NewRing(8)
+	if n, err := r.Write(nil); n != 0 || err != nil {
+		t.Fatalf("Write(nil) = %d, %v", n, err)
+	}
+	if b := r.Bytes(); len(b) != 0 || r.Total() != 0 {
+		t.Fatalf("a fresh ring after an empty write holds %q, total %d", b, r.Total())
+	}
+	r.Write([]byte("abc"))
+	r.Write([]byte{})
+	r.Write([]byte("de"))
+	if b := r.Bytes(); string(b) != "abcde" || r.Total() != 5 {
+		t.Fatalf("before the first wrap: %q, total %d", b, r.Total())
+	}
+	// At the end of the buffer, an empty write does not wrap it either.
+	r.Write([]byte("fgh"))
+	r.Write(nil)
+	if b := r.Bytes(); string(b) != "abcdefgh" {
+		t.Fatalf("a full ring: %q", b)
+	}
+}
+
+func TestFramesKeepNoLongKindByName(t *testing.T) {
+	f := NewFrames(false)
+	f.Known("assistant")
+	// A harness that sends long distinct kinds, each well under a frame,
+	// does not make the counter keep them.
+	for i := range 2 * maxKinds {
+		f.Unknown(fmt.Sprintf("%d/%s", i, strings.Repeat("k", 4<<10)), nil)
+	}
+	c := f.Counts()
+	retained := 0
+	for _, k := range c.Kinds {
+		retained += len(k.Kind)
+	}
+	if retained > maxKinds*maxKindLen {
+		t.Fatalf("the counter keeps %d bytes of kinds, want at most %d", retained, maxKinds*maxKindLen)
+	}
+	if len(c.Kinds) != 2 || c.Kinds[0] != (KindCount{"other", 2 * maxKinds}) {
+		t.Fatalf("long kinds are not counted under other: %+v", c.Kinds)
+	}
+	if c.Unknown != 2*maxKinds {
+		t.Fatalf("unknown %d", c.Unknown)
 	}
 }

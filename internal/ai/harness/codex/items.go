@@ -310,6 +310,10 @@ func (s *Session) onServerRequest(m rpcMessage, line []byte) {
 				if name == "" {
 					continue
 				}
+				// Two decisions shown alike would send the same answer.
+				for n, base := 2, name; req.raw[name] != nil; n++ {
+					name = fmt.Sprintf("%s #%d", base, n)
+				}
 				req.decisions = append(req.decisions, name)
 				req.raw[name] = d
 			}
@@ -369,21 +373,40 @@ func (s *Session) onServerRequest(m rpcMessage, line []byte) {
 }
 
 // decisionName is the name a decision is shown by: a plain decision is its
-// string; one with a payload, such as acceptWithExecpolicyAmendment, is
-// the single key of its object.
+// string; one with a payload is the single key of its object, such as
+// acceptWithExecpolicyAmendment. A network policy amendment adds its
+// action and host, "applyNetworkPolicyAmendment (deny example.com)": Codex
+// can offer an allow and a deny for one host, and the user must see which
+// is which. The caller keeps the names of one request distinct.
 func decisionName(d json.RawMessage) string {
 	var s string
 	if json.Unmarshal(d, &s) == nil {
 		return s
 	}
 	var o map[string]json.RawMessage
-	if json.Unmarshal(d, &o) == nil && len(o) == 1 {
-		for k := range o {
-			return k
+	if json.Unmarshal(d, &o) != nil || len(o) != 1 {
+		return ""
+	}
+	for k, v := range o {
+		if k == decisionNetworkAmendment {
+			var p struct {
+				Amendment struct {
+					Action string `json:"action"`
+					Host   string `json:"host"`
+				} `json:"network_policy_amendment"`
+			}
+			if json.Unmarshal(v, &p) == nil && p.Amendment.Action != "" {
+				return fmt.Sprintf("%s (%s %s)", k, p.Amendment.Action, p.Amendment.Host)
+			}
 		}
+		return k
 	}
 	return ""
 }
+
+// decisionNetworkAmendment is the decision that applies a persistent
+// network policy rule, allow or deny, for one host.
+const decisionNetworkAmendment = "applyNetworkPolicyAmendment"
 
 func deref(p *string) string {
 	if p == nil {

@@ -1,0 +1,17 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 13,
+    "kind": "harness",
+    "harness": {
+      "seq": 40,
+      "at": "2026-01-01T00:00:00Z",
+      "kind": "delta",
+      "delta": {
+        "item": "a1",
+        "field": "text",
+        "text": "Done."
+      }
+    }
+  }
+}

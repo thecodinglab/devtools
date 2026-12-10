@@ -17,6 +17,12 @@ const (
 	// terminal device (3.2.1, 4.7). pane.Start sets it; mux.Detect reads it
 	// (5.3.10).
 	EnvTTY = "DEVTOOLS_TTY"
+	// EnvAIState names the variable that fixes the state directory of
+	// devtools ai, an absolute path; unset, it is StateDir()/ai. The hosts
+	// of devtools ai read it (internal/ai/store), and the server, which
+	// finds their run files to resume them after a restart, reads it from
+	// its own environment, which its panes inherit.
+	EnvAIState = "DEVTOOLS_AI_STATE"
 )
 
 // SocketName is the file name of the server's socket inside StateDir.

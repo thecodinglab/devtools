@@ -14,15 +14,19 @@ func (p *Painter) textLines(e *Element, w int) []line {
 	}
 	paras := paragraphs(e.Spans)
 	out := make([]line, 0, len(paras))
-	for _, para := range paras {
+	for pi, para := range paras {
 		p.stats.Wrapped++
+		from := len(out)
 		if e.Truncate {
 			if w >= 1 {
 				out = append(out, p.truncPara(para, w))
 			}
-			continue
+		} else {
+			out = p.wrapPara(para, w, out)
 		}
-		out = p.wrapPara(para, w, out)
+		for k := from; k < len(out); k++ {
+			out[k].para = int32(pi)
+		}
 	}
 	return out
 }
@@ -99,7 +103,8 @@ func (s *Stream) Append(spans ...Span) {
 }
 
 // appendSpan adds sp to a paragraph, joined to its last span when the
-// styles are the same. The last span is replaced, never changed in place:
+// styles are the same, else mended at the edge like the spans of an
+// element (addSpan). The last span is replaced, never changed in place:
 // lines wrapped before point into the text it had.
 func appendSpan(para []Span, sp Span) []Span {
 	if n := len(para); n > 0 && para[n-1].Style == sp.Style {
@@ -108,7 +113,7 @@ func appendSpan(para []Span, sp Span) []Span {
 		joined[n-1].Text += sp.Text
 		return joined
 	}
-	return append(para, sp)
+	return addSpan(para, sp)
 }
 
 // touch records that paragraph i changed.
@@ -134,6 +139,9 @@ func (s *Stream) lines(p *Painter, w int) []line {
 	for i := range s.paras {
 		if i >= s.valid {
 			s.wrapped[i] = p.wrapPara(s.paras[i], w, nil)
+			for k := range s.wrapped[i] {
+				s.wrapped[i][k].para = int32(i)
+			}
 			p.stats.Wrapped++
 		}
 		n += len(s.wrapped[i])

@@ -85,15 +85,24 @@ func TestAReaderStaysOnTheSameLineAcrossAResize(t *testing.T) {
 	}
 	before := plainRows(c)
 
-	// narrower: the same item at the top, the line mapped to its new wrapping
+	// narrower: the same item at the top, at the line of its new wrapping
+	// that holds the first character of the old first row
 	c.Resize(50, 20)
 	p.Frame(c, view(s, tr))
 	k2, l2 := s.Top()
 	var idx int
 	fmt.Sscanf(key, "item-%d", &idx)
-	oh, nh := len(wrapped(tr.texts[idx], 80)), len(wrapped(tr.texts[idx], 50))
-	if k2 != key || l2 != line*nh/oh {
-		t.Errorf("at 50 the top is %s line %d, want %s line %d", k2, l2, key, line*nh/oh)
+	// the characters other than spaces before the first row at 80, and the
+	// line at 50 they run into (the text is ASCII; breaks drop spaces)
+	solid := func(ls []string) int { return len(strings.ReplaceAll(strings.Join(ls, ""), " ", "")) }
+	at := solid(wrapped(tr.texts[idx], 80)[:line])
+	ls50 := wrapped(tr.texts[idx], 50)
+	want := 0
+	for want+1 < len(ls50) && solid(ls50[:want+1]) <= at {
+		want++
+	}
+	if k2 != key || l2 != want {
+		t.Errorf("at 50 the top is %s line %d, want %s line %d", k2, l2, key, want)
 	}
 	if got := plainRows(c)[0]; got != strings.TrimRight(wrapped(tr.texts[idx], 50)[l2], " ") {
 		t.Errorf("at 50 the first row is %q", got)
@@ -285,5 +294,124 @@ func TestAWheelScrollsTheViewUnderThePointer(t *testing.T) {
 	v := s.Visible()[0]
 	if r := p.Handle(Mouse{X: 15, Y: max(v.Y, 0), Button: ButtonLeft}); r.Target != v.Key {
 		t.Errorf("a click on the first item went to %+v", r)
+	}
+}
+
+func TestAResizeKeepsTheSameWordsAtTheTop(t *testing.T) {
+	// one item: a paragraph of 20 words (ten lines at 10 cells, five at
+	// 20), a paragraph TARGET, then 30 short ones
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(strings.Repeat("word ", 20)))
+	b.WriteString("\nTARGET")
+	for i := range 30 {
+		fmt.Fprintf(&b, "\np%d", i)
+	}
+	items := ItemList{{Key: "doc", Version: 1, Spans: []Span{{Text: b.String()}}}, Text(Span{Text: "end"})}
+	items[1].Key, items[1].Version = "end", 1
+	s := &Scroll{}
+	p := NewPainter(paletteTheme)
+	c := screen.New(10, 5)
+	p.Frame(c, view(s, items))
+	s.ScrollBy(10)
+	p.Frame(c, view(s, items))
+	if k, l := s.Top(); k != "doc" || l != 10 || plainRows(c)[0] != "TARGET" {
+		t.Fatalf("at 10 the top is %s line %d, the first row %q", k, l, plainRows(c)[0])
+	}
+	for _, w := range []int{20, 7, 10} {
+		c.Resize(w, 5)
+		p.Frame(c, view(s, items))
+		if row := plainRows(c)[0]; row != "TARGET" {
+			k, l := s.Top()
+			t.Errorf("at %d the first row is %q (%s line %d), want TARGET", w, row, k, l)
+		}
+	}
+	if k, l := s.Top(); k != "doc" || l != 10 {
+		t.Errorf("back at 10 the top is %s line %d, want doc line 10", k, l)
+	}
+}
+
+func TestAViewWithoutRowsKeepsTheReadersPlace(t *testing.T) {
+	tr := newTranscript(100, false)
+	s := NewScroll()
+	p := NewPainter(paletteTheme)
+	root := &Element{Scroll: s, Items: tr, H: Fill(1), Border: BorderThin}
+	c := screen.New(40, 10)
+	p.Frame(c, root)
+	s.ScrollTo("item-10")
+	p.Frame(c, root)
+	if k, l := s.Top(); k != "item-10" || l != 0 {
+		t.Fatalf("scrolled to item-10, the top is %s line %d", k, l)
+	}
+	// the border takes the two rows, then the two columns, there are
+	for _, size := range [][2]int{{40, 2}, {2, 10}, {40, 0}} {
+		c.Resize(size[0], size[1])
+		p.Frame(c, root)
+		c.Resize(40, 10)
+		p.Frame(c, root)
+		if k, l := s.Top(); k != "item-10" || l != 0 || s.Following() {
+			t.Errorf("after %dx%d the top is %s line %d, following %v", size[0], size[1], k, l, s.Following())
+		}
+	}
+}
+
+func TestScrollingFarBuildsOnlyTheItemsShown(t *testing.T) {
+	tr := newTranscript(5000, false)
+	s := NewScroll()
+	p := NewPainter(paletteTheme)
+	c := screen.New(80, 14)
+	p.Frame(c, view(s, tr))
+	for s.Measure(time.Hour) {
+	}
+	s.ScrollToTop()
+	p.Frame(c, view(s, tr))
+	built := tr.built
+	s.ScrollBy(7000)
+	p.Frame(c, view(s, tr))
+	if top, _ := s.Position(); top != 7000 {
+		t.Fatalf("scrolled 7000 lines down, the top is at %d", top)
+	}
+	if shown := len(s.Visible()); tr.built-built != shown {
+		t.Errorf("scrolling 7000 lines built %d items for %d shown", tr.built-built, shown)
+	}
+	// and back up, past measured items too
+	built = tr.built
+	s.ScrollBy(-3000)
+	p.Frame(c, view(s, tr))
+	if shown := len(s.Visible()); tr.built-built != shown {
+		t.Errorf("scrolling 3000 lines up built %d items for %d shown", tr.built-built, shown)
+	}
+}
+
+func TestMeasureFindsAnItemChangedBehindIt(t *testing.T) {
+	items := make(ItemList, 30)
+	for i := range items {
+		items[i] = &Element{Key: fmt.Sprint("i", i), Version: 1, Spans: []Span{{Text: "line"}}}
+	}
+	s := NewScroll()
+	p := NewPainter(paletteTheme)
+	c := screen.New(20, 5)
+	p.Frame(c, view(s, items))
+	for s.Measure(time.Hour) {
+	}
+	if _, total := s.Position(); total != 30 {
+		t.Fatalf("measured, the total is %d", total)
+	}
+	// the first item, far above the view, grows to four lines
+	items[0] = &Element{Key: "i0", Version: 2, Spans: []Span{{Text: "a\nb\nc\nd"}}}
+	p.Frame(c, view(s, items))
+	m := p.Stats().Measured
+	if !s.Measure(0) && p.Stats().Measured == m {
+		t.Fatal("Measure found nothing to do")
+	}
+	for s.Measure(time.Hour) {
+	}
+	if got := p.Stats().Measured - m; got != 1 {
+		t.Errorf("%d items measured, want the changed one", got)
+	}
+	if _, total := s.Position(); total != 33 {
+		t.Errorf("after measuring the change the total is %d, want 33", total)
+	}
+	if s.Measure(time.Hour) {
+		t.Error("more to measure after all was")
 	}
 }

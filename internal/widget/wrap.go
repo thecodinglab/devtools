@@ -88,17 +88,57 @@ func paragraphs(spans []Span) [][]Span {
 				break
 			}
 			if i > 0 {
-				cur = append(cur, Span{Text: t[:i], Style: sp.Style})
+				cur = addSpan(cur, Span{Text: t[:i], Style: sp.Style})
 			}
 			out = append(out, cur)
 			cur = []Span{}
 			t = t[i+1:]
 		}
 		if t != "" {
-			cur = append(cur, Span{Text: t, Style: sp.Style})
+			cur = addSpan(cur, Span{Text: t, Style: sp.Style})
 		}
 	}
 	return append(out, cur)
+}
+
+// addSpan appends sp to a paragraph, mended so no cluster spans two
+// spans: the start of sp's text that continues the last cluster of the
+// paragraph (a combining mark after a letter, a ZWJ sequence cut in two)
+// goes to the span before, in its style. Clusters are measured and drawn
+// span by span, so a cluster cut at a span's edge would lose its marks.
+// The last span is replaced, never changed in place.
+func addSpan(para []Span, sp Span) []Span {
+	if n := len(para); n > 0 {
+		if k := continuation(para[n-1].Text, sp.Text); k > 0 {
+			para = append(para[:n-1:n-1], Span{Text: para[n-1].Text + sp.Text[:k], Style: para[n-1].Style})
+			sp.Text = sp.Text[k:]
+		}
+	}
+	if sp.Text == "" {
+		return para
+	}
+	return append(para, sp)
+}
+
+// continuation is the number of bytes at the start of t that belong to the
+// last cluster of prev; 0 when a cluster boundary lies between the two.
+func continuation(prev, t string) int {
+	if prev == "" || t == "" || t[0] < utf8.RuneSelf && prev[len(prev)-1] < utf8.RuneSelf {
+		return 0 // two ASCII bytes never form one cluster (but CR LF)
+	}
+	// the last cluster of prev, from a tail long enough for any cluster a
+	// terminal draws
+	tail := prev[max(len(prev)-64, 0):]
+	for len(tail) > 0 && !utf8.RuneStart(tail[0]) {
+		tail = tail[1:]
+	}
+	last := tail
+	for len(tail) > 0 {
+		cl, _ := screen.FirstCluster(tail)
+		last, tail = tail, tail[len(cl):]
+	}
+	cl, _ := screen.FirstCluster(last + t)
+	return min(max(len(cl)-len(last), 0), len(t))
 }
 
 // glyph is one grapheme cluster of a paragraph: where its bytes are and the
@@ -132,10 +172,14 @@ type run struct {
 	w    int
 }
 
-// line is one line of laid-out text.
+// line is one line of laid-out text. para and start are where it starts:
+// the paragraph and the index of its first cluster there, the same at
+// every width, so a reader's line can be found again after a resize.
 type line struct {
-	runs []run
-	w    int
+	runs  []run
+	w     int
+	para  int32
+	start int32
 }
 
 // makeLine turns consecutive glyphs of para into a line, one run per span.
@@ -212,7 +256,9 @@ func (p *Painter) wrapPara(para []Span, width int, out []line) []line {
 				e--
 			}
 		}
-		out = append(out, makeLine(para, g[i:e]))
+		ln := makeLine(para, g[i:e])
+		ln.start = int32(i)
+		out = append(out, ln)
 		i = end
 	}
 	return out

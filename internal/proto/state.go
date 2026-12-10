@@ -29,6 +29,7 @@ const (
 
 	AgentClaude = "claude"
 	AgentCodex  = "codex"
+	AgentAI     = "ai" // the host of a devtools ai conversation
 
 	StatusIdle    = "idle"
 	StatusWorking = "working"
@@ -215,7 +216,7 @@ type Agent struct {
 	Pane    string `json:"pane"`
 	Tab     string `json:"tab"`
 	Session string `json:"session"`
-	Kind    string `json:"kind"`   // AgentClaude, AgentCodex, else Unknown
+	Kind    string `json:"kind"`   // AgentClaude, AgentCodex, AgentAI, else Unknown
 	Status  string `json:"status"` // StatusIdle, StatusWorking, StatusBlocked, StatusDone, else Unknown
 	Title   string `json:"title"`
 	Cwd     string `json:"cwd"`
@@ -291,7 +292,7 @@ func (p *Pane) normalize() {
 
 func (a *Agent) normalize() {
 	switch a.Kind {
-	case AgentClaude, AgentCodex:
+	case AgentClaude, AgentCodex, AgentAI:
 	default:
 		a.Kind = Unknown
 	}

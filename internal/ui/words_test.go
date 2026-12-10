@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestMain is hermetic by construction: internal/ui reads no environment,
@@ -502,6 +503,9 @@ func everyText() []string {
 		HubSwitch, HubCreate, HubJump, HubMerge, HubNewFeature, HubMergeMain, HubClose, HubClear, HubCancel,
 		BannerPaused, CreateNotHere, MergeNotHere, ConfirmClosePane, ConfirmCancel, PressEnter,
 		TooSmall, TooSmallNeed)
+	for kind, args := range aiKinds {
+		all = append(all, AI(kind, args...))
+	}
 	return all
 }
 
@@ -562,5 +566,71 @@ func TestEveryUpgradeKindHasWords(t *testing.T) {
 	}
 	if !panics(func() { Upgrade("nope") }) {
 		t.Errorf("an unknown kind does not panic")
+	}
+}
+
+// aiKinds is every kind of AI with the arguments of an example.
+var aiKinds = map[string][]string{
+	"placeholder": nil, "placeholder-busy": nil, "placeholder-ended": nil,
+	"harness": {"claude"}, "effort": {"high"}, "context": {"42"}, "queued": {"2"}, "status-ended": nil,
+	"thinking": nil, "compacted": nil, "plan": nil, "omitted": {"500"},
+	"tool-command": nil, "tool-add": nil, "tool-update": nil, "tool-delete": nil, "tool-move": nil,
+	"tool-search": nil, "tool-agent": nil, "more-files": {"3"},
+	"interrupted": nil, "declined": nil, "failed": nil, "exit": {"1"}, "more-lines": {"12"},
+	"question": nil, "question-of": {"1", "2"}, "other": nil, "other-hint": nil, "answer": nil, "answering": nil,
+	"approval": {"codex"}, "elicitation": {"github"},
+	"hint-single": nil, "hint-multi": nil, "hint-approval": nil, "hint-other": nil,
+	"interrupted-turn": nil, "queue-dropped": nil, "ended": nil,
+	"turn-failed": {"overloaded"}, "not-sent": {"the conversation has ended"},
+	"not-answered": {"timeout"}, "not-interrupted": {"timeout"},
+	"provisional": {"claude"}, "unreadable": {"codex"}, "harness-notice": {"codex", "rate limited"},
+	"title": nil, "resume-hint": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
+	"not-an-id": {"x"}, "busy": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
+	"no-record": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "no-harness": {"gemini"},
+	"not-started": {"claude", "executable file not found"},
+}
+
+func TestEveryAIKindHasWords(t *testing.T) {
+	for kind, args := range aiKinds {
+		got := AI(kind, args...)
+		if got == "" || strings.ContainsAny(got, "\n\x1b") {
+			t.Errorf("AI(%q) = %q", kind, got)
+		}
+		if len(args) > 0 && !panics(func() { AI(kind) }) {
+			t.Errorf("AI(%q) without its arguments does not panic", kind)
+		}
+	}
+	if !panics(func() { AI("nonsense") }) {
+		t.Error("an unknown kind does not panic")
+	}
+	if got := AI("harness", "claude") + ", " + AI("harness", "codex"); got != "Claude Code, Codex" {
+		t.Errorf("the harness names are %q", got)
+	}
+	if got := AI("queued", "1") + ", " + AI("more-lines", "1") + ", " + AI("omitted", "1"); got != "1 queued, 1 more line, 1 earlier item is not shown" {
+		t.Errorf("the singular forms are %q", got)
+	}
+	if got := AI("harness-notice", "codex", "a\x1b[2Jb\nc"); strings.ContainsAny(got, "\n\x1b") {
+		t.Errorf("a harness's text keeps its control characters: %q", got)
+	}
+}
+
+func TestAIDurationsTokensAndCost(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		0: "0.0s", 420 * time.Millisecond: "0.4s", 9500 * time.Millisecond: "9.5s", 42 * time.Second: "42s",
+		184 * time.Second: "3m 04s", 62 * time.Minute: "1h 02m", -time.Second: "0.0s",
+	} {
+		if got := AIDuration(d); got != want {
+			t.Errorf("AIDuration(%v) = %q, want %q", d, got, want)
+		}
+	}
+	for n, want := range map[int64]string{0: "0 tokens", 950: "950 tokens", 12345: "12.3k tokens", 1234567: "1.2M tokens"} {
+		if got := AITokens(n); got != want {
+			t.Errorf("AITokens(%d) = %q, want %q", n, got, want)
+		}
+	}
+	for usd, want := range map[float64]string{0: "<$0.01", 0.0024: "<$0.01", 0.42: "$0.42", 12.345: "$12.35"} {
+		if got := AICost(usd); got != want {
+			t.Errorf("AICost(%v) = %q, want %q", usd, got, want)
+		}
 	}
 }

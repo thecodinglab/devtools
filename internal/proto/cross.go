@@ -195,7 +195,7 @@ type AgentEvent struct {
 	Session string `json:"session"`
 	Tab     string `json:"tab"`
 	Pane    string `json:"pane"`
-	Kind    string `json:"kind"`   // AgentClaude, AgentCodex, else Unknown
+	Kind    string `json:"kind"`   // AgentClaude, AgentCodex, AgentAI, else Unknown
 	Status  string `json:"status"` // StatusIdle, StatusWorking, StatusBlocked, StatusDone, else Unknown
 	Title   string `json:"title"`
 	Shown   bool   `json:"shown"`
@@ -206,7 +206,7 @@ func (AgentEvent) Type() string { return TypeEventAgent }
 // normalize reads an unknown kind or status as Unknown (4.1).
 func (e *AgentEvent) normalize() {
 	switch e.Kind {
-	case AgentClaude, AgentCodex:
+	case AgentClaude, AgentCodex, AgentAI:
 	default:
 		e.Kind = Unknown
 	}

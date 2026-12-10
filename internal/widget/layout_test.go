@@ -100,6 +100,19 @@ func TestMinAndMaxClampASize(t *testing.T) {
 		"tall":  {X: 0, Y: 3, W: 1, H: 2},
 	})
 
+	// a column its MaxH holds below its content shrinks its children
+	// into it, as one given that height does: the text gives way and
+	// the line under it, which has a minimum, stays inside
+	held := &Element{Key: "held", MaxH: 5, Border: BorderRounded, Children: []*Element{
+		{Key: "text", Spans: []Span{{Text: "a\nb\nc\nd\ne\nf"}}},
+		{Key: "line", Spans: []Span{{Text: "keep"}}, MinH: 1},
+	}}
+	wantRects(t, rectsOf(held, 20, -1), map[string]screen.Rect{
+		"held": {X: 0, Y: 0, W: 20, H: 5},
+		"text": {X: 1, Y: 1, W: 18, H: 2},
+		"line": {X: 1, Y: 3, W: 18, H: 1},
+	})
+
 	// a fill with a minimum keeps it when there is too little to share
 	tight := &Element{Dir: Row, Children: []*Element{
 		{Key: "min", W: Fill(1), MinW: 7},
@@ -182,4 +195,27 @@ func TestABorderTakesOneCellPerSideAndShowsItsTitle(t *testing.T) {
 	if got := plainRows(c); got[0] != "+- T --+" || got[1] != "|      |" || got[2] != "+------+" {
 		t.Errorf("ascii border: %q", got)
 	}
+}
+
+func TestOpposingBoundsOfFillsLeaveNoOverflow(t *testing.T) {
+	// 6 and 6 by weight: the minimum takes 2 more and the maximum gives 1
+	// back; 8 and 4 keeps both bounds within 12 cells
+	row := &Element{Dir: Row, Children: []*Element{
+		{Key: "min", W: Fill(1), MinW: 8},
+		{Key: "max", W: Fill(1), MaxW: 5},
+	}}
+	wantRects(t, rectsOf(row, 12, 1), map[string]screen.Rect{
+		"min": {X: 0, Y: 0, W: 8, H: 1},
+		"max": {X: 8, Y: 0, W: 4, H: 1},
+	})
+	// the other way round: the maximum gives back more than the minimum
+	// takes, so the maximum is frozen first and the rest goes to the other
+	row = &Element{Dir: Row, Children: []*Element{
+		{Key: "min", W: Fill(1), MinW: 11},
+		{Key: "max", W: Fill(1), MaxW: 2},
+	}}
+	wantRects(t, rectsOf(row, 20, 1), map[string]screen.Rect{
+		"min": {X: 0, Y: 0, W: 18, H: 1},
+		"max": {X: 18, Y: 0, W: 2, H: 1},
+	})
 }

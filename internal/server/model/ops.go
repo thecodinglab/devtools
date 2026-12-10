@@ -626,7 +626,7 @@ func (s *State) PutAgent(pane string, a proto.Agent) Result {
 	}
 	a.Pane, a.Tab, a.Session = pane, p.Tab, p.Session
 	switch a.Kind {
-	case proto.AgentClaude, proto.AgentCodex:
+	case proto.AgentClaude, proto.AgentCodex, proto.AgentAI:
 	default:
 		a.Kind = proto.Unknown
 	}

@@ -40,6 +40,7 @@ func TestMain(m *testing.M) {
 		return []string{"DEVTOOLS_PANE=" + id, "DEVTOOLS_SOCKET=" + socket}
 	}
 	procTable = readFakeTable
+	procStart = fakeStart
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)

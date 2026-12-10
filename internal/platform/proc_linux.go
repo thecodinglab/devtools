@@ -79,6 +79,32 @@ func parseStat(pid int, s string) (Proc, error) {
 	return Proc{Pid: pid, PPid: ppid, Pgid: pgid, Name: s[open+1 : end]}, nil
 }
 
+// parseStartTime returns the start time of the stat line s of pid: field
+// 22, starttime, in clock ticks since boot, the 20th after the name.
+func parseStartTime(pid int, s string) (int64, error) {
+	end := strings.LastIndexByte(s, ')')
+	if end < 0 {
+		return 0, errors.New("platform: malformed stat of " + strconv.Itoa(pid))
+	}
+	fields := strings.Fields(s[end+1:])
+	if len(fields) < 20 {
+		return 0, errors.New("platform: short stat of " + strconv.Itoa(pid))
+	}
+	start, err := strconv.ParseInt(fields[19], 10, 64)
+	if err != nil {
+		return 0, errors.New("platform: malformed stat of " + strconv.Itoa(pid))
+	}
+	return start, nil
+}
+
+func startTime(pid int) (int64, error) {
+	b, err := os.ReadFile(fmt.Sprintf("%s/%d/stat", procRoot, pid))
+	if err != nil {
+		return 0, err
+	}
+	return parseStartTime(pid, string(b))
+}
+
 // splitCmdline splits the NUL-separated arguments of /proc/<pid>/cmdline.
 // A kernel thread has none.
 func splitCmdline(b []byte) []string {

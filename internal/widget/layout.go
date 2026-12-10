@@ -17,7 +17,9 @@ import "devtools/internal/screen"
 //   - Justify places the children along the main axis when no child fills.
 //
 // A height of -1 is "the element's own height for this width": a column
-// is the sum of its children, a row the tallest of them, text its lines.
+// is the sum of its children, a row the tallest of them, text its lines;
+// a container whose MaxH holds it below that lays its children out in the
+// height it has, as if it were given it.
 // A scroll view has no height of its own (it is MinH); a Draw element has
 // what Measure says.
 
@@ -113,6 +115,12 @@ func (p *Painter) layoutNew(e *Element, w, h int) *Box {
 		h = clamp(content+in.Top+in.Bottom, e.MinH, e.MaxH)
 		if e.H.Kind == SizeFixed {
 			h = clamp(e.H.N, e.MinH, e.MaxH)
+		}
+		// a container held below its content (by MaxH) lays its
+		// children out again in the height it has, so they shrink as
+		// in a container of that height instead of being cut
+		if e.Scroll == nil && e.Stream == nil && len(e.Spans) == 0 && e.Draw == nil && len(e.Children) > 0 && h < content+in.Top+in.Bottom {
+			p.flex(b, e, iw, max(h-in.Top-in.Bottom, 0), in)
 		}
 	}
 	b.h = h
@@ -355,8 +363,12 @@ func shrink(children []*Element, row bool, mains []int, isFit []bool, over int) 
 
 // distribute shares rest among the fill children by weight. A share is
 // rounded down and the cells left over go one each to the first fills. A
-// share outside a fill's bounds is clamped and that fill frozen; the others
-// share again what is left, until no share is clamped.
+// share outside a fill's bounds is clamped and that fill frozen, and the
+// others share again what is left, until no share is clamped. When shares
+// cross bounds both ways, only one side is frozen at a time, as flexbox
+// does: the minimums when the clamps together take more than the shares,
+// the maximums when they give back more, since freezing both at once can
+// take more cells than there are while a split within every bound exists.
 func distribute(children []*Element, row bool, fills []int, mains []int, rest int) {
 	frozen := make(map[int]bool, len(fills))
 	for {
@@ -390,17 +402,28 @@ func distribute(children []*Element, row bool, fills []int, mains []int, rest in
 				given++
 			}
 		}
+		// the sum of what the clamps add (a minimum) and take (a maximum)
+		total := 0
+		for _, i := range fills {
+			if !frozen[i] {
+				_, lo, hi := mainOf(children[i], row)
+				total += clamp(mains[i], lo, hi) - mains[i]
+			}
+		}
 		clamped := false
 		for _, i := range fills {
 			if frozen[i] {
 				continue
 			}
 			_, lo, hi := mainOf(children[i], row)
-			if v := clamp(mains[i], lo, hi); v != mains[i] {
-				mains[i] = v
-				frozen[i] = true
-				clamped = true
+			v := clamp(mains[i], lo, hi)
+			d := v - mains[i]
+			if d == 0 || (total > 0 && d < 0) || (total < 0 && d > 0) {
+				continue
 			}
+			mains[i] = v
+			frozen[i] = true
+			clamped = true
 		}
 		if !clamped {
 			return

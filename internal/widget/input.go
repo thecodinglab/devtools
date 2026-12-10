@@ -107,14 +107,16 @@ type Result struct {
 //   - Esc under a modal overlay goes to the overlay.
 //   - Other keys and pastes go to the focused element.
 //   - A press goes to the innermost element under the pointer and gives
-//     the focus to the innermost focusable element there; a release goes to
+//     the focus to the innermost focusable element there (under a modal
+//     overlay, only to one of the overlay's own); a release goes to
 //     the innermost element too; motion sets the hovered element.
 //   - The wheel scrolls the innermost scroll view under the pointer by
 //     WheelLines.
 //
-// Under a modal overlay only the overlay and what lies above it take mouse
-// events; a press anywhere else goes to the overlay as Outside, other mouse
-// events there go nowhere.
+// An overlay hides the layers under it: a mouse event on it goes to its
+// innermost element with a key, or nowhere. Under a modal overlay only the
+// overlay and what lies above it take mouse events; a press anywhere else
+// goes to the overlay as Outside, other mouse events there go nowhere.
 func (p *Painter) Handle(ev Event) Result {
 	m := p.topModal()
 	switch ev := ev.(type) {
@@ -152,6 +154,9 @@ func (p *Painter) mouse(ev Mouse, m *layer) Result {
 			return Result{}
 		}
 	}
+	// the overlay on top at the cell hides the layers under it, whether
+	// or not it has a key
+	lo = p.layerAt(ev.X, ev.Y, lo)
 	if ev.Button == WheelUp || ev.Button == WheelDown {
 		h := p.hitAt(ev.X, ev.Y, lo, true)
 		if h == nil {
@@ -173,7 +178,9 @@ func (p *Painter) mouse(ev Mouse, m *layer) Result {
 	case Motion:
 		p.hover = res.Target
 	case Press:
-		if f := p.focusableAt(ev.X, ev.Y, lo); f != "" {
+		// under a modal overlay the focus stays in it: a click on a
+		// toast above it reaches the toast but does not focus it
+		if f := p.focusableAt(ev.X, ev.Y, lo); f != "" && (m == nil || lo == m.n) {
 			p.focus = f
 		}
 	}

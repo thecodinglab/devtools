@@ -1,13 +1,18 @@
 package proc
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
+	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"devtools/internal/ai/harness"
+	"devtools/internal/platform"
 	"devtools/internal/testkit"
 )
 
@@ -32,7 +37,8 @@ func TestTheStopSequenceEndsAHarnessThatIgnoresEOFAndSIGTERMWithinItsBudget(t *t
 		t.Fatalf("Stop took %v, less than its two waits of %v: a step was skipped", took, budget)
 	}
 	// The plan's bound: about 450 ms, inside the 500 ms after which
-	// Pane.Close kills the host.
+	// Pane.Close kills the host. The limit adds stopSlack for a loaded
+	// machine, so passing it does not show that the stop beats that SIGKILL.
 	if took > budget+50*time.Millisecond+stopSlack {
 		t.Fatalf("Stop took %v, want about %v", took, budget+50*time.Millisecond)
 	}
@@ -91,5 +97,101 @@ func TestASecondStopJoinsTheFirstInsteadOfStartingOver(t *testing.T) {
 	third := time.Now()
 	if err3 := Stop(p, DefaultBudget); err3 != err1 || time.Since(third) > 100*time.Millisecond {
 		t.Fatalf("a Stop after the end: %v after %v", err3, time.Since(third))
+	}
+}
+
+func TestNothingTheHarnessLeftInItsGroupOutlivesItOrHoldsItsPipes(t *testing.T) {
+	// The harness exits on EOF; the process it started in its group (an
+	// MCP server) ignores SIGTERM and keeps its stdout and stderr.
+	p := startHelper(t, helperParent)
+	out := bufio.NewReader(p)
+	child := 0
+	for ready := false; !ready || child == 0; {
+		line := make(chan string, 1)
+		go func() {
+			s, _ := out.ReadString('\n')
+			line <- strings.TrimSpace(s)
+		}()
+		select {
+		case s := <-line:
+			switch {
+			case s == "ready":
+				ready = true
+			case strings.HasPrefix(s, "child "):
+				child, _ = strconv.Atoi(strings.TrimPrefix(s, "child "))
+			default:
+				t.Fatalf("the helper printed %q", s)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the helper and its child did not start within 10s")
+		}
+	}
+	t.Cleanup(func() {
+		if alive(child) {
+			syscall.Kill(child, syscall.SIGKILL)
+		}
+	})
+
+	if err := Stop(p, DefaultBudget); err != nil {
+		t.Fatalf("Stop: %v, want the exit code 0 of a harness that ended on EOF", err)
+	}
+	// Stop has reaped the harness; the child went with it, so stdout and
+	// stderr end, and a driver draining them is not left waiting.
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		io.Copy(io.Discard, out)
+		io.Copy(io.Discard, p.Stderr())
+	}()
+	select {
+	case <-drained:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stdout or stderr still open 5s after Stop: the harness's child holds them")
+	}
+	if !waitGone(child, 2*time.Second) {
+		t.Fatalf("the child %d of the harness outlived it", child)
+	}
+}
+
+func TestNoSignalGoesOutBetweenTheExitOfTheHarnessAndItsReap(t *testing.T) {
+	entered, release := make(chan error, 1), make(chan struct{})
+	reapHook = func(pid int) {
+		// The harness has exited and is not reaped: its pid, and with it
+		// the group's id, are still taken.
+		_, err := platform.StartTime(pid)
+		entered <- err
+		<-release
+	}
+	t.Cleanup(func() { reapHook = nil })
+	argv, env := testkit.HelperCommand("exit", "0")
+	p, err := Start(context.Background(), argv, cleanEnv(t, env...), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	select {
+	case err := <-entered:
+		if err != nil {
+			t.Fatalf("between the exit and the reap the harness's pid is free: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the reaper did not see the exit within 10s")
+	}
+	// A signal now waits for the reap, and then is not sent at all.
+	signalled := make(chan error, 1)
+	go func() { signalled <- p.Signal(syscall.SIGTERM) }()
+	select {
+	case err := <-signalled:
+		close(release)
+		t.Fatalf("Signal returned (%v) while the harness was being reaped", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	if err := <-signalled; err != nil {
+		t.Fatalf("Signal after the reap: %v", err)
+	}
+	if err := p.Wait(); err != nil {
+		t.Fatal(err)
 	}
 }
