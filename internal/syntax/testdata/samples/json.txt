@@ -1,0 +1,11 @@
+{
+  "name": "sample",
+  "version": "1.0.0",
+  "private": true,
+  "count": 42,
+  "ratio": 0.5,
+  "nothing": null,
+  "escaped": "line\nbreak \"quoted\"",
+  "list": [1, 2, 3],
+  "nested": { "ok": false }
+}

@@ -1,0 +1,15 @@
+# A small YAML document for the highlighting tests.
+name: sample
+version: 1.2
+enabled: true
+nothing: null
+anchors:
+  base: &base
+    image: "alpine:3"
+    retries: 3
+  derived:
+    <<: *base
+    command: ["sh", "-c", "echo hi"]
+text: |
+  a literal
+  block

@@ -1,0 +1,28 @@
+// Package sample is a small Go program for the highlighting tests.
+package sample
+
+import (
+	"fmt"
+	"strings"
+)
+
+// Greeting is what Greet says.
+const Greeting = "hello,\tworld\n"
+
+type Point struct {
+	X, Y int
+}
+
+// Greet returns the greeting for name, n times.
+func Greet(name string, n int) string {
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		fmt.Fprintf(&b, "%s %s", Greeting, name)
+	}
+	p := Point{X: 1, Y: 2}
+	_ = len(b.String()) + p.X*3.5e2
+	return b.String()
+}

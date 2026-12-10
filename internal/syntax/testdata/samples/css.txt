@@ -1,0 +1,12 @@
+/* A small stylesheet for the highlighting tests. */
+@media (max-width: 600px) {
+  .title > h1:hover {
+    color: #ff0000;
+    margin: 0 auto 1.5em;
+  }
+}
+
+#main {
+  font-family: "Iosevka", monospace;
+  width: calc(100% - 2rem) !important;
+}

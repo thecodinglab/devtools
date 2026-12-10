@@ -1,0 +1,26 @@
+// A small TypeScript module for the highlighting tests.
+export interface Item {
+  readonly id: number;
+  name: string;
+  tags?: string[];
+}
+
+type Filter = (item: Item) => boolean;
+
+enum Kind {
+  Plain,
+  Fancy = "fancy",
+}
+
+export function select<T extends Item>(items: T[], keep: Filter): T[] {
+  const out: T[] = [];
+  for (const item of items) {
+    if (keep(item) && item.id !== 0) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+const k: Kind = Kind.Fancy;
+console.log(`kind ${k}\n`, select([], () => true));

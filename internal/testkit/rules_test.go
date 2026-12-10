@@ -15,8 +15,8 @@ import (
 	"testing"
 )
 
-// The import rules of 5.2 that are held as data: rules 1 to 8 and 12 to 15
-// (14 and 15 from section 6 of docs/ai-plan.md).
+// The import rules of 5.2 that are held as data: rules 1 to 8 and 12 to 16
+// (14 to 16 from section 6 of docs/ai-plan.md).
 // Rules 9 to 11 and the second half of rule 13 are source-level tests of
 // internal/srccheck (7.4).
 //
@@ -61,6 +61,13 @@ var testOnly = []pattern{
 }
 
 var bubbletea = []pattern{"charm.land/bubbletea/v2/...", "github.com/charmbracelet/bubbletea/..."}
+
+// treeSitter are the modules of tree-sitter (rule 16): the Go bindings of
+// the library, the module they keep their cgo handles with, and every
+// grammar module of internal/syntax, wherever it lives upstream.
+var treeSitter = []pattern{
+	"github.com/tree-sitter/...", "github.com/tree-sitter-grammars/...", "github.com/mattn/go-pointer/...",
+}
 
 // rule is one rule of 5.2. In: the packages it is about (Except taken out;
 // test-only packages too when NotTestOnly). Then one of three forms:
@@ -131,8 +138,19 @@ var rules = []rule{
 		In: []pattern{"devtools/internal/ui/..."}, Allow: []pattern{}, AllowAll: true,
 	},
 	{
+		ID: "6", Text: "internal/syntax imports no devtools package but internal/ui",
+		In: []pattern{"devtools/internal/syntax"}, Allow: []pattern{"devtools/internal/ui"}, AllowAll: true,
+	},
+	{
 		ID: "6", Text: "internal/screen imports no devtools package",
 		In: []pattern{"devtools/internal/screen"}, Allow: []pattern{}, AllowAll: true,
+	},
+	{
+		// widget imports no bubbletea either: rule 3 holds that for every
+		// package outside the client, chrome and the hub
+		ID: "6", Text: "internal/widget imports no devtools package but internal/screen, internal/ui and internal/syntax",
+		In:    []pattern{"devtools/internal/widget"},
+		Allow: []pattern{"devtools/internal/screen", "devtools/internal/ui", "devtools/internal/syntax"}, AllowAll: true,
 	},
 	{
 		ID: "7", Text: "the look goes hub -> chrome -> (screen, session, ui): chrome imports neither the fleet nor agent nor the hub",
@@ -176,6 +194,10 @@ var rules = []rule{
 		ID: "15", Text: "internal/ai/harness and its drivers import the standard library, internal/session and internal/ai/harness only",
 		In:    []pattern{"devtools/internal/ai/harness/..."},
 		Allow: []pattern{"devtools/internal/session", "devtools/internal/ai/harness"},
+	},
+	{
+		ID: "16", Text: "the tree-sitter bindings and grammars are imported by internal/syntax only",
+		In: all, Of: treeSitter, Only: []pattern{"devtools/internal/syntax"},
 	},
 }
 
@@ -510,12 +532,18 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 		{"internal/proto/x.go", "package proto\nimport _ \"github.com/charmbracelet/x/ansi\"\n", "6"},
 		{"internal/agent/a.go", "package agent\nimport _ \"devtools/internal/proto\"\n", "6"},
 		{"internal/ui/u.go", "package ui\nimport _ \"devtools/internal/session\"\n", "6"},
+		{"internal/syntax/s.go", "package syntax\nimport _ \"devtools/internal/screen\"\n", "6"},
 		{"internal/screen/s.go", "package screen\nimport _ \"devtools/internal/ui\"\n", "6"},
+		{"internal/widget/w.go", "package widget\nimport _ \"devtools/internal/client/chrome\"\n", "6"},
+		{"internal/widget/t.go", "package widget\nimport _ \"charm.land/bubbletea/v2\"\n", "3"},
 		{"internal/client/chrome/c.go", "package chrome\nimport _ \"devtools/internal/agent\"\n", "7"},
 		{"internal/cli/t.go", "package cli\nimport _ \"devtools/internal/proto/prototest\"\n", "8"},
 		{"internal/mux/b.go", "package mux\nimport _ \"devtools/internal/backend\"\n", "12"},
 		{"internal/hub/m.go", "package hub\nimport _ \"devtools/internal/mux\"\n", "12"},
 		{"internal/remote/r.go", "package remote\nimport _ \"devtools/internal/herdr\"\n", "13"},
+		{"internal/widget/w.go", "package widget\nimport _ \"github.com/tree-sitter/go-tree-sitter\"\n", "16"},
+		{"internal/ai/tui/t.go", "package tui\nimport _ \"github.com/tree-sitter-grammars/tree-sitter-lua/bindings/go\"\n", "16"},
+		{"internal/testkit/x/x.go", "package x\nimport _ \"github.com/mattn/go-pointer\"\n", "16"},
 		{"internal/ai/host/h.go", "package host\nimport _ \"devtools/internal/server\"\n", "14"},
 		{"internal/ai/aitest/a.go", "package aitest\nimport _ \"devtools/internal/client\"\n", "14"},
 		{"internal/ai/harness/h.go", "package harness\nimport _ \"devtools/internal/proto\"\n", "15"},

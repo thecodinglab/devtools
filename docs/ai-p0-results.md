@@ -89,7 +89,7 @@ Linux was not run; the Linux notes below are inferred from code. All spike code 
   - `go:embed` cannot reach a grammar module's `queries/highlights.scm`, which lies outside the binding package. The queries must be copied into the repo.
   - The import path is `github.com/tree-sitter/tree-sitter-<lang>/bindings/go`, but the module is `github.com/tree-sitter/tree-sitter-<lang>`.
   - `internal/syntax` does not need to import `"C"`, because `ts.NewLanguage` takes the binding's pointer; rule 5 and `TestNoFileOutsideTheEngineSpellsTheCgoImport` still pass.
-  - `SetTimeoutMicros` and `ParseCtx` are deprecated and removed in 0.26. `ParseWithOptions` with a `ProgressCallback` cancels at the deadline (5.01 ms for a 5 ms deadline) and returns a nil tree.
+  - `SetTimeoutMicros` and `ParseCtx` are deprecated and removed in 0.26. `ParseWithOptions` with a `ProgressCallback` cancels at the deadline (5.01 ms for a 5 ms deadline) and returns a nil tree. (P1: every `ParseWithOptions` leaks a go-pointer handle, so `syntax` uses `SetTimeoutMicros` after all; see section 8 of the plan.)
   - go-tree-sitter sets no finalizers: every `Parser`, `Tree`, `Query` and `QueryCursor` must be closed.
   - Upstream queries capture most identifiers as `@variable` (3,668 of 9,844 Go spans) and every operator as `@operator`. Captures overlap (`string` and `escape`); the innermost must win. Only the `#match?` predicate is used, and go-tree-sitter evaluates it.
   - **Streaming code blocks can be highlighted on every frame**: an incremental parse after appending a line takes 35 to 69 µs p50, and highlighting only the appended range about 6 µs.

@@ -21,10 +21,18 @@
       # by the orchestrator only (O-00, O-01). cgo is on and is not set here:
       # buildGoModule takes the setting from the compiler, which enables cgo
       # on every native build (8.5 item 2).
+      #
+      # proxyVendor: the hash is of the module cache (go mod download), not
+      # of a vendor directory. go mod vendor copies only the directories of
+      # the packages imported, and the tree-sitter grammars of
+      # internal/syntax compile C sources outside their binding package
+      # (bindings/go includes ../../src/parser.c), which a vendor directory
+      # leaves out.
       goModule = {
         version = "0.1.0";
         src = self;
-        vendorHash = "sha256-01DS/OhAUg+7F8wVXk/GcwTaIJ85g4/vl7UZzTH8xeo=";
+        proxyVendor = true;
+        vendorHash = "sha256-MrVsGFtJBqBcM7QobXn0iG2/31y2AWh6oWreM3sPrVA=";
       };
 
       # The identity of the build that devtools version prints, that the

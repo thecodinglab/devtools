@@ -1,0 +1,10 @@
+size 20x3 cursor 0,0 hidden
+A label that is cut…|
+name a descri… 12:04|
+日本語のテキストも…|
+styles
+0 0 20 bold #e6e7eb
+1 0 4 p4
+1 5 9 #9aa0a6
+1 15 5 p8
+2 0 19 #f9ab00

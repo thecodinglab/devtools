@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# A small Bash script for the highlighting tests.
+set -euo pipefail
+
+NAME="${1:-world}"
+COUNT=3
+
+greet() {
+  local who=$1
+  echo "hello, $who"
+}
+
+for i in $(seq 1 "$COUNT"); do
+  if [[ $i -gt 1 ]]; then
+    greet "$NAME" >&2
+  fi
+done
+cat <<END
+done: $NAME
+END

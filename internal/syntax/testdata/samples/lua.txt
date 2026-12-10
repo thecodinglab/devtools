@@ -1,0 +1,21 @@
+-- A small Lua module for the highlighting tests.
+local M = {}
+
+local LIMIT = 10
+
+--- Returns the sum of a list.
+function M.sum(list)
+  local total = 0
+  for _, v in ipairs(list) do
+    if v > LIMIT then
+      break
+    end
+    total = total + v
+  end
+  return total
+end
+
+M.name = "sample\n"
+print(M.sum({ 1, 2, 3 }), nil, true)
+
+return M

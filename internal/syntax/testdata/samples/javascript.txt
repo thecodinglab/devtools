@@ -1,0 +1,23 @@
+// A small JavaScript module for the highlighting tests.
+import { readFile } from "node:fs/promises";
+
+const LIMIT = 42;
+
+export class Store {
+  constructor(name) {
+    this.name = name;
+    this.items = new Map();
+  }
+
+  async load(path) {
+    const text = await readFile(path, "utf8");
+    for (const line of text.split("\n")) {
+      if (line.length > LIMIT) continue;
+      this.items.set(line, true);
+    }
+    return `${this.name}: ${this.items.size}`;
+  }
+}
+
+const view = <div className="store">{Store.name}</div>;
+console.log(typeof view, null, 3.5);

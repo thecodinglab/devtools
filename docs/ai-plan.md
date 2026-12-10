@@ -621,7 +621,7 @@ Two directives: `ai-harness`, and `ai-spawn <depth> <per-conversation> <per-mach
 - Rule 3: `Only` += `devtools/internal/ai/tui`. `internal/widget` does not import bubbletea. It draws on `screen` and takes input events in its own types.
 - Rule 6: `screen` and `widget` import no devtools package except `screen`, `ui` and `syntax`.
 - Rule 5 is unchanged: the pseudo-package `C` only in `internal/vt`. `internal/syntax` needs no `import "C"`, because the grammar bindings hand it a pointer (verified).
-- New rule 16: `github.com/tree-sitter/...` is imported only by `internal/syntax`.
+- New rule 16: the tree-sitter modules (`github.com/tree-sitter/...`, `github.com/tree-sitter-grammars/...` and `github.com/mattn/go-pointer`) are imported only by `internal/syntax`.
 - Rule 1: `Deny` += `devtools/internal/ai/...` and `devtools/internal/screen`, so the server stays free of the canvas after the move.
 - New rule 14: `internal/ai/...` imports none of mux, backend, server, client or hub.
 - New rule 15: `internal/ai/harness/...` imports only the stdlib, `session` and `internal/ai/harness`.
@@ -783,8 +783,12 @@ Code is highlighted with tree-sitter in package `internal/syntax`. It is used fo
 **Bindings and grammars.**
 - The bindings are `github.com/tree-sitter/go-tree-sitter` (v0.25.0 in P0, with `github.com/mattn/go-pointer`). They need cgo, and build in the Nix dev shell (verified).
 - Each grammar comes from its upstream Go bindings, which carry their C sources, so no build step is added outside Go. The import path is `github.com/tree-sitter/tree-sitter-<lang>/bindings/go`; the module to require is `github.com/tree-sitter/tree-sitter-<lang>`.
-- The starting set: Go, Rust, Python, JavaScript, TypeScript and TSX, JSON, YAML, TOML, Bash, Nix, C, C++, Lua, SQL, HTML, CSS, Markdown and Diff. Fence aliases are mapped, for example `sh` and `zsh` to Bash, and `ts` to TypeScript.
-- `go:embed` cannot reach a grammar module's `queries/highlights.scm`, which lies outside the binding package (verified). Each query is therefore copied to `internal/syntax/queries/<lang>/highlights.scm`, with the grammar's version noted, and embedded from there.
+- The starting set: Go, Rust, Python, JavaScript, TypeScript and TSX, JSON, YAML, TOML, Bash, C, Lua, HTML, CSS, Markdown and Diff. Fence aliases are mapped, for example `sh` and `zsh` to Bash, and `ts` to TypeScript.
+  - P1 dropped three of the planned grammars. Nix has no Go bindings upstream (`nix-community/tree-sitter-nix` has neither `bindings/go` nor a `go.mod`), and binding it in `syntax` would need cgo outside `vt`. SQL (`DerekStride/tree-sitter-sql`, 13.5 MB stripped) and C++ (3.5 MB) were dropped for their size (see "Cost"). Their blocks are drawn plain.
+  - Some grammars live outside `github.com/tree-sitter`: YAML, TOML, Lua, Markdown and Diff in `tree-sitter-grammars`. Markdown v0.5.1 is the last version with Go bindings; its block and inline grammars are two, and the inline grammar parses each inline node of the block tree on its own. Diff v0.2.0 declares its module path as `github.com/tree-sitter/tree-sitter-diff`, so `go.mod` requires that path and replaces it with the real repository.
+  - `go mod vendor` leaves out the C sources (they lie outside the binding package), so the flake builds with `proxyVendor = true`.
+- `go:embed` cannot reach a grammar module's `queries/highlights.scm`, which lies outside the binding package (verified). Each query is therefore copied to `internal/syntax/queries/<lang>/highlights.scm`, with the grammar's version noted, and embedded from there. Inherited queries are concatenated in the order of the grammar's `tree-sitter.json` (TypeScript after its own patterns takes JavaScript's, TSX also JSX's).
+- go-tree-sitter evaluates `#eq?`, `#match?` and `#any-of?` (and their negations). It parses `#is-not? local` and `#set!` without evaluating them; the queries' only uses are annotated (JavaScript) or left out (Diff's `priority`), and a test fails on any other.
 - Grammars and queries are listed with their licences in `THIRD_PARTY_NOTICES.md`.
 - Without cgo (the cross vet runs with `CGO_ENABLED=0`), a `//go:build !cgo` stub, like `internal/vt/nocgo.go`, returns no spans, so every block is drawn plain.
 
@@ -792,28 +796,35 @@ Code is highlighted with tree-sitter in package `internal/syntax`. It is used fo
 - Each capture maps to one of the `ui.Theme` roles plus an attribute, by its longest matching prefix. For example: `keyword` maps to accent, `string` to strong, `comment` to comment, `function` to strong and bold, `type` to accent and italic, and `constant` and `number` to warning.
 - `variable`, `operator` and `property` keep the default style. Upstream queries capture most identifiers as `variable`, so colouring them would colour almost everything.
 - Captures overlap, such as `string` and `escape`; the innermost wins.
+- Two captures of the same range tie. Upstream queries are written for two rules: older ones (Go, JSON, TypeScript) put the specific pattern first, newer ones (Python, YAML) put the catch-all first, because tree-sitter-highlight let the first pattern win before 0.22 and the last one since. So a capture of a pattern with context or a predicate beats one of a bare node pattern such as `(identifier) @variable`; then a capture that is not `variable`, `property`, `operator` or the like beats one that is; then the later pattern wins.
 - In the palette tier only the 16 colours are used. Highlighting stays readable on light and dark backgrounds.
 
 **API.**
 - `syntax.Highlight(lang string, src []byte) []Span` returns styled byte ranges.
-- A `syntax.Doc` keeps the tree. A code block that is still streaming appends text through tree-sitter's `Edit` and is parsed again incrementally, not from scratch, and only the appended range is highlighted again. In P0 that took about 35 to 70 µs for the parse and 6 µs for the highlight per appended line, so a streaming markdown code block is highlighted on every frame.
+- A `syntax.Doc` keeps the tree. A code block that is still streaming appends text through tree-sitter's `Edit` and is parsed again incrementally, not from scratch, and only the appended range is highlighted again: from the start of the line the append began on, or from the start of the first range `ChangedRanges` reports, whichever is earlier (without the second, identifiers that become calls and strings that close are drawn wrong). In P0 that took about 35 to 70 µs for the parse and 6 µs for the highlight per appended line, so a streaming markdown code block is highlighted on every frame.
+  - The edit starts at the first error or missing node of the old tree, not at its end, so the error recovery of unfinished text is never reused: reused, it kept a Rust string that the next append closed unhighlighted, where a fresh parse highlights it. The result equals a full parse span for span; a plain `Doc` (over the bounds, past its budget, or without a grammar) keeps only the length of its text.
+  - Measured in P1 (Apple M4 Pro, a line appended inside a Go function that is still open): 55 µs per line for a block of 150 lines, 180 µs for 2,000 lines, of which about half is the parse and a third `ChangedRanges`. A full parse and highlight of 2,000 lines takes 7.4 ms.
+  - The cache of `Highlight` keeps the Docs of the most recent results (8 at most, 1 MiB of text between them). A source that only grew since is appended to the Doc of its prefix, so the TUI can call `Highlight` with the whole block on every frame.
+  - go-tree-sitter v0.25.0 routes every allocation of the C library through a Go callback; its master branch calls `malloc` directly, which P1 measured at 20 to 40 % less per append. It also keeps one go-pointer entry per `ParseWithOptions` (and its master of November 2025 still does) and leaks the C buffer of every match of `QueryCursor.Captures` (`syntax` uses `Matches`). Both are worth reporting upstream. The first never frees the options of a parse nor the byte go-pointer allocates for it, and markdown parses once per inline node (350 entries for 50 Docs of the Go sample and 50 of the markdown one), so `syntax` does not call `ParseWithOptions` (below).
 - go-tree-sitter sets no finalizers. Every parser, tree, query and cursor is closed explicitly, and the cache closes a `Doc`'s tree when it evicts it.
 
 **Bounds and caching.**
 - Results are cached by language and content hash.
 - A parse gets a timeout of 50 ms and source of at most 1 MiB. Beyond either, the block is drawn plain.
-  - The timeout uses `ParseWithOptions` with a `ProgressCallback`; `SetTimeoutMicros` is deprecated and goes in 0.26.
+  - The timeout uses `SetTimeoutMicros` with `ParseWith`, which tree-sitter checks at the same point as a `ProgressCallback` but which hand go-pointer no handle. Both are deprecated and go in 0.26; a move to 0.26 has to bring back the `ProgressCallback` with a release of its handle (`TestAParseLeavesNoHandleBehind` fails otherwise).
+  - Tree-sitter checks the timeout only after 100 parser operations, so a short parse never does: `syntax` also checks the deadline before each parse and after it, and drops a tree that ended late. The parse of a markdown block and of all its inline nodes share one budget.
   - A full parse of 1 MiB took 133 ms for Go and 65 ms for Python, so in practice Go blocks over about 400 KB are drawn plain.
 - A parse that fails gives plain text, never an error on screen.
 
 **Rules.**
-- Rule 5 stays as it is; new rule 16 allows `github.com/tree-sitter/...` only in `internal/syntax` (section 6).
+- Rule 5 stays as it is; new rule 16 allows the tree-sitter modules only in `internal/syntax` (section 6).
 - `syntax` imports no devtools package except `ui`, so it stays at the bottom of the graph.
 
 **Cost.**
 - Stripped, the core adds 0.21 MB, the Go grammar 0.23 MB and the Python grammar 0.45 MB (P0). Core, Go and Python together add 7 %.
-- Larger grammars such as C++, TSX and Markdown are still to be measured. P1 measures the starting set. If it is too large, rarely used grammars can be dropped.
-- A cold build compiles the C sources once, about 4 s for the core and two grammars.
+- P1 measured every grammar of the planned set (stripped, darwin/arm64, each alone with the core): SQL 13.5 MB, C++ 3.5 MB, TypeScript and TSX together 2.9 MB (one binding package), Bash 1.4 MB, Rust 1.1 MB, Markdown block and inline 0.79 MB, C 0.66 MB, Python 0.48 MB, JavaScript 0.43 MB, Go 0.25 MB, YAML 0.22 MB, the core 0.20 MB, CSS 0.15 MB, Lua and Diff 0.08 MB each, TOML and HTML 0.03 MB each, JSON 0.02 MB.
+- The whole planned set made `cmd/devtools` 37.8 MB instead of 12.0 MB stripped (+215 %). SQL and C++ were dropped; the set as built adds 8.9 MB (12.0 to 20.9 MB stripped, +74 %). The next candidates, if that is still too much, are Bash, Rust and C.
+- A cold build compiles the C sources once: about 4.5 s of wall time (34 s of CPU) more than the package's Go dependencies on an M4 Pro.
 
 ### Composer
 

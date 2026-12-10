@@ -1,0 +1,10 @@
+size 80x3 cursor 0,0 hidden
+A label that is cut with an ellipsis when the screen is narrow|
+name a description that takes what is left of the row and no more          12:04|
+日本語のテキストも省略されます、幅に合わせて|
+styles
+0 0 62 bold #e6e7eb
+1 0 4 p4
+1 5 60 #9aa0a6
+1 75 5 p8
+2 0 44 #f9ab00

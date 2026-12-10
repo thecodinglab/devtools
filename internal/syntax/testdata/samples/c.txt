@@ -1,0 +1,25 @@
+/* A small C program for the highlighting tests. */
+#include <stdio.h>
+#include <stdlib.h>
+
+#define LIMIT 10
+
+struct point {
+	int x, y;
+};
+
+static int sum(const int *values, size_t n)
+{
+	int total = 0;
+	for (size_t i = 0; i < n; i++) {
+		total += values[i]; // add one
+	}
+	return total;
+}
+
+int main(void)
+{
+	int values[] = {1, 2, 3};
+	printf("sum: %d\n", sum(values, 3));
+	return EXIT_SUCCESS;
+}

@@ -55,6 +55,17 @@ func (c *Canvas) drawText(x, y, drawn int, s string, st Style, avail int) int {
 	return drawn
 }
 
+// FirstCluster returns the first grapheme cluster of a non-empty s and the
+// cells Text and Styled give it: 0 for a control character, which they drop,
+// and for a mark with nothing to join, else 1 or 2 (a wider measurement is
+// drawn as 2). A layout that measures with it, as internal/widget does,
+// agrees with the canvas cell for cell. Invalid UTF-8 is measured as the
+// segmenter sees it; Text draws such a cluster as one cell of U+FFFD.
+func FirstCluster(s string) (string, int) {
+	cl, w := nextCluster(s)
+	return cl, min(w, 2)
+}
+
 // nextCluster returns the first grapheme cluster of s and its width. A run
 // of ASCII is split without the segmenter: two ASCII bytes never form one
 // cluster, except CR LF, which is a control and dropped either way.

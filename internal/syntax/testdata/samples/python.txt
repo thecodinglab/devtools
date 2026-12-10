@@ -1,0 +1,23 @@
+"""A small Python module for the highlighting tests."""
+import os
+from dataclasses import dataclass
+
+MAX_DEPTH = 10
+
+
+@dataclass
+class Node:
+    name: str
+    depth: int = 0
+
+    def path(self, sep="/"):
+        # Join the name onto the working directory.
+        return os.path.join(os.getcwd(), self.name) + sep
+
+
+def walk(nodes, limit=MAX_DEPTH):
+    for node in nodes:
+        if node.depth > limit or node is None:
+            continue
+        yield f"{node.name}:\t{node.depth!r}"
+    print(len(nodes), 3.14, True)

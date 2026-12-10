@@ -1,0 +1,14 @@
+# A small TOML document for the highlighting tests.
+title = "sample"
+count = 3
+ratio = 0.25
+enabled = true
+when = 1979-05-27T07:32:00Z
+
+[server]
+host = "localhost"
+ports = [8000, 8001]
+
+[[users]]
+name = "ada"
+roles = ["admin", 'ops']

@@ -1,0 +1,60 @@
+The highlight queries of internal/syntax, copied from the grammars' upstream
+repositories at the versions go.mod requires (go:embed cannot reach a file of
+another module). Each directory holds one highlights.scm, the concatenation
+of the parts listed for it in this order (the order of the grammar's
+tree-sitter.json), and the LICENSE file of every repository a part comes
+from. Every grammar and query is MIT licensed. A change to a copy is marked
+in it with a comment starting "devtools:"; there are two: the
+#is-not? local patterns of JavaScript (also in TypeScript and TSX) are kept
+with a note, because go-tree-sitter does not evaluate that predicate, and
+the punctuation pattern of Diff with #set! priority 95 is left out.
+
+When a grammar in go.mod changes version, its parts are copied again from
+the new version and this table is updated; TestEveryQueryCompilesAgainstItsGrammar
+fails on a query that no longer fits its grammar.
+
+lang             module                                                version                             path
+go               github.com/tree-sitter/tree-sitter-go                 v0.25.0                             queries/highlights.scm
+rust             github.com/tree-sitter/tree-sitter-rust               v0.24.2                             queries/highlights.scm
+python           github.com/tree-sitter/tree-sitter-python             v0.25.0                             queries/highlights.scm
+javascript       github.com/tree-sitter/tree-sitter-javascript         v0.25.0                             queries/highlights.scm
+javascript       github.com/tree-sitter/tree-sitter-javascript         v0.25.0                             queries/highlights-jsx.scm
+javascript       github.com/tree-sitter/tree-sitter-javascript         v0.25.0                             queries/highlights-params.scm
+typescript       github.com/tree-sitter/tree-sitter-typescript         v0.23.2                             queries/highlights.scm
+typescript       github.com/tree-sitter/tree-sitter-javascript         v0.25.0                             queries/highlights.scm
+tsx              github.com/tree-sitter/tree-sitter-typescript         v0.23.2                             queries/highlights.scm
+tsx              github.com/tree-sitter/tree-sitter-javascript         v0.25.0                             queries/highlights-jsx.scm
+tsx              github.com/tree-sitter/tree-sitter-javascript         v0.25.0                             queries/highlights.scm
+json             github.com/tree-sitter/tree-sitter-json               v0.24.8                             queries/highlights.scm
+yaml             github.com/tree-sitter-grammars/tree-sitter-yaml      v0.7.2                              queries/highlights.scm
+toml             github.com/tree-sitter-grammars/tree-sitter-toml      v0.7.0                              queries/highlights.scm
+bash             github.com/tree-sitter/tree-sitter-bash               v0.25.1                             queries/highlights.scm
+c                github.com/tree-sitter/tree-sitter-c                  v0.24.2                             queries/highlights.scm
+lua              github.com/tree-sitter-grammars/tree-sitter-lua       v0.5.0                              queries/highlights.scm
+html             github.com/tree-sitter/tree-sitter-html               v0.23.2                             queries/highlights.scm
+css              github.com/tree-sitter/tree-sitter-css                v0.25.0                             queries/highlights.scm
+markdown         github.com/tree-sitter-grammars/tree-sitter-markdown  v0.5.1                              tree-sitter-markdown/queries/highlights.scm
+markdown_inline  github.com/tree-sitter-grammars/tree-sitter-markdown  v0.5.1                              tree-sitter-markdown-inline/queries/highlights.scm
+diff             github.com/tree-sitter-grammars/tree-sitter-diff      v0.2.0                              queries/highlights.scm
+
+Notes on the sources:
+- TypeScript and TSX take the JavaScript parts from tree-sitter-javascript
+  v0.25.0, the version go.mod requires for JavaScript; tree-sitter-typescript
+  v0.23.2 names ^0.23.1, and the newer queries compile against its grammars.
+- Markdown: v0.5.1 is the last version of tree-sitter-markdown with Go
+  bindings (v0.5.2 removed them, v0.5.4 has no go.mod in the checksum
+  database). Its block and inline grammars are two directories here.
+- Diff: tree-sitter-grammars/tree-sitter-diff v0.2.0 declares its module
+  path as github.com/tree-sitter/tree-sitter-diff, where no repository is;
+  go.mod requires that path and replaces it with the real repository.
+- Nix is not in the set: nix-community/tree-sitter-nix (v0.3.0 and its
+  default branch) has no Go bindings and no go.mod, and binding it here would
+  need cgo in internal/syntax itself, which rule 5 keeps to internal/vt. A
+  nix block is drawn plain.
+- SQL and C++ were in the planned set and are left out for their size in
+  the binary (stripped, darwin/arm64): DerekStride/tree-sitter-sql adds
+  13.5 MB, more than all the other grammars together, and tree-sitter-cpp
+  3.5 MB, the largest of the rest, for blocks that are rare in a coding
+  agent's conversation. Their blocks are drawn plain. SQL had Go bindings
+  only on its gh-pages branch (its tags carry no generated parser.c); C++
+  would have taken its C part from tree-sitter-c.

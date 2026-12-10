@@ -1,0 +1,29 @@
+use std::collections::HashMap;
+
+/// Counts the words of a text.
+pub fn count(text: &str) -> HashMap<String, usize> {
+    let mut words = HashMap::new();
+    for w in text.split_whitespace() {
+        *words.entry(w.to_lowercase()).or_insert(0) += 1;
+    }
+    words
+}
+
+#[derive(Debug, Clone)]
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+impl Point {
+    const ORIGIN: Point = Point { x: 0.0, y: 0.0 };
+
+    fn norm(&self) -> f64 {
+        (self.x * self.x + self.y * self.y).sqrt() // the length
+    }
+}
+
+fn main() {
+    let s = "tab\there";
+    println!("{:?} {}", count(s), Point::ORIGIN.norm());
+}

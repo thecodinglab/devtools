@@ -1,0 +1,14 @@
+# A small document
+
+Some *emphasis*, some **strong** text and `inline code`, with
+a [link](https://example.com "title") that ends here.
+
+> A quote with *emphasis*
+> over two lines.
+
+- one
+- two
+
+```go
+func main() {}
+```

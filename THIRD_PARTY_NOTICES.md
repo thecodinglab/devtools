@@ -1341,7 +1341,9 @@ DEALINGS IN THE SOFTWARE.
 
 Every Go module compiled into `devtools`, as `go version -m result/bin/devtools`
 reports it for the build of `nix build .#default`. Each module is fetched as
-a Go module and pinned by `go.sum`; no third-party source is committed. The
+a Go module and pinned by `go.sum`; no third-party source is committed but
+the highlight queries of the tree-sitter grammars (see "tree-sitter" below).
+The
 licence text of each module is the file named in the table, at the root of
 the module at that version. None of these modules ships a `NOTICE` file;
 the two `golang.org/x` modules ship a `PATENTS` file beside their licence
@@ -1376,12 +1378,106 @@ This part is regenerated whenever `go.mod` changes.
 | golang.org/x/sys | v0.47.0 | BSD-3-Clause | `LICENSE`, `PATENTS` | https://go.googlesource.com/sys |
 
 Required by `go.mod` and not in the binary of this revision, because no
-package of `cmd/devtools` imports it yet; it moves into the table above when
-the pane packages link it:
+package of `cmd/devtools` imports them yet; each moves into the table above
+when a package of the binary links it (creack/pty with the pane packages,
+the tree-sitter modules with the first caller of `internal/syntax`):
 
 | Module | Version | Licence | Licence file | Upstream |
 | --- | --- | --- | --- | --- |
 | github.com/creack/pty | v1.1.24 | MIT | `LICENSE` | https://github.com/creack/pty |
+| github.com/mattn/go-pointer | v0.0.1 | MIT | `LICENSE` | https://github.com/mattn/go-pointer |
+| github.com/tree-sitter/go-tree-sitter | v0.25.0 | MIT (bundled ICU headers: Unicode-DFS-2016, see below) | `LICENSE` | https://github.com/tree-sitter/go-tree-sitter |
+| github.com/tree-sitter/tree-sitter-bash | v0.25.1 | MIT | `LICENSE` | https://github.com/tree-sitter/tree-sitter-bash |
+| github.com/tree-sitter/tree-sitter-c | v0.24.2 | MIT | `LICENSE` | https://github.com/tree-sitter/tree-sitter-c |
+| github.com/tree-sitter/tree-sitter-css | v0.25.0 | MIT | `LICENSE` | https://github.com/tree-sitter/tree-sitter-css |
+| github.com/tree-sitter/tree-sitter-diff (replaced by github.com/tree-sitter-grammars/tree-sitter-diff) | v0.2.0 | MIT | `LICENSE` | https://github.com/tree-sitter-grammars/tree-sitter-diff |
+| github.com/tree-sitter/tree-sitter-go | v0.25.0 | MIT | `LICENSE` | https://github.com/tree-sitter/tree-sitter-go |
+| github.com/tree-sitter/tree-sitter-html | v0.23.2 | MIT | `LICENSE` | https://github.com/tree-sitter/tree-sitter-html |
+| github.com/tree-sitter/tree-sitter-javascript | v0.25.0 | MIT | `LICENSE` | https://github.com/tree-sitter/tree-sitter-javascript |
+| github.com/tree-sitter/tree-sitter-json | v0.24.8 | MIT | `LICENSE` | https://github.com/tree-sitter/tree-sitter-json |
+| github.com/tree-sitter/tree-sitter-python | v0.25.0 | MIT | `LICENSE` | https://github.com/tree-sitter/tree-sitter-python |
+| github.com/tree-sitter/tree-sitter-rust | v0.24.2 | MIT | `LICENSE` | https://github.com/tree-sitter/tree-sitter-rust |
+| github.com/tree-sitter/tree-sitter-typescript | v0.23.2 | MIT | `LICENSE` | https://github.com/tree-sitter/tree-sitter-typescript |
+| github.com/tree-sitter-grammars/tree-sitter-lua | v0.5.0 | MIT | `LICENSE.md` | https://github.com/tree-sitter-grammars/tree-sitter-lua |
+| github.com/tree-sitter-grammars/tree-sitter-markdown | v0.5.1 | MIT | `LICENSE` | https://github.com/tree-sitter-grammars/tree-sitter-markdown |
+| github.com/tree-sitter-grammars/tree-sitter-toml | v0.7.0 | MIT | `LICENSE` | https://github.com/tree-sitter-grammars/tree-sitter-toml |
+| github.com/tree-sitter-grammars/tree-sitter-yaml | v0.7.2 | MIT | `LICENSE` | https://github.com/tree-sitter-grammars/tree-sitter-yaml |
+
+### tree-sitter
+
+`internal/syntax` highlights code with tree-sitter. Its Go modules compile C
+through cgo when a package links them: go-tree-sitter compiles the
+tree-sitter library 0.25 that it carries in `src/` and `include/` (MIT, by
+Max Brunsfeld and the tree-sitter contributors, https://github.com/tree-sitter/tree-sitter),
+and every grammar module compiles its generated parser (`src/parser.c`, and
+`src/scanner.c` where it has one) from its `bindings/go` package, under the
+grammar's own licence in the table above. go-tree-sitter also carries two
+headers of ICU (`src/unicode/utf8.h` and `utf16.h`, macros for UTF-8 and
+UTF-16 that the library includes; no ICU library is linked), under the
+notice of ICU 58 and later (Unicode-DFS-2016) that `src/unicode/LICENSE` of
+the module reproduces:
+
+```text
+COPYRIGHT AND PERMISSION NOTICE (ICU 58 and later)
+
+Copyright © 1991-2019 Unicode, Inc. All rights reserved.
+Distributed under the Terms of Use in https://www.unicode.org/copyright.html.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Unicode data files and any associated documentation
+(the "Data Files") or Unicode software and any associated documentation
+(the "Software") to deal in the Data Files or Software
+without restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, and/or sell copies of
+the Data Files or Software, and to permit persons to whom the Data Files
+or Software are furnished to do so, provided that either
+(a) this copyright and permission notice appear with all copies
+of the Data Files or Software, or
+(b) this copyright and permission notice appear in associated
+Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE
+WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT OF THIRD PARTY RIGHTS.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS
+NOTICE BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL
+DAMAGES, OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE,
+DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THE DATA FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder
+shall not be used in advertising or otherwise to promote the sale,
+use or other dealings in these Data Files or Software without prior
+written authorization of the copyright holder.
+```
+
+The highlight query of each grammar (its `queries/highlights.scm`) is
+copied into `internal/syntax/queries/<language>/highlights.scm`, because
+`go:embed` cannot reach a file of another module, and embedded in the
+binary with `internal/syntax`. Each directory holds the `LICENSE-<repository>`
+file of every repository its query comes from, and
+`internal/syntax/queries/VERSIONS` names the module, version and path of
+every part. All of them are MIT licensed:
+
+| Queries | From | Version | Copyright |
+| --- | --- | --- | --- |
+| bash | tree-sitter-bash | v0.25.1 | (c) 2017 Max Brunsfeld |
+| c | tree-sitter-c | v0.24.2 | (c) 2014 Max Brunsfeld |
+| css | tree-sitter-css | v0.25.0 | (c) 2018 Max Brunsfeld |
+| diff | tree-sitter-grammars/tree-sitter-diff | v0.2.0 | (c) 2021 Michael Davis |
+| go | tree-sitter-go | v0.25.0 | (c) 2014 Max Brunsfeld |
+| html | tree-sitter-html | v0.23.2 | (c) 2014 Max Brunsfeld |
+| javascript | tree-sitter-javascript | v0.25.0 | (c) 2014 Max Brunsfeld |
+| json | tree-sitter-json | v0.24.8 | (c) 2014 Max Brunsfeld |
+| lua | tree-sitter-grammars/tree-sitter-lua | v0.5.0 | (c) 2021 Munif Tanjim |
+| markdown, markdown_inline | tree-sitter-grammars/tree-sitter-markdown | v0.5.1 | (c) 2021 Matthias Deiml |
+| python | tree-sitter-python | v0.25.0 | (c) 2016 Max Brunsfeld |
+| rust | tree-sitter-rust | v0.24.2 | (c) 2017 Maxim Sokolov |
+| toml | tree-sitter-grammars/tree-sitter-toml | v0.7.0 | (c) Ika |
+| typescript, tsx | tree-sitter-typescript v0.23.2 with tree-sitter-javascript v0.25.0 | | (c) 2017 and 2014 Max Brunsfeld |
+| yaml | tree-sitter-grammars/tree-sitter-yaml | v0.7.2 | (c) 2024 tree-sitter-grammars contributors, (c) 2019-2021 Ika |
 
 ### `PATENTS` of golang.org/x/sync and golang.org/x/sys
 

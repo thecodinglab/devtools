@@ -1,0 +1,281 @@
+package widget
+
+import (
+	"strings"
+	"unicode/utf8"
+
+	"devtools/internal/screen"
+	"devtools/internal/ui"
+)
+
+// Wrapping by grapheme width. Every width here comes from
+// screen.FirstCluster, the measurement the canvas draws with, so a line
+// wrapped to w cells takes exactly w cells or fewer on the canvas. Words
+// break at spaces; a token wider than the line breaks between any two
+// clusters; a cluster is never split, so a wide character that does not
+// fit at the end of a line starts the next one.
+
+// tabWidth is the number of spaces a tab of foreign text becomes.
+const tabWidth = 4
+
+// sanitize makes foreign text safe to measure and draw: C0 and C1 control
+// characters and DEL are removed, except a newline (a paragraph break) and
+// a tab (four spaces); CR LF is a newline and a lone CR is removed; invalid
+// UTF-8 becomes U+FFFD. Text that needs none of it is returned as it is,
+// without a copy.
+func sanitize(s string) string {
+	clean := true
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if (b < 0x20 && b != '\n') || b == 0x7f || (b == 0xc2 && i+1 < len(s) && s[i+1] >= 0x80 && s[i+1] < 0xa0) {
+			clean = false
+			break
+		}
+	}
+	if clean && utf8.ValidString(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		r, n := utf8.DecodeRuneInString(s[i:])
+		i += n
+		switch {
+		case r == utf8.RuneError && n == 1:
+			b.WriteRune(utf8.RuneError)
+		case r == '\n':
+			b.WriteByte('\n')
+		case r == '\t':
+			b.WriteString(strings.Repeat(" ", tabWidth))
+		case r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0):
+			// dropped: CR (a CR LF keeps its LF), ESC and every other control
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// oneLine is s sanitized with its newlines as spaces: a title or a label
+// that has a single line to draw on.
+func oneLine(s string) string {
+	return strings.ReplaceAll(sanitize(s), "\n", " ")
+}
+
+// textWidth is the cells s takes on the canvas; s is sanitized.
+func textWidth(s string) int {
+	w := 0
+	for len(s) > 0 {
+		cl, cw := screen.FirstCluster(s)
+		s = s[len(cl):]
+		w += cw
+	}
+	return w
+}
+
+// paragraphs sanitizes spans and splits them at newlines. Each paragraph
+// is a slice of spans without a newline; an empty paragraph is an empty
+// line. The spans point into the text of the input, so splitting copies
+// no text that needed no sanitizing.
+func paragraphs(spans []Span) [][]Span {
+	var out [][]Span
+	cur := []Span{}
+	for _, sp := range spans {
+		t := sanitize(sp.Text)
+		for {
+			i := strings.IndexByte(t, '\n')
+			if i < 0 {
+				break
+			}
+			if i > 0 {
+				cur = append(cur, Span{Text: t[:i], Style: sp.Style})
+			}
+			out = append(out, cur)
+			cur = []Span{}
+			t = t[i+1:]
+		}
+		if t != "" {
+			cur = append(cur, Span{Text: t, Style: sp.Style})
+		}
+	}
+	return append(out, cur)
+}
+
+// glyph is one grapheme cluster of a paragraph: where its bytes are and the
+// cells it takes.
+type glyph struct {
+	span  int32 // index of the span in the paragraph
+	off   int32 // byte offset in the span's text
+	n     int32 // bytes
+	w     int8  // cells: 0, 1 or 2
+	space bool  // an ASCII space: a line may break after it
+}
+
+// appendGlyphs appends the clusters of para to dst.
+func appendGlyphs(dst []glyph, para []Span) []glyph {
+	for si, sp := range para {
+		s := sp.Text
+		for off := 0; off < len(s); {
+			cl, w := screen.FirstCluster(s[off:])
+			dst = append(dst, glyph{span: int32(si), off: int32(off), n: int32(len(cl)), w: int8(w), space: cl == " "})
+			off += len(cl)
+		}
+	}
+	return dst
+}
+
+// run is a piece of one line in one span's style. text is a substring of
+// the span; st points at the span's style (nil: the element's ground).
+type run struct {
+	text string
+	st   *screen.Style
+	w    int
+}
+
+// line is one line of laid-out text.
+type line struct {
+	runs []run
+	w    int
+}
+
+// makeLine turns consecutive glyphs of para into a line, one run per span.
+func makeLine(para []Span, gs []glyph) line {
+	var ln line
+	for i := 0; i < len(gs); {
+		j := i
+		w := 0
+		for j < len(gs) && gs[j].span == gs[i].span {
+			w += int(gs[j].w)
+			j++
+		}
+		sp := &para[gs[i].span]
+		ln.runs = append(ln.runs, run{text: sp.Text[gs[i].off : gs[j-1].off+gs[j-1].n], st: &sp.Style, w: w})
+		ln.w += w
+		i = j
+	}
+	return ln
+}
+
+// wrapPara appends the lines of one paragraph wrapped to width cells to
+// out. Leading spaces of the paragraph are kept (indentation); the spaces
+// a line breaks at are dropped. A width below 1 gives no lines.
+func (p *Painter) wrapPara(para []Span, width int, out []line) []line {
+	if width < 1 {
+		return out
+	}
+	g := appendGlyphs(p.glyphs[:0], para)
+	p.glyphs = g
+	if len(g) == 0 {
+		return append(out, line{})
+	}
+	for i := 0; i < len(g); {
+		if i > 0 {
+			for i < len(g) && g[i].space {
+				i++
+			}
+			if i == len(g) {
+				break
+			}
+		}
+		cw, j, brk, word := 0, i, -1, false
+		for j < len(g) {
+			gw := int(g[j].w)
+			if cw+gw > width {
+				break
+			}
+			cw += gw
+			if g[j].space {
+				if word {
+					brk = j + 1
+				}
+			} else {
+				word = true
+			}
+			j++
+		}
+		end := j
+		if j < len(g) {
+			switch {
+			case g[j].space:
+				// the line ends at a space: break there
+			case brk > i:
+				end = brk
+			case j == i:
+				// one cluster wider than the whole line: it gets a line of
+				// its own and the canvas cuts it
+				end = i + 1
+			}
+		}
+		e := end
+		if end < len(g) {
+			for e > i && g[e-1].space {
+				e--
+			}
+		}
+		out = append(out, makeLine(para, g[i:e]))
+		i = end
+	}
+	return out
+}
+
+// truncPara is one paragraph on one line of width cells: as it is when it
+// fits, else cut between clusters with the theme's ellipsis after the cut
+// in the style of the last span kept. When the width leaves no room for
+// the ellipsis and one cell of text the cut has no mark, as ui.CutEnd.
+func (p *Painter) truncPara(para []Span, width int) line {
+	if width < 1 {
+		return line{}
+	}
+	g := appendGlyphs(p.glyphs[:0], para)
+	p.glyphs = g
+	total := 0
+	for _, x := range g {
+		total += int(x.w)
+	}
+	if total <= width {
+		return makeLine(para, g)
+	}
+	mark := p.Theme.Glyph(ui.GlyphEllipsis)
+	mw := textWidth(mark)
+	if mw >= width {
+		mark, mw = "", 0
+	}
+	k, cw := 0, 0
+	for k < len(g) && cw+int(g[k].w) <= width-mw {
+		cw += int(g[k].w)
+		k++
+	}
+	ln := makeLine(para, g[:k])
+	if mark != "" {
+		var st *screen.Style
+		switch {
+		case k > 0:
+			st = &para[g[k-1].span].Style
+		case len(para) > 0:
+			st = &para[0].Style
+		}
+		ln.runs = append(ln.runs, run{text: mark, st: st, w: mw})
+		ln.w += mw
+	}
+	return ln
+}
+
+// cutLine cuts sanitized one-line text to width cells with the theme's
+// ellipsis, for titles.
+func (p *Painter) cutLine(s string, width int) string {
+	ln := p.truncPara([]Span{{Text: s}}, width)
+	var b strings.Builder
+	for _, r := range ln.runs {
+		b.WriteString(r.text)
+	}
+	return b.String()
+}
+
+// paraWidth is the cells a paragraph takes on one line.
+func paraWidth(para []Span) int {
+	w := 0
+	for _, sp := range para {
+		w += textWidth(sp.Text)
+	}
+	return w
+}

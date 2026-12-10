@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <title>Sample</title>
+  </head>
+  <body>
+    <!-- a comment -->
+    <h1 class="title">Hello &amp; welcome</h1>
+    <a href="https://example.com">a link</a>
+  </body>
+</html>
