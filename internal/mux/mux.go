@@ -3,9 +3,12 @@
 // capabilities, the detection of the context a command runs in, the
 // selection of the backend and the feature table.
 //
-// mux.go and caps.go are contracts (6.2, P2-12) and complete. The types of
-// context.go, select.go and gate.go are contracts too; their function
-// bodies and the rows of Features are written by P2-13. The package imports
+// mux.go and caps.go are contracts (6.2, P2-12); P3-6 of docs/ai-plan.md
+// added the seventh capability, ai-launch, and its gated methods Launch
+// and CanLaunch.
+// The types of context.go, select.go and gate.go are contracts too; their
+// function bodies and the rows of Features are written by P2-13, and P3-6
+// added the row ai.spawn.pane with the behaviour Headless. The package imports
 // the standard library, internal/hub, internal/proto, internal/session and
 // internal/client/guard, and nothing else (rule 12); only legacy.go imports
 // internal/herdr, until P2-08a deletes it.
@@ -87,6 +90,38 @@ type Multiplexer interface {
 	Jump(agent hub.Item) error                            // CapAgents
 	Snapshot(ctx context.Context) (proto.Snapshot, error) // CapLayout
 	FocusPane(direction string) (moved bool, err error)   // CapPaneFocus
+
+	// Launch opens a pane that runs the conversation id of devtools ai,
+	// whose spawn spec the caller has written, in dir, where says, and
+	// returns the pane's id once it exists (CapAILaunch). The backend
+	// builds the program the pane runs; the caller names only the
+	// conversation. state is the caller's state directory of devtools ai,
+	// where the conversation and its spec are: a backend whose panes
+	// would keep conversations elsewhere cannot launch it. A server that
+	// does not announce the capability, or announces it for another state
+	// directory, is *ErrUnsupported too, found before the request is sent.
+	// ctx bounds the launch up to the request: a ctx that ends before the
+	// request is sent sends none and opens no pane, and its error is
+	// returned; once the request is sent the backend waits for its answer,
+	// within its own bound, as the pane may exist by then.
+	Launch(ctx context.Context, dir, id string, where Placement, state string) (pane string, err error) // CapAILaunch
+	// CanLaunch says whether Launch can open a pane for a caller whose
+	// state directory of devtools ai is state now, without opening one
+	// and without sending anything but a hello: nil, *ErrUnsupported, or
+	// why the backend did not answer. A spawn asks it before it writes its
+	// spec (section 2 of docs/ai-plan.md, "Launchers").
+	CanLaunch(ctx context.Context, state string) error // CapAILaunch
 }
+
+// Placement says where Launch opens a conversation: a new tab in the
+// session of the caller's pane, or a split beside that pane. A caller
+// outside every pane gets a new tab in the session of dir, whatever it
+// asks for, since there is no pane to split.
+type Placement string
+
+const (
+	PlacementTab   Placement = "tab"
+	PlacementSplit Placement = "split"
+)
 
 var ErrNoPass = guard.ErrNoPass

@@ -40,11 +40,12 @@ var planTable = []struct {
 	{"cfg.root", "config", "", "", false},
 	{"cfg.machine", "config", "machines", "ignored", false},
 	{"cfg.bind", "config", "window", "ignored", false},
+	{"ai.spawn.pane", "launcher", "ai-launch", "headless", false},
 }
 
 func TestFeatureIdsAreUnique(t *testing.T) {
-	if len(Features) != 28 {
-		t.Fatalf("Features has %d rows, want 28", len(Features))
+	if len(Features) != 29 {
+		t.Fatalf("Features has %d rows, want 29", len(Features))
 	}
 	seen := map[string]bool{}
 	for _, f := range Features {
@@ -56,8 +57,8 @@ func TestFeatureIdsAreUnique(t *testing.T) {
 		}
 		seen[f.ID] = true
 	}
-	if len(seen) != 28 {
-		t.Fatalf("Features has %d ids, want 28", len(seen))
+	if len(seen) != 29 {
+		t.Fatalf("Features has %d ids, want 29", len(seen))
 	}
 }
 
@@ -75,7 +76,7 @@ func TestEveryCapabilityGatesAFeature(t *testing.T) {
 	}
 	for _, f := range Features {
 		if f.Needs != "" && !CapsOf(All()...).Has(f.Needs) {
-			t.Errorf("%s needs %q, which is not one of the six capabilities", f.ID, f.Needs)
+			t.Errorf("%s needs %q, which is not one of the seven capabilities", f.ID, f.Needs)
 		}
 	}
 }
@@ -91,9 +92,9 @@ func TestEveryRowWithANeedSaysWhatHappensWithoutIt(t *testing.T) {
 			t.Errorf("%s is late without being a gated command", f.ID)
 		}
 		switch f.Without {
-		case NotGated, Refused, Absent, Ignored:
+		case NotGated, Refused, Absent, Ignored, Headless:
 		default:
-			t.Errorf("%s: Without %q is not one of the four behaviours", f.ID, f.Without)
+			t.Errorf("%s: Without %q is not one of the five behaviours", f.ID, f.Without)
 		}
 	}
 }

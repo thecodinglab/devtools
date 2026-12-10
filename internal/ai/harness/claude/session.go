@@ -478,7 +478,7 @@ func (s *Session) finish() {
 		}
 		s.emit(harness.Event{Turn: &harness.Turn{
 			ID: t.id, Ref: harness.TurnRef(t.ref), Phase: harness.TurnEnded, Covers: covers,
-			Status: harness.TurnFailed, Err: errText,
+			Status: harness.TurnFailed, Err: errText, Exited: true,
 		}})
 		s.cur = nil
 	}
@@ -725,7 +725,7 @@ func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
 		return harness.ErrClosed
 	}
 	if cancelQueued {
-		s.held = nil
+		s.dropHeld()
 	}
 	if !s.busy() {
 		s.mu.Unlock()
@@ -744,6 +744,16 @@ func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
 	}
 	_, err = s.await(ctx, id, "interrupt", w, done)
 	return err
+}
+
+// dropHeld drops the held messages, each with a notice of code
+// harness.NoticeDropped that names it, so that the host ends exactly
+// those turns. mu is held.
+func (s *Session) dropHeld() {
+	for _, h := range s.held {
+		s.emit(harness.Event{Notice: &harness.Notice{Level: harness.NoticeDebug, Code: harness.NoticeDropped, Ref: harness.TurnRef(h.ref)}})
+	}
+	s.held = nil
 }
 
 // Withdraw takes back the held messages, which claude has not seen: the

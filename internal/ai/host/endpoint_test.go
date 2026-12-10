@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"sync"
@@ -737,5 +738,201 @@ func TestClosingTheConnectionOrItsDeadlineGivesUpAWaitingSwitch(t *testing.T) {
 	// The connection goes on.
 	if _, err := cl.State(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAWatcherGetsTheLastEventsBeforeTheEndpointCloses(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	cl := dial(t, h)
+	ctx := context.Background()
+	if err := cl.Watch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stop(t, h)
+	var statuses []conv.Status
+	for ev := range cl.Events() {
+		if ev.Kind == conv.KindStatus {
+			statuses = append(statuses, ev.Status)
+		}
+	}
+	if len(statuses) == 0 || statuses[len(statuses)-1] != conv.Ended {
+		t.Fatalf("the watcher saw the statuses %v before its connection ended", statuses)
+	}
+}
+
+// rawWatcher connects to h, says hello as a view and subscribes, and then
+// reads nothing more: what the host writes fills the socket's buffers.
+func rawWatcher(t *testing.T, h *Host) net.Conn {
+	t.Helper()
+	c, err := net.Dial("unix", h.Socket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	for i, req := range []proto.Typed{wire.Hello{Version: wire.Version, Role: wire.RoleView}, wire.Watch{}} {
+		if err := proto.WriteMsg(c, proto.Request(uint64(i+1), req)); err != nil {
+			t.Fatal(err)
+		}
+		if m, err := proto.ReadMsg(c); err != nil || m.T != proto.TypeOK {
+			t.Fatalf("%s = %+v, %v", req.Type(), m, err)
+		}
+	}
+	return c
+}
+
+func TestTheEndpointClosesWithinItsDrainWhenTwoWatchersStopReading(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	local := h.Conversation().Subscribe()
+	defer local.Close()
+	rawWatcher(t, h)
+	rawWatcher(t, h)
+
+	// Items of a megabyte each, far more than the buffers of a unix socket
+	// hold: both event pumps block in a write.
+	claude := f.claude.Started()[0]
+	big := strings.Repeat("x", 1<<20)
+	for i := range 8 {
+		claude.Push(harness.Event{Item: &harness.Item{ID: fmt.Sprint("a", i), Type: harness.ItemAgent, State: harness.ItemDone, Text: big}})
+	}
+	for range 8 {
+		next(t, local, "an item", func(ev conv.Event) bool { return ev.Harness != nil && ev.Harness.Item != nil })
+	}
+	time.Sleep(100 * time.Millisecond) // the pumps reach their blocked writes
+
+	h.Stop()
+	select {
+	case <-h.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the host did not stop within 5s while two watchers did not read")
+	}
+}
+
+func TestASendWaitingForASwitchLetsTheAnswerTheSwitchNeedsThrough(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	ctx := context.Background()
+	cl := dial(t, h)
+	if err := cl.Watch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	claude := f.claude.Started()[0]
+	ref, err := cl.Send(ctx, harness.Input{Text: "ask me"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnStarted}})
+	claude.Push(harness.Event{Request: &harness.Request{ID: "q1", Kind: harness.RequestQuestion,
+		Questions: []harness.Question{{ID: "x", Text: "Which?", Options: []harness.Option{{Label: "a"}}}}}})
+	remoteUntil(t, cl, "the question", func(ev conv.Event) bool { return ev.Kind == conv.KindStatus && ev.Status == conv.Blocked })
+
+	// The switch waits for the turn, the turn for the answer; a message
+	// sent on the same connection before the answer waits for the switch.
+	switched := make(chan error, 1)
+	go func() { switched <- cl.Switch(ctx, conv.SwitchTo{Harness: harness.Codex}) }()
+	waitFor(t, "the switch to wait", func() bool { return aSwitchRuns(t, h) })
+	sent := make(chan error, 1)
+	go func() {
+		_, err := cl.Send(ctx, harness.Input{Text: "after the switch"})
+		sent <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // the message reaches the host first
+	actx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := cl.Answer(actx, "q1", harness.Answer{Answers: map[string][]string{"x": {"a"}}}); err != nil {
+		t.Fatalf("the answer behind a message that waits for the switch = %v", err)
+	}
+	claude.Push(harness.Event{Resolved: &harness.Resolved{ID: "q1"}})
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	for what, ch := range map[string]chan error{"the switch": switched, "the message": sent} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("%s = %v", what, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s did not end after the turn", what)
+		}
+	}
+	codex := f.codex.Started()[0]
+	if c := codex.Calls(); !slices.ContainsFunc(c, func(c harness.Call) bool { return c.Method == harness.CallSend && c.Input.Text == "after the switch" }) {
+		t.Fatalf("the message did not reach codex: %+v", c)
+	}
+}
+
+func TestTheMessagesOfOneConnectionReachTheHarnessInTheOrderSent(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	c, err := net.Dial("unix", h.Socket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := proto.WriteMsg(c, proto.Request(1, wire.Hello{Version: wire.Version, Role: wire.RoleView})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proto.ReadMsg(c); err != nil {
+		t.Fatal(err)
+	}
+	// Written at once, without waiting for a reply between them.
+	const n = 20
+	for i := range n {
+		if err := proto.WriteMsg(c, proto.Request(uint64(i+2), wire.Send{Text: fmt.Sprint(i), Delivery: harness.Queue})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range n {
+		if m, err := proto.ReadMsg(c); err != nil || m.T != proto.TypeOK {
+			t.Fatalf("a reply = %s, %v", m.Body, err)
+		}
+	}
+	var texts []string
+	for _, call := range f.claude.Started()[0].Calls() {
+		if call.Method == harness.CallSend {
+			texts = append(texts, call.Input.Text)
+		}
+	}
+	for i, text := range texts {
+		if text != fmt.Sprint(i) {
+			t.Fatalf("claude got the messages %v", texts)
+		}
+	}
+	if len(texts) != n {
+		t.Fatalf("claude got the messages %v", texts)
+	}
+}
+
+func TestAiCancelGivesUpAWaitingSwitchAndTheConnectionGoesOn(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	ctx := context.Background()
+	claude := f.claude.Started()[0]
+	ref, err := h.Conversation().Send(ctx, harness.Input{Text: "long"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnStarted}})
+
+	// A context without a deadline, cancelled while the switch waits.
+	cl := dial(t, h)
+	sctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- cl.Switch(sctx, conv.SwitchTo{Harness: harness.Codex}) }()
+	waitFor(t, "the switch to wait", func() bool { return aSwitchRuns(t, h) })
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled switch = %v", err)
+	}
+	waitFor(t, "the cancelled switch to be given up", func() bool { return !aSwitchRuns(t, h) })
+
+	// The turn ends later: the conversation stays on claude.
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	time.Sleep(100 * time.Millisecond)
+	if len(f.codex.Options()) != 0 || h.Conversation().Snapshot().Harness != harness.Claude {
+		t.Fatal("a cancelled switch moved the conversation after the turn")
+	}
+	if _, err := cl.State(ctx); err != nil {
+		t.Fatalf("the connection after the cancel: %v", err)
 	}
 }

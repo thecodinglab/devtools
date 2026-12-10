@@ -1,8 +1,10 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +16,8 @@ import (
 	"time"
 
 	"devtools/internal/ai/harness"
+	"devtools/internal/platform"
+	"devtools/internal/testkit"
 )
 
 // testDir returns a made state directory inside the test's directory.
@@ -472,5 +476,172 @@ func TestOwnerFindsTheConversationOfASessionAndDiscardKeepsAnItemLogWithEntries(
 	}
 	if owner, err := d.Owner(harness.Claude, "s-1"); err != nil || owner != "" {
 		t.Fatalf("Owner after the Discards = %q, %v", owner, err)
+	}
+}
+
+func TestLiveFindsTheEndpointOnlyOfAHostThatIsAliveAndWhoseSocketExists(t *testing.T) {
+	// A short directory: the socket goes in the run directory.
+	d := At(filepath.Join(testkit.ShortTempDir(t), "ai"))
+	if err := d.Make(); err != nil {
+		t.Fatal(err)
+	}
+	id, other := NewID(), NewID()
+	me := os.Getpid()
+	start, err := platform.StartTime(me)
+	if err != nil {
+		t.Skipf("no start time of this process: %v", err)
+	}
+	sock := filepath.Join(d.Run(), SocketName(Key(id), 3))
+	write := func(pid int, rf RunFile) {
+		t.Helper()
+		if err := d.WriteRunFile(pid, rf); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No run file, then a run file of this process whose socket is not
+	// there yet (or no longer: a stopping host removes it first).
+	if p, ok := d.Live(id); ok {
+		t.Fatalf("Live without a run file = %q", p)
+	}
+	write(me, RunFile{ID: id, Key: Key(id), Gen: 3, Socket: sock, HostStart: start})
+	if r, ok := d.LiveRun(id); !ok || r.Pid != me {
+		t.Fatalf("LiveRun = %+v, %v", r, ok)
+	}
+	if p, ok := d.Live(id); ok {
+		t.Fatalf("Live with no socket = %q", p)
+	}
+
+	// A plain file in its place is no endpoint either.
+	if err := os.WriteFile(sock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := d.Live(id); ok {
+		t.Fatalf("Live with a plain file = %q", p)
+	}
+	os.Remove(sock)
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if p, ok := d.Live(id); !ok || p != sock {
+		t.Fatalf("Live = %q, %v, want %q", p, ok, sock)
+	}
+
+	// The pid with another start time is a process that got the pid
+	// later: the run file was left by a killed host.
+	write(me, RunFile{ID: id, Key: Key(id), Gen: 3, Socket: sock, HostStart: start + 1})
+	if p, ok := d.Live(id); ok {
+		t.Fatalf("Live of a reused pid = %q", p)
+	}
+	write(me, RunFile{ID: id, Key: Key(id), Gen: 3, Socket: sock})
+	if p, ok := d.Live(id); ok {
+		t.Fatalf("Live of a host without a start time = %q", p)
+	}
+
+	// A run file that names the socket of another conversation, or of
+	// another generation, is not taken.
+	write(me, RunFile{ID: other, Key: Key(other), Gen: 3, Socket: sock, HostStart: start})
+	if p, ok := d.Live(other); ok {
+		t.Fatalf("Live of %s with the socket of %s = %q", other, id, p)
+	}
+	write(me, RunFile{ID: id, Key: Key(id), Gen: 4, Socket: sock, HostStart: start})
+	if p, ok := d.Live(id); ok {
+		t.Fatalf("Live with the socket of another generation = %q", p)
+	}
+
+	// A live host without an endpoint is live, and has no endpoint.
+	write(me, RunFile{ID: id, Key: Key(id), Gen: 3, HostStart: start})
+	if r, ok := d.LiveRun(id); !ok || r.Socket != "" {
+		t.Fatalf("LiveRun of a host without an endpoint = %+v, %v", r, ok)
+	}
+	if p, ok := d.Live(id); ok {
+		t.Fatalf("Live of a host without an endpoint = %q", p)
+	}
+}
+
+func TestLiveChildrenAreTheRecordsNamingTheParentWithALiveHost(t *testing.T) {
+	d := testDir(t)
+	me, up := os.Getpid(), os.Getppid()
+	start, err := platform.StartTime(me)
+	if err != nil {
+		t.Skipf("no start time of this process: %v", err)
+	}
+	upStart, err := platform.StartTime(up)
+	if err != nil {
+		t.Skipf("no start time of the parent process: %v", err)
+	}
+	parent, other := NewID(), NewID()
+	created := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	record := func(parentID, title string, at time.Duration) string {
+		t.Helper()
+		id := NewID()
+		r := &Record{ID: id, Parent: parentID, Depth: 1, Title: title, Origin: OriginSpawn, StatusLast: "working",
+			Created: created.Add(at), Updated: created.Add(at), Segments: []Segment{{Harness: harness.Codex}}}
+		if err := d.WriteRecord(r); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	run := func(pid int, id string, hostStart int64) {
+		t.Helper()
+		if err := d.WriteRunFile(pid, RunFile{ID: id, Key: Key(id), Gen: 1, HostStart: hostStart}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Two live children of the parent, the later created first by pid.
+	late := record(parent, "late", 2*time.Minute)
+	early := record(parent, "early", time.Minute)
+	run(me, late, start)
+	run(up, early, upStart)
+	// A child whose host was killed: its pid is no process now.
+	dead := record(parent, "dead", 0)
+	run(1<<30, dead, start)
+	// A child that never ran, and a live conversation of another parent.
+	record(parent, "never", 0)
+	stranger := record(other, "stranger", 0)
+	run(1<<30+1, stranger, start)
+
+	got, err := d.LiveChildren(context.Background(), parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, c := range got {
+		ids = append(ids, c.Record.ID)
+	}
+	if !slices.Equal(ids, []string{early, late}) {
+		t.Fatalf("LiveChildren = %q, want early %s then late %s", ids, early, late)
+	}
+	if got[0].Run.Pid != up || got[1].Run.Pid != me || got[0].Record.Title != "early" || got[0].Record.StatusLast != "working" {
+		t.Fatalf("LiveChildren gave %+v and %+v", got[0], got[1])
+	}
+
+	// The same host now runs the conversation of the other parent: the
+	// child it ran is gone with it.
+	run(me, stranger, start)
+	if got, err := d.LiveChildren(context.Background(), parent); err != nil || len(got) != 1 || got[0].Record.ID != early {
+		t.Fatalf("after the host moved on, LiveChildren = %+v, %v", got, err)
+	}
+	if got, err := d.LiveChildren(context.Background(), other); err != nil || len(got) != 1 || got[0].Record.ID != stranger {
+		t.Fatalf("LiveChildren of the other parent = %+v, %v", got, err)
+	}
+	if _, err := d.LiveChildren(context.Background(), "../x"); err == nil {
+		t.Fatal("LiveChildren took an invalid id")
+	}
+
+	// A look whose context is done lists nothing, however many children
+	// are live: the sidebar's poll never takes a list read past its
+	// deadline.
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got, err := d.LiveChildren(done, parent); !errors.Is(err, context.Canceled) || got != nil {
+		t.Fatalf("LiveChildren with a done context = %+v, %v", got, err)
+	}
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if got, err := d.LiveChildren(expired, parent); !errors.Is(err, context.DeadlineExceeded) || got != nil {
+		t.Fatalf("LiveChildren past its deadline = %+v, %v", got, err)
 	}
 }

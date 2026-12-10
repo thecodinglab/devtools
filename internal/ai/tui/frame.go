@@ -47,6 +47,9 @@ const (
 	keyResumeQuery  = "resume/query"
 	keyResumeRow    = "resume/row/"   // and the result's index
 	keyResumeScope  = "resume/scope/" // and the scope's index
+	keySidebar      = "sidebar"
+	keySideRow      = "sidebar/row/" // and the child's index
+	keyChildHeader  = "child/header"
 )
 
 // tickEvery is the interval of the animation: the spinner of a running

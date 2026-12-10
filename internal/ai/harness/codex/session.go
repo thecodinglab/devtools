@@ -429,7 +429,7 @@ func (s *Session) finish() {
 		}
 		s.emit(harness.Event{Turn: &harness.Turn{
 			ID: t.id, Ref: harness.TurnRef(t.ref), Phase: harness.TurnEnded, Covers: t.covers,
-			Status: status, Err: errText,
+			Status: status, Err: errText, Exited: true,
 		}})
 		s.lastDiff = TurnDiff{Turn: t.id, Diff: t.diff}
 		s.cur = nil
@@ -1053,6 +1053,12 @@ func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
 		return harness.ErrClosed
 	}
 	if cancelQueued {
+		// Each message dropped is named by a notice, under mu, so that the
+		// host ends exactly those turns: a message sent while a turn/start
+		// is in flight is held whatever its delivery.
+		for _, h := range s.held {
+			s.emit(harness.Event{Notice: &harness.Notice{Level: harness.NoticeDebug, Code: harness.NoticeDropped, Ref: harness.TurnRef(h.ref)}})
+		}
 		s.held = nil
 	}
 	t := s.cur

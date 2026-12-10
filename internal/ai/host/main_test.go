@@ -26,7 +26,12 @@ func TestMain(m *testing.M) {
 	testkit.RegisterHelper(helperHarness, runHarness)
 	testkit.RegisterHelper(helperHolder, runHolder)
 	testkit.RegisterHelper(helperSleeper, runSleeper)
+	testkit.RegisterHelper(helperHeadless, runHeadless)
 	testkit.RunHelper()
+	// No host of these tests holds the machine's sleep: those outside a
+	// pane would start caffeinate or systemd-inhibit whenever a turn runs.
+	// The tests of the lock inject a fake and turn it on again.
+	os.Setenv(EnvInhibit, "0")
 	os.Exit(m.Run())
 }
 

@@ -128,10 +128,15 @@ func (c *core) admit(nc net.Conn, h proto.Hello) (*conn, string, string) {
 	c.s.mu.Lock()
 	c.s.conns[cn] = true
 	c.s.mu.Unlock()
+	caps, aiState := c.caps(), ""
+	if slices.Contains(caps, proto.CapAILaunch) {
+		aiState = stateOf(c).aiState
+	}
 	c.send(cn, proto.Encode(proto.Welcome{
 		Gen:       h.Gen, // the client's, which this server speaks: an older client checks for its own
 		Version:   c.s.o.Version,
-		Caps:      c.caps(),
+		Caps:      caps,
+		AIState:   aiState,
 		Boot:      c.s.boot,
 		Host:      c.host(),
 		Pid:       pid(),
@@ -176,11 +181,15 @@ func (c *core) paneOfProcess(id string, ancestors []int) bool {
 }
 
 // caps are welcome.caps: stateget, tree, update and zoom, which the core
-// implements, drop when it has a paste directory, upgrade when the server can upgrade itself live, activity
-// when it hands out the ssh agent (sshagent.go), and what the extensions
-// add.
+// implements, ai-launch when the server knows its running image and its
+// state directory of devtools ai (ailaunch.go), drop when it has a paste directory, upgrade when the
+// server can upgrade itself live, activity when it hands out the ssh agent
+// (sshagent.go), and what the extensions add.
 func (c *core) caps() []string {
 	caps := []string{proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom}
+	if c.canLaunch() {
+		caps = append(caps, proto.CapAILaunch)
+	}
 	if c.s.o.PasteDir != "" {
 		caps = append(caps, proto.CapDrop)
 	}

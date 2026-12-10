@@ -2,11 +2,13 @@ package backend
 
 // The devtools backend (5.3.11 of the plan, P2-08b): the commands' view of
 // the devtools server and nothing more. It has every capability. Show,
-// Leave, Hub, Jump and FocusPane are one-shot socket requests (one
-// connection, hello with the caller's pane, 4.2); Sessions, Agents and
-// Snapshot are state.get. Enter builds the options of the client and calls
-// runClient, the one reference to client.Run in non-test code (rule 10,
-// N11): only with a valid pass from the guard (N20).
+// Leave, Hub, Jump, FocusPane, Launch and CanLaunch are one-shot requests
+// (one connection, hello with the caller's pane, 4.2); Sessions, Agents
+// and Snapshot are state.get. Launch and CanLaunch also need the server to
+// announce ai-launch in its welcome, which a server older than ai.launch
+// does not. Enter builds the options of the client and calls runClient,
+// the one reference to client.Run in non-test code (rule 10, N11): only
+// with a valid pass from the guard (N20).
 
 import (
 	"context"
@@ -16,6 +18,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -566,6 +569,157 @@ func (m *DevtoolsMultiplexer) FocusPane(direction string) (bool, error) {
 	return r.Moved, nil
 }
 
+// launchCaps are the wire capabilities the hello of Launch and CanLaunch
+// claims: those of every one-shot, and ai-launch, the request it sends.
+var launchCaps = append(slices.Clone(oneshotCaps), proto.CapAILaunch)
+
+// Launch asks the server to open a pane that runs the conversation id of
+// devtools ai (ai.launch, section 2 of docs/ai-plan.md, "Launchers") and
+// returns the pane's id, once the server has made the pane. Inside a
+// devtools pane the hello names the caller's pane, and the conversation
+// opens in a new tab of that pane's session or, with PlacementSplit, beside
+// that pane; outside one, or when the server does not take the pane as the
+// caller's, it opens in a new tab of the session of dir, which the server
+// opens when there is none and no window shows, and a split becomes a tab.
+//
+// The welcome decides before anything is sent: a server that does not
+// announce ai-launch (one older than the request), or whose launched panes
+// keep their conversations in another state directory than state, the
+// caller's, is *mux.ErrUnsupported, and the connection is closed with only
+// the hello said. The server builds the program the pane runs (devtools ai
+// resume <id>) and checks the id; the caller has written the
+// conversation's spawn spec, which the host in the pane takes. The request
+// carries the PATH of this process, which the pane's leader runs with in
+// place of the service's, so that the conversation finds the harness this
+// process would; nothing else of the environment goes along.
+//
+// ctx bounds everything before the request: the hello and a welcome the
+// server holds back end with it, and ctx is looked at once more just
+// before ai.launch is sent, so that a spawn canceled meanwhile, which
+// takes its spec back, never has a pane opened for it. Once the request is
+// sent the answer is waited for within requestLimit even when ctx ends,
+// as the server may have made the pane by then.
+func (m *DevtoolsMultiplexer) Launch(ctx context.Context, dir, id string, where mux.Placement, state string) (string, error) {
+	if err := mux.Need(m, mux.CapAILaunch); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	conn, pane, err := m.dialLaunch(ctx, launchDeadline(ctx), state)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	placement := proto.PlacementTab
+	if where == mux.PlacementSplit && pane != "" {
+		placement = proto.PlacementSplit
+	}
+	reply, err := conn.request(proto.AILaunch{Dir: dir, ID: id, Placement: placement, Pane: pane, Path: m.launchPath()})
+	if err != nil {
+		return "", err
+	}
+	if !reply.OK {
+		return "", &errReply{Code: reply.Code, Text: reply.Text}
+	}
+	var r proto.AILaunchResult
+	if err := reply.Msg.Decode(&r); err != nil {
+		return "", err
+	}
+	if r.Pane == "" {
+		return "", errors.New("devtools: the server launched no pane")
+	}
+	return r.Pane, nil
+}
+
+// CanLaunch says whether Launch can open a pane now, without opening one:
+// nil when the server answers a hello and announces ai-launch for the
+// state directory state, *mux.ErrUnsupported when it answers without it
+// or for another directory, and the error of the
+// connection when it does not answer (within the limit of one request, or
+// ctx's deadline when that is sooner). A spawn asks it before it writes
+// anything, so that a server that cannot launch costs no spec; Launch
+// checks again on its own connection all the same, as the server may have
+// been replaced in between.
+func (m *DevtoolsMultiplexer) CanLaunch(ctx context.Context, state string) error {
+	if err := mux.Need(m, mux.CapAILaunch); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	conn, _, err := m.dialLaunch(ctx, launchDeadline(ctx), state)
+	if err != nil {
+		return err
+	}
+	return conn.Close()
+}
+
+// launchDeadline is the deadline of the connection of Launch and
+// CanLaunch: requestLimit from now, or ctx's deadline when that is sooner.
+func launchDeadline(ctx context.Context) time.Time {
+	deadline := time.Now().Add(requestLimit)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	return deadline
+}
+
+// launchPath is the PATH of this process's environment (Deps.Env, else
+// the process's own), the search path a launched conversation looks its
+// harness up on; "" when it has none or one ai.launch cannot carry.
+func (m *DevtoolsMultiplexer) launchPath() string {
+	path, ok := os.LookupEnv("PATH")
+	if m.deps.Env != nil {
+		path, ok = "", false
+		for _, kv := range m.deps.Env {
+			if v, found := strings.CutPrefix(kv, "PATH="); found && !ok {
+				path, ok = v, true
+			}
+		}
+	}
+	if len(path) > proto.MaxLaunchPath || strings.ContainsRune(path, 0) {
+		return ""
+	}
+	return path
+}
+
+// dialLaunch says hello for Launch and CanLaunch, claiming ai-launch, and
+// returns the connection and the pane its hello named: the caller's pane
+// inside devtools, "" outside, or "" again after the server refused the
+// pane as not the caller's (then the hello is said once more without it,
+// as Show does). A welcome without ai-launch, or whose ai_state is not the
+// caller's state directory state, closes the connection and is
+// *mux.ErrUnsupported: a pane the server launched would look for the
+// conversation and its spec where the caller did not put them, and never
+// be ready. The end of ctx ends the dial and the wait for the welcome at
+// once, and is its error; the caller looks at ctx again before it sends
+// anything, since ctx may end just as the welcome arrives.
+func (m *DevtoolsMultiplexer) dialLaunch(ctx context.Context, deadline time.Time, state string) (*oneshot, string, error) {
+	pane := m.pane
+	conn, w, err := dialClaimingCtx(ctx, m.socket, m.version(), pane, launchCaps, deadline)
+	if err != nil && pane != "" && isNoPane(err) {
+		pane = ""
+		conn, w, err = dialClaimingCtx(ctx, m.socket, m.version(), pane, launchCaps, deadline)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if !slices.Contains(w.Caps, proto.CapAILaunch) {
+		conn.Close()
+		return nil, "", &mux.ErrUnsupported{Backend: mux.Devtools, Capability: mux.CapAILaunch}
+	}
+	if !filepath.IsAbs(w.AIState) || !filepath.IsAbs(state) || !sameDir(w.AIState, state) {
+		conn.Close()
+		return nil, "", fmt.Errorf("%w: the server keeps the conversations of its panes in %q, not in %q",
+			&mux.ErrUnsupported{Backend: mux.Devtools, Capability: mux.CapAILaunch}, w.AIState, state)
+	}
+	return conn, pane, nil
+}
+
 // snapshot is state.get on a one-shot connection without a pane.
 func (m *DevtoolsMultiplexer) snapshot(ctx context.Context) (proto.Snapshot, error) {
 	deadline := time.Now().Add(requestLimit)
@@ -661,13 +815,43 @@ type oneshot struct {
 // chain, which the server checks against the pane's child. Everything until
 // the connection is closed must end by deadline.
 func dialOneshot(socket, version, pane string, deadline time.Time) (*oneshot, proto.Welcome, error) {
+	return dialClaiming(socket, version, pane, oneshotCaps, deadline)
+}
+
+// dialClaiming is dialOneshot with the wire capabilities the hello claims.
+func dialClaiming(socket, version, pane string, caps []string, deadline time.Time) (*oneshot, proto.Welcome, error) {
+	return dialClaimingCtx(context.Background(), socket, version, pane, caps, deadline)
+}
+
+// dialClaimingCtx is dialClaiming that also ends, with ctx's error, when
+// ctx ends before the welcome has been read: the connection's deadline is
+// moved to the moment ctx ends, which ends a read the server holds back.
+// The deadline it leaves on a connection it returns is deadline, unless
+// ctx ended as the welcome arrived, which the caller finds in ctx.Err().
+func dialClaimingCtx(ctx context.Context, socket, version, pane string, caps []string, deadline time.Time) (*oneshot, proto.Welcome, error) {
 	d := net.Dialer{Deadline: deadline}
-	conn, err := d.Dial("unix", socket)
+	conn, err := d.DialContext(ctx, "unix", socket)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, proto.Welcome{}, ctx.Err()
+		}
 		return nil, proto.Welcome{}, err
 	}
 	conn.SetDeadline(deadline)
-	hello := proto.Hello{Gen: proto.Gen, Version: version, Caps: oneshotCaps, Kind: proto.KindOneshot, Pane: pane}
+	stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Now()) })
+	defer stop()
+	o, w, err := greet(conn, version, pane, caps)
+	if err != nil && ctx.Err() != nil {
+		return nil, proto.Welcome{}, ctx.Err()
+	}
+	return o, w, err
+}
+
+// greet says hello on conn as a one-shot with pane, claiming caps, and
+// reads until the welcome, answering pings; a refusal is *errRefused. conn
+// is closed unless the welcome came.
+func greet(conn net.Conn, version, pane string, caps []string) (*oneshot, proto.Welcome, error) {
+	hello := proto.Hello{Gen: proto.Gen, Version: version, Caps: caps, Kind: proto.KindOneshot, Pane: pane}
 	if pane != "" {
 		hello.Ancestors = ancestors()
 	}

@@ -54,6 +54,7 @@ func TestTheTranscriptFormatKnowsItsDirectives(t *testing.T) {
 		`# {"event":"start","pid":4000}`,
 		`# {"eof":true}`,
 		`# {"barrier":true}`,
+		`# {"mcp":{"tool":"conversation_wait","arguments":{"refs":["$spawn.ref"]}},"as":"wait","expect":{"until":"done"}}`,
 		`# {"exit":3}`,
 	}, "\n")
 	tr, err := Parse("t.ndjson", strings.NewReader(src))
@@ -64,7 +65,7 @@ func TestTheTranscriptFormatKnowsItsDirectives(t *testing.T) {
 	for _, l := range tr.Lines {
 		kinds = append(kinds, l.Kind.String())
 	}
-	if got := strings.Join(kinds, " "); got != "# argv > pace < stderr pause # eof barrier exit" {
+	if got := strings.Join(kinds, " "); got != "# argv > pace < stderr pause # eof barrier mcp exit" {
 		t.Fatalf("kinds %s", got)
 	}
 	if tr.Argv[1] != "app-server" || tr.Cwd != "/w" || tr.Code != 3 {
@@ -79,6 +80,14 @@ func TestTheTranscriptFormatKnowsItsDirectives(t *testing.T) {
 	if l := tr.Lines[2]; l.Text != `{"id":1,"method":"initialize"}` || l.N != 3 {
 		t.Fatalf("client line %+v", l)
 	}
+	if c := tr.Lines[10].Call; c == nil || c.Server != "devtools" || c.Tool != "conversation_wait" || c.As != "wait" ||
+		string(c.Arguments) != `{"refs":["$spawn.ref"]}` || string(c.Expect) != `{"until":"done"}` {
+		t.Fatalf("mcp line %+v", tr.Lines[10].Call)
+	}
+	if tr, err := Parse("t.ndjson", strings.NewReader(`# {"mcp":{"server":"other","tool":"x"}}`)); err != nil ||
+		tr.Lines[0].Call.Server != "other" || string(tr.Lines[0].Call.Arguments) != "{}" || tr.Lines[0].Call.Expect != nil {
+		t.Fatalf("a bare mcp directive: %v %+v", err, tr)
+	}
 
 	for _, bad := range []string{
 		"> {not json",
@@ -89,6 +98,15 @@ func TestTheTranscriptFormatKnowsItsDirectives(t *testing.T) {
 		`# {"argv":[]}`,
 		`# {"eof":false}`,
 		`# {"barrier":1}`,
+		`# {"mcp":{}}`,
+		`# {"mcp":{"tool":"x","arguments":[1]}}`,
+		`# {"mcp":{"tool":"x","extra":1}}`,
+		`# {"mcp":{"tool":"x"},"as":"Not a name"}`,
+		// A misspelt key of an mcp directive is an error, not a comment
+		// the fake would pass over without calling the tool.
+		`# {"mcp":{"tool":"x"},"as":"wait","expct":{"until":"done"}}`,
+		`# {"mpc":{"tool":"x"},"as":"wait","expect":{"until":"done"}}`,
+		`# {"as":"wait"}`,
 	} {
 		if _, err := Parse("bad.ndjson", strings.NewReader("# ok\n"+bad+"\n")); err == nil || !strings.Contains(err.Error(), "bad.ndjson:2") {
 			t.Errorf("%q: %v, want an error at line 2", bad, err)

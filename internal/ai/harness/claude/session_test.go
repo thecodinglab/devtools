@@ -103,8 +103,41 @@ func TestAQueuedMessageIsNotWrittenBeforeTheRunningTurnsResult(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	// The message dropped is named by a debug notice, for the host to end
+	// its turn.
+	evs = s.until("the notice of the dropped message", func(ev harness.Event) bool { return ev.Notice != nil })
+	if n := evs[len(evs)-1].Notice; n.Code != harness.NoticeDropped || n.Level != harness.NoticeDebug || n.Ref != three {
+		t.Fatalf("the notice of the dropped message is %+v, want the ref %s", n, three)
+	}
 	s.w.frame(resultFrameText("error_during_execution", "aborted_streaming", []string{string(two)}))
 	s.w.quiet(50*time.Millisecond, "the queue was cancelled with the interrupt, so "+string(three)+" is dropped")
+}
+
+func TestTheResultTextOfATurnThatEndedOkIsItsFinal(t *testing.T) {
+	s := startWire(t, testDriver())
+	one, _ := s.send("ping", harness.Queue)
+	// The result alone, without an assistant frame or a stream before it.
+	s.w.frame(strings.Replace(resultOK(string(one)), `"result":""`, `"result":"pong"`, 1))
+	evs := s.until("the end of the turn", endedTurn)
+	if end := evs[len(evs)-1].Turn; end.Ref != one || end.Status != harness.TurnOK || end.Final != "pong" {
+		t.Fatalf("the turn ended %+v, want ok with the final pong", end)
+	}
+
+	// The text of a result that is not a success is its error, not a
+	// final; one longer than harness.TurnFinalMax is cut.
+	two, _ := s.send("again", harness.Queue)
+	s.w.frame(strings.Replace(resultFrameText("error_during_execution", "completed", []string{string(two)}), `"result":""`, `"result":"it broke"`, 1))
+	evs = s.until("the end of the failed turn", endedTurn)
+	if end := evs[len(evs)-1].Turn; end.Status != harness.TurnFailed || end.Final != "" || end.Err != "it broke" {
+		t.Fatalf("the failed turn ended %+v", end)
+	}
+	three, _ := s.send("a lot", harness.Queue)
+	long := strings.Repeat("ü", harness.TurnFinalMax) // twice the bound in bytes
+	s.w.frame(strings.Replace(resultOK(string(three)), `"result":""`, `"result":"`+long+`"`, 1))
+	evs = s.until("the end of the long turn", endedTurn)
+	if f := evs[len(evs)-1].Turn.Final; len(f) != harness.TurnFinalMax || !strings.HasPrefix(long, f) {
+		t.Fatalf("the long final keeps %d bytes", len(f))
+	}
 }
 
 func TestAnInterruptEndsTheTurnAsInterruptedAndItsRunningToolToo(t *testing.T) {
@@ -225,8 +258,8 @@ func TestAnExitCodeOfOneAfterAnInterruptedTurnIsNotACrash(t *testing.T) {
 	if n := noticeOf(evs, NoticeExited); n == nil {
 		t.Fatalf("an exit during a turn is not reported: %s", eventsText(evs))
 	}
-	if i := slices.IndexFunc(evs, endedTurn); i < 0 || evs[i].Turn.Status != harness.TurnFailed {
-		t.Fatalf("the running turn does not fail: %s", eventsText(evs))
+	if i := slices.IndexFunc(evs, endedTurn); i < 0 || evs[i].Turn.Status != harness.TurnFailed || !evs[i].Turn.Exited {
+		t.Fatalf("the running turn does not fail as one the exit ended: %s", eventsText(evs))
 	}
 
 	// And a harness the driver killed did not crash.

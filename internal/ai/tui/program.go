@@ -8,6 +8,8 @@
 // opens the conversation picker (picker.go) over the view; a pick ends the
 // view with Result.Picked, for its caller to resume. Pick runs the same
 // picker on its own, as the screen of devtools ai resume without an id.
+// The children sidebar (sidebar.go) lists the live conversations the
+// conversation spawned, and shows one in place when it is chosen.
 //
 // It draws with internal/widget onto a screen.Canvas, never with strings:
 // the element tree of a frame is laid out and painted by widget, and the
@@ -81,6 +83,17 @@ type Options struct {
 	Scopes       []index.ScopeKind
 	DefaultScope index.ScopeKind
 	Home         string
+	// Children lists the live conversations a conversation spawned, for
+	// the children sidebar (sidebar.go): the view polls it for Conv's id
+	// on a goroutine every childrenEvery while it runs, each poll bounded
+	// by childrenWait, and a child shown in place polls it for the
+	// child's id. nil shows no sidebar.
+	Children ChildrenFunc
+	// Attach opens the conversation of a child chosen in the sidebar, to
+	// show it in place; the view closes what it returns (an io.Closer)
+	// when it goes back to the parent or ends. nil makes a choice a
+	// notice that children cannot be opened here.
+	Attach AttachFunc
 }
 
 // PickOptions says what the conversation picker of Pick searches, and

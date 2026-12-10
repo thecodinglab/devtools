@@ -519,3 +519,82 @@ func TestSSHAgentLines(t *testing.T) {
 		}
 	}
 }
+
+// ai-spawn takes the three limits and, optionally, the rate as a fourth;
+// a later line, and a line of the local file, replaces an earlier one,
+// and no line leaves AISpawn nil.
+func TestAiSpawnLineIsParsed(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "root ~/dev\n"))
+	if err != nil || cfg.AISpawn != nil {
+		t.Fatalf("without a line: AISpawn = %+v, %v; want nil", cfg.AISpawn, err)
+	}
+	path := writeConfig(t, "ai-spawn 4 16 32\n")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AISpawn == nil || *cfg.AISpawn != (AISpawn{Depth: 4, Children: 16, Machine: 32}) {
+		t.Errorf("AISpawn = %+v, want 4 16 32", cfg.AISpawn)
+	}
+	bounds := fmt.Sprintf("ai-spawn 1 1 1\nai-spawn %d\t%d  %d\n", MaxAISpawnDepth, MaxAISpawnChildren, MaxAISpawnMachine)
+	cfg, err = Load(writeConfig(t, bounds))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (AISpawn{Depth: MaxAISpawnDepth, Children: MaxAISpawnChildren, Machine: MaxAISpawnMachine}); cfg.AISpawn == nil || *cfg.AISpawn != want {
+		t.Errorf("the later line at the bounds: AISpawn = %+v, want %+v", cfg.AISpawn, want)
+	}
+	write(t, LocalPath(path), "ai-spawn 2 3 4\n")
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AISpawn == nil || *cfg.AISpawn != (AISpawn{Depth: 2, Children: 3, Machine: 4}) {
+		t.Errorf("with a local line: AISpawn = %+v, want the local 2 3 4", cfg.AISpawn)
+	}
+	// A fourth number is the rate a minute, and leaves the three others
+	// as they are; a line of three has a Rate of 0, the default's.
+	cfg, err = Load(writeConfig(t, fmt.Sprintf("ai-spawn 4 16 32 2\nai-spawn 1 1 1 1\nai-spawn 4 16 32 %d\n", MaxAISpawnRate)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (AISpawn{Depth: 4, Children: 16, Machine: 32, Rate: MaxAISpawnRate}); cfg.AISpawn == nil || *cfg.AISpawn != want {
+		t.Errorf("a line of four = %+v, want %+v", cfg.AISpawn, want)
+	}
+}
+
+func TestAiSpawnRefusesZeroNegativeAndMissingFields(t *testing.T) {
+	for line, want := range map[string]string{
+		"ai-spawn":              "requires three numbers",
+		"ai-spawn 4 16":         "requires three numbers",
+		"ai-spawn 4 16 32 1 1":  "requires three numbers",
+		"ai-spawn 4 16 32 0":    `per-minute limit "0"`,
+		"ai-spawn 4 16 32 601":  `per-minute limit "601"`,
+		"ai-spawn 4 16 32 x":    `per-minute limit "x"`,
+		"ai-spawn 0 16 32":      `depth "0"`,
+		"ai-spawn -1 16 32":     `depth "-1"`,
+		"ai-spawn 17 16 32":     `depth "17"`,
+		"ai-spawn four 16 32":   `depth "four"`,
+		"ai-spawn 4 0 32":       `per-conversation limit "0"`,
+		"ai-spawn 4 257 32":     `per-conversation limit "257"`,
+		"ai-spawn 4 16 -32":     `per-machine limit "-32"`,
+		"ai-spawn 4 16 257":     `per-machine limit "257"`,
+		"ai-spawn 4 16 3.5":     `per-machine limit "3.5"`,
+		"ai-spawn 4 16 1e3":     `per-machine limit "1e3"`,
+		"ai-spawn 4 16 1000000": `per-machine limit "1000000"`,
+	} {
+		// The line is the third of the file, after a comment and a blank
+		// line, so the error names the line number of the file.
+		path := writeConfig(t, "# limits\n\n"+line+"\n")
+		_, err := Load(path)
+		if err == nil || !strings.HasPrefix(err.Error(), path+":3: ") || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want %s:3: ... %s", line, err, path, want)
+		}
+	}
+	// A bad line of the local file names the local file.
+	path := writeConfig(t, "ai-spawn 4 16 32\n")
+	write(t, LocalPath(path), "ai-spawn 4 16 0\n")
+	if _, err := Load(path); err == nil || !strings.HasPrefix(err.Error(), LocalPath(path)+":1: ") {
+		t.Errorf("a bad local line: err = %v, want it to name %s:1", err, LocalPath(path))
+	}
+}

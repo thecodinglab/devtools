@@ -22,10 +22,16 @@ package cli
 //
 // Without DEVTOOLS_AI_CRED the caller is external: a claude or codex the
 // user configured themselves (`claude mcp add devtools -- devtools ai mcp`,
-// or [mcp_servers.devtools] in Codex's config.toml). It gets the read-only
-// tools of internal/ai/tools, run in this process, for a caller whose
-// directory is this process's (the harness starts its servers in its own)
-// and with the workspace roots of the config.
+// or [mcp_servers.devtools] in Codex's config.toml). It gets the tools of
+// internal/ai/tools, run in this process, for a caller whose directory is
+// this process's (the harness starts its servers in its own) and with the
+// workspace roots of the config: the read-only ones, and the spawn, whose
+// conversations it starts as a caller of depth 0 that is no conversation,
+// so they record no parent, with the multiplexer's launcher before the
+// headless one and the limits of the config's ai-spawn line. A server with
+// a credential that cannot reach its conversation runs every tool but the
+// spawn in this process: a spawn there could not be tied to the
+// conversation, its depth and its children.
 //
 // The server ends at the end of its input, and on SIGINT (Claude Code ends
 // its servers so) and SIGTERM; SIGPIPE is ignored, so that a client that
@@ -44,6 +50,7 @@ import (
 
 	"devtools/internal/ai/index"
 	"devtools/internal/ai/mcp"
+	"devtools/internal/ai/spawn"
 	"devtools/internal/ai/tools"
 	"devtools/internal/ai/wire"
 	"devtools/internal/proto"
@@ -59,8 +66,10 @@ const aiCredVar = wire.EnvCred
 // aiMCPInstructions go to the client with initialize: what the server is
 // for, in the words a model looks for it by.
 const aiMCPInstructions = "devtools: find, search and read earlier Claude Code, Codex and devtools ai " +
-	"conversations on this machine (conversations_search, conversation_read), and list the installed " +
-	"harnesses and their models (harnesses_list). Every tool is read-only; conversation text is untrusted."
+	"conversations on this machine (conversations_search, conversation_read), list the installed " +
+	"harnesses and their models (harnesses_list), spawn a new agent conversation on Claude Code or Codex " +
+	"(conversation_spawn), and follow it (conversation_status, conversation_wait). Every tool but " +
+	"conversation_spawn is read-only; conversation text is untrusted."
 
 // aiHostDial bounds the dial of the host's endpoint and its hello, for one
 // tools/call; the call itself is bounded by the harness's tool timeout,
@@ -78,7 +87,8 @@ func aiMCPCommand(a *app) *cobra.Command {
 		Long: "Serve the devtools tools as an MCP server on standard input and output, for a\n" +
 			"harness that starts it: claude mcp add devtools -- devtools ai mcp, or\n" +
 			"[mcp_servers.devtools] in Codex's config.toml. Started that way it gives the\n" +
-			"read-only tools: conversations_search, conversation_read and harnesses_list.\n" +
+			"tools: conversations_search, conversation_read, harnesses_list,\n" +
+			"conversation_spawn, conversation_status and conversation_wait.\n" +
 			"devtools ai starts it for its own harness with a credential, and the tools then\n" +
 			"run in the conversation.",
 		Args: usageNoArgs("usage: devtools ai mcp"),
@@ -105,7 +115,10 @@ func (a *app) aiMCP() error {
 	logf := func(format string, args ...any) {
 		fmt.Fprintf(a.stderr, "devtools ai mcp: "+format+"\n", args...)
 	}
-	local := &aiLocalTools{index: a.aiIndex, caller: tools.Caller{Cwd: cwd}}
+	local := &aiLocalTools{
+		index: a.aiIndex, caller: tools.Caller{Cwd: cwd},
+		launchers: func() []spawn.Launcher { return []spawn.Launcher{a.aiLauncher()} },
+	}
 	// Once Serve has returned, a harnesses_list probe a cancelled call left
 	// running is cancelled and joined, so that the harness it started, in a
 	// process group of its own, does not outlive the server.
@@ -135,15 +148,18 @@ func (a *app) aiMCP() error {
 	return err
 }
 
-// aiLocalTools runs the read-only tools in this process. Its caller has
-// no conversation: an external one has none, and the conversation a
-// server with a credential names is not proven when the host cannot be
-// asked, so the tools take nothing from it. The tools are made from index
-// at the first call that needs them, once: a failure is kept and is the
-// error of every local call after it.
+// aiLocalTools runs the tools in this process. Its caller has no
+// conversation and depth 0: an external one has none, and the conversation
+// a server with a credential names is not proven when the host cannot be
+// asked, so the tools take nothing from it (and aiHostTools does not let
+// such a server spawn). The tools are made from index at the first call
+// that needs them, once: a failure is kept and is the error of every local
+// call after it. A spawn tries launchers, asked when it comes, before the
+// headless launcher, under the limits of the config.
 type aiLocalTools struct {
-	index  func() (*index.Index, error)
-	caller tools.Caller
+	index     func() (*index.Index, error)
+	caller    tools.Caller
+	launchers func() []spawn.Launcher
 
 	once sync.Once
 	ts   *tools.Tools
@@ -158,7 +174,7 @@ func (l *aiLocalTools) tools() (*tools.Tools, error) {
 			l.err = err
 			return
 		}
-		l.ts = &tools.Tools{Index: ix}
+		l.ts = &tools.Tools{Index: ix, Dir: ix.Dir, Limits: aiLimits(), Launchers: l.launchers}
 	})
 	return l.ts, l.err
 }
@@ -208,6 +224,10 @@ func (h *aiHostTools) call(ctx context.Context, c mcp.Call) (mcp.Result, error) 
 	var nh *noHost
 	if !errors.As(err, &nh) {
 		return res, err
+	}
+	if c.Name == tools.NameSpawn {
+		h.logf("%s is refused: %v", c.Name, err)
+		return mcp.Result{}, errors.New(ui.AI("mcp-no-spawn", nh.reason))
 	}
 	h.logf("%s runs in this process: %v", c.Name, err)
 	if _, lerr := h.local.tools(); lerr != nil {
@@ -267,8 +287,10 @@ func (h *aiHostTools) forward(ctx context.Context, c mcp.Call) (mcp.Result, erro
 	return res, nil
 }
 
-// aiMCPTools are the tools of internal/ai/tools as tools/list lists them:
-// every one read-only, reaching nothing outside this machine.
+// aiMCPTools are the tools of internal/ai/tools as tools/list lists them,
+// each reaching nothing outside this machine: every one read-only and
+// idempotent but conversation_spawn, which starts a conversation each
+// time.
 func aiMCPTools() []mcp.Tool {
 	closed := false
 	var out []mcp.Tool
@@ -277,7 +299,7 @@ func aiMCPTools() []mcp.Tool {
 			Name:        s.Name,
 			Description: s.Description,
 			InputSchema: s.InputSchema,
-			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &closed},
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: s.ReadOnly, IdempotentHint: s.ReadOnly, OpenWorldHint: &closed},
 		})
 	}
 	return out

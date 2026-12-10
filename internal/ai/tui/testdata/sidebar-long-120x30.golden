@@ -1,0 +1,40 @@
+size 120x30 cursor 0,0 hidden
+                                                                                          ╭─ Spawned ──────────────────╮|
+ › Split the release into parts and hand them out.                                        │   Rewrite the whole confi… │|
+                                                                                          │   ● working · Codex        │|
+ ● I spawned three conversations for the parts.                                           │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+                                                                                          │                            │|
+╭────────────────────────────────────────────────────────────────────────────────────────╮│                            │|
+│ › Write a message. Enter sends it, shift+enter starts a new line.                      ││ ctrl+t chooses             │|
+╰────────────────────────────────────────────────────────────────────────────────────────╯╰────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5 · high effort ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+styles
+0 93 7 bold
+1 92 1 p4
+2 94 9 p4
+3 1 1 p4
+27 2 1 p4
+29 10 11 bold
+29 54 2 p4
+29 100 19 p8

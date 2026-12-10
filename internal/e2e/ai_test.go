@@ -15,8 +15,10 @@ package e2e
 // restart of the server brings the pane back with devtools ai resume.
 // Outside devtools, in a plain terminal: a chat with the fake Codex, a
 // question answered, an interrupt, a resize while streaming, and quitting
-// ends the harness. Nothing here depends on the platform: the lifecycle
-// checks run the same on Linux.
+// ends the harness; a terminal closed mid-turn leaves the conversation
+// running headless, and devtools ai resume in a new terminal attaches to
+// it. Nothing here depends on the platform: the lifecycle checks run the
+// same on Linux.
 //
 // Every expected text comes from internal/ui or from the scenario files.
 
@@ -61,30 +63,45 @@ const recordedDevtools = "/tmp/p0cx.bin/devtools"
 // The server takes its environment when it starts, and its panes theirs
 // from it, so a scenario for a pane is set before m.Start. It returns the
 // path of the scenario file, which a test may write again for the next
-// start of the harness. The test fails at its end on anything in the log.
+// start of the harness. The test fails at its end on anything in the log,
+// which the fakes of both harnesses share.
 func aiFake(t *testing.T, m *Machine, name harness.Name, scenario, cwd string) string {
+	t.Helper()
+	return aiFakeRunBy(t, m, name, scenario, cwd, m.Bin(devtools))
+}
+
+// aiFakeRunBy is aiFake for a harness whose host runs as the devtools at
+// exe, which it injects as the command of the devtools MCP server: the
+// running image of the server for a conversation the server launched in a
+// pane, which is not the link m.Bin(devtools) a command starts.
+func aiFakeRunBy(t *testing.T, m *Machine, name harness.Name, scenario, cwd, exe string) string {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("testdata", "ai", scenario))
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := m.fakeDir("ai-" + scenario)
-	raw = bytes.ReplaceAll(raw, []byte(recordedDevtools), []byte(m.Bin(devtools)))
+	raw = bytes.ReplaceAll(raw, []byte(recordedDevtools), []byte(exe))
 	if err := os.WriteFile(path, bytes.ReplaceAll(raw, []byte(recordedCwd), []byte(cwd)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	log := m.fakeDir("ai-fakes.log")
+	// The fakes of one machine share the log, which is checked once.
+	checked := valueOf(m.Env(), aitest.LogVar) == log
 	m.link(string(name), self())
 	// A pane's environment is an allow-list (internal/pane); the
-	// variables of the fake reach the panes as the user's own would, by
-	// DEVTOOLS_PASS_ENV.
+	// variables of the fakes reach the panes as the user's own would, by
+	// DEVTOOLS_PASS_ENV, which names the variables of both fakes, so that
+	// a test with both, a parent and the child it spawns, passes both.
 	m.AddEnv(aitest.TranscriptVar(name)+"="+path, aitest.LogVar+"="+log,
-		"DEVTOOLS_PASS_ENV="+aitest.TranscriptVar(name)+","+aitest.LogVar)
-	t.Cleanup(func() {
-		if l := aitest.FakeLog(t, log); l != "" {
-			t.Errorf("the fake %s failed:\n%s", name, l)
-		}
-	})
+		"DEVTOOLS_PASS_ENV="+aitest.TranscriptVar(harness.Claude)+","+aitest.TranscriptVar(harness.Codex)+","+aitest.LogVar)
+	if !checked {
+		t.Cleanup(func() {
+			if l := aitest.FakeLog(t, log); l != "" {
+				t.Errorf("a fake failed:\n%s", l)
+			}
+		})
+	}
 	return path
 }
 
@@ -656,4 +673,110 @@ func TestAiComesBackAfterAColdServerRestart(t *testing.T) {
 	if got := savedConversation(m); got != id {
 		t.Fatalf("after the restart state.json resumes %q, want %q", got, id)
 	}
+}
+
+// The texts of the scenario claude-long-turn: its prompt, the last word
+// before its pause and the whole answer.
+const (
+	longPrompt  = "Count to ten, taking your time."
+	longBefore  = "four, five,"
+	longAnswer  = "One, two, three, four, five, six, seven, eight, nine, ten. Done counting."
+	longPausing = 4 * time.Second
+)
+
+// recordStatus returns the last status m's record of the conversation id
+// says, "" when it cannot be read.
+func recordStatus(m *Machine, id string) string {
+	f, err := os.Open(filepath.Join(m.StateDir, "ai", "conversations", id+".json"))
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return ""
+	}
+	var rec struct {
+		Status string `json:"status_last"`
+	}
+	if json.Unmarshal(b, &rec) != nil {
+		return ""
+	}
+	return rec.Status
+}
+
+// hangup closes the terminal of x as a terminal window that closes does:
+// the kernel sends SIGHUP to the session of the terminal's program, and
+// its side of the terminal is gone, so that a write returns EIO and a read
+// EOF. Closing the master alone would hang up only once the Term's reader
+// lets go of it: its read is a blocking one (the PTY's descriptor is in
+// blocking mode), and holds the device open until the program writes
+// again, which a view waiting for a paused turn does not. So the signal is
+// sent as the kernel sends it, and the master closed with it.
+func hangup(x *Term) {
+	x.p.killGroup(syscall.SIGHUP)
+	x.master.Close()
+}
+
+func TestAiOutsideDevtoolsSurvivesItsTerminalClosingMidTurnAndResumeAttaches(t *testing.T) {
+	m := newMachine(t, "desktop")
+	aiFake(t, m, harness.Claude, "claude-long-turn.ndjson", realDir(t, m.Home))
+	x := Attach(t, m, plain(m, 100, 30), "ai", longPrompt)
+	host := x.Pid()
+	rf := runFile(t, m, host)
+	waitText(t, x, 15*time.Second, longBefore)
+
+	// The terminal closes while the turn runs: its hangup reaches the
+	// host, the session leader of the terminal. Outside a pane the host
+	// goes on headless, logging, and the turn runs to its end.
+	began := time.Now()
+	hangup(x)
+	log := filepath.Join(m.StateDir, "ai", "log", rf.ID+".log")
+	eventually(t, 10*time.Second, "the log of the headless host", func() bool {
+		_, err := os.Stat(log)
+		return err == nil
+	})
+	if x.Exited() {
+		t.Fatal("the host ended with its terminal")
+	}
+	if got := runFile(t, m, host); got.ID != rf.ID || got.HarnessPid != rf.HarnessPid {
+		t.Fatalf("after the hangup the run file says %+v, before %+v", got, rf)
+	}
+	if recordStatus(m, rf.ID) != proto.StatusWorking || time.Since(began) >= longPausing {
+		t.Fatalf("the terminal closed after the turn (%q, %v after the hangup)", recordStatus(m, rf.ID), time.Since(began))
+	}
+	eventually(t, 15*time.Second, "the turn to end headless", func() bool { return recordStatus(m, rf.ID) == proto.StatusIdle })
+
+	// devtools ai resume in a new terminal attaches to the running host:
+	// it shows the finished turn, and no second harness starts.
+	y := Attach(t, m, plain(m, 100, 30), "ai", "resume", rf.ID)
+	waitUntil(t, y, 15*time.Second, "the finished turn", func(rows []string) bool {
+		all := strings.Join(rows, "\n")
+		return strings.Contains(all, longPrompt) && strings.Contains(all, longAnswer) && strings.Contains(all, viewStatus(proto.StatusIdle))
+	})
+	if pids := hostPids(t, m); !slices.Equal(pids, []int{host}) {
+		t.Fatalf("the hosts with a run file are %v, want only %d", pids, host)
+	}
+	if got := runFile(t, m, host); got.HarnessPid != rf.HarnessPid {
+		t.Fatalf("the harness is %d now, was %d", got.HarnessPid, rf.HarnessPid)
+	}
+
+	// Leaving the view leaves the host running.
+	y.Key("ctrl+d")
+	code, out := y.Exit()
+	if code != 0 || !strings.Contains(lines(out), ui.AI("goes-on", rf.ID)) || !strings.Contains(lines(out), ui.AI("resume-hint", rf.ID)) {
+		t.Fatalf("devtools ai resume exited %d:\n%s", code, out)
+	}
+	if x.Exited() || gone(rf.HarnessPid) {
+		t.Fatal("leaving the attached view ended the host or its harness")
+	}
+
+	// A SIGTERM ends the host, and its harness with it.
+	if err := syscall.Kill(host, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := x.Exit(); code != 0 {
+		t.Fatalf("the headless host exited %d", code)
+	}
+	eventually(t, 5*time.Second, "the fake Claude has ended", func() bool { return gone(rf.HarnessPid) })
 }

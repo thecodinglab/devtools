@@ -80,11 +80,13 @@ const (
 	actTab
 	actBackTab
 	actSpace
+	actChildren
 )
 
 // bindings are the keys of the view, by bubbletea's names. ctrl+j, and
 // ctrl+h, ctrl+k and ctrl+l with it, move the focus between the panes of
-// devtools and are never bound; ctrl+s, steering, is P4.
+// devtools and are never bound; ctrl+s, steering, is P4. ctrl+t gives the
+// keys to the children sidebar and back (sidebar.go).
 var bindings = map[string]action{
 	"enter": actSend, "shift+enter": actNewline, "alt+enter": actNewline,
 	"esc": actInterrupt, "ctrl+o": actExpand, "ctrl+c": actQuit, "ctrl+d": actEOF,
@@ -94,6 +96,7 @@ var bindings = map[string]action{
 	"backspace": actBackspace, "delete": actDelete, "ctrl+u": actKillToStart,
 	"ctrl+w": actKillWord, "alt+backspace": actKillWord, "alt+d": actKillLine,
 	"pgup": actPageUp, "pgdown": actPageDown, "tab": actTab, "shift+tab": actBackTab, "space": actSpace,
+	"ctrl+t": actChildren,
 }
 
 // op names a call into the conversation whose result comes back as a
@@ -214,6 +217,28 @@ type Model struct {
 	selected   string // the card clicked last, which ctrl+o opens
 	pending    int    // sends on their way
 
+	// The children sidebar (sidebar.go). bg is the group of the polls of
+	// Options.Children and of the attaches, which Close waits for; conns
+	// holds the conversations the attaches opened until they are closed.
+	// A nested Model shares both with the top view.
+	bg             *searchGroup
+	conns          *connSet
+	id             string // the conversation's id, whose children the polls list
+	children       []Child
+	childrenListed int  // the children the last poll listed, those cut to maxChildren too
+	childrenFailed bool // the last poll failed, and said so
+	side           sidebar
+	child          *childView         // the child shown in place, nil for the parent
+	childGen       uint64             // the generation of the last child shown
+	attachSeq      uint64             // the number of the last attach
+	attachCancel   context.CancelFunc // cancels the attach pending; nil when none is
+	// nested marks the Model of a child shown in place of its parent's
+	// conversation: it draws a header naming parent, the title of the
+	// parent's conversation, and the conversation's end does not end the
+	// program.
+	nested bool
+	parent string
+
 	dirty    bool
 	cached   string
 	cursor   *tea.Cursor
@@ -239,6 +264,8 @@ func New(o Options, look ui.ThemeOptions, t ui.Theme) *Model {
 	m := &Model{o: o, conv: o.Conv, now: now, look: look, theme: t, scroll: widget.NewScroll(), comp: composer{multi: true, want: -1}}
 	m.ctx, m.cancel = context.WithCancel(ctx)
 	m.searches = &searchGroup{}
+	m.bg = &searchGroup{}
+	m.conns = &connSet{}
 	m.pace = newPacer(now)
 	m.styles = newStyles(t, 0)
 	m.p = widget.NewPainter(t)
@@ -252,31 +279,45 @@ func New(o Options, look ui.ThemeOptions, t ui.Theme) *Model {
 		m.sub = m.conv.Subscribe()
 		m.st = m.conv.Snapshot()
 	}
+	m.id = m.st.ID
+	m.ended = m.st.Status == conv.Ended
 	m.tr.sync(&m.st)
 	m.syncCard()
 	m.tellMCPFailed("")
-	m.ended = m.st.Status == conv.Ended
 	m.dirty = true
 	return m
 }
 
 // Close ends the model's subscription and the calls in flight, and frees
-// the Docs of streaming code blocks; then it waits up to
-// searchCleanupWait for the searches of /resume to return.
+// the Docs of streaming code blocks; it closes the child shown, and its
+// connection. The top view then closes every connection an attach of any
+// level opened, and waits up to attachWait for the polls of the children
+// and the attaches to return (each is bounded by its own context, which
+// Close has cancelled), then up to searchCleanupWait for the searches of
+// /resume. A nested Model leaves those to the top view, whose group and
+// set it shares, so that leaving a child never waits on the screen's
+// goroutine.
 func (m *Model) Close() {
 	m.closeResume()
 	m.cancel()
+	m.cancelAttach()
+	m.leaveChild()
 	if m.sub != nil {
 		m.sub.Close()
 	}
 	m.tr.close()
+	if m.nested {
+		return
+	}
+	m.conns.close()
+	m.bg.wait(attachWait)
 	m.searches.wait(searchCleanupWait)
 }
 
 // Init starts the batches of events, the watch of the terminal and the
 // first message, and asks the terminal for its background colour.
 func (m *Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{m.waitEvents(), tea.RequestBackgroundColor}
+	cmds := []tea.Cmd{m.waitEvents(), tea.RequestBackgroundColor, m.pollChildren(0)}
 	if m.term != nil {
 		cmds = append(cmds, m.term.wait(m.ctx))
 	}
@@ -297,16 +338,35 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 	case tea.WindowSizeMsg:
 		m.w, m.h = msg.Width, msg.Height
 		m.dirty = true
+		m.syncSidebar()
+		if m.child != nil {
+			return m.toChild(msg)
+		}
 	case tea.ColorProfileMsg:
 		m.look.Colors = profileColors(msg.Profile)
 		m.retheme()
+		if m.child != nil {
+			return m.toChild(msg)
+		}
 	case tea.BackgroundColorMsg:
 		m.look.Known, m.look.Dark = true, msg.IsDark()
 		m.retheme()
+		if m.child != nil {
+			return m.toChild(msg)
+		}
 	case tea.ModeReportMsg:
 		if reports2027(msg) && !m.mode2027 {
 			m.mode2027, m.p.Mode2027, m.styles.mode2027, m.dirty = true, true, true, true
 		}
+		if m.child != nil {
+			return m.toChild(msg)
+		}
+	case childrenMsg:
+		return m.listedChildren(msg)
+	case attachedMsg:
+		return m.attached(msg)
+	case childMsg:
+		return m.childMessage(msg)
 	case eventsMsg:
 		return m.events(msg)
 	case tickMsg:
@@ -331,6 +391,8 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		return m.key(msg)
 	case tea.PasteMsg:
 		switch {
+		case m.child != nil:
+			return m.toChild(msg)
 		case m.resume != nil:
 			m.resume.query.Insert(msg.Content)
 			m.dirty = true
@@ -349,6 +411,9 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		}
 		m.dirty = true
 	case tea.MouseMsg:
+		if m.child != nil {
+			return m.toChild(msg)
+		}
 		return m.mouse(msg)
 	}
 	return nil
@@ -356,17 +421,35 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 
 // View returns the frame; it paints only when something changed since the
 // last one.
+//
+// While a child is shown in place, the frame is the child's, under the
+// header that names the parent; the window title and the status reported
+// to the pane stay the parent's.
 func (m *Model) View() tea.View {
-	if m.dirty {
-		m.render()
-	}
-	v := tea.NewView(m.cached)
+	cached, cursor := m.frame()
+	v := tea.NewView(cached)
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
 	v.WindowTitle = m.title()
 	v.ProgramStatus = m.programStatus()
-	v.Cursor = m.cursor
+	v.Cursor = cursor
 	return v
+}
+
+// frame paints what changed and returns the frame and its cursor: the
+// parent's, or that of the child shown in place, which is in turn its
+// own or its child's.
+func (m *Model) frame() (string, *tea.Cursor) {
+	if cv := m.child; cv != nil {
+		if cv.m.parent != m.st.Title {
+			cv.m.parent, cv.m.dirty = m.st.Title, true
+		}
+		return cv.m.frame()
+	}
+	if m.dirty {
+		m.render()
+	}
+	return m.cached, m.cursor
 }
 
 // title is the window title (OSC 2): the conversation's title, without
@@ -474,10 +557,18 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 	m.syncCard()
 	m.dirty = true
 	if msg.ended {
-		m.ended, m.quitting = true, true
+		m.ended = true
 		m.st.Status = conv.Ended
+		// A request of an ended conversation can no longer be answered:
+		// its card goes, so no key or click reaches it.
+		m.card = nil
 		m.picker, m.ask = nil, nil
 		m.closeResume()
+		if m.nested {
+			// A child that ends stays shown, saying so, until esc.
+			return nil
+		}
+		m.quitting = true
 		return tea.Quit
 	}
 	return m.waitEvents()
@@ -557,9 +648,10 @@ func (m *Model) tellMCPFailed(before string) {
 }
 
 // syncCard shows the card of the oldest waiting request, keeping the
-// state of a card whose request still waits.
+// state of a card whose request still waits; an ended conversation has
+// none, whatever requests its last state still holds.
 func (m *Model) syncCard() {
-	if len(m.st.Requests) == 0 {
+	if len(m.st.Requests) == 0 || m.ended {
 		if m.card != nil {
 			m.card, m.dirty = nil, true
 		}
@@ -927,6 +1019,16 @@ func (m *Model) expand() {
 // request waits, then the composer's.
 func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 	act := bindings[msg.String()]
+	if m.child != nil {
+		return m.childKey(msg)
+	}
+	if act == actInterrupt && m.attachCancel != nil && m.resume == nil && m.picker == nil && m.ask == nil {
+		// esc while an attach is pending backs out of it, and does
+		// nothing else: the child never takes the view over later.
+		m.cancelAttach()
+		m.side.focused, m.dirty = false, true
+		return nil
+	}
 	switch {
 	case m.resume != nil:
 		return m.resumeOutcome(m.resume.key(act, msg, rowsFit(m.h-2)))
@@ -934,6 +1036,16 @@ func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 		return m.pickerKey(act)
 	case m.ask != nil:
 		return m.askKey(act)
+	case m.side.focused:
+		if cmd, ok := m.sidebarKey(act); ok {
+			return cmd
+		}
+	case act == actChildren:
+		if m.sidebarAvailable() {
+			m.side.hidden, m.side.focused, m.dirty = false, true, true
+			m.syncSidebar()
+		}
+		return nil
 	}
 	switch act {
 	case actInterrupt:
@@ -1185,6 +1297,9 @@ func (m *Model) mouse(msg tea.MouseMsg) tea.Cmd {
 	if m.picker != nil || m.ask != nil || m.resume != nil {
 		return m.overlayClick(res)
 	}
+	if i, ok := sideRowOf(res.Target); ok {
+		return m.openChild(i)
+	}
 	if id, ok := strings.CutSuffix(res.Target, keyHeader); ok {
 		m.selected = id
 		if m.tr.toggle(id) {
@@ -1241,20 +1356,34 @@ func (m *Model) overlayClick(res widget.Result) tea.Cmd {
 
 // composerWidth is the width of the composer's text: the screen less the
 // border, the padding and the prompt mark.
-func (m *Model) composerWidth() int { return max(m.w-6, 1) }
+func (m *Model) composerWidth() int { return max(m.mainWidth()-6, 1) }
 
 // tree builds the element tree of a frame and its overlays: the
 // transcript, the card of a waiting request, the composer and the status
-// bar, one under the other, then the picker or the dialog of a switch in
-// the middle, and the toasts over everything.
+// bar, one under the other, with the children sidebar on the right of all
+// but the status bar while it is shown, and the header over them in the
+// view of a child; then the picker or the dialog of a switch in the
+// middle, and the toasts over everything.
 func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 	st := m.styles
 	tr := &widget.Element{Key: keyTranscript, Scroll: m.scroll, Items: m.tr, H: widget.Fill(1), Pad: widget.PadXY(1, 0)}
-	kids := []*widget.Element{tr}
-	if m.card != nil {
-		kids = append(kids, m.card.element(m.w-4, m.h/2, st))
+	var kids []*widget.Element
+	if m.nested {
+		kids = append(kids, m.headerElement())
 	}
-	kids = append(kids, m.composerElement(), statusBar(&m.st, m.o.Place, m.w, st))
+	kids = append(kids, tr)
+	if m.card != nil {
+		kids = append(kids, m.card.element(m.mainWidth()-4, m.h/2, st))
+	}
+	kids = append(kids, m.composerElement())
+	if m.sidebarShown() {
+		main := widget.Col(kids...)
+		main.W, main.H = widget.Fill(1), widget.Fill(1)
+		body := widget.RowOf(main, m.sidebarElement(sidebarWidth(m.w), m.h-1))
+		body.H = widget.Fill(1)
+		kids = []*widget.Element{body}
+	}
+	kids = append(kids, statusBar(&m.st, m.o.Place, m.w, st))
 	root := widget.Col(kids...)
 	root.W, root.H = widget.Fill(1), widget.Fill(1)
 	var overlays []widget.Overlay

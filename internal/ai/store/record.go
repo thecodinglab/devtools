@@ -51,8 +51,44 @@ type Record struct {
 	// a host that starts again knows how many turns the last segment had.
 	Turns int `json:"turns,omitempty"`
 
+	// SpawnTurn is the TurnRef of the message a spawn sent as the first
+	// prompt of a spawned conversation, "" for any other conversation:
+	// conversation_status and conversation_wait of the parent are bound to
+	// that turn (section 7 of the plan).
+	SpawnTurn harness.TurnRef `json:"spawn_turn,omitempty"`
+
+	// LastTurn is the outcome of the conversation's last turn that ended,
+	// or that its harness ended before it finished, nil before the first:
+	// the host writes it at the end of every turn and once more when it
+	// stops, so that a conversation whose host has gone (an idle exit, a
+	// stop) still answers for its last turn, and a host that starts again
+	// answers ai.turn for it.
+	LastTurn *LastTurn `json:"last_turn,omitempty"`
+
 	Segments []Segment `json:"segments"`
 }
+
+// LastTurn is the outcome of a turn as the record keeps it. Ref is the ref
+// of the message that started it and Also the refs that share it (claude
+// messages steered into it, messages a switch handed to the next harness
+// under a new ref), at most MaxLastRefs of them. Ended is set when the
+// harness ended before the turn did; otherwise Status and Err say how it
+// ended. Final is its final message, cut to wire.FinalMax bytes and marked
+// FinalTruncated when it was longer, and Usage the turn's usage.
+type LastTurn struct {
+	Ref            harness.TurnRef    `json:"ref"`
+	Also           []harness.TurnRef  `json:"also,omitempty"`
+	Ended          bool               `json:"ended,omitempty"`
+	Status         harness.TurnStatus `json:"status,omitempty"`
+	Err            string             `json:"err,omitempty"`
+	Final          string             `json:"final,omitempty"`
+	FinalTruncated bool               `json:"final_truncated,omitempty"`
+	Usage          *harness.Usage     `json:"usage,omitempty"`
+}
+
+// MaxLastRefs bounds LastTurn.Also: a turn shares its outcome with few
+// messages, and the record stays small.
+const MaxLastRefs = 16
 
 // Segment is one harness session of a conversation (section 5). FromTurn
 // is the number of turns that had ended when it began, ToTurn the number

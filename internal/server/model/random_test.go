@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"devtools/internal/proto"
+	"devtools/internal/server/persist"
 	"devtools/internal/session"
 )
 
@@ -103,7 +104,7 @@ func checkInvariants(s *State) error {
 			return fmt.Errorf("pane %s has state %q", id, p.State)
 		}
 		x, t := s.sessions[p.Session], s.tabs[p.Tab]
-		if p.State != proto.PaneDormant && !x.displayed {
+		if p.State != proto.PaneDormant && !x.displayed && !p.launched {
 			return fmt.Errorf("pane %s is %s in a session never displayed", id, p.State)
 		}
 		if x.Current != t.ID {
@@ -265,7 +266,7 @@ func TestRandomOperationsKeepInvariantsAndDeltasEqualSnapshots(t *testing.T) {
 		var r Result
 		var err *Error
 		var name string
-		switch op := rng.IntN(18); op {
+		switch op := rng.IntN(19); op {
 		case 0:
 			name = "open"
 			_, _, r = s.OpenSession(dir(), fmt.Sprintf("label-%d", i))
@@ -351,6 +352,16 @@ func TestRandomOperationsKeepInvariantsAndDeltasEqualSnapshots(t *testing.T) {
 		case 15:
 			name = "del-agent"
 			r = s.DelAgent(pick(keys("p")))
+		case 18:
+			name = "launch"
+			l := Launch{Dir: dir(), Resume: persist.Resume{Kind: "ai", ID: fmt.Sprintf("c%d", i)}}
+			switch rng.IntN(3) {
+			case 0:
+				l.Session = pick(keys("s"))
+			case 1:
+				l.Split, l.Direction = pick(keys("p")), splitDir()
+			}
+			_, _, _, r, err = s.LaunchPane(l)
 		}
 		counts[name]++
 		if err != nil && len(r.Changes)+len(r.Effects) != 0 {

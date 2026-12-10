@@ -195,7 +195,9 @@ var aiFlags = map[string]bool{"--harness": true, "--model": true}
 // count: a word that is not one is the start of a prompt. Each subcommand
 // the plan adds (list, search, read, send, harnesses, mcp, host) goes here
 // when it is registered; the test of internal/cli fails until it does.
-var aiCommands = map[string]bool{"list": true, "search": true, "read": true, "mcp": true}
+// devtools ai host runs a host too, but a headless one with no view, which
+// reports no status to a pane: it is no agent of the pane it may run in.
+var aiCommands = map[string]bool{"list": true, "search": true, "read": true, "mcp": true, "host": true}
 
 // firstArgs returns at most n arguments after argv[0].
 func firstArgs(args []string, n int) []string {

@@ -189,15 +189,21 @@ func (f *Fake) Send(ctx context.Context, in Input) (TurnRef, error) {
 	return ref, nil
 }
 
-// Interrupt records the call; cancelQueued drops the held messages.
+// Interrupt records the call; cancelQueued drops the held messages, each
+// with a notice of code NoticeDropped that names it, as the drivers do.
 func (f *Fake) Interrupt(ctx context.Context, cancelQueued bool) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	if err := f.record(ctx, Call{Method: CallInterrupt, CancelQueued: cancelQueued}); err != nil {
+		f.mu.Unlock()
 		return err
 	}
+	var dropped []Held
 	if cancelQueued {
-		f.held = nil
+		dropped, f.held = f.held, nil
+	}
+	f.mu.Unlock()
+	for _, h := range dropped {
+		f.em.Emit(Event{Notice: &Notice{Level: NoticeDebug, Code: NoticeDropped, Ref: h.Ref}})
 	}
 	return nil
 }

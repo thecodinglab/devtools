@@ -980,6 +980,20 @@ func (a *app) multiplexer() (mux.Multiplexer, mux.Context, error) {
 	if a.picked != nil {
 		return a.picked.m, a.picked.c, nil
 	}
+	m, c, err := a.selectMultiplexer()
+	if err != nil {
+		return nil, c, err
+	}
+	a.picked = &picked{m: m, c: c}
+	return m, c, nil
+}
+
+// selectMultiplexer is multiplexer without its memory: it detects, selects
+// and opens the backend anew on every call, reading the config and the
+// environment as they are now. A host of devtools ai asks it when a
+// conversation spawns another, which may be hours after the command
+// started (aiMuxLauncher), and from a goroutine of its own.
+func (a *app) selectMultiplexer() (mux.Multiplexer, mux.Context, error) {
 	cfg, err := loadConfig()
 	if err != nil {
 		return nil, mux.Context{}, err
@@ -1006,7 +1020,6 @@ func (a *app) multiplexer() (mux.Multiplexer, mux.Context, error) {
 	if err != nil {
 		return nil, c, err
 	}
-	a.picked = &picked{m: m, c: c}
 	return m, c, nil
 }
 

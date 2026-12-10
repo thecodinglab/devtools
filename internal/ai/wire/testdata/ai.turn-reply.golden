@@ -1,0 +1,16 @@
+{
+  "t": "ok",
+  "id": 11,
+  "status": "idle",
+  "turn": "r3",
+  "turn_status": "ok",
+  "final_message": "Committed as 1f2e3d4.",
+  "usage": {
+    "in": 26571,
+    "cached_in": 20480,
+    "out": 42,
+    "context_used": 26613,
+    "context_max": 1000000,
+    "cost_usd": 0.0033
+  }
+}

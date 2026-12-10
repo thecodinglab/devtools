@@ -665,10 +665,16 @@ func (s *Session) onResult(r resultFrame) {
 		}
 	}
 	s.pending = keep
+	// result.result of a turn that ended ok is claude's own text of its
+	// answer, the turn's final message (section 7 of the plan).
+	final := ""
+	if status == harness.TurnOK {
+		final = harness.CutUTF8(r.Result, harness.TurnFinalMax)
+	}
 	s.emit(harness.Event{Usage: &usage})
 	s.emit(harness.Event{Turn: &harness.Turn{
 		ID: t.id, Ref: harness.TurnRef(ref), Phase: harness.TurnEnded, Covers: covers,
-		Status: status, Err: errText, Duration: time.Duration(r.DurationMS) * time.Millisecond,
+		Status: status, Err: errText, Duration: time.Duration(r.DurationMS) * time.Millisecond, Final: final,
 	}})
 	s.cur = nil
 	s.lastStatus = status

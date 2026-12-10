@@ -36,6 +36,19 @@ type fakeRun struct {
 // name with the modes.
 func startFake(t *testing.T, name harness.Name, transcript string, modes ...string) *fakeRun {
 	t.Helper()
+	return startFakeArgs(t, name, transcript, []string{string(name), "--any", "args"}, modes...)
+}
+
+// startFakeArgs is startFake with the fake's argv, argv[0] its name.
+func startFakeArgs(t *testing.T, name harness.Name, transcript string, argv []string, modes ...string) *fakeRun {
+	t.Helper()
+	return startFakeEnv(t, name, transcript, argv, nil, modes...)
+}
+
+// startFakeEnv is startFakeArgs with the variables of env added to the
+// fake's environment.
+func startFakeEnv(t *testing.T, name harness.Name, transcript string, argv, env []string, modes ...string) *fakeRun {
+	t.Helper()
 	bin, files := t.TempDir(), t.TempDir()
 	Link(t, bin)
 	path := filepath.Join(files, "t.ndjson")
@@ -43,9 +56,9 @@ func startFake(t *testing.T, name harness.Name, transcript string, modes ...stri
 		t.Fatal(err)
 	}
 	log := filepath.Join(files, "fake.log")
-	env := cleanEnv(t, "PATH="+bin, TranscriptVar(name)+"="+path, LogVar+"="+log,
-		ModeVar+"="+strings.Join(modes, ","))
-	p, err := proc.Start(context.Background(), []string{string(name), "--any", "args"}, env, "")
+	env = cleanEnv(t, append([]string{"PATH=" + bin, TranscriptVar(name) + "=" + path, LogVar + "=" + log,
+		ModeVar + "=" + strings.Join(modes, ",")}, env...)...)
+	p, err := proc.Start(context.Background(), argv, env, "")
 	if err != nil {
 		t.Fatal(err)
 	}

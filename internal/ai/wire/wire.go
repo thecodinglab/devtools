@@ -18,6 +18,8 @@
 //	ai.item       -> ok ItemReply    a whole item, in chunks
 //	ai.switch     -> ok              once the new harness runs (Switch)
 //	ai.tool       -> ok ToolReply    a tool call, on a tool's connection only
+//	ai.turn       -> ok TurnReply    how the turn of a ref stands, never waiting
+//	ai.cancel     -> ok              gives up the ai.send or ai.switch of an id
 //
 // A view's connection takes every request but ai.tool; a tool's takes
 // ai.tool only. A tool's hello is accepted only with the credential of the
@@ -42,8 +44,33 @@
 // same-harness, no-harness or switching, and one that failed on the way
 // with the code of its cause.
 //
+// ai.send and ai.switch may wait in the host: a message for the end of a
+// switch, so that it reaches the new harness, and a switch for the end of
+// the running turn. The host runs both off its reader, so that the answer
+// or the interrupt such a wait needs gets through, the messages of one
+// connection one at a time and in order, at most MaxQueuedSends waiting.
+// ai.cancel gives up the one whose request id it names, as the end of a
+// context does in process; it is answered ok whether or not that request
+// still runs, and the request is answered too (an err, unless it was done
+// already). The Client sends it when the context of a Send or a Switch
+// ends before the reply, without waiting for its reply.
+//
+// ai.turn answers for the turn of a ref that ai.send returned (section 7
+// of the plan, "Turn semantics"): working, needs_you, idle with how it
+// ended and its final message, or ended when the harness ended first. A
+// ref steered into a running turn answers for that turn, and an empty
+// ref for the conversation's latest. A ref the host does not know, or no
+// longer keeps, is an err of code no-turn. A host older than ai.turn
+// answers it with an err of code unsupported, which Client.Turn returns
+// as ErrTurnUnsupported.
+//
 // No message has a member "id" of its own: the envelope's "id" is the
 // request's.
+//
+// Remote (remote.go) is the conv.Conversation a view talks to over this
+// family: the remote implementation the conv package names, with which
+// `devtools ai resume <id>` shows the conversation of a host that runs
+// already.
 //
 // The package imports the standard library, internal/proto,
 // internal/ai/harness and internal/ai/conv.
@@ -84,6 +111,8 @@ const (
 	TypeItem      = "ai.item"
 	TypeSwitch    = "ai.switch"
 	TypeTool      = "ai.tool"
+	TypeTurn      = "ai.turn"
+	TypeCancel    = "ai.cancel"
 )
 
 // Error codes of the family besides those of internal/proto
@@ -104,6 +133,10 @@ const (
 	// one of the harness session that runs now, and an ai.tool on a
 	// connection whose session no longer runs the conversation.
 	CodeCredential = "credential"
+	// CodeNoTurn answers ai.turn for a ref the host does not know, or no
+	// longer keeps, and for the latest turn of a conversation that has
+	// had none.
+	CodeNoTurn = "no-turn"
 )
 
 // The variables the host gives the devtools MCP process of each harness
@@ -140,12 +173,19 @@ type Hello struct {
 
 func (Hello) Type() string { return TypeHello }
 
-// Welcome is the ok reply to Hello.
+// Welcome is the ok reply to Hello. SpawnTurn is the ref of the first
+// message of a conversation another one spawned, its spawn spec's prompt
+// (store.Record.SpawnTurn), "" for any other conversation: the spawning
+// side reads it from the hello it waits for (internal/ai/spawn) and binds
+// conversation_status and conversation_wait to that turn. The host sends
+// the prompt before it answers the first hello, so a spawned
+// conversation's welcome always has it.
 type Welcome struct {
-	Version      int          `json:"version"`
-	Conversation string       `json:"conversation"`
-	Gen          uint64       `json:"gen"`
-	Harness      harness.Name `json:"harness"`
+	Version      int             `json:"version"`
+	Conversation string          `json:"conversation"`
+	Gen          uint64          `json:"gen"`
+	Harness      harness.Name    `json:"harness"`
+	SpawnTurn    harness.TurnRef `json:"spawn_turn,omitempty"`
 }
 
 // State asks for the snapshot.
@@ -257,6 +297,21 @@ type Switch struct {
 
 func (Switch) Type() string { return TypeSwitch }
 
+// Cancel gives up the request of the connection whose id is Request, an
+// ai.send or an ai.switch that still waits in the host. The request's own
+// id goes in "request": "id" is the envelope's.
+type Cancel struct {
+	Request uint64 `json:"request"`
+}
+
+func (Cancel) Type() string { return TypeCancel }
+
+// MaxQueuedSends bounds the ai.send requests of one connection that the
+// host holds at once, the one it delivers included; one more is refused
+// with the code internal. A view waits for the reply of each message, so
+// it never has more than a few.
+const MaxQueuedSends = 64
+
 // Tool is a call of a devtools tool by the MCP process of the harness:
 // the tool's name, its arguments as the harness sent them (a JSON object;
 // nil is {}), and the _meta the harness added to its tools/call, which the
@@ -281,6 +336,125 @@ type ToolReply struct {
 	Text    string          `json:"text"`
 	Result  json.RawMessage `json:"result,omitempty"`
 	IsError bool            `json:"isError,omitempty"`
+}
+
+// Turn asks how the turn of a ref stands: the ref ai.send returned for a
+// message, or "" for the conversation's latest turn. It never waits.
+type Turn struct {
+	Turn harness.TurnRef `json:"turn,omitempty"`
+}
+
+func (Turn) Type() string { return TypeTurn }
+
+// TurnState is where a turn stands, as conversation_status reports it.
+type TurnState string
+
+const (
+	// TurnWorking: the turn runs, or its message is queued or on its way
+	// to a turn that has not started.
+	TurnWorking TurnState = "working"
+	// TurnNeedsYou: a request of the harness waits during the turn, or
+	// the conversation is blocked on one while the turn has not ended.
+	TurnNeedsYou TurnState = "needs_you"
+	// TurnIdle: the turn has ended; TurnStatus says how.
+	TurnIdle TurnState = "idle"
+	// TurnEnded: the harness ended before the turn did.
+	TurnEnded TurnState = "ended"
+)
+
+// TurnReply is the ok reply to Turn. Turn is the ref it answers for, the
+// one asked for or, for "", the latest turn's. TurnStatus and Err say how
+// a turn that is idle ended. FinalMessage is the turn's last agent item of
+// phase final (codex final_answer, claude result.result), cut to FinalMax
+// bytes and marked FinalTruncated when it was longer; Usage is the turn's
+// usage as the harness last reported it during the turn. PendingQuestion
+// is the first request that waits during the turn, cut (CutPending). So a
+// reply is bounded far below proto.MaxMessage, whatever the turn said.
+type TurnReply struct {
+	Status          TurnState          `json:"status"`
+	Turn            harness.TurnRef    `json:"turn"`
+	TurnStatus      harness.TurnStatus `json:"turn_status,omitempty"`
+	Err             string             `json:"err,omitempty"`
+	FinalMessage    string             `json:"final_message,omitempty"`
+	FinalTruncated  bool               `json:"final_truncated,omitempty"`
+	Usage           *harness.Usage     `json:"usage,omitempty"`
+	PendingQuestion *Pending           `json:"pending_question,omitempty"`
+}
+
+// Pending is a request of the harness as ai.turn reports it: what it is
+// and what it asks, cut by CutPending, which marks it Truncated when it
+// cut anything.
+type Pending struct {
+	Kind      harness.RequestKind `json:"kind"`
+	Title     string              `json:"title,omitempty"`
+	Text      string              `json:"text,omitempty"`
+	Questions []harness.Question  `json:"questions,omitempty"`
+	Truncated bool                `json:"truncated,omitempty"`
+}
+
+// FinalMax bounds the final message of a TurnReply, in bytes: enough for
+// the answer a parent reads, small against the wire; the whole message is
+// in the child's transcript.
+const FinalMax = 16 << 10
+
+// TurnErrMax bounds the Err of a TurnReply, in bytes.
+const TurnErrMax = 4 << 10
+
+// The bounds of CutPending. A Pending holds at most pendingQuestions
+// questions of at most pendingOptions options each, so that with the
+// texts cut its JSON stays below about 300 KiB even where JSON spells
+// every byte in six, and a TurnReply far below proto.MaxMessage.
+const (
+	pendingTitle     = 512
+	pendingText      = 4 << 10
+	pendingQuestions = 8
+	pendingQText     = 1 << 10
+	pendingShort     = 256 // an id, a header, an option's label or description
+	pendingOptions   = 8
+)
+
+// CutFinal cuts a final message to FinalMax bytes, at a UTF-8 boundary,
+// and reports whether it cut it.
+func CutFinal(s string) (string, bool) {
+	if len(s) <= FinalMax {
+		return s, false
+	}
+	return conv.CutText(s, FinalMax), true
+}
+
+// CutPending returns r as a Pending, every text cut to its bound and the
+// questions and options beyond their counts left out. r is not changed.
+func CutPending(r harness.Request) Pending {
+	p := Pending{Kind: r.Kind}
+	cut := func(s string, n int) string {
+		if len(s) > n {
+			p.Truncated = true
+			return conv.CutText(s, n)
+		}
+		return s
+	}
+	p.Title = cut(r.Title, pendingTitle)
+	p.Text = cut(r.Text, pendingText)
+	qs := r.Questions
+	if len(qs) > pendingQuestions {
+		qs, p.Truncated = qs[:pendingQuestions], true
+	}
+	for _, q := range qs {
+		c := q
+		c.ID = cut(q.ID, pendingShort)
+		c.Header = cut(q.Header, pendingShort)
+		c.Text = cut(q.Text, pendingQText)
+		opts := q.Options
+		if len(opts) > pendingOptions {
+			opts, p.Truncated = opts[:pendingOptions], true
+		}
+		c.Options = nil
+		for _, o := range opts {
+			c.Options = append(c.Options, harness.Option{Label: cut(o.Label, pendingShort), Description: cut(o.Description, pendingShort)})
+		}
+		p.Questions = append(p.Questions, c)
+	}
+	return p
 }
 
 // envelopeRoom is what the envelope of a message takes besides its
@@ -498,7 +672,9 @@ const EventBuffer = 256
 type Client struct {
 	conn net.Conn
 
-	wmu sync.Mutex // one message at a time
+	// wsem lets one message at a time be written; a caller waits for it
+	// only as long as its context lets it (write).
+	wsem chan struct{}
 
 	mu      sync.Mutex
 	next    uint64
@@ -523,6 +699,7 @@ func Dial(ctx context.Context, path string) (*Client, error) {
 func NewClient(conn net.Conn) *Client {
 	c := &Client{
 		conn:    conn,
+		wsem:    make(chan struct{}, 1),
 		pending: map[uint64]chan proto.Msg{},
 		events:  make(chan conv.Event, EventBuffer),
 		done:    make(chan struct{}),
@@ -617,7 +794,10 @@ func (c *Client) deliver(ev conv.Event) {
 }
 
 // Call sends req with a new id and waits for its reply, which it decodes
-// into reply when reply is not nil. An err reply is an *Error.
+// into reply when reply is not nil. An err reply is an *Error. ctx bounds
+// the whole call, the wait to write and the write included. When ctx ends
+// after an ai.send or an ai.switch was written, Call sends ai.cancel for
+// it without waiting, so that the host gives it up as well.
 func (c *Client) Call(ctx context.Context, req proto.Typed, reply any) error {
 	ch := make(chan proto.Msg, 1)
 	c.mu.Lock()
@@ -630,14 +810,9 @@ func (c *Client) Call(ctx context.Context, req proto.Typed, reply any) error {
 		delete(c.pending, id)
 		c.mu.Unlock()
 	}
-	c.wmu.Lock()
-	err := proto.WriteMsg(c.conn, proto.Request(id, req))
-	c.wmu.Unlock()
-	if err != nil {
-		// A connection that cannot be written to is over, whether its
-		// reader has seen the end yet or not.
+	if err := c.write(ctx, proto.Request(id, req)); err != nil {
 		forget()
-		return fmt.Errorf("%w: %v", ErrClosed, err)
+		return err
 	}
 	select {
 	case m := <-ch:
@@ -654,8 +829,91 @@ func (c *Client) Call(ctx context.Context, req proto.Typed, reply any) error {
 		return c.Err()
 	case <-ctx.Done():
 		forget()
+		if t := req.Type(); t == TypeSend || t == TypeSwitch {
+			go c.cancel(id)
+		}
 		return ctx.Err()
 	}
+}
+
+// cancelWait bounds the write of an ai.cancel: a host that has not read
+// it by then is not reading at all, and the connection is closed.
+const cancelWait = 5 * time.Second
+
+// cancel sends ai.cancel for the request id under a fresh id whose reply
+// nobody waits for: read drops a reply without a caller.
+func (c *Client) cancel(id uint64) {
+	ctx, stop := context.WithTimeout(context.Background(), cancelWait)
+	defer stop()
+	c.mu.Lock()
+	c.next++
+	cid := c.next
+	c.mu.Unlock()
+	c.write(ctx, proto.Request(cid, Cancel{Request: id}))
+}
+
+// longAgo is a write deadline in the past: it makes a write that blocks
+// return at once.
+var longAgo = time.Unix(1, 0)
+
+// write writes m once no other message is being written, waiting for that
+// and for the write itself no longer than ctx lasts. A write that ctx cut
+// short after some of the frame went out has left the stream without a
+// frame boundary, so the connection is closed then; one that wrote nothing
+// leaves the connection as it was. A connection that cannot be written to
+// otherwise is over, whether its reader has seen the end yet or not, and
+// is closed too. Every error but the end of ctx is ErrClosed.
+func (c *Client) write(ctx context.Context, m proto.Msg) error {
+	select {
+	case c.wsem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.done:
+		return c.Err()
+	}
+	defer func() { <-c.wsem }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	fired := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		c.conn.SetWriteDeadline(longAgo)
+		close(fired)
+	})
+	w := &countWriter{w: c.conn}
+	err := proto.WriteMsg(w, m)
+	if !stop() {
+		// ctx ended during the write: the deadline it set is undone for
+		// the next writer, once it is set.
+		<-fired
+		c.conn.SetWriteDeadline(time.Time{})
+		if err != nil && w.n == 0 {
+			return ctx.Err()
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, proto.ErrTooLarge) || errors.Is(err, proto.ErrMalformed) {
+		return err // nothing was written
+	}
+	c.conn.Close()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return fmt.Errorf("%w: %v", ErrClosed, err)
+}
+
+// countWriter counts the bytes written through it.
+type countWriter struct {
+	w io.Writer
+	n int
+}
+
+func (w *countWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	w.n += n
+	return n, err
 }
 
 // Hello says hello as a view and returns the host's welcome.
@@ -679,6 +937,25 @@ func (c *Client) HelloTool(ctx context.Context, credential string) (Welcome, err
 func (c *Client) Tool(ctx context.Context, t Tool) (ToolReply, error) {
 	var r ToolReply
 	err := c.Call(ctx, t, &r)
+	return r, err
+}
+
+// ErrTurnUnsupported is what Turn returns, together with the host's
+// *Error, when the host is older than ai.turn and answers it with the
+// code unsupported: the caller says that the host cannot tell, rather
+// than that the turn is unknown.
+var ErrTurnUnsupported = errors.New("wire: the host is older than ai.turn and cannot tell how a turn stands")
+
+// Turn returns how the turn of ref stands, "" for the latest turn. A ref
+// the host does not keep is an *Error of code CodeNoTurn; a host older
+// than ai.turn is ErrTurnUnsupported.
+func (c *Client) Turn(ctx context.Context, ref harness.TurnRef) (TurnReply, error) {
+	var r TurnReply
+	err := c.Call(ctx, Turn{Turn: ref}, &r)
+	var we *Error
+	if errors.As(err, &we) && we.Code == proto.CodeUnsupported {
+		return TurnReply{}, fmt.Errorf("%w: %w", ErrTurnUnsupported, err)
+	}
 	return r, err
 }
 
@@ -711,8 +988,9 @@ func (c *Client) Interrupt(ctx context.Context, cancelQueued bool) error {
 
 // Switch moves the conversation to another harness and returns once the
 // new harness runs. ctx bounds the wait; its deadline goes to the host as
-// WaitMS and bounds the host's wait for a running turn there, and closing
-// the client gives up a switch that still waits for one.
+// WaitMS and bounds the host's wait for a running turn there, and its end
+// sends ai.cancel (Call), which gives up a switch that still waits for one
+// while the connection goes on, as closing the client does too.
 func (c *Client) Switch(ctx context.Context, to conv.SwitchTo) error {
 	r := Switch{Harness: to.Harness, Model: to.Model, Interrupt: to.Interrupt}
 	if d, ok := ctx.Deadline(); ok {

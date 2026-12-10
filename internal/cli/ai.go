@@ -1,14 +1,28 @@
 package cli
 
 // devtools ai: a conversation with Claude Code or Codex in a full-screen
-// view (docs/ai-plan.md). In P1 the command runs the conversation's host
+// view (docs/ai-plan.md). The command runs the conversation's host
 // (internal/ai/host) and its view (internal/ai/tui) in one process: the
 // host starts the harness, holds the conversation's lock and record, and
-// the view draws it on this terminal. When the view ends (ctrl+c, ctrl+d,
-// the terminal gone) the host stops and the harness with it; devtools ai
-// resume <id> starts a new host of the same conversation later. Attaching
-// a second view to a running host, and a host that outlives its terminal,
-// are P3.
+// the view draws it on this terminal. When the view ends (ctrl+c, ctrl+d)
+// the host stops and the harness with it; devtools ai resume <id> starts a
+// new host of the same conversation later. When the terminal goes away
+// outside a devtools pane (a hangup, or EIO and EOF on the terminal), the
+// host goes headless instead: it ends the view, moves the process's
+// standard descriptors to its log and goes on until its conversation has
+// had nothing to do for its idle time; the command waits for it and prints
+// nothing to the terminal that is gone. Inside a pane the pane is closing,
+// and the host stops. devtools ai host <id> (ai_host.go) runs a host with
+// no view at all.
+//
+// devtools ai resume <id> of a conversation whose host runs already, in
+// another terminal, headless or as ai host, attaches to it instead of
+// starting a host: the view talks to that host over its endpoint
+// (wire.Remote). Ending such a view (ctrl+c, ctrl+d, the terminal gone)
+// only closes its connection; the host goes on, and the command prints
+// how to resume. A host that ends while it is viewed ends the view. A
+// conversation whose host has no endpoint (its socket path would be too
+// long) cannot be attached to and is reported open elsewhere.
 //
 // devtools ai resume without an id shows the conversation picker of the
 // view (tui.Pick) on this terminal, searching through the index with the
@@ -33,19 +47,26 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
+	aiconv "devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/host"
 	"devtools/internal/ai/index"
+	"devtools/internal/ai/spawn"
 	"devtools/internal/ai/store"
 	"devtools/internal/ai/tools"
 	"devtools/internal/ai/tui"
+	"devtools/internal/ai/wire"
 	"devtools/internal/config"
+	"devtools/internal/mux"
 	"devtools/internal/ui"
 
 	"github.com/spf13/cobra"
@@ -63,6 +84,11 @@ var aiProbeTimeout = 20 * time.Second
 // aiLogLines bounds the lines of the host's log kept while the view is on
 // the screen; they are printed after it.
 const aiLogLines = 20
+
+// aiAttachTimeout bounds the opening of a view of a running host: the
+// connection, the hello, ai.watch and the snapshot, which a live host
+// answers at once.
+const aiAttachTimeout = 10 * time.Second
 
 func aiCommand(a *app) *cobra.Command {
 	var name, model string
@@ -90,7 +116,7 @@ func aiCommand(a *app) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&name, "harness", string(harness.Claude), "the harness: claude or codex")
 	cmd.Flags().StringVar(&model, "model", "", "the model (default: the harness's own)")
-	cmd.AddCommand(aiResumeCommand(a), aiListCommand(a), aiSearchCommand(a), aiReadCommand(a), aiMCPCommand(a))
+	cmd.AddCommand(aiResumeCommand(a), aiListCommand(a), aiSearchCommand(a), aiReadCommand(a), aiMCPCommand(a), aiHostCommand(a))
 	return cmd
 }
 
@@ -98,8 +124,10 @@ func aiResumeCommand(a *app) *cobra.Command {
 	return &cobra.Command{
 		Use:   "resume [id]",
 		Short: "Resume a conversation of devtools ai, Claude Code or Codex",
-		Long: "Resume the conversation with the id, in a new view. When another devtools ai has it\n" +
-			"open, resume waits two seconds for it and then says so.\n\n" +
+		Long: "Resume the conversation with the id, in a new view. When it is running already, in\n" +
+			"another terminal or without one, the view attaches to it, and closing the view leaves\n" +
+			"it running. When another devtools ai has it open and cannot be attached to, resume\n" +
+			"waits two seconds for it and then says so.\n\n" +
 			"Without an id, choose the conversation in a picker: those of devtools ai and the\n" +
 			"sessions Claude Code and Codex keep themselves, searched as you type, in the scope\n" +
 			"tab chooses. A session of Claude Code or Codex goes on as a new conversation of\n" +
@@ -133,6 +161,10 @@ var aiTerminal = func() bool {
 // aiPick shows the conversation picker of devtools ai resume; the tests
 // replace it, to run it on pipes with a scripted search.
 var aiPick = tui.Pick
+
+// aiView shows a conversation on the terminal; the tests replace it, to
+// run the view on pipes.
+var aiView = tui.Run
 
 // aiResumePicked shows the conversation picker in the current directory
 // and resumes, or adopts, the conversation picked; a picker left with esc
@@ -215,11 +247,31 @@ func aiConfigTokens() []ui.Token {
 
 // runAI starts a host as o says and shows its conversation on this
 // terminal until the view ends; then it stops the host and says how to
-// resume. A conversation picked with /resume in the view is started the
-// same way next, after the host of the one before has stopped.
+// resume, or, when the terminal went away outside a pane, waits for the
+// headless host to end. A conversation picked with /resume in the view is
+// started the same way next, after the host of the one before has stopped.
 func (a *app) runAI(o host.Options, prompt string) error {
 	for {
-		picked, err := a.runAIOnce(o, prompt)
+		var picked *index.Result
+		attached := false
+		var err error
+		if socket, ok := aiLive(o); ok {
+			picked, attached, err = a.runAIRemote(o.ID, socket)
+		}
+		if !attached {
+			picked, err = a.runAIOnce(o, prompt)
+			// Another devtools ai started the host meanwhile, after the
+			// look above and before the wait for the lock ended: once it
+			// takes views, this one attaches to it rather than say busy.
+			var busy aiBusyError
+			if errors.As(err, &busy) {
+				if socket, ok := aiLive(o); ok {
+					if got, ok, rerr := a.runAIRemote(o.ID, socket); ok {
+						picked, err = got, rerr
+					}
+				}
+			}
+		}
 		if err != nil || picked == nil {
 			return err
 		}
@@ -227,48 +279,122 @@ func (a *app) runAI(o host.Options, prompt string) error {
 	}
 }
 
+// aiLive returns the endpoint of the host that runs the conversation o
+// resumes, when one runs and has an endpoint (store.Dir.Live); a new
+// conversation and an adoption have none.
+func aiLive(o host.Options) (string, bool) {
+	if !o.Resume || o.ID == "" || o.Adopt != nil {
+		return "", false
+	}
+	d := o.Dir
+	if d.Root() == "" {
+		var err error
+		if d, err = store.Resolve(); err != nil {
+			return "", false
+		}
+	}
+	return d.Live(o.ID)
+}
+
+// runAIRemote shows the conversation id of the host whose endpoint is
+// socket on this terminal (wire.Remote) until the view ends, and returns
+// the conversation picked with /resume, nil when none was. attached is
+// false when the view could not be opened, the host having ended or begun
+// to stop meanwhile: the caller then starts a host as when none ran.
+//
+// Ending the view closes the connection only: the host goes on, and the
+// command says so and how to resume, unless the terminal is gone. A host
+// that ends while it is viewed ends the view, which says that the
+// conversation has ended. A hangup or a SIGTERM ends the view as a
+// terminal that is gone does; inside a pane the view still reports the
+// conversation's status (OSC 7501) and its title, as every view does, so
+// the pane is an agent of the kind ai.
+func (a *app) runAIRemote(id, socket string) (picked *index.Result, attached bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), aiAttachTimeout)
+	r, err := wire.DialConversation(ctx, socket)
+	cancel()
+	if err != nil {
+		return nil, false, nil
+	}
+	defer r.Close()
+	viewCtx, endView := context.WithCancel(context.Background())
+	defer endView()
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+	var hungUp atomic.Bool
+	go func() {
+		select {
+		case s := <-sigs:
+			hungUp.Store(s == syscall.SIGHUP)
+			endView()
+		case <-viewCtx.Done():
+		}
+	}()
+	snap := r.Snapshot()
+	cwd := snap.Session.Cwd
+	view := tui.Options{
+		Conv:      r,
+		In:        terminalIn,
+		Out:       terminalOut,
+		Env:       os.Environ(),
+		Tokens:    aiConfigTokens(),
+		Place:     a.aiPlace(cwd),
+		Harnesses: aiHarnesses(nil, cwd),
+	}
+	if ix, err := a.aiIndex(); err == nil && cwd != "" {
+		view.Search = aiSearch(ix, cwd)
+		view.Scopes, view.DefaultScope = aiPickScopes(ix.Roots, cwd)
+		view.Home, _ = os.UserHomeDir()
+	}
+	aiSidebar(&view, store.Dir{})
+	res, runErr := aiView(viewCtx, view)
+	r.Close()
+	if res.Gone || hungUp.Load() {
+		return nil, true, nil
+	}
+	if res.Ended {
+		a.say(ui.AI("ended"))
+	} else {
+		a.say(ui.AI("goes-on", id))
+	}
+	fmt.Fprintln(a.stdout, ui.AI("resume-hint", id))
+	return res.Picked, true, runErr
+}
+
 // runAIOnce is one host and its view of runAI; it returns the
-// conversation picked with /resume, nil when the view ended otherwise.
+// conversation picked with /resume, nil when the view ended otherwise or
+// the host went headless and has ended since.
 func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
 	logs := &aiLog{}
 	o.Log = logs.add
 	o.InPane = host.InPane()
-	// The devtools tools of the harness run in the host, over the index of
-	// the config's workspace roots, so that a search's default scope is
-	// the conversation's worktree; without an index the host makes its own.
-	// A harnesses_list probe still running when the host has ended is
-	// cancelled and joined before this returns, so that no harness it
-	// started outlives the command.
-	if ix, err := a.aiIndex(); err == nil {
-		ts := &tools.Tools{Index: ix, Env: o.Env}
-		defer ts.Close()
-		o.Tools = ts
+	o.Launchers = []spawn.Launcher{a.aiLauncher()}
+	// A hangup outside a pane makes the host go headless: it ends the view
+	// through viewCtx and waits, bounded, for tui.Run to return, so that
+	// nothing draws on standard output once it points at the log.
+	viewCtx, endView := context.WithCancel(context.Background())
+	defer endView()
+	viewDone := make(chan struct{})
+	o.OnHeadless = func(ctx context.Context) {
+		endView()
+		select {
+		case <-viewDone:
+		case <-ctx.Done():
+		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), aiStartTimeout)
-	h, err := host.Start(ctx, o)
-	cancel()
-	name := string(o.Harness)
-	if o.Adopt != nil {
-		name = string(o.Adopt.Harness)
+	defer a.aiTools(&o)()
+	h, err := aiStart(o)
+	if err != nil {
+		return nil, err
 	}
-	if name == "" {
-		name = string(harness.Claude)
-	}
-	var busy *host.BusyError
-	switch {
-	case errors.As(err, &busy) && busy.ID == "":
-		// Another devtools ai is adopting the same session.
-		return nil, words(ui.AI("adopting", name))
-	case errors.As(err, &busy):
-		// The conversation asked for, or the one that holds the session
-		// an adoption picked.
-		return nil, words(ui.AI("busy", busy.ID))
-	case errors.Is(err, host.ErrBusy):
-		return nil, words(ui.AI("busy", o.ID))
-	case errors.Is(err, host.ErrNoRecord):
-		return nil, words(ui.AI("no-record", o.ID))
-	case err != nil:
-		return nil, words(ui.AI("not-started", name, err.Error()))
+	// The terminal went away while the host started: the host has gone
+	// headless, its standard output is the log, and no view is shown.
+	select {
+	case <-h.Headless():
+		<-h.Done()
+		return nil, nil
+	default:
 	}
 	c := h.Conversation()
 	snap := c.Snapshot()
@@ -293,7 +419,25 @@ func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
 		view.Scopes, view.DefaultScope = aiPickScopes(ix.Roots, cwd)
 		view.Home, _ = os.UserHomeDir()
 	}
-	res, runErr := tui.Run(context.Background(), view)
+	aiSidebar(&view, o.Dir)
+	res, runErr := aiView(viewCtx, view)
+	close(viewDone)
+	// The terminal is gone outside a pane: the view may have seen its EIO
+	// or EOF before the hangup's signal reached the host, so the host is
+	// told here too, and once headless it is waited for. Nothing is
+	// printed: the terminal is gone, and standard output is the log.
+	headless := false
+	select {
+	case <-h.Headless():
+		headless = true
+	default:
+		headless = res.Gone && !o.InPane
+	}
+	if headless {
+		h.GoHeadless()
+		<-h.Done()
+		return nil, nil
+	}
 	h.Stop()
 	<-h.Done()
 	for _, line := range logs.lines() {
@@ -308,6 +452,158 @@ func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
 	fmt.Fprintln(a.stdout, ui.AI("resume-hint", h.ID()))
 	return res.Picked, runErr
 }
+
+// aiSidebar gives a view its children sidebar: the live children of its
+// conversation, and of every child it shows in place, from the records of
+// the state directory d (the resolved one when d is zero), and their
+// attach over each child's endpoint. A state directory that cannot be
+// resolved leaves the view without a sidebar.
+func aiSidebar(view *tui.Options, d store.Dir) {
+	if d.Root() == "" {
+		var err error
+		if d, err = store.Resolve(); err != nil {
+			return
+		}
+	}
+	view.Children = aiChildren(d)
+	view.Attach = aiAttach(d)
+}
+
+// aiChildren lists the live children of a conversation for the sidebar
+// (store.Dir.LiveChildren): each one's harness, last status and title
+// from its record. Each poll reads only the run files and the records of
+// live hosts, within the store's bounds, and stops with ctx's error once
+// ctx is done, looking at it before each file it reads; none of those
+// reads blocks on a foreign file.
+func aiChildren(d store.Dir) tui.ChildrenFunc {
+	return func(ctx context.Context, parent string) ([]tui.Child, error) {
+		live, err := d.LiveChildren(ctx, parent)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]tui.Child, 0, len(live))
+		for _, c := range live {
+			r := c.Record
+			kid := tui.Child{ID: r.ID, Status: aiconv.Status(r.StatusLast), Title: r.Title}
+			if last, ok := r.Last(); ok {
+				kid.Harness = last.Harness
+			}
+			out = append(out, kid)
+		}
+		return out, nil
+	}
+}
+
+// aiAttach opens the conversation of a child for the sidebar: a remote
+// conversation over the endpoint of its live host (store.Dir.Live,
+// wire.DialConversation), bounded by ctx and by aiAttachTimeout. A child
+// whose host has gone, or has no endpoint, cannot be opened.
+func aiAttach(d store.Dir) tui.AttachFunc {
+	return func(ctx context.Context, id string) (aiconv.Conversation, error) {
+		socket, ok := d.Live(id)
+		if !ok {
+			return nil, errors.New(ui.AI("not-attachable", id))
+		}
+		ctx, cancel := context.WithTimeout(ctx, aiAttachTimeout)
+		defer cancel()
+		r, err := wire.DialConversation(ctx, socket)
+		if err != nil {
+			return nil, err
+		}
+		return r, nil
+	}
+}
+
+// aiTools gives the host of o the devtools tools of its harness, run in
+// the host over the index of the config's workspace roots, so that a
+// search's default scope is the conversation's worktree; without an index
+// the host makes its own. A spawn tries o.Launchers before the headless
+// launcher, under the limits of the config's ai-spawn line, which o.Limits
+// holds too. The function it returns is deferred by the caller until the
+// host has ended: it cancels and joins a harnesses_list probe still
+// running, so that no harness it started outlives the command.
+func (a *app) aiTools(o *host.Options) (closeTools func()) {
+	o.Limits = aiLimits()
+	ix, err := a.aiIndex()
+	if err != nil {
+		return func() {}
+	}
+	launchers := o.Launchers
+	ts := &tools.Tools{
+		Index: ix, Env: o.Env, Dir: o.Dir, Limits: o.Limits,
+		Launchers: func() []spawn.Launcher { return launchers },
+	}
+	o.Tools = ts
+	return ts.Close
+}
+
+// aiLimits are the limits on spawned conversations of this machine with
+// the config's ai-spawn line in place; a config that cannot be read gives
+// the defaults, as the commands that need it say why themselves.
+func aiLimits() spawn.Limits {
+	cfg, err := loadConfig()
+	if err != nil {
+		return spawn.Current(nil)
+	}
+	return spawn.Current(cfg.AISpawn)
+}
+
+// aiStart starts a host as o says, within aiStartTimeout, and words the
+// errors of its start for the person.
+func aiStart(o host.Options) (*host.Host, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), aiStartTimeout)
+	h, err := host.Start(ctx, o)
+	cancel()
+	name := string(o.Harness)
+	if o.Adopt != nil {
+		name = string(o.Adopt.Harness)
+	}
+	if name == "" {
+		name = string(harness.Claude)
+	}
+	var busy *host.BusyError
+	switch {
+	case errors.As(err, &busy) && busy.ID == "":
+		// Another devtools ai is adopting the same session.
+		return nil, words(ui.AI("adopting", name))
+	case errors.As(err, &busy) && busy.ID == o.ID:
+		return nil, aiBusy(o)
+	case errors.As(err, &busy):
+		// The conversation that holds the session an adoption picked.
+		return nil, words(ui.AI("busy", busy.ID))
+	case errors.Is(err, host.ErrBusy):
+		return nil, aiBusy(o)
+	case errors.Is(err, host.ErrNoRecord):
+		return nil, words(ui.AI("no-record", o.ID))
+	case err != nil:
+		return nil, words(ui.AI("not-started", name, err.Error()))
+	}
+	return h, nil
+}
+
+// aiBusy words the refusal of the conversation o resumes, open in
+// another devtools ai after the wait for its lock: one whose host runs
+// without an endpoint cannot be attached to, and is said to be so;
+// another is open elsewhere, a host that may be about to stop or that
+// started after the look for an endpoint.
+func aiBusy(o host.Options) error {
+	d := o.Dir
+	if d.Root() == "" {
+		d, _ = store.Resolve()
+	}
+	if d.Root() != "" {
+		if r, ok := d.LiveRun(o.ID); ok && r.Socket == "" {
+			return words(ui.AI("busy-no-endpoint", o.ID))
+		}
+	}
+	return aiBusyError{words(ui.AI("busy", o.ID))}
+}
+
+// aiBusyError is the refusal of a conversation open elsewhere whose host
+// may have an endpoint by now: runAI looks for it once more.
+type aiBusyError struct{ error }
+
+func (e aiBusyError) Unwrap() error { return e.error }
 
 // aiHarnesses is the view's Options.Harnesses: it probes Claude Code and
 // Codex in parallel through tools.ProbeHarnesses, as harnesses_list does,
@@ -402,4 +698,93 @@ func (l *aiLog) lines() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]string(nil), l.l...)
+}
+
+// aiMuxLauncher is the multiplexer as a launcher of spawned conversations
+// (spawn.Launcher; section 6 of docs/ai-plan.md, "mux" and "CLI"): the
+// adapter of mux.Multiplexer.Launch, here because internal/ai may not
+// import mux or backend (import rule 14). It chooses the backend late, as
+// cmd.work does: when a conversation spawns, with the environment and
+// config of that moment (selectMultiplexer), never when devtools ai
+// starts, so that devtools ai itself needs no multiplexer. A backend
+// without ai-launch, a devtools server that does not announce it or whose
+// panes keep their conversations in another state directory than the
+// spawner's, and a multiplexer that cannot be selected at all are not
+// ready, and the spawn
+// goes on to the headless launcher before anything is written;
+// *mux.ErrUnsupported becomes spawn.ErrUnsupported.
+type aiMuxLauncher struct {
+	open func() (mux.Multiplexer, error)
+
+	mu sync.Mutex
+	m  mux.Multiplexer // the backend Ready found ready, which Launch uses
+}
+
+// aiLauncher returns the multiplexer launcher of this command.
+func (a *app) aiLauncher() *aiMuxLauncher {
+	return &aiMuxLauncher{open: func() (mux.Multiplexer, error) {
+		m, _, err := a.selectMultiplexer()
+		return m, err
+	}}
+}
+
+var _ spawn.Launcher = (*aiMuxLauncher)(nil)
+
+// Name is the backend's name once Ready has chosen one, else multiplexer.
+func (l *aiMuxLauncher) Name() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.m != nil {
+		return string(l.m.Name())
+	}
+	return "multiplexer"
+}
+
+// Ready selects and opens the backend, and is nil when it has ai-launch
+// and its server announces it now for the state directory d (CanLaunch, a
+// hello and nothing more).
+func (l *aiMuxLauncher) Ready(ctx context.Context, d store.Dir) error {
+	m, err := l.open()
+	if err != nil {
+		return err
+	}
+	if err := mux.Need(m, mux.CapAILaunch); err != nil {
+		return aiLaunchError(err)
+	}
+	if err := m.CanLaunch(ctx, d.Root()); err != nil {
+		return aiLaunchError(err)
+	}
+	l.mu.Lock()
+	l.m = m
+	l.mu.Unlock()
+	return nil
+}
+
+// Launch opens the conversation's pane through the backend Ready chose,
+// or one selected now when Ready was not asked.
+func (l *aiMuxLauncher) Launch(ctx context.Context, d store.Dir, dir, id string, where spawn.Placement) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	l.mu.Lock()
+	m := l.m
+	l.mu.Unlock()
+	if m == nil {
+		var err error
+		if m, err = l.open(); err != nil {
+			return "", err
+		}
+	}
+	pane, err := m.Launch(ctx, dir, id, mux.Placement(where), d.Root())
+	return pane, aiLaunchError(err)
+}
+
+// aiLaunchError is err with *mux.ErrUnsupported turned into
+// spawn.ErrUnsupported, keeping its text.
+func aiLaunchError(err error) error {
+	var u *mux.ErrUnsupported
+	if errors.As(err, &u) {
+		return fmt.Errorf("%w: %v", spawn.ErrUnsupported, u)
+	}
+	return err
 }

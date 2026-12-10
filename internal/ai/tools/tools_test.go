@@ -17,16 +17,20 @@ import (
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/index"
 	"devtools/internal/ai/store"
+	"devtools/internal/ai/wire"
 	"devtools/internal/testkit"
 )
 
 // The test binary is fake-claude and fake-codex too, for the probes of
-// harnesses_list; and HOME is an empty directory of its own, so that
-// nothing that slips through finds the developer's ~/.claude.
+// harnesses_list, and the host of a spawned conversation when testkit's
+// variable names helperChild (spawn_test.go); and HOME is an empty
+// directory of its own, so that nothing that slips through finds the
+// developer's ~/.claude.
 func TestMain(m *testing.M) {
 	if run, ok := aitest.Fakes()[filepath.Base(os.Args[0])]; ok {
 		os.Exit(run(os.Args[1:]))
 	}
+	testkit.RunHelper()
 	home, err := os.MkdirTemp("", "tools-home-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -162,7 +166,7 @@ func TestUnknownFieldsAreRefused(t *testing.T) {
 			t.Errorf("%s %s = %v, want ErrBadArguments", c.name, c.args, err)
 		}
 	}
-	if _, err := w.run(w.plain, "conversation_spawn", `{}`); !errors.Is(err, ErrUnknownTool) {
+	if _, err := w.run(w.plain, "conversation_send", `{}`); !errors.Is(err, ErrUnknownTool) {
 		t.Errorf("an unknown tool = %v", err)
 	}
 	// The schemas say the same: no tool takes a field it does not name.
@@ -644,4 +648,66 @@ func (d *slowDriver) Probe(ctx context.Context, sp harness.Spawner) (harness.Inf
 	time.Sleep(200 * time.Millisecond)
 	close(d.returned)
 	return harness.Info{}, ctx.Err()
+}
+
+func TestTheToolsAreTheSixOfSectionSevenAndOnlyTheSpawnWrites(t *testing.T) {
+	var names []string
+	for _, s := range Specs() {
+		names = append(names, s.Name)
+		if s.ReadOnly != (s.Name != NameSpawn) {
+			t.Errorf("%s is marked read-only %v", s.Name, s.ReadOnly)
+		}
+		if len(s.Description) < 200 {
+			t.Errorf("the description of %s is too short to be found by a search: %q", s.Name, s.Description)
+		}
+	}
+	want := []string{NameSearch, NameRead, NameHarnesses, NameSpawn, NameStatus, NameWait}
+	if strings.Join(names, " ") != strings.Join(want, " ") {
+		t.Fatalf("the tools are %v, want %v", names, want)
+	}
+}
+
+func TestAWaitOfSixteenLongAnswersIsCutToFitTheWire(t *testing.T) {
+	// Sixteen conversations at their bounds, in bytes JSON spells in six:
+	// a final message of wire.FinalMax and a question cut by CutPending.
+	long := strings.Repeat("\x01", wire.FinalMax)
+	var qs []harness.Question
+	for i := range 8 {
+		var opts []harness.Option
+		for range 8 {
+			opts = append(opts, harness.Option{Label: long, Description: long})
+		}
+		qs = append(qs, harness.Question{ID: fmt.Sprint(i), Header: long, Text: long, Options: opts})
+	}
+	pending := wire.CutPending(harness.Request{Kind: harness.RequestQuestion, Title: long, Text: long, Questions: qs})
+	out := waitOutput{Until: untilDone, Machine: "box-1", Untrusted: true}
+	for range maxWaitRefs {
+		final, cut := wire.CutFinal(long)
+		p := pending
+		out.Conversations = append(out.Conversations, turnJSON{
+			Ref: refJSON{Source: sourceDevtools, ID: store.NewID()}, Status: statusNeedsYou, Turn: "turn-1",
+			FinalMessage: final, FinalTruncated: cut, PendingQuestion: &p, Live: true, Machine: "box-1",
+		})
+	}
+	if n, err := resultSize(Result{Value: out}); err != nil || n <= MaxResult/2 {
+		t.Fatalf("the uncut value is %d bytes (%v): the test does not pass the bound", n, err)
+	}
+	res, err := fitWait("Waited.", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := resultSize(res); err != nil || n > MaxResult {
+		t.Fatalf("the fitted result is %d bytes (%v), more than %d", n, err, MaxResult)
+	}
+	got := res.Value.(waitOutput)
+	for _, c := range got.Conversations {
+		if !c.FinalTruncated || c.PendingQuestion == nil || !c.PendingQuestion.Truncated || c.Note == "" || c.Status != statusNeedsYou {
+			t.Fatalf("a cut conversation is %+v", c)
+		}
+	}
+	// A result that fits is not cut.
+	small := waitOutput{Until: untilDone, Conversations: []turnJSON{{Status: statusIdle, FinalMessage: "done"}}}
+	if res, err := fitWait("Waited.", small); err != nil || res.Value.(waitOutput).Conversations[0].Note != "" {
+		t.Fatalf("a small result = %+v, %v", res.Value, err)
+	}
 }

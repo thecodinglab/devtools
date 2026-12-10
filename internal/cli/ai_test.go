@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"devtools/internal/ai/aitest"
+	aiconv "devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/host"
 	"devtools/internal/ai/index"
@@ -69,6 +71,106 @@ func TestAiResumeRefusesAnInvalidId(t *testing.T) {
 	}
 }
 
+func TestAiHostRefusesAnInvalidId(t *testing.T) {
+	d := aiState(t)
+	for _, id := range []string{"not-an-id", "../../etc/passwd", "0B1E5A8C-3F1D-4C2E-9A7B-1C2D3E4F5A6B"} {
+		r := runCommand("ai", "host", id)
+		if r.code != 1 || strings.TrimSpace(r.stderr) != ui.AI("not-an-id", id) || r.stdout != "" {
+			t.Errorf("ai host %q = %d, stdout %q, stderr %q", id, r.code, r.stdout, r.stderr)
+		}
+	}
+	if r := runCommand("ai", "host"); r.code == 0 || !strings.Contains(r.stderr, "usage: devtools ai host <id>") {
+		t.Errorf("ai host without an id = %d, stderr %q", r.code, r.stderr)
+	}
+	// It refuses before it moves its descriptors or starts anything:
+	// neither a log nor a conversation was written.
+	if _, err := os.Stat(d.Logs()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the log directory is there: %v", err)
+	}
+	if entries, _ := filepath.Glob(filepath.Join(d.Conversations(), "*")); len(entries) != 0 {
+		t.Fatalf("the state directory holds %q", entries)
+	}
+}
+
+func TestAiHostResumesAConversationWithoutAView(t *testing.T) {
+	w := newAIWorld(t)
+	aitest.Link(t, w.bin)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	devtools := filepath.Join(w.bin, "devtools")
+	if err := os.Symlink(exe, devtools); err != nil {
+		t.Fatal(err)
+	}
+	// fake-claude answers initialize and exits: the harness ends by itself,
+	// and the host with it.
+	raw, err := os.ReadFile(aiFakeClaudeIdle(t, w.base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(w.base, "claude-exits.ndjson")
+	aiWrite(t, transcript, strings.Replace(string(raw), `# {"eof":true}`+"\n", "", 1))
+	fakeLog := filepath.Join(w.base, "fake.log")
+	t.Cleanup(func() {
+		if got := aitest.FakeLog(t, fakeLog); got != "" {
+			t.Errorf("fake-claude failed:\n%s", got)
+		}
+	})
+	id := w.record(w.main, "without a view", store.Segment{Harness: harness.Claude, HarnessSession: store.NewID()})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, devtools, "ai", "host", id)
+	cmd.Dir = w.plain
+	cmd.Env = append(os.Environ(), aitest.TranscriptVar(harness.Claude)+"="+transcript, aitest.LogVar+"="+fakeLog,
+		"DEVTOOLS_INHIBIT_SLEEP=0", "GORACE=atexit_sleep_ms=0")
+	var stdout, stderr lockedBuffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("ai host %s: %v; stderr %q", id, err, stderr.String())
+	}
+	// Everything went to the log: the descriptors moved before anything
+	// was written.
+	if stdout.String() != "" || stderr.String() != "" {
+		t.Fatalf("ai host wrote stdout %q, stderr %q", stdout.String(), stderr.String())
+	}
+	log := w.state.LogPath(id)
+	fi, err := os.Stat(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the log has mode %v", fi.Mode().Perm())
+	}
+	b, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{id + " runs headless, logging to " + log, ui.AI("no-view", id), ui.AI("ended"), ui.AI("resume-hint", id)} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("the log lacks %q:\n%s", want, b)
+		}
+	}
+	// The conversation was resumed, not made anew: its record ran one more
+	// generation, in its own directory, and the host left nothing running.
+	r, err := w.state.ReadRecord(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.EndpointGen != 1 || r.Cwd != w.main || r.Title != "without a view" {
+		t.Fatalf("the record after ai host is %+v", r)
+	}
+	if runs, err := w.state.RunFiles(id); err != nil || len(runs) != 0 {
+		t.Fatalf("the host left run files %+v (%v)", runs, err)
+	}
+	lock, err := w.state.LockWait(id, 0)
+	if err != nil {
+		t.Fatalf("the host kept the lock: %v", err)
+	}
+	lock.Release()
+}
+
 func TestAiResumeReportsABusyConversationAfterTwoSeconds(t *testing.T) {
 	d := aiState(t)
 	aiTerminalPTY(t)
@@ -87,6 +189,161 @@ func TestAiResumeReportsABusyConversationAfterTwoSeconds(t *testing.T) {
 	}
 	if took < store.ResumeWait || took > store.ResumeWait+5*time.Second {
 		t.Fatalf("ai resume said busy after %v, want after %v", took, store.ResumeWait)
+	}
+}
+
+func TestAiResumeOfAConversationWithoutEndpointStillWaitsTwoSeconds(t *testing.T) {
+	d := aiState(t)
+	aiTerminalPTY(t)
+	id := store.NewID()
+	lock, err := d.Lock(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Release()
+	start, err := platform.StartTime(os.Getpid())
+	if err != nil {
+		t.Skipf("no start time of this process: %v", err)
+	}
+	t.Cleanup(func() { d.RemoveRunFile(os.Getpid()) })
+	resume := func(want string) {
+		t.Helper()
+		began := time.Now()
+		r := runCommand("ai", "resume", id)
+		took := time.Since(began)
+		if r.code != 1 || strings.TrimSpace(r.stderr) != want {
+			t.Fatalf("ai resume = %d, stdout %q, stderr %q, want %q", r.code, r.stdout, r.stderr, want)
+		}
+		if took < store.ResumeWait || took > store.ResumeWait+5*time.Second {
+			t.Fatalf("ai resume said busy after %v, want after %v", took, store.ResumeWait)
+		}
+	}
+
+	// A live host whose socket is gone (it removes it first when it
+	// stops) has no endpoint: resume waits for its lock as for any other.
+	sock := filepath.Join(d.Run(), store.SocketName(store.Key(id), 1))
+	if err := d.WriteRunFile(os.Getpid(), store.RunFile{ID: id, Key: store.Key(id), Gen: 1, Socket: sock, HostStart: start}); err != nil {
+		t.Fatal(err)
+	}
+	resume(ui.AI("busy", id))
+
+	// A live host that never had one (its socket path would be too long)
+	// is waited for too, and then said not to be attachable.
+	if err := d.WriteRunFile(os.Getpid(), store.RunFile{ID: id, Key: store.Key(id), Gen: 1, HostStart: start}); err != nil {
+		t.Fatal(err)
+	}
+	resume(ui.AI("busy-no-endpoint", id))
+}
+
+// scriptView makes devtools ai run its view on pipes at 80x24, with a
+// terminal as far as the command can tell: once the view shows text, it
+// calls then, which may type keys into the view. It records the
+// conversation the view was given.
+func scriptView(t *testing.T, text string, then func(typing io.Writer)) *aiconv.Conversation {
+	t.Helper()
+	shown := new(aiconv.Conversation)
+	savedTerminal, savedView := aiTerminal, aiView
+	t.Cleanup(func() { aiTerminal, aiView = savedTerminal, savedView })
+	aiTerminal = func() bool { return true }
+	aiView = func(ctx context.Context, o tui.Options) (tui.Result, error) {
+		*shown = o.Conv
+		in, typing := io.Pipe()
+		defer typing.Close()
+		out := &pickerOutput{}
+		o.In, o.Out, o.Width, o.Height = in, out, 80, 24
+		go func() {
+			deadline := time.Now().Add(10 * time.Second)
+			for !out.has(text) {
+				if time.Now().After(deadline) {
+					t.Errorf("the view never showed %q", text)
+					typing.Close()
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			then(typing)
+		}()
+		return tui.Run(ctx, o)
+	}
+	return shown
+}
+
+func TestAiResumeAttachesToALiveHostAndLeavesItRunning(t *testing.T) {
+	w := newAIWorld(t)
+	h, _ := aiHostOnFakeClaude(t, w, nil)
+	shown := scriptView(t, ui.AI("placeholder"), func(typing io.Writer) { io.WriteString(typing, "\x04") })
+
+	r := runCommand("ai", "resume", h.ID())
+	if r.code != 0 || r.stdout != ui.AI("resume-hint", h.ID())+"\n" || strings.TrimSpace(r.stderr) != ui.AI("goes-on", h.ID()) {
+		t.Fatalf("ai resume of a running conversation = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	if _, ok := (*shown).(*wire.Remote); !ok {
+		t.Fatalf("the view showed %T, not the running host's conversation", *shown)
+	}
+	// The host goes on: it still answers, and nothing else started.
+	select {
+	case <-h.Done():
+		t.Fatal("the host ended with the view")
+	case <-time.After(100 * time.Millisecond):
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cl, err := wire.Dial(ctx, h.Socket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	if _, err := cl.Hello(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := cl.State(ctx); err != nil || st.State.ID != h.ID() || st.State.Status != aiconv.Idle {
+		t.Fatalf("after the view the host answers %+v, %v", st.State, err)
+	}
+	if runs, err := w.state.RunFiles(h.ID()); err != nil || len(runs) != 1 || runs[0].Pid != os.Getpid() {
+		t.Fatalf("the run files of the conversation are %+v (%v)", runs, err)
+	}
+}
+
+func TestAiResumeAttachesToAHostThatBeginsToTakeViewsDuringItsWaitForTheLock(t *testing.T) {
+	w := newAIWorld(t)
+	h, _ := aiHostOnFakeClaude(t, w, nil)
+	shown := scriptView(t, ui.AI("placeholder"), func(typing io.Writer) { io.WriteString(typing, "\x04") })
+
+	// The host has not published its endpoint yet when resume looks for
+	// it, and does so while resume waits for the lock.
+	run := w.state.RunPath(os.Getpid())
+	aside := run + ".aside"
+	if err := os.Rename(run, aside); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Rename(aside, run) })
+	go func() {
+		time.Sleep(store.ResumeWait / 4)
+		os.Rename(aside, run)
+	}()
+
+	r := runCommand("ai", "resume", h.ID())
+	if r.code != 0 || r.stdout != ui.AI("resume-hint", h.ID())+"\n" || strings.TrimSpace(r.stderr) != ui.AI("goes-on", h.ID()) {
+		t.Fatalf("ai resume of a conversation whose host began to take views = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	if _, ok := (*shown).(*wire.Remote); !ok {
+		t.Fatalf("the view showed %T, not the running host's conversation", *shown)
+	}
+	select {
+	case <-h.Done():
+		t.Fatal("the host ended with the view")
+	default:
+	}
+}
+
+func TestAiResumeOfAHostThatEndsWhileViewedSaysItEnded(t *testing.T) {
+	w := newAIWorld(t)
+	h, _ := aiHostOnFakeClaude(t, w, nil)
+	scriptView(t, ui.AI("placeholder"), func(io.Writer) { h.Stop() })
+
+	r := runCommand("ai", "resume", h.ID())
+	if r.code != 0 || r.stdout != ui.AI("resume-hint", h.ID())+"\n" || strings.TrimSpace(r.stderr) != ui.AI("ended") {
+		t.Fatalf("ai resume of a conversation that ended while viewed = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
 	}
 }
 
@@ -1062,13 +1319,19 @@ func TestAiMcpServesTheToolsWithoutACredential(t *testing.T) {
 			} `json:"annotations"`
 		} `json:"tools"`
 	}
-	if err := json.Unmarshal(call("tools/list", `{}`, false), &list); err != nil || len(list.Tools) != 3 {
+	if err := json.Unmarshal(call("tools/list", `{}`, false), &list); err != nil || len(list.Tools) != 6 {
 		t.Fatalf("tools/list = %+v, %v", list, err)
 	}
+	var names []string
 	for _, tool := range list.Tools {
-		if !tool.Annotations.ReadOnlyHint {
-			t.Errorf("the tool %s is not marked read-only", tool.Name)
+		names = append(names, tool.Name)
+		// Every tool only reads but the spawn, which starts a conversation.
+		if tool.Annotations.ReadOnlyHint != (tool.Name != tools.NameSpawn) {
+			t.Errorf("the tool %s is marked read-only %v", tool.Name, tool.Annotations.ReadOnlyHint)
 		}
+	}
+	if want := []string{tools.NameSearch, tools.NameRead, tools.NameHarnesses, tools.NameSpawn, tools.NameStatus, tools.NameWait}; !slices.Equal(names, want) {
+		t.Errorf("tools/list lists %v, want %v", names, want)
 	}
 
 	// The default scope is the worktree the server runs in: only the
@@ -1317,6 +1580,20 @@ func TestAiMcpWithoutAnEndpointRunsTheToolsItself(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "conversations_search runs in this process") {
 		t.Errorf("the log does not say where the tool ran:\n%s", stderr)
+	}
+	// A spawn is not: it could not be tied to the conversation, its depth
+	// and its children, and nothing is written for it.
+	raw := call("tools/call", `{"name":"conversation_spawn","arguments":{"harness":"claude","prompt":"hold"}}`, false)
+	var res struct {
+		Content []struct{ Text string } `json:"content"`
+		IsError bool                    `json:"isError"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil || !res.IsError || len(res.Content) != 1 ||
+		res.Content[0].Text != ui.AI("mcp-no-spawn", ui.AI("mcp-no-endpoint")) {
+		t.Fatalf("a spawn without an endpoint = %s", raw)
+	}
+	if list, err := w.state.SpawnSpecs(); err != nil || len(list) != 0 {
+		t.Fatalf("the refused spawn wrote the specs %v (%v)", list, err)
 	}
 }
 
@@ -1639,4 +1916,220 @@ func TestAiMcpFromTheInstalledClaudeAndCodex(t *testing.T) {
 		}
 		check(t, aiLiveCodexCalls(t, out), out)
 	})
+}
+
+// aiAsDevtools is the helper that makes this test binary devtools itself
+// when it is started by a path that does not end in devtools: the
+// headless launcher of a spawn starts os.Executable, which is the link
+// devtools on macOS but the test binary it points at on Linux.
+const aiAsDevtools = "ai-devtools"
+
+func init() {
+	testkit.RegisterHelper(aiAsDevtools, func(args []string) int { return Run(args, os.Stdout, os.Stderr) })
+}
+
+func TestAiMcpWithoutACredentialCanSpawnAChildWithNoParent(t *testing.T) {
+	// An external caller: a devtools ai mcp without a credential, as a
+	// claude or codex the user configured starts it, in main. No devtools
+	// server runs, so the child is spawned headless, as devtools ai host
+	// <id> of this test binary, on fake-claude playing a text turn.
+	w := newAIWorld(t)
+	aitest.Link(t, w.bin)
+	raw, err := os.ReadFile(filepath.Join("..", "ai", "harness", "claude", "testdata", "text-turn.ndjson"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	transcript := filepath.Join(w.base, "claude.ndjson")
+	aiWrite(t, transcript, string(raw))
+	log := filepath.Join(w.base, "fake.log")
+	t.Cleanup(func() {
+		if got := aitest.FakeLog(t, log); got != "" {
+			t.Errorf("fake-claude failed:\n%s", got)
+		}
+	})
+	_, helper := testkit.HelperCommand(aiAsDevtools)
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, aiCredVar+"=") {
+			env = append(env, kv)
+		}
+	}
+	env = append(append(env, helper...), aitest.TranscriptVar(harness.Claude)+"="+transcript, aitest.LogVar+"="+log, "GORACE=atexit_sleep_ms=0")
+	call, _, _, stderr := aiMCPProcess(t, w.bin, w.main, env)
+	call("initialize", `{"protocolVersion":"2025-11-25"}`, false)
+
+	prompt := "Reply with exactly the word pong and nothing else."
+	text, sc := toolText(t, call("tools/call", `{"name":"conversation_spawn","arguments":{"harness":"claude","prompt":"`+prompt+`"}}`, false))
+	ref, _ := sc["ref"].(map[string]any)
+	id, _ := ref["id"].(string)
+	if !store.Valid(id) {
+		t.Fatalf("the spawn returned %v\n%s\nstderr:\n%s", sc, text, stderr)
+	}
+	t.Cleanup(func() {
+		r, ok := w.state.LiveRun(id)
+		if !ok {
+			return
+		}
+		syscall.Kill(r.Pid, syscall.SIGTERM)
+		testkit.Eventually(t, 10*time.Second, "the end of the spawned conversation", func() bool {
+			start, err := platform.StartTime(r.Pid)
+			return err != nil || start != r.HostStart
+		})
+	})
+	if ref["source"] != "devtools" || sc["launcher"] != "headless" || sc["pane"] != "" || sc["depth"] != float64(1) || sc["turn"] == "" || sc["machine"] == "" {
+		t.Fatalf("the spawn returned %v", sc)
+	}
+	// The child records no parent: the caller is no conversation.
+	rec, err := w.state.ReadRecord(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Origin != store.OriginSpawn || rec.Parent != "" || rec.Depth != 1 || rec.Cwd != w.main || string(rec.SpawnTurn) != sc["turn"] {
+		t.Fatalf("the child's record says %+v", rec)
+	}
+	// The caller waits for the turn and reads its answer.
+	args, _ := json.Marshal(map[string]any{"refs": []any{ref}, "until": "done", "timeout_s": 30})
+	text, sc = toolText(t, call("tools/call", `{"name":"conversation_wait","arguments":`+string(args)+`}`, false))
+	convs, _ := sc["conversations"].([]any)
+	if len(convs) != 1 || sc["timed_out"] != false {
+		t.Fatalf("the wait returned %v", sc)
+	}
+	got := convs[0].(map[string]any)
+	if got["status"] != "idle" || got["final_message"] != "pong" || got["turn"] != string(rec.SpawnTurn) || got["live"] != true {
+		t.Fatalf("the wait returned %v\n%s", got, text)
+	}
+}
+
+func TestTheViewOfAConversationListsItsLiveChildrenAndAttachesToThem(t *testing.T) {
+	w := newAIWorld(t)
+	h, _ := aiHostOnFakeClaude(t, w, nil)
+	// A child of the running conversation, whose host is a live process
+	// of the test's (its parent, with the start time the host would have
+	// recorded), and one whose host has gone.
+	up := os.Getppid()
+	upStart, err := platform.StartTime(up)
+	if err != nil {
+		t.Skipf("no start time of the parent process: %v", err)
+	}
+	now := w.tick()
+	child, gone := store.NewID(), store.NewID()
+	for _, id := range []string{child, gone} {
+		r := &store.Record{ID: id, Parent: h.ID(), Depth: 1, Title: "Write the release notes", Origin: store.OriginSpawn,
+			Created: now, Updated: now, StatusLast: "blocked", Segments: []store.Segment{{Harness: harness.Codex}}}
+		if err := w.state.WriteRecord(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.state.WriteRunFile(up, store.RunFile{ID: child, Key: store.Key(child), Gen: 1, HostStart: upStart}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.state.WriteRunFile(1<<30, store.RunFile{ID: gone, Key: store.Key(gone), Gen: 1, HostStart: upStart}); err != nil {
+		t.Fatal(err)
+	}
+
+	// devtools ai resume of the running conversation gives its view the
+	// sidebar.
+	savedTerminal, savedView := aiTerminal, aiView
+	t.Cleanup(func() { aiTerminal, aiView = savedTerminal, savedView })
+	aiTerminal = func() bool { return true }
+	var view tui.Options
+	var snapID string
+	aiView = func(ctx context.Context, o tui.Options) (tui.Result, error) {
+		view, snapID = o, o.Conv.Snapshot().ID
+		return tui.Result{}, nil
+	}
+	if r := runCommand("ai", "resume", h.ID()); r.code != 0 {
+		t.Fatalf("ai resume = %d, stderr %q", r.code, r.stderr)
+	}
+	if view.Children == nil || view.Attach == nil {
+		t.Fatal("the view of a running conversation has no sidebar")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if snapID != h.ID() {
+		t.Fatalf("the view's conversation has the id %q, want %s", snapID, h.ID())
+	}
+	kids, err := view.Children(ctx, snapID)
+	want := []tui.Child{{ID: child, Harness: harness.Codex, Status: aiconv.Blocked, Title: "Write the release notes"}}
+	if err != nil || !slices.Equal(kids, want) {
+		t.Fatalf("Children = %+v, %v; want %+v", kids, err, want)
+	}
+
+	// Attach opens a conversation over its endpoint, and refuses one
+	// without a live endpoint.
+	c, err := view.Attach(ctx, h.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, ok := c.(*wire.Remote)
+	if !ok || r.Snapshot().ID != h.ID() {
+		t.Fatalf("Attach opened %T", c)
+	}
+	r.Close()
+	if c, err := view.Attach(ctx, child); err == nil || c != nil || !strings.Contains(err.Error(), ui.AI("not-attachable", child)) {
+		t.Fatalf("Attach of a child without an endpoint = %v, %v", c, err)
+	}
+	// The host goes on after its view's attach closed.
+	select {
+	case <-h.Done():
+		t.Fatal("the host ended with the attach")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// A canceled poll lists nothing.
+	done, stop := context.WithCancel(context.Background())
+	stop()
+	if _, err := aiChildren(w.state)(done, h.ID()); err == nil {
+		t.Fatal("a canceled poll listed the children")
+	}
+}
+
+func TestTheViewOfAConversationThisCommandRunsHasTheSidebarToo(t *testing.T) {
+	w := newAIWorld(t)
+	aitest.Link(t, w.bin)
+	fakeLog := filepath.Join(w.base, "fake.log")
+	t.Cleanup(func() {
+		if got := aitest.FakeLog(t, fakeLog); got != "" {
+			t.Errorf("fake-claude failed:\n%s", got)
+		}
+	})
+	t.Setenv(aitest.TranscriptVar(harness.Claude), aiFakeClaudeIdle(t, w.base))
+	t.Setenv(aitest.LogVar, fakeLog)
+	t.Setenv("DEVTOOLS_INHIBIT_SLEEP", "0")
+	id := w.record(w.main, "local", store.Segment{Harness: harness.Claude, HarnessSession: store.NewID()})
+	child := w.record(w.main, "a child")
+	r, err := w.state.ReadRecord(child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Parent = id
+	if err := w.state.WriteRecord(r); err != nil {
+		t.Fatal(err)
+	}
+
+	savedTerminal, savedView := aiTerminal, aiView
+	t.Cleanup(func() { aiTerminal, aiView = savedTerminal, savedView })
+	aiTerminal = func() bool { return true }
+	var kids []tui.Child
+	var listErr error
+	var attach tui.AttachFunc
+	var snapID string
+	aiView = func(ctx context.Context, o tui.Options) (tui.Result, error) {
+		if o.Children == nil {
+			return tui.Result{}, nil
+		}
+		// The view lists the children of its conversation's id, as
+		// its snapshot has it. The child has no live host: it is not
+		// listed.
+		snapID = o.Conv.Snapshot().ID
+		kids, listErr = o.Children(ctx, snapID)
+		attach = o.Attach
+		return tui.Result{}, nil
+	}
+	if res := runCommand("ai", "resume", id); res.code != 0 {
+		t.Fatalf("ai resume = %d, stderr %q", res.code, res.stderr)
+	}
+	if attach == nil || listErr != nil || len(kids) != 0 || snapID != id {
+		t.Fatalf("the local view's sidebar: attach %v, children of %s %+v, %v", attach != nil, snapID, kids, listErr)
+	}
 }

@@ -33,8 +33,10 @@ var (
 	_ mux.Multiplexer = (*HerdrMultiplexer)(nil)
 )
 
-// CapsOf is the static table of 5.3.10: devtools all six, tmux
-// detached-open, herdr agent-status. An unknown backend has the empty set.
+// CapsOf is the static table of 5.3.10: devtools all seven (ai-launch
+// added by P3-6 of docs/ai-plan.md: a devtools server older than ai.launch
+// is refused by Launch itself, from its welcome), tmux detached-open, herdr
+// agent-status. An unknown backend has the empty set.
 func CapsOf(b mux.Backend) mux.Caps {
 	switch b {
 	case mux.Devtools:

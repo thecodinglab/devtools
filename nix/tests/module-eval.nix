@@ -8,7 +8,15 @@
 #   nix eval --impure --expr '(import ./nix/tests/module-eval.nix {
 #     settings = { enable = true; multiplexer = "screen"; }; }).text'
 #
-# fails with the type error of the enum.
+# fails with the type error of the enum, and
+#
+#   nix eval --impure --expr '(import ./nix/tests/module-eval.nix {
+#     settings = { enable = true;
+#       ai.spawn = { depth = 4; perConversation = 16; perMachine = 32; }; }; }).text'
+#
+# gives "ai-spawn 4 16 32\n" (a depth of 17, or a limit of 0, is a type
+# error of the bounded integer); perMinute = 2 adds a fourth number,
+# "ai-spawn 4 16 32 2\n".
 { settings
 , system ? builtins.currentSystem
 , flake ? builtins.getFlake (toString ../..)

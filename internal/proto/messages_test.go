@@ -287,6 +287,7 @@ func TestResultStructsDecodeFromOK(t *testing.T) {
 		&PaneSplitResult{Pane: "p4"},
 		&PaneFocusResult{Moved: true, Pane: "p4"},
 		&PaneTextResult{Text: "a\nb", Cut: true},
+		&AILaunchResult{Session: "s3", Tab: "t9", Pane: "p57"},
 	}
 	for _, want := range cases {
 		m := OKReply(9, want)
@@ -460,6 +461,36 @@ func sgrLen(s string) (int, error) {
 		}
 	}
 	return end + 1, nil
+}
+
+func TestAnAiLaunchIsCheckedBeforeAnythingIsLookedUp(t *testing.T) {
+	const conv = "6f1c2b9e-3d4a-4f5b-8c6d-7e8f9a0b1c2d"
+	cases := []struct {
+		name string
+		q    AILaunch
+		ok   bool
+	}{
+		{"a tab from outside devtools", AILaunch{Dir: "/d", ID: conv, Placement: PlacementTab}, true},
+		{"a tab from a pane", AILaunch{Dir: "/d", ID: conv, Placement: PlacementTab, Pane: "p1"}, true},
+		{"a split from a pane", AILaunch{Dir: "/d", ID: conv, Placement: PlacementSplit, Pane: "p1"}, true},
+		{"a split without a pane", AILaunch{Dir: "/d", ID: conv, Placement: PlacementSplit}, false},
+		{"no placement", AILaunch{Dir: "/d", ID: conv}, false},
+		{"a placement of another word", AILaunch{Dir: "/d", ID: conv, Placement: "window"}, false},
+		{"a placement in capitals", AILaunch{Dir: "/d", ID: conv, Placement: "Tab"}, false},
+		{"no dir", AILaunch{ID: conv, Placement: PlacementTab}, false},
+		{"a relative dir", AILaunch{Dir: "dev/shop", ID: conv, Placement: PlacementTab}, false},
+		{"no conversation", AILaunch{Dir: "/d", Placement: PlacementTab}, false},
+		{"the caller's search path", AILaunch{Dir: "/d", ID: conv, Placement: PlacementTab, Path: "/home/me/.local/bin:/usr/bin"}, true},
+		{"a search path of 64 KiB", AILaunch{Dir: "/d", ID: conv, Placement: PlacementTab, Path: strings.Repeat("/", MaxLaunchPath)}, true},
+		{"a search path longer than 64 KiB", AILaunch{Dir: "/d", ID: conv, Placement: PlacementTab, Path: strings.Repeat("/", MaxLaunchPath+1)}, false},
+		{"a search path with a NUL", AILaunch{Dir: "/d", ID: conv, Placement: PlacementTab, Path: "/usr/bin\x00/bin"}, false},
+	}
+	for _, tc := range cases {
+		err := tc.q.Check()
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: Check() = %v, want ok %t", tc.name, err, tc.ok)
+		}
+	}
 }
 
 func TestTypesAreSorted(t *testing.T) {

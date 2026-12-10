@@ -42,8 +42,18 @@ type endpoint struct {
 	mu      sync.Mutex
 	closing bool // no more ai.hello: the host is stopping
 	conns   map[*net.UnixConn]struct{}
+	pumps   map[chan struct{}]struct{} // closed by each event pump when it returns
 	wg      sync.WaitGroup
 }
+
+// pumpDrain bounds how long close lets the event pumps write what their
+// queues still hold before it ends the connections: the host's last
+// events, its status ended among them, so that a view sees how the
+// conversation ended rather than only that its connection did. A pump
+// whose peer does not read is cut off by the end of its connection. It is
+// short: close comes after the harness has been stopped, and the stop
+// sequence must stay within what a pane allows (section 2).
+const pumpDrain = 100 * time.Millisecond
 
 // listen makes the socket at path, mode 0600, in a directory Sockets.Path
 // made 0700.
@@ -71,6 +81,7 @@ func listen(h *Host, path string) (*endpoint, error) {
 		h: h, conv: h.Conversation(), ln: ln, path: path, created: fi,
 		ownUID: h.o.OwnUID, peerUID: h.o.PeerUID,
 		conns: map[*net.UnixConn]struct{}{},
+		pumps: map[chan struct{}]struct{}{},
 	}
 	if e.ownUID == nil {
 		e.ownUID = func() uint32 { return uint32(os.Getuid()) }
@@ -129,10 +140,31 @@ func (e *endpoint) stopAccepting() {
 	}
 }
 
-// close ends every connection and waits for their handlers.
+// close ends every connection and waits for their handlers. The host has
+// ended every subscription before, so each event pump returns once it
+// has written what its queue holds; close gives them pumpDrain for it, all
+// of them together: once it has passed, it waits for no pump, and a pump
+// still blocked in a write to a peer that does not read ends with the
+// connection it closes.
 func (e *endpoint) close() {
 	e.mu.Lock()
 	e.closing = true
+	pumps := make([]chan struct{}, 0, len(e.pumps))
+	for done := range e.pumps {
+		pumps = append(pumps, done)
+	}
+	e.mu.Unlock()
+	drain, stop := context.WithTimeout(context.Background(), pumpDrain)
+	defer stop()
+wait:
+	for _, done := range pumps {
+		select {
+		case <-done:
+		case <-drain.Done():
+			break wait
+		}
+	}
+	e.mu.Lock()
 	for c := range e.conns {
 		c.Close()
 	}
@@ -163,6 +195,19 @@ type peer struct {
 	calls   sync.WaitGroup
 	running atomic.Int32
 
+	// sends holds the ai.send requests that wait for the sender, which
+	// delivers them one at a time, in the order they came, off the read
+	// loop: a message waits in the host for a switch to end, and the switch
+	// may wait for an answer or an interrupt that this connection sends
+	// after it. It holds at most wire.MaxQueuedSends - 1 besides the one
+	// delivered; nil until the first ai.send. Only handle sends on it.
+	sends chan queuedSend
+
+	// cancels holds the cancel of each ai.send and ai.switch that waits
+	// or runs, by its request id, for ai.cancel.
+	cmu     sync.Mutex
+	cancels map[uint64]context.CancelFunc
+
 	// pin is the snapshot of the item read in progress (ai.item), kept from
 	// its first chunk until its last so that every chunk is of the same
 	// snapshot. Requests are answered one at a time, so only handle uses
@@ -182,10 +227,11 @@ func (p *peer) fail(id uint64, code, text string) error {
 }
 
 // handle serves one connection: ai.hello first, then requests one at a
-// time, in order, except ai.tool and ai.switch, which run off this loop
-// so that the loop sees the connection close while they run and cancels
-// them, and so that an answer or an interrupt that a turn a switch waits
-// for needs gets through.
+// time, in order, except ai.tool, ai.switch and ai.send, which run off
+// this loop so that the loop sees the connection close while they run and
+// cancels them, and so that an answer or an interrupt that a turn a
+// switch waits for needs gets through, also while a message of this
+// connection waits for that switch.
 func (e *endpoint) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &peer{e: e, c: c, ctx: ctx}
@@ -266,10 +312,10 @@ func (p *peer) hello(m proto.Msg) bool {
 	}
 	h := p.e.h
 	h.mu.Lock()
-	name := h.harness
+	name, spawnTurn := h.harness, h.spawnTurn
 	h.mu.Unlock()
 	err := p.write(proto.OKReply(m.ID, wire.Welcome{
-		Version: wire.Version, Conversation: h.id, Gen: h.gen, Harness: name,
+		Version: wire.Version, Conversation: h.id, Gen: h.gen, Harness: name, SpawnTurn: spawnTurn,
 	}))
 	return err == nil
 }
@@ -293,8 +339,12 @@ func (p *peer) request(m proto.Msg) error {
 	case wire.TypeWatch:
 		if p.sub == nil {
 			p.sub = cv.Subscribe()
+			done := make(chan struct{})
+			p.e.mu.Lock()
+			p.e.pumps[done] = struct{}{}
+			p.e.mu.Unlock()
 			p.pump.Add(1)
-			go p.events(p.sub)
+			go p.events(p.sub, done)
 		}
 		return p.write(proto.OKReply(m.ID, nil))
 	case wire.TypeSend:
@@ -305,11 +355,19 @@ func (p *peer) request(m proto.Msg) error {
 		if !r.Delivery.Valid() {
 			return p.fail(m.ID, proto.CodeInvalid, "no delivery "+string(r.Delivery))
 		}
-		ref, err := cv.Send(p.ctx, harness.Input{Text: r.Text, Delivery: r.Delivery})
-		if err != nil {
-			return p.failWith(m.ID, err)
+		return p.startSend(m.ID, harness.Input{Text: r.Text, Delivery: r.Delivery})
+	case wire.TypeCancel:
+		var r wire.Cancel
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
 		}
-		return p.write(proto.OKReply(m.ID, wire.SendReply{Ref: ref}))
+		p.cmu.Lock()
+		cancel := p.cancels[r.Request]
+		p.cmu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return p.write(proto.OKReply(m.ID, nil))
 	case wire.TypeAnswer:
 		var r wire.Answer
 		if err := m.Decode(&r); err != nil {
@@ -359,6 +417,16 @@ func (p *peer) request(m proto.Msg) error {
 			p.pin = wire.ItemJSON{}
 		}
 		return p.write(proto.OKReply(m.ID, chunk))
+	case wire.TypeTurn:
+		var r wire.Turn
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		reply, err := p.e.h.Turn(p.ctx, r.Turn)
+		if err != nil {
+			return p.failWith(m.ID, err)
+		}
+		return p.write(proto.OKReply(m.ID, reply))
 	case wire.TypeSwitch:
 		var r wire.Switch
 		if err := m.Decode(&r); err != nil {
@@ -419,27 +487,107 @@ func (p *peer) startTool(m proto.Msg) error {
 // runs, but the error must fit the wire whatever it is.
 func cutName(name string) string { return conv.CutText(name, 64) }
 
+// track makes a context of the request id under the connection's, which
+// ai.cancel of that id ends, and returns it with its cancel, which also
+// forgets it. The ids of a connection's requests are the client's, each
+// used once (wire.Client numbers them); a client that reuses one may find
+// ai.cancel of it ending nothing.
+func (p *peer) track(id uint64) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(p.ctx)
+	p.cmu.Lock()
+	if p.cancels == nil {
+		p.cancels = map[uint64]context.CancelFunc{}
+	}
+	p.cancels[id] = cancel
+	p.cmu.Unlock()
+	return ctx, func() {
+		cancel()
+		p.cmu.Lock()
+		delete(p.cancels, id)
+		p.cmu.Unlock()
+	}
+}
+
+// queuedSend is an ai.send that waits for the sender.
+type queuedSend struct {
+	id     uint64
+	in     harness.Input
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// startSend hands the message of the request id to the sender, which it
+// starts with the first, and returns at once; the sender answers it. A
+// message beyond wire.MaxQueuedSends is refused at once.
+func (p *peer) startSend(id uint64, in harness.Input) error {
+	if p.sends == nil {
+		p.sends = make(chan queuedSend, wire.MaxQueuedSends-1)
+		p.calls.Add(1)
+		go p.sender()
+	}
+	ctx, cancel := p.track(id)
+	select {
+	case p.sends <- queuedSend{id: id, in: in, ctx: ctx, cancel: cancel}:
+		return nil
+	default:
+		cancel()
+		return p.fail(id, proto.CodeInternal, "too many messages wait on one connection")
+	}
+}
+
+// sender delivers the messages of the connection one at a time, in the
+// order they came, each under its own context, until the connection ends;
+// the messages that still wait then are dropped, as nobody reads their
+// replies.
+func (p *peer) sender() {
+	defer p.calls.Done()
+	for {
+		var q queuedSend
+		select {
+		case q = <-p.sends:
+		case <-p.ctx.Done():
+			return
+		}
+		ref, err := p.e.conv.Send(q.ctx, q.in)
+		q.cancel()
+		if p.ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			err = p.failWith(q.id, err)
+		} else {
+			err = p.write(proto.OKReply(q.id, wire.SendReply{Ref: ref}))
+		}
+		if err != nil {
+			p.c.Close() // the read loop ends with it
+			return
+		}
+	}
+}
+
 // startSwitch makes the switch r the conversation's, or refuses it at
 // once, and runs the rest of it on a goroutine of its own, which answers
 // the request once the new harness runs: a switch waits for the running
 // turn, which may wait for an answer this connection sends. The switch
-// waits under ctx, bounded by r.WaitMS, so the end of the connection gives
-// up a switch that still waits for the turn. A request read after it is
-// answered meanwhile; a Send waits for the switch in the host, so that it
-// reaches the new harness.
+// waits under a context of its own, bounded by r.WaitMS, which the end of
+// the connection and an ai.cancel of id end, so either gives up a switch
+// that still waits for the turn. A request read after it is answered
+// meanwhile; a Send waits for the switch in the host, off the read loop,
+// so that it reaches the new harness.
 func (p *peer) startSwitch(id uint64, r wire.Switch) error {
 	run, err := p.e.h.claimSwitch(p.ctx, conv.SwitchTo{Harness: r.Harness, Model: r.Model, Interrupt: r.Interrupt})
 	if err != nil {
 		return p.failWith(id, err)
 	}
+	ctx, cancel := p.track(id)
 	p.calls.Add(1)
 	go func() {
 		defer p.calls.Done()
-		ctx := p.ctx
+		defer cancel()
 		if r.WaitMS > 0 {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, time.Duration(r.WaitMS)*time.Millisecond)
-			defer cancel()
+			var stop context.CancelFunc
+			ctx, stop = context.WithTimeout(ctx, time.Duration(r.WaitMS)*time.Millisecond)
+			defer stop()
 		}
 		err := run(ctx)
 		if p.ctx.Err() != nil {
@@ -470,6 +618,8 @@ func (p *peer) failWith(id uint64, err error) error {
 		return p.fail(id, wire.CodeNoHarness, err.Error())
 	case errors.Is(err, conv.ErrSwitching):
 		return p.fail(id, wire.CodeSwitching, err.Error())
+	case errors.Is(err, ErrNoTurn):
+		return p.fail(id, wire.CodeNoTurn, err.Error())
 	}
 	return p.fail(id, proto.CodeInternal, err.Error())
 }
@@ -478,8 +628,14 @@ func (p *peer) failWith(id uint64, err error) error {
 // until it ends or the connection does. An event it cannot write ends the
 // connection: a watcher must never be left subscribed to a stream that no
 // longer flows, and the client sees the end and connects again.
-func (p *peer) events(sub *conv.Sub) {
+func (p *peer) events(sub *conv.Sub, done chan struct{}) {
 	defer p.pump.Done()
+	defer func() {
+		p.e.mu.Lock()
+		delete(p.e.pumps, done)
+		p.e.mu.Unlock()
+		close(done)
+	}()
 	for {
 		ev, err := sub.Next(p.ctx)
 		if err != nil {

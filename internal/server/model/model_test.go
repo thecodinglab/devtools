@@ -1217,3 +1217,141 @@ func TestSetResumeSaysWhetherTheFileChanges(t *testing.T) {
 		t.Fatalf("the spawn does not resume: %s %+v", effects(r.Effects), r.Effects)
 	}
 }
+
+func TestAnEagerPaneWithAResumeRecordIsStartedNotDormant(t *testing.T) {
+	conv := persist.Resume{Kind: "ai", ID: "6f1c2b9e-3d4a-4f5b-8c6d-7e8f9a0b1c2d"}
+	launched := func(t *testing.T, r Result, pane string) Effect {
+		t.Helper()
+		for _, e := range r.Effects {
+			if e.Kind == Spawn && e.Pane == pane {
+				if !e.Launch || e.Resume == nil || *e.Resume != conv {
+					t.Fatalf("the spawn of %s: launch %t, resume %+v", pane, e.Launch, e.Resume)
+				}
+				return e
+			}
+		}
+		t.Fatalf("%s was not spawned: %s", pane, effects(r.Effects))
+		return Effect{}
+	}
+	invariants := func(t *testing.T, s *State) {
+		t.Helper()
+		if err := checkInvariants(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("a directory without a session gets a session of the pane alone", func(t *testing.T) {
+		s := newModel()
+		sid, tab, pane, r, err := s.LaunchPane(Launch{Dir: "/d", Resume: conv})
+		ok(t, err)
+		wantEffects(t, r, "spawn "+pane+" 120x40 /d")
+		launched(t, r, pane)
+		x := s.sessions[sid]
+		if x.Dir != "/d" || x.Current != tab || len(x.Tabs) != 1 || len(s.tabs[tab].Panes) != 1 || x.displayed || x.Shown != 0 {
+			t.Fatalf("session %+v, displayed %t", x.Session, x.displayed)
+		}
+		if p := s.pane(t, pane); p.State != proto.PaneRunning {
+			t.Fatalf("the launched pane is %s", p.State)
+		}
+		invariants(t, s)
+		if got := s.Resume(pane); got == nil || *got != conv {
+			t.Fatalf("the pane resumes %+v", got)
+		}
+
+		// state.json holds the record, so a restart resumes the
+		// conversation, through the pane's shell like any record.
+		saved := s.Save()
+		if got := saved.Sessions[0].Tabs[0].Panes[0].Resume; got == nil || *got != conv {
+			t.Fatalf("state.json holds %+v", got)
+		}
+		back := Load(saved)
+		back.now, back.exists = s.now, s.exists
+		if p := back.pane(t, pane); p.State != proto.PaneDormant {
+			t.Fatalf("a restored launched pane is %s", p.State)
+		}
+		for _, e := range back.Display(sid).Effects {
+			if e.Kind == Spawn && (e.Launch || e.Resume == nil || *e.Resume != conv) {
+				t.Fatalf("the restored pane starts with launch %t, resume %+v", e.Launch, e.Resume)
+			}
+		}
+
+		// A second start of the pane (Enter on an exited pane) does not
+		// launch the conversation again.
+		s.SetPane(pane, func(p *proto.Pane) { p.State = proto.PaneExited; p.Exit = &proto.PaneExit{Signal: "SIGSEGV"} })
+		again := s.SetPane(pane, func(p *proto.Pane) { p.State = proto.PaneRunning })
+		if len(again.Effects) != 1 || again.Effects[0].Launch || again.Effects[0].Resume != nil {
+			t.Fatalf("the respawn: %+v", again.Effects)
+		}
+	})
+
+	t.Run("a session of the directory gets a tab that does not become current", func(t *testing.T) {
+		s := newModel()
+		sid := open(t, s, "/d")
+		first := s.sessions[sid].Current
+		gotSid, tab, pane, r, err := s.LaunchPane(Launch{Dir: "/d", Resume: conv})
+		ok(t, err)
+		if gotSid != sid || tab == first || s.sessions[sid].Current != first || s.tab(t, tab).Index != 2 {
+			t.Fatalf("session %s tab %s; the session is %+v", gotSid, tab, s.sessions[sid].Session)
+		}
+		wantEffects(t, r, "spawn "+pane+" 120x40 /d")
+		launched(t, r, pane)
+		if p := s.pane(t, s.tab(t, first).Panes[0]); p.State != proto.PaneDormant {
+			t.Fatalf("the session's own pane is %s", p.State)
+		}
+		invariants(t, s)
+	})
+
+	t.Run("a session named gets a tab in the directory asked", func(t *testing.T) {
+		s := newModel()
+		sid := open(t, s, "/d")
+		s.Display(sid)
+		_, tab, pane, r, err := s.LaunchPane(Launch{Session: sid, Dir: "/d/sub", Resume: conv})
+		ok(t, err)
+		wantEffects(t, r, "spawn "+pane+" 120x40 /d/sub")
+		launched(t, r, pane)
+		if s.sessions[sid].Current == tab || s.pane(t, pane).Cwd != "/d/sub" {
+			t.Fatalf("session %+v, pane %+v", s.sessions[sid].Session, s.pane(t, pane))
+		}
+		invariants(t, s)
+	})
+
+	t.Run("a split starts next to the caller, which keeps the focus", func(t *testing.T) {
+		s := newModel()
+		sid := open(t, s, "/d")
+		caller := s.tab(t, s.sessions[sid].Current).Panes[0]
+		s.Display(sid)
+		_, tab, pane, r, err := s.LaunchPane(Launch{Split: caller, Direction: proto.SplitRight, Dir: "/d", Resume: conv})
+		ok(t, err)
+		wantEffects(t, r, "spawn "+pane+" 59x40 /d; resize "+caller+" 60x40")
+		launched(t, r, pane)
+		if got := s.tab(t, tab); got.Focused != caller || !reflect.DeepEqual(got.Panes, []string{caller, pane}) {
+			t.Fatalf("tab %+v", got)
+		}
+		invariants(t, s)
+	})
+
+	t.Run("a refused launch changes nothing", func(t *testing.T) {
+		s := newModel()
+		sid := open(t, s, "/d")
+		caller := s.tab(t, s.sessions[sid].Current).Panes[0]
+		before := s.Snapshot()
+		next := s.next
+		for _, tc := range []struct {
+			l    Launch
+			code string
+		}{
+			{Launch{Session: "s99", Dir: "/d", Resume: conv}, proto.CodeNoSession},
+			{Launch{Split: "p99", Direction: proto.SplitRight, Dir: "/d", Resume: conv}, proto.CodeNoPane},
+			{Launch{Split: caller, Direction: "left", Dir: "/d", Resume: conv}, proto.CodeInvalid},
+		} {
+			_, _, _, r, err := s.LaunchPane(tc.l)
+			wantCode(t, err, tc.code)
+			if len(r.Changes)+len(r.Effects) != 0 {
+				t.Fatalf("%+v: a refusal with a result %+v", tc.l, r)
+			}
+		}
+		if !reflect.DeepEqual(s.Snapshot(), before) || s.next != next || s.Resume(caller) != nil {
+			t.Fatal("a refused launch changed the state")
+		}
+	})
+}

@@ -11,7 +11,8 @@ import (
 
 // Requests (4.2.7) and the dispatch of everything the reader posts to the
 // loop. The core answers session.open, session.close, tab.*, pane.split,
-// pane.focus, pane.resize, pane.close, pane.zoom and state.get here and the view messages in
+// pane.focus, pane.resize, pane.close, pane.zoom and state.get here,
+// ai.launch in ailaunch.go and the view messages in
 // view.go; input, pane.scroll and pane.text never reach the loop (input.go);
 // a registered extension answers its own types; any other request is
 // answered unsupported and any other notification is ignored (4.1).
@@ -33,6 +34,7 @@ var requests = map[string]request{
 	proto.TypePaneResize:   (*core).paneResize,
 	proto.TypePaneClose:    (*core).paneClose,
 	proto.TypePaneZoom:     (*core).paneZoom,
+	proto.TypeAILaunch:     (*core).aiLaunch,
 }
 
 // handle runs one message of a connection on the loop.

@@ -182,6 +182,8 @@ The protocol uses the existing framing (`proto.WriteMsg`) with a message family 
 - `ai.interrupt`
 - `ai.switch`
 - `ai.tool`
+- `ai.turn` (how the turn of a ref stands, for `conversation_status` and `conversation_wait`)
+- `ai.cancel` (gives up an `ai.send` or `ai.switch` that still waits in the host, when the context of the call ends)
 
 Events carry item text truncated to fit the 4 MiB wire limit (`proto/limits.go:31`). A full item is read by id, in chunks of one snapshot named by its SHA-256, so an item that changes during the read is never read half old, half new. The texts of queued messages are cut on the wire too; the host keeps them whole.
 
@@ -193,6 +195,7 @@ A socket path may have at most 103 bytes on macOS and 107 on Linux (verified on 
 - A single writer serializes everything sent to the harness.
 - stdout and stderr are drained on goroutines of their own.
 - Tool calls run off the reader and can be cancelled. A waiting `conversation_wait` therefore never blocks an interrupt or an answer.
+- So do `ai.switch` and `ai.send` (the messages of one connection one at a time, in order): a switch waits for the running turn and a message for the switch, and the turn may wait for an answer or an interrupt that comes on the same connection.
 - Every view and watcher has a bounded queue. One that falls behind is told to resync and reads `ai.state` again.
 - Shutdown half-closes stdin first, then drains what the harness still sends.
 
@@ -217,6 +220,9 @@ The spawn tool tries the launchers in order. Each launcher is capability-checked
 3. **Otherwise, headless.** `devtools ai host <id>`, detached.
 
 With every launcher, the spawn tool waits up to 10 s for the child's `ai.hello` on its endpoint. Only then does it report the spawn.
+- The 10 s count from just before the spec is written, and the spec carries their end as `ready_by`. A child host that has not sent the prompt by then sends nothing and stops, so a spawn reported failed does not run on.
+- A spawn that gives up takes the spec back under the quota lock. When the child had taken it already, the child may have sent the prompt in the last moment: the error is uncertain and gives the child's ref, so the caller looks before it spawns again.
+- A spawn cancelled before `ai.launch` is sent sends none: `Launch` takes the spawn's context up to the request.
 
 ### The children sidebar
 
@@ -471,6 +477,7 @@ A devtools conversation has an id of its own and one or more **segments**. Each 
 ```
 {id, machine, cwd, project, worktree, parent, depth, title, origin: tui|spawn,
  created, updated, status_last, endpoint_gen,
+ last_turn?: {ref, also?, ended?, status?, err?, final?, final_truncated?, usage?},
  segments: [{harness, harness_session, model, from_turn, to_turn?}]}
 ```
 
@@ -586,7 +593,7 @@ The hub, `agents --json` and the server's keep-awake follow from the tracker. Ou
 
 - Capability `CapAILaunch = "ai-launch"`, devtools only.
 - tmux may get a `Launch` through `detached-open` in P6.
-- `Launch(dir, id string, where Placement) (pane string, err error)` is passed into the host as `ai.Launcher`.
+- `Launch(ctx, dir, id string, where Placement, state string) (pane string, err error)` is passed into the host as `ai.Launcher`.
 - When no backend can launch, the host uses its own headless launcher (section 2). Spawning therefore never depends on a multiplexer.
 
 ### CLI
@@ -608,7 +615,7 @@ devtools ai host <id>      # headless host; started by a spawn or a launcher, hi
 
 ### Config
 
-Two directives: `ai-harness`, and `ai-spawn <depth> <per-conversation> <per-machine>`. Each needs:
+Two directives: `ai-harness`, and `ai-spawn <depth> <per-conversation> <per-machine> [<per-minute>]`, whose optional fourth number is the spawn rate (section 9: every limit is configurable; a line of three leaves the rate at its default). Each needs:
 - a `Config` field and a `parse` case
 - `directiveRows`
 - README text
@@ -658,8 +665,8 @@ The default `scope` is the caller's worktree, or its directory outside a project
 | Tool | Input | Output |
 | --- | --- | --- |
 | `conversation_spawn` | `{harness, prompt, model?, effort?, placement?: tab\|split, title?}`. It runs in the caller's worktree. | `{ref, turn, pane, machine}` |
-| `conversation_status` | `{ref, turn?}`. It never blocks. | `{status: working\|needs_you\|idle\|ended, turn, final_message? (bounded), usage, pending_question?}` |
-| `conversation_wait` | `{refs[], turn?, until: done\|any\|needs_you, timeout_s}` | Status for each ref. A ref still running at timeout reports `working`. |
+| `conversation_status` | `{ref, turn?}`. It never blocks. | `{status: working\|needs_you\|idle\|ended\|unknown\|unavailable, turn, final_message? (bounded), usage, pending_question?}` |
+| `conversation_wait` | `{refs[], turn?, until: done\|any\|needs_you, timeout_s}` | Status for each ref. A ref still running at timeout reports `working`; one whose host runs but cannot be asked reports `unavailable`, which never counts as done. |
 
 **Wider tools (P5)**
 

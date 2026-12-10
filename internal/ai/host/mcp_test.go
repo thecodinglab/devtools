@@ -6,19 +6,26 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"time"
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/harness/claude"
 	"devtools/internal/ai/harness/codex"
+	"devtools/internal/ai/spawn"
 	"devtools/internal/ai/store"
+	"devtools/internal/ai/tools"
 	"devtools/internal/ai/wire"
+	"devtools/internal/platform"
+	"devtools/internal/testkit"
 )
 
 // spawned is what a harness session's process was started with, as the
@@ -422,4 +429,107 @@ func TestAnMCPFailureWhileTheHarnessStartsReachesAViewThatSubscribesLater(t *tes
 		t.Fatalf("the snapshot of a view that subscribes after the start holds the failure %q, want %q", got, text)
 	}
 	stop(t, h)
+}
+
+// helperSpawned is the host of a conversation a host under test spawned,
+// as `devtools ai host <id>` runs it: the headless launcher of the host's
+// tools starts this test binary with the arguments ai, host and the id,
+// and this helper named in the environment the parent's harness has. It
+// runs a host of the spawn spec on the fake drivers until a SIGTERM.
+const helperSpawned = "ai-host-spawned"
+
+func init() { testkit.RegisterHelper(helperSpawned, runSpawned) }
+
+func runSpawned(args []string) int {
+	if len(args) != 3 || args[0] != "ai" || args[1] != "host" {
+		fmt.Fprintln(os.Stderr, "usage: ai host <id>")
+		return 2
+	}
+	d, err := store.Resolve()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	h, err := Start(ctx, Options{
+		ID: args[2], Resume: true, Headless: true, Dir: d, Drivers: newFakes().drivers(), Machine: "test",
+		MCPCommand: testMCPCommand,
+		Log:        func(format string, a ...any) { fmt.Fprintf(os.Stderr, format+"\n", a...) },
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	<-h.Done()
+	return 0
+}
+
+// endSpawned ends the host of the conversation id, a process of its own,
+// with SIGTERM, and waits at most ten seconds for it to be gone.
+func endSpawned(t *testing.T, d store.Dir, id string) {
+	t.Helper()
+	r, ok := d.LiveRun(id)
+	if !ok || r.Pid == os.Getpid() {
+		return
+	}
+	syscall.Kill(r.Pid, syscall.SIGTERM)
+	waitFor(t, "the end of the spawned host", func() bool {
+		start, err := platform.StartTime(r.Pid)
+		return err != nil || start != r.HostStart
+	})
+}
+
+func TestASpawnFromTheHostRecordsItAsTheParentAndCountsDepth(t *testing.T) {
+	// The parent was spawned itself, at depth 2; its tools are the host's
+	// own, whose headless launcher starts this test binary as the child.
+	f := newFakes()
+	o := options(t, f)
+	_, helper := testkit.HelperCommand(helperSpawned)
+	o.Env = append(append(o.Env, helper...), EnvInhibit+"=0", "GORACE=atexit_sleep_ms=0")
+	parentSpec := spawnSpec(t, &o, harness.Claude, "split the work")
+	h := start(t, o)
+
+	reply, err := h.runTool(context.Background(), wire.Tool{Name: tools.NameSpawn, Arguments: json.RawMessage(`{"harness":"codex","prompt":"look at the lexer"}`)})
+	if err != nil || reply.IsError {
+		t.Fatalf("the spawn = %+v, %v", reply, err)
+	}
+	var out struct {
+		Ref      struct{ Source, ID string }
+		Turn     string
+		Launcher string
+		Depth    int
+	}
+	if err := json.Unmarshal(reply.Result, &out); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { endSpawned(t, o.Dir, out.Ref.ID) })
+	if out.Ref.Source != "devtools" || out.Launcher != "headless" || out.Depth != parentSpec.Depth+1 || out.Turn == "" {
+		t.Fatalf("the spawn returned %s", reply.Result)
+	}
+	rec, err := o.Dir.ReadRecord(out.Ref.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Origin != store.OriginSpawn || rec.Parent != h.ID() || rec.Depth != parentSpec.Depth+1 || rec.Cwd != parentSpec.Cwd || string(rec.SpawnTurn) != out.Turn {
+		t.Fatalf("the child's record says %+v; want the parent %s at depth %d in %s", rec, h.ID(), parentSpec.Depth+1, parentSpec.Cwd)
+	}
+	// The host counts the child as its own.
+	if n, err := spawn.LiveChildren(o.Dir, h.ID()); err != nil || n != 1 {
+		t.Fatalf("the parent has %d live children (%v)", n, err)
+	}
+
+	// A host at the deepest depth its limits allow spawns nothing.
+	g := newFakes()
+	deep := options(t, g)
+	deep.Limits = spawn.Limits{Depth: 2, Children: 16, Machine: 32, Rate: 10}
+	spawnSpec(t, &deep, harness.Claude, "split the work")
+	dh := start(t, deep)
+	reply, err = dh.runTool(context.Background(), wire.Tool{Name: tools.NameSpawn, Arguments: json.RawMessage(`{"harness":"codex","prompt":"look at the lexer"}`)})
+	if err != nil || !reply.IsError || !strings.Contains(reply.Text, "too deep") || !strings.Contains(reply.Text, "depth 3, at most 2") {
+		t.Fatalf("a spawn beyond the depth = %+v, %v", reply, err)
+	}
+	if list, _ := deep.Dir.SpawnSpecs(); len(list) != 0 {
+		t.Fatalf("the refused spawn wrote the specs %v", list)
+	}
 }

@@ -6,11 +6,18 @@ import (
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
+	"devtools/internal/ai/wire"
 )
 
 // Conversation returns the conversation in process: the Conversation of
 // the view that runs in the host's own process, and the one the endpoint
 // serves to its clients. Nothing of it goes over a socket.
+//
+// Every subscription counts as something attached to the host, for the
+// idle exit of a headless host (idle.go): the local view's until the view
+// closes it, and each ai.watch of the endpoint until its connection ends.
+// The count is the owner's map of subscribers, so it never races the
+// owner's other state.
 func (h *Host) Conversation() conv.Conversation { return local{h} }
 
 // local is the in-process conv.Conversation of a host. Its state lives on
@@ -24,7 +31,10 @@ func (l local) Subscribe() *conv.Sub {
 	h := l.h
 	var sub *conv.Sub
 	sub = conv.NewSub(conv.QueueSize, func() {
-		h.do(context.Background(), func() { delete(h.subs, sub) })
+		h.do(context.Background(), func() {
+			delete(h.subs, sub)
+			h.checkIdle()
+		})
 	})
 	err := h.do(context.Background(), func() {
 		if h.ended {
@@ -32,6 +42,7 @@ func (l local) Subscribe() *conv.Sub {
 			return
 		}
 		h.subs[sub] = struct{}{}
+		h.checkIdle()
 	})
 	if err != nil {
 		sub.End()
@@ -121,7 +132,7 @@ func (l local) Send(ctx context.Context, in harness.Input) (harness.TurnRef, err
 	if err != nil {
 		return "", err
 	}
-	return h.deliver(ctx, s, in, wasIdle)
+	return h.deliver(ctx, s, in, wasIdle, nil)
 }
 
 // beginSend is the owner's part of a message before it goes to the
@@ -134,17 +145,42 @@ func (h *Host) beginSend() (wasIdle bool) {
 }
 
 // deliver sends in to the session s, on the caller's goroutine, and then
-// gives the owner its part of the outcome; beginSend came before.
-func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input, wasIdle bool) (harness.TurnRef, error) {
+// gives the owner its part of the outcome; beginSend came before. was is
+// the message a switch took back from the outgoing harness, nil for a new
+// message: from now on its refs answer for the turn of the ref s returns,
+// or for a failed turn when s refused it.
+//
+// It returns the ledger's public ref of the message (turns.go), which is
+// the ref s returned unless an earlier session gave that ref too; the
+// ref s returned when the host has ended meanwhile.
+func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input, wasIdle bool, was *takenMsg) (harness.TurnRef, error) {
 	ref, err := s.Send(ctx, in)
+	pub := ref
 	h.do(context.Background(), func() {
 		h.inflight--
-		if err == nil {
+		switch {
+		case err == nil && was != nil:
 			h.sent(ref, in, wasIdle)
+			var grew bool
+			pub, grew = h.turns.handoff(was.seg, was.Ref, h.cur.seg, ref)
+			if grew {
+				// The new harness ran the message to its end before its Send
+				// returned: the record's last turn answers for its refs too.
+				h.noteLastTurn(h.turns.last)
+				h.writeRecord()
+			}
+		case err == nil:
+			h.sent(ref, in, wasIdle)
+			pub = h.turns.sent(h.cur.seg, ref)
+		case was != nil:
+			h.turns.drop(was.seg, was.Ref, harness.TurnFailed, conv.CutText("the message did not reach the harness: "+err.Error(), wire.TurnErrMax))
 		}
 		h.updateStatus()
 	})
-	return ref, err
+	if err != nil {
+		return ref, err
+	}
+	return pub, nil
 }
 
 func (l local) Answer(ctx context.Context, requestID string, a harness.Answer) error {
@@ -164,10 +200,17 @@ func (l local) Interrupt(ctx context.Context, cancelQueued bool) error {
 		return err
 	}
 	if cancelQueued {
-		// The messages a switch took back from the driver are the queue's
-		// too: they are dropped with it.
+		// The driver tells the messages it dropped, each with a notice of
+		// code harness.NoticeDropped, which the ledger folds in: the queue
+		// the views see does not hold them all (a codex message sent while
+		// a turn/start is in flight is held whatever its delivery). The
+		// messages a switch took back from the driver are the queue's too:
+		// they are dropped with it, here.
 		h := l.h
 		h.do(context.Background(), func() {
+			for _, m := range h.taken {
+				h.turns.drop(m.seg, m.Ref, harness.TurnInterrupted, "")
+			}
 			h.taken = nil
 			if len(h.st.Queue) > 0 {
 				h.st.Queue = nil

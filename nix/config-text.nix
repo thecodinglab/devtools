@@ -5,7 +5,10 @@
 # Lines are written in this order, attribute sets sorted by name (the order
 # of builtins.attrNames): `multiplexer` (when set), `root` (in list order),
 # `machine`, `bind` and `unbind`, `color`, `ssh-agent` and
-# `ssh-agent-fallback` (each when set). Every line ends with a newline;
+# `ssh-agent-fallback` (each when set), `ai-spawn` (when set, an attribute
+# set of depth, perConversation and perMachine, integers, and perMinute, an
+# integer written as a fourth number, or null or absent for none). Every
+# line ends with a newline;
 # no option set gives the empty text. The grammar is the one of
 # internal/config (4.6); the values are checked by the module's assertions
 # (nix/home-module.nix), not here.
@@ -16,6 +19,7 @@
 , multiplexer ? null
 , sshAgent ? null
 , sshAgentFallback ? null
+, aiSpawn ? null
 }:
 let
   sortedLines = set: f: map (name: f name set.${name}) (builtins.attrNames set);
@@ -40,6 +44,18 @@ let
     (if sshAgent == null then [ ] else [ "ssh-agent ${sshAgent}" ])
     ++ (if sshAgentFallback == null then [ ] else [ "ssh-agent-fallback ${sshAgentFallback}" ]);
 
-  lines = multiplexerLines ++ rootLines ++ machineLines ++ bindingLines ++ colorLines ++ sshAgentLines;
+  aiSpawnLines =
+    if aiSpawn == null then
+      [ ]
+    else
+      [
+        (
+          "ai-spawn ${toString aiSpawn.depth} ${toString aiSpawn.perConversation} ${toString aiSpawn.perMachine}"
+          + (if (aiSpawn.perMinute or null) == null then "" else " ${toString aiSpawn.perMinute}")
+        )
+      ];
+
+  lines =
+    multiplexerLines ++ rootLines ++ machineLines ++ bindingLines ++ colorLines ++ sshAgentLines ++ aiSpawnLines;
 in
 builtins.concatStringsSep "" (map (line: line + "\n") lines)

@@ -249,8 +249,38 @@ func TestAQueuedMessageWaitsForTurnCompleted(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+	evs = s.until("the notice of the dropped message", func(ev harness.Event) bool { return ev.Notice != nil })
+	if n := evs[len(evs)-1].Notice; n.Code != harness.NoticeDropped || n.Level != harness.NoticeDebug || n.Ref != three {
+		t.Fatalf("the notice of the dropped message is %+v, want the ref %s", n, three)
+	}
 	s.w.frame(turnCompletedNote(turnTwo, "interrupted"))
 	s.w.quiet(50*time.Millisecond, "the queue was cancelled with the interrupt, so "+string(three)+" is dropped")
+}
+
+func TestAMessageHeldWhileATurnStartsIsNamedWhenTheQueueIsCancelled(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{})
+	ctx := context.Background()
+	go s.Send(ctx, harness.Input{Text: "one"})
+	m := s.w.expect(methodTurnStart)
+	// While turn/start waits for its answer, a message is held whatever
+	// its delivery, and the views' queue holds only those of Queue.
+	now, err := s.Send(ctx, harness.Input{Text: "instead", Delivery: harness.Now})
+	if err != nil || now == "" {
+		t.Fatalf("Send with now while a turn starts = %q, %v", now, err)
+	}
+	if err := s.Interrupt(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	evs := s.until("the notice of the dropped message", func(ev harness.Event) bool { return ev.Notice != nil })
+	if n := evs[len(evs)-1].Notice; n.Code != harness.NoticeDropped || n.Ref != now {
+		t.Fatalf("the notice of the dropped message is %+v, want the ref %s", n, now)
+	}
+	s.w.answer(m, `{"turn":{"id":"`+turnOne+`","status":"inProgress","error":null,"durationMs":null}}`)
+	s.w.frame(turnStarted(turnOne))
+	s.w.answer(s.w.expect(methodTurnInterrupt), `{}`)
+	s.w.frame(turnCompletedNote(turnOne, "interrupted"))
+	s.until("the end of the interrupted turn", endedTurn)
+	s.w.quiet(50*time.Millisecond, "the dropped message is not started")
 }
 
 func TestAHeldMessageCodexRefusesIsDroppedWithANoticeThatNamesIt(t *testing.T) {
@@ -331,7 +361,7 @@ func TestAnExitDuringATurnFailsItAndAnExitAfterCloseDoesNot(t *testing.T) {
 	s.w.end(1)
 	evs := s.rest()
 	i := slices.IndexFunc(evs, endedTurn)
-	if i < 0 || evs[i].Turn.Status != harness.TurnFailed {
+	if i < 0 || evs[i].Turn.Status != harness.TurnFailed || !evs[i].Turn.Exited {
 		t.Fatalf("a crash during a turn: %s", eventsText(evs))
 	}
 	if !slices.ContainsFunc(evs, func(ev harness.Event) bool { return ev.Item != nil && ev.Item.State == harness.ItemInterrupted }) ||
@@ -348,7 +378,7 @@ func TestAnExitDuringATurnFailsItAndAnExitAfterCloseDoesNot(t *testing.T) {
 	s.Close()
 	evs = s.rest()
 	i = slices.IndexFunc(evs, endedTurn)
-	if i < 0 || evs[i].Turn.Status != harness.TurnInterrupted || slices.ContainsFunc(evs, func(ev harness.Event) bool { return ev.Notice != nil }) {
+	if i < 0 || evs[i].Turn.Status != harness.TurnInterrupted || !evs[i].Turn.Exited || slices.ContainsFunc(evs, func(ev harness.Event) bool { return ev.Notice != nil }) {
 		t.Fatalf("Close during a turn: %s", eventsText(evs))
 	}
 }

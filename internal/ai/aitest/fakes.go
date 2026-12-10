@@ -1,6 +1,7 @@
 package aitest
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -39,10 +40,14 @@ import (
 // the stderr notes, keeps the pace and pause directives, reads a line from
 // stdin for every > line and matches it the way Replay does (Binder), waits
 // for stdin to end at an eof directive, and exits with the code of the exit
-// directive. Anything it does not expect (a line that does not match, a
-// line where stdin should end, a line after the last input the transcript
-// expects while the fake still writes or pauses, stdin ending while a line
-// is expected, a transcript it cannot read) fails the fake: it writes one line to its
+// directive. At an mcp directive fake-claude calls a tool of the MCP
+// server its --mcp-config names, as claude does when its model uses the
+// tool, and holds the result to the directive's expect (mcpcall.go).
+// Anything it does not expect (a line that does not match, a line where
+// stdin should end, a line after the last input the transcript expects
+// while the fake still writes or pauses, stdin ending while a line is
+// expected, a transcript it cannot read, a tool call that fails or whose
+// result does not match) fails the fake: it writes one line to its
 // stderr and appends it to the file LogVar names, and exits with
 // FakeFailed. A test reads that file with FakeLog and fails on anything in
 // it, since a driver that sees its harness exit cannot tell why.
@@ -92,11 +97,11 @@ func Fakes() map[string]func(args []string) int {
 // DEVTOOLS_AI_FAKE_CLAUDE and returns the exit code. The arguments are not
 // checked: the recordings were made with command lines of the P0 spikes,
 // not the drivers'.
-func FakeClaude(args []string) int { return runFake(harness.Claude) }
+func FakeClaude(args []string) int { return runFake(harness.Claude, args) }
 
 // FakeCodex is fake-codex: it plays the transcript of
 // DEVTOOLS_AI_FAKE_CODEX and returns the exit code.
-func FakeCodex(args []string) int { return runFake(harness.Codex) }
+func FakeCodex(args []string) int { return runFake(harness.Codex, args) }
 
 // Link links the running test binary into dir under the name of every
 // fake, for a PATH that finds the fakes in place of the real harnesses.
@@ -138,15 +143,23 @@ func FakeLog(t testing.TB, path string) string {
 // fake is one run of a fake binary.
 type fake struct {
 	name      harness.Name
-	log       string // the failure log, "" for none
+	args      []string // the arguments after the program's name
+	log       string   // the failure log, "" for none
 	ignoreEOF bool
 	stdout    io.Writer
 	stderr    io.Writer
+	// servers are the MCP servers the mcp directives started, by name;
+	// bound the results of the calls with an "as", by that name
+	// (mcpcall.go).
+	servers map[string]*mcpClient
+	bound   map[string]json.RawMessage
 }
 
-// runFake sets the fake up from its environment and plays its transcript.
-func runFake(name harness.Name) int {
-	f := &fake{name: name, log: os.Getenv(LogVar), stdout: os.Stdout, stderr: os.Stderr}
+// runFake sets the fake up from its arguments and environment and plays
+// its transcript; the MCP servers it started end with it.
+func runFake(name harness.Name, args []string) int {
+	f := &fake{name: name, args: args, log: os.Getenv(LogVar), stdout: os.Stdout, stderr: os.Stderr,
+		bound: map[string]json.RawMessage{}}
 	for _, m := range strings.Split(os.Getenv(ModeVar), ",") {
 		switch strings.TrimSpace(m) {
 		case "":
@@ -166,7 +179,9 @@ func runFake(name harness.Name) int {
 	if err != nil {
 		return f.fail("%v", err)
 	}
-	return f.play(tr, os.Stdin)
+	code := f.play(tr, os.Stdin)
+	f.endMCP()
+	return code
 }
 
 // stdinLine is one line of stdin, or the error that ended it.
@@ -261,6 +276,10 @@ func (f *fake) play(tr *Transcript, stdin io.Reader) int {
 			}
 		case Stderr:
 			io.WriteString(f.stderr, l.Text+"\n")
+		case MCP:
+			if code, failed := f.callTool(tr, l); failed {
+				return code
+			}
 		case Client:
 			in := <-lines
 			if in.err != nil {

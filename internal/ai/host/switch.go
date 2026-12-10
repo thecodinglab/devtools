@@ -67,7 +67,10 @@ import (
 //  8. It hands the messages taken back in step 2 to the new session, in
 //     order: the first starts a turn, the driver holds the others.
 //  9. It emits a conv.KindSegment event and keeps State.Segments, so that
-//     a view draws a divider where the new harness begins.
+//     a view draws a divider where the new harness begins, and then the
+//     session it installed as a harness event of kind session, so that a
+//     view, the remote one included, learns the new session from the
+//     events and need not take the snapshot again.
 //
 // Meanwhile a Send waits for the switch to end; an answer or an interrupt
 // reaches the outgoing harness until step 6 begins and waits from then
@@ -148,6 +151,7 @@ func (h *Host) claimSwitch(ctx context.Context, to conv.SwitchTo) (func(context.
 			refused = fmt.Errorf("%w: %s", conv.ErrSameHarness, to.Harness)
 		default:
 			h.sw, old = sw, h.cur
+			h.checkIdle()
 			h.mu.Lock()
 			h.switchDone = sw.done
 			h.mu.Unlock()
@@ -161,7 +165,10 @@ func (h *Host) claimSwitch(ctx context.Context, to conv.SwitchTo) (func(context.
 	}
 	return func(ctx context.Context) error {
 		defer func() {
-			h.do(context.Background(), func() { h.sw = nil })
+			h.do(context.Background(), func() {
+				h.sw = nil
+				h.checkIdle()
+			})
 			h.mu.Lock()
 			h.switchDone = nil
 			h.mu.Unlock()
@@ -311,12 +318,23 @@ func (h *Host) waitUntil(ctx context.Context, cond func() bool) error {
 	}
 }
 
+// takenMsg is a message a switch took back from the driver of segment
+// seg: its ref is that driver's.
+type takenMsg struct {
+	harness.Held
+	seg int
+}
+
 // withdraw takes back the messages the driver of l holds (step 2) and
 // keeps them in taken, after any taken before.
 func (h *Host) withdraw(l *live) error {
 	held, err := l.session().Withdraw()
 	if len(held) > 0 {
-		if derr := h.do(context.Background(), func() { h.taken = append(h.taken, held...) }); derr != nil {
+		if derr := h.do(context.Background(), func() {
+			for _, m := range held {
+				h.taken = append(h.taken, takenMsg{m, l.seg})
+			}
+		}); derr != nil {
 			return derr
 		}
 	}
@@ -349,7 +367,9 @@ func (h *Host) retire(old *live, sw *switching) {
 // begin appends the segment of l to the record, tells the views with a
 // segment event, and makes l the live the conversation runs on. The
 // running turns and the refs seen of the outgoing harness are gone with
-// it.
+// it; the turn ledger keeps what became of its turns, those that had not
+// ended marked cut short, but for the messages step 2 took back, whose
+// refs come to answer for the turns the next harness gives them.
 func (h *Host) begin(l *live, model string) error {
 	var ended bool
 	err := h.do(context.Background(), func() {
@@ -369,6 +389,10 @@ func (h *Host) begin(l *live, model string) error {
 		// them until step 2 took them back, and step 8 queues them again
 		// under the new session's refs.
 		clear(h.running)
+		seg := h.cur.seg
+		h.turns.segmentEnded(seg, func(ref harness.TurnRef) bool {
+			return slices.ContainsFunc(h.taken, func(m takenMsg) bool { return m.seg == seg && m.Ref == ref })
+		})
 		h.awaitTurn = false
 		h.recent = nil
 		if len(h.st.Queue) > 0 {
@@ -379,6 +403,8 @@ func (h *Host) begin(l *live, model string) error {
 		h.st.AddSegment(cs)
 		h.emit(conv.Event{Kind: conv.KindSegment, Segment: &cs})
 		h.install(l, len(h.rec.Segments)-1)
+		info := h.st.Session
+		h.emit(conv.Event{Kind: conv.KindHarness, Harness: &harness.Event{Kind: harness.KindSession, Session: &info}})
 		h.writeRecord()
 		h.updateStatus()
 	})
@@ -393,12 +419,12 @@ func (h *Host) begin(l *live, model string) error {
 // the queue the views see under its old ref and comes back under its new
 // one when l's driver holds it.
 func (h *Host) redeliver(l *live, to string) {
-	var taken []harness.Held
+	var taken []takenMsg
 	h.do(context.Background(), func() {
 		taken, h.taken = h.taken, nil
 		n := len(h.st.Queue)
 		h.st.Queue = slices.DeleteFunc(h.st.Queue, func(q conv.Queued) bool {
-			return slices.ContainsFunc(taken, func(m harness.Held) bool { return m.Ref == q.Ref })
+			return slices.ContainsFunc(taken, func(m takenMsg) bool { return m.Ref == q.Ref })
 		})
 		if len(h.st.Queue) != n {
 			h.emitQueue()
@@ -414,7 +440,7 @@ func (h *Host) redeliver(l *live, to string) {
 		in := m.Input
 		in.Delivery = harness.Queue
 		ctx, cancel := context.WithTimeout(context.Background(), redeliverWait)
-		_, err := h.deliver(ctx, s, in, wasIdle)
+		_, err := h.deliver(ctx, s, in, wasIdle, &m)
 		cancel()
 		if err != nil {
 			h.logf("a queued message of %s did not reach %s: %v", h.id, to, err)
@@ -824,9 +850,19 @@ func userQuote(turn []harness.Item) string {
 // and by the stop sequence.
 func (h *Host) summarize(ctx context.Context, old *live, prompt string, room int) (string, error) {
 	events := make(chan harness.Event, summaryEvents)
-	if err := h.do(ctx, func() { old.hidden = events }); err != nil {
+	// The hidden turn is work the status does not show: it keeps the
+	// machine awake as a working status does, until the summary returns.
+	if err := h.do(ctx, func() {
+		old.hidden = events
+		h.hidden = true
+		h.keepAwake()
+	}); err != nil {
 		return "", err
 	}
+	defer h.do(context.Background(), func() {
+		h.hidden = false
+		h.keepAwake()
+	})
 	ctx, cancel := context.WithTimeout(ctx, h.summaryWait)
 	defer cancel()
 	if _, err := old.session().Send(ctx, harness.Input{Text: prompt}); err != nil {

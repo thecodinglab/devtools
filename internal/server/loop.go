@@ -55,6 +55,8 @@ type core struct {
 	final     bool // the stop took the state: nothing is saved any more
 
 	held bool // a live upgrade holds the model (upgrade.go)
+
+	launchPath launchPath // the caller's PATH while ai.launch starts its pane (ailaunch.go)
 }
 
 // paneRef is one pane object with the cancel of its watch and the number
@@ -262,7 +264,10 @@ func (c *core) spawn(e model.Effect) {
 	po, gen := c.paneOptions(h, e.Pane, e.Dir, e.Session, e.Cols, e.Rows)
 	po.Env = withAIState(paneEnv(o.Env, c.helloEnvCopy(), e.Pane, c.s.socketPath()), stateOf(c).aiState)
 	po.Argv, po.Arg0 = c.shell()
-	if e.Resume != nil {
+	switch {
+	case e.Launch:
+		c.startLaunched(&po, e)
+	case e.Resume != nil:
 		c.startResumed(&po, e)
 	}
 	c.attach(h, o.NewPane(po), gen)

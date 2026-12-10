@@ -49,6 +49,10 @@ func (l *listing) Snapshot(ctx context.Context) (proto.Snapshot, error) {
 	return proto.Snapshot{}, nil
 }
 func (l *listing) FocusPane(direction string) (bool, error) { return false, nil }
+func (l *listing) Launch(ctx context.Context, dir, id string, where mux.Placement, state string) (string, error) {
+	return "", nil
+}
+func (l *listing) CanLaunch(ctx context.Context, state string) error { return nil }
 
 // catalogConfig is a configuration with an empty root and one bookmark, so
 // the catalog of the test is small and lies inside the test's directory.

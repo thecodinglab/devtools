@@ -29,6 +29,9 @@ func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == "devtools" {
 		os.Exit(Run(os.Args[1:], os.Stdout, os.Stderr))
 	}
+	// And devtools again when testkit's variable names aiAsDevtools: a
+	// spawned conversation started by the path of this binary.
+	testkit.RunHelper()
 	tmp, err := os.MkdirTemp("", "devtools-cli-test")
 	if err != nil {
 		panic(err)
@@ -40,6 +43,9 @@ func TestMain(m *testing.M) {
 	startService = func() error { return errors.New("no service manager in the tests") }
 	// Keep tests hermetic: never read the developer's real config file.
 	os.Setenv("DEVTOOLS_CONFIG", filepath.Join(tmp, "config"))
+	// Nor hold the machine awake while a conversation of devtools ai
+	// works outside a pane (host/awake.go).
+	os.Setenv("DEVTOOLS_INHIBIT_SLEEP", "0")
 	// Nor drive the herdr session the tests may run in: without a fake herdr
 	// the missing binary makes devtools fall back to the fake tmux.
 	for _, name := range []string{"HERDR_ENV", "HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HERDR_TAB_ID", "HERDR_WORKSPACE_ID", "HERDR_SESSION", "DEVTOOLS_MULTIPLEXER", "TMUX",

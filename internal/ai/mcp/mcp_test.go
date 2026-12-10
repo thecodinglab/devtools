@@ -656,7 +656,7 @@ func checkConformance(t *testing.T, answers map[string]rpc, discover, initialize
 			t.Errorf("the tool %s has no description or a schema that takes any field", tool.Name)
 		}
 	}
-	if strings.Join(names, " ") != "conversations_search conversation_read harnesses_list" {
+	if strings.Join(names, " ") != "conversations_search conversation_read harnesses_list conversation_spawn conversation_status conversation_wait" {
 		t.Errorf("tools/list lists %v", names)
 	}
 

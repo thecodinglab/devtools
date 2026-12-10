@@ -57,7 +57,7 @@ const machine = "macmini"
 
 var (
 	backends     = []string{"devtools", "tmux", "herdr"}
-	capabilities = []string{"machines", "agent-status", "window", "pane-focus", "layout", "detached-open"}
+	capabilities = []string{"machines", "agent-status", "window", "pane-focus", "layout", "detached-open", "ai-launch"}
 	reasons      = []string{"auth", "login", "host-key", "unreachable", "no-devtools", "no-server", "incompatible", "protocol", "lost"}
 )
 
@@ -303,9 +303,10 @@ func TestEveryKindHasWords(t *testing.T) {
 		}
 	}
 
-	// unsupported with each of the six capabilities and each backend; the
-	// names are written out (internal/ui imports no devtools package) and
-	// TestCapsTableHasSixCapabilities pins the same six in internal/mux.
+	// unsupported with each of the seven capabilities and each backend;
+	// the names are written out (internal/ui imports no devtools package)
+	// and TestCapsTableHasSevenCapabilities pins the same seven in
+	// internal/mux.
 	for _, b := range backends {
 		for _, c := range capabilities {
 			got := Message("unsupported", b, c)
@@ -584,8 +585,9 @@ var aiKinds = map[string][]string{
 	"turn-failed": {"overloaded"}, "not-sent": {"the conversation has ended"},
 	"not-answered": {"timeout"}, "not-interrupted": {"timeout"},
 	"provisional": {"claude"}, "unreadable": {"codex"}, "harness-notice": {"codex", "rate limited"},
-	"title": nil, "resume-hint": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
+	"title": nil, "resume-hint": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "no-view": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
 	"not-an-id": {"x"}, "busy": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "adopting": {"claude"},
+	"busy-no-endpoint": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "goes-on": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
 	"no-record": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "no-harness": {"gemini"},
 	"not-started": {"claude", "executable file not found"},
 	"switched":    {"codex", "gpt-6-sol"}, "picker-title": nil, "picker-default": nil, "picker-last": nil, "picker-current": nil,
@@ -604,6 +606,10 @@ var aiKinds = map[string][]string{
 	"resume-title": nil, "resume-placeholder": nil, "hint-resume": nil, "searching": nil,
 	"scope": {"worktree"}, "badge": {"codex"}, "found": {"12"}, "found-more": {"1000"}, "found-next": {"50"}, "loading-more": nil,
 	"resume-usage": nil, "no-search": nil,
+	"children-title": nil, "hint-children": nil, "hint-children-focused": nil, "hint-children-hide": nil, "children-more": {"3"},
+	"children-failed": {"permission denied"}, "not-attached": {"connection refused"}, "no-attach": nil,
+	"not-attachable": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
+	"child-title":    {"Fix the lexer"}, "child-of": {"Release the parser"}, "hint-child": nil,
 }
 
 func TestEveryAIKindHasWords(t *testing.T) {

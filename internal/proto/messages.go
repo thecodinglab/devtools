@@ -186,6 +186,11 @@ type Welcome struct {
 	Installed string `json:"installed,omitempty"`
 	// Upgraded is the last live upgrade of the server's process (CapUpgrade).
 	Upgraded *Upgraded `json:"upgraded,omitempty"`
+	// AIState is the state directory of devtools ai a pane started by
+	// ai.launch runs with (DEVTOOLS_AI_STATE), an absolute path; present
+	// exactly when caps has ai-launch. A caller launches through the
+	// server only when its own state directory is the same (CapAILaunch).
+	AIState string `json:"ai_state,omitempty"`
 }
 
 // Refuse refuses a hello; the server closes the connection after it.

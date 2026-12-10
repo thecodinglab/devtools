@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
@@ -36,6 +38,7 @@ const itemSum = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a0
 
 func examples() []example {
 	exit := 0
+	cost := 0.0033
 	state := conv.State{
 		ID: "0f8e6a3c-2b1d-4c5e-9f70-1a2b3c4d5e6f", Seq: 12, Status: conv.Working, Title: "Fix the flaky test",
 		Harness: harness.Claude,
@@ -53,6 +56,7 @@ func examples() []example {
 		{"ai.hello", proto.Request(1, Hello{Version: Version, Role: RoleView}), &Hello{}},
 		{"ai.hello-credential", proto.Request(1, Hello{Version: Version, Role: RoleTool, Credential: "c2VjcmV0"}), &Hello{}},
 		{"ai.hello-reply", proto.OKReply(1, Welcome{Version: Version, Conversation: state.ID, Gen: 3, Harness: harness.Claude}), &Welcome{}},
+		{"ai.hello-reply-spawned", proto.OKReply(1, Welcome{Version: Version, Conversation: state.ID, Gen: 1, Harness: harness.Codex, SpawnTurn: "r1"}), &Welcome{}},
 		{"ai.state", proto.Request(2, State{}), &State{}},
 		{"ai.state-reply", proto.OKReply(2, StateReply{State: state, Cut: []string{"c1"}}), &StateReply{}},
 		{"ai.watch", proto.Request(3, Watch{}), &Watch{}},
@@ -70,12 +74,24 @@ func examples() []example {
 		{"ai.item-reply", proto.OKReply(7, ItemReply{ID: "c1", Offset: 0, Total: 9, Sum: itemSum, Data: []byte(`{"id":"c`)}), &ItemReply{}},
 		{"ai.switch", proto.Request(8, Switch{Harness: harness.Codex, Model: "gpt-6-luna", Interrupt: true}), &Switch{}},
 		{"ai.switch-reply", proto.OKReply(8, nil), &struct{}{}},
+		{"ai.cancel", proto.Request(14, Cancel{Request: 8}), &Cancel{}},
 		{"ai.event-segment", proto.Encode(Event{Event: conv.Event{Seq: 16, Kind: conv.KindSegment,
 			Segment: &conv.Segment{Harness: harness.Codex, Model: "gpt-6-luna", AtItem: 12}}}), &Event{}},
 		{"ai.tool", proto.Request(9, Tool{Name: "conversations_search", Arguments: json.RawMessage(`{"query":"parser","scope":"project"}`),
 			Meta: json.RawMessage(`{"claudecode/toolUseId":"toolu_01"}`)}), &Tool{}},
 		{"ai.tool-reply", proto.OKReply(9, ToolReply{Text: "One conversation matches.", Result: json.RawMessage(`{"machine":"box","scope":"project","conversations":[]}`)}), &ToolReply{}},
 		{"ai.tool-failed", proto.OKReply(10, ToolReply{Text: "the index could not be read", IsError: true}), &ToolReply{}},
+		{"ai.turn", proto.Request(11, Turn{Turn: "r3"}), &Turn{}},
+		{"ai.turn-latest", proto.Request(12, Turn{}), &Turn{}},
+		{"ai.turn-reply", proto.OKReply(11, TurnReply{Status: TurnIdle, Turn: "r3", TurnStatus: harness.TurnOK,
+			FinalMessage: "Committed as 1f2e3d4.", Usage: &harness.Usage{In: 26571, CachedIn: 20480, Out: 42, ContextUsed: 26613, ContextMax: 1000000, CostUSD: &cost}}), &TurnReply{}},
+		{"ai.turn-needs-you", proto.OKReply(13, TurnReply{Status: TurnNeedsYou, Turn: "r4", PendingQuestion: &Pending{
+			Kind: harness.RequestQuestion, Questions: []harness.Question{{ID: "indentation", Header: "Indentation", Text: "Tabs or spaces?",
+				Options: []harness.Option{{Label: "Tabs"}, {Label: "Spaces", Description: "Use spaces for indentation."}}, Other: true}}}}), &TurnReply{}},
+		{"ai.turn-no-turn", proto.ErrReply(14, CodeNoTurn, "host: no turn of the ref r9"), &struct {
+			Code string `json:"code"`
+			Text string `json:"text"`
+		}{}},
 		{"ai.err", proto.ErrReply(8, CodeSameHarness, "conv: the conversation runs on that harness already"), &struct {
 			Code string `json:"code"`
 			Text string `json:"text"`
@@ -435,4 +451,227 @@ func TestASwitchCarriesWhatTheUserChoseAndItsRefusalComesBackAsItsCode(t *testin
 		t.Fatalf("a refused switch = %v, want an err of code %s", err, CodeSameHarness)
 	}
 	<-got
+}
+
+func TestATurnReplyAndItsRequestRoundTripThroughTheClient(t *testing.T) {
+	conn, host := net.Pipe()
+	defer host.Close()
+	c := NewClient(conn)
+	defer c.Close()
+	cost := 0.25
+	want := TurnReply{Status: TurnIdle, Turn: "r1", TurnStatus: harness.TurnInterrupted, Err: "cut", FinalMessage: "done",
+		FinalTruncated: true, Usage: &harness.Usage{In: 3, Out: 4, CostUSD: &cost},
+		PendingQuestion: &Pending{Kind: harness.RequestQuestion, Title: "t", Questions: []harness.Question{{ID: "q", Text: "?"}}}}
+	asked := make(chan Turn, 3)
+	go func() {
+		for i := range 3 {
+			m, err := proto.ReadMsg(host)
+			if err != nil {
+				return
+			}
+			var r Turn
+			if m.T != TypeTurn || m.Decode(&r) != nil {
+				return
+			}
+			asked <- r
+			reply := proto.OKReply(m.ID, want)
+			switch i {
+			case 1:
+				reply = proto.ErrReply(m.ID, CodeNoTurn, "host: no turn of the ref r9")
+			case 2:
+				reply = proto.ErrReply(m.ID, proto.CodeUnsupported, "no request ai.turn")
+			}
+			if proto.WriteMsg(host, reply) != nil {
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	got, err := c.Turn(ctx, "r1")
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("Turn = %+v, %v; want %+v", got, err, want)
+	}
+	if r := <-asked; r.Turn != "r1" {
+		t.Fatalf("the host was asked for %q", r.Turn)
+	}
+	_, err = c.Turn(ctx, "r9")
+	var we *Error
+	if !errors.As(err, &we) || we.Code != CodeNoTurn || errors.Is(err, ErrTurnUnsupported) {
+		t.Fatalf("Turn of an unknown ref = %v, want an err of code %s", err, CodeNoTurn)
+	}
+	<-asked
+	// A host older than ai.turn: the caller can tell it from an unknown
+	// turn, and still sees the host's own error.
+	_, err = c.Turn(ctx, "")
+	if !errors.Is(err, ErrTurnUnsupported) || !errors.As(err, &we) || we.Code != proto.CodeUnsupported {
+		t.Fatalf("Turn of an older host = %v, want ErrTurnUnsupported", err)
+	}
+	if r := <-asked; r.Turn != "" {
+		t.Fatalf("the latest turn was asked for as %q", r.Turn)
+	}
+}
+
+func TestAFinalMessageAndAPendingQuestionAreCutToTheirBounds(t *testing.T) {
+	long := strings.Repeat("é", FinalMax) // two bytes a rune
+	cut, ok := CutFinal(long)
+	if !ok || len(cut) > FinalMax || !utf8.ValidString(cut) || !strings.HasPrefix(long, cut) {
+		t.Fatalf("CutFinal kept %d bytes, cut %v", len(cut), ok)
+	}
+	if s, ok := CutFinal("short"); ok || s != "short" {
+		t.Fatalf("CutFinal of a short message = %q, %v", s, ok)
+	}
+
+	huge := strings.Repeat("\x01", 1<<20)
+	r := harness.Request{ID: "q", Kind: harness.RequestQuestion, Title: huge, Text: huge}
+	for i := range 100 {
+		q := harness.Question{ID: huge, Header: huge, Text: huge}
+		for range 100 {
+			q.Options = append(q.Options, harness.Option{Label: huge, Description: huge})
+		}
+		q.ID = fmt.Sprintf("q%d", i)
+		r.Questions = append(r.Questions, q)
+	}
+	p := CutPending(r)
+	if !p.Truncated || len(p.Questions) == 0 || len(p.Questions) >= 100 || p.Questions[0].ID != "q0" {
+		t.Fatalf("the cut request has %d questions, truncated %v", len(p.Questions), p.Truncated)
+	}
+	m := proto.OKReply(1, TurnReply{Status: TurnNeedsYou, Turn: "r", FinalMessage: cut, PendingQuestion: &p})
+	if len(m.Body) > proto.MaxMessage/8 {
+		t.Fatalf("a reply with the longest final message and request takes %d bytes", len(m.Body))
+	}
+	if len(r.Title) != len(huge) || len(r.Questions) != 100 || len(r.Questions[0].Options) != 100 {
+		t.Fatal("CutPending changed the request it was given")
+	}
+	small := CutPending(harness.Request{Kind: harness.RequestApproval, Title: "Run it?"})
+	if small.Truncated || small.Title != "Run it?" {
+		t.Fatalf("a small request became %+v", small)
+	}
+}
+
+func TestAWriteToAHostThatDoesNotReadEndsWithItsContext(t *testing.T) {
+	// net.Pipe has no buffer: a host that does not read blocks every write.
+	conn, host := net.Pipe()
+	defer host.Close()
+	c := NewClient(conn)
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	sent := make(chan error, 1)
+	go func() {
+		_, err := c.Send(ctx, harness.Input{Text: "a prompt the host never reads"})
+		sent <- err
+	}()
+	// A second call waits for the writer, bounded by its own context.
+	sctx, scancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer scancel()
+	began := time.Now()
+	if _, err := c.State(sctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a call waiting for a blocked writer = %v, want its deadline", err)
+	}
+	if took := time.Since(began); took > 2*time.Second {
+		t.Fatalf("a call waiting for a blocked writer returned after %v", took)
+	}
+	select {
+	case err := <-sent:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a blocked write = %v, want its deadline", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("a blocked write outlived its context")
+	}
+	// Nothing of either frame went out, so the connection goes on.
+	select {
+	case <-c.Done():
+		t.Fatalf("the connection ended with %v though no frame was cut", c.Err())
+	default:
+	}
+	go func() {
+		m, err := proto.ReadMsg(host)
+		if err == nil {
+			proto.WriteMsg(host, FitState(m.ID, conv.State{ID: "c"}))
+		}
+	}()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	if st, err := c.State(ctx2); err != nil || st.State.ID != "c" {
+		t.Fatalf("a call after the blocked ones = %+v, %v", st, err)
+	}
+}
+
+func TestAWriteCutShortInTheMiddleOfAFrameEndsTheConnection(t *testing.T) {
+	conn, host := net.Pipe()
+	defer host.Close()
+	c := NewClient(conn)
+	defer c.Close()
+	// The host reads the length of the frame and then stops reading.
+	go io.ReadFull(host, make([]byte, 4))
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if _, err := c.Send(ctx, harness.Input{Text: "half of it"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a write cut short = %v, want its deadline", err)
+	}
+	select {
+	case <-c.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("a connection left in the middle of a frame goes on")
+	}
+}
+
+func TestTheEndOfTheContextOfASendOrASwitchSendsAiCancelForIt(t *testing.T) {
+	conn, host := net.Pipe()
+	defer host.Close()
+	c := NewClient(conn)
+	defer c.Close()
+	msgs := make(chan proto.Msg, 8)
+	go func() {
+		for {
+			m, err := proto.ReadMsg(host)
+			if err != nil {
+				return
+			}
+			msgs <- m
+		}
+	}()
+	read := func() proto.Msg {
+		t.Helper()
+		select {
+		case m := <-msgs:
+			return m
+		case <-time.After(5 * time.Second):
+			t.Fatal("the host got nothing within 5s")
+		}
+		return proto.Msg{}
+	}
+	for _, call := range []func(ctx context.Context) error{
+		func(ctx context.Context) error { return c.Switch(ctx, conv.SwitchTo{Harness: harness.Codex}) },
+		func(ctx context.Context) error { _, err := c.Send(ctx, harness.Input{Text: "x"}); return err },
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- call(ctx) }()
+		req := read()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("%s cancelled = %v", req.T, err)
+		}
+		m := read()
+		var cn Cancel
+		if m.T != TypeCancel || m.Decode(&cn) != nil || cn.Request != req.ID || m.ID == req.ID {
+			t.Fatalf("after %s %d was cancelled the host got %s %s", req.T, req.ID, m.T, m.Body)
+		}
+	}
+	// A call that is not waited for in the host is not cancelled.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := c.State(ctx); done <- err }()
+	read()
+	cancel()
+	<-done
+	select {
+	case m := <-msgs:
+		t.Fatalf("after ai.state was given up the host got %s", m.Body)
+	case <-time.After(100 * time.Millisecond):
+	}
 }

@@ -15,12 +15,20 @@ const (
 	CapPaneFocus Capability = "pane-focus"
 	CapLayout    Capability = "layout"
 	CapDetached  Capability = "detached-open"
+	// CapAILaunch opens a conversation of devtools ai in a pane of its own
+	// (Multiplexer.Launch; section 6 of docs/ai-plan.md, "mux"). Only the
+	// devtools server has it, and only a server that announces the wire
+	// capability of the same name (proto.CapAILaunch): a backend's set
+	// says what it can do with a current server, Launch asks the one that
+	// answers. Without it a spawned conversation runs headless, so
+	// spawning never depends on a multiplexer.
+	CapAILaunch Capability = "ai-launch"
 )
 
 // all is the order of All; the index of a capability is its bit in Caps.
-var all = [...]Capability{CapMachines, CapAgents, CapWindow, CapPaneFocus, CapLayout, CapDetached}
+var all = [...]Capability{CapMachines, CapAgents, CapWindow, CapPaneFocus, CapLayout, CapDetached, CapAILaunch}
 
-// All returns the six capabilities in the order above.
+// All returns the seven capabilities in the order above.
 func All() []Capability {
 	out := make([]Capability, len(all))
 	copy(out, all[:])
@@ -30,7 +38,8 @@ func All() []Capability {
 // Caps is a value: comparable, immutable, safe to copy.
 type Caps struct{ bits uint16 }
 
-// bit is the bit of x in Caps, or 0 for a name that is not one of the six.
+// bit is the bit of x in Caps, or 0 for a name that is not one of the
+// seven. Seven bits fit the uint16 of Caps with room for nine more.
 func bit(x Capability) uint16 {
 	for i, c := range all {
 		if c == x {
@@ -41,7 +50,7 @@ func bit(x Capability) uint16 {
 }
 
 // CapsOf returns the set of the given capabilities. A name that is not one
-// of the six adds nothing.
+// of the seven adds nothing.
 func CapsOf(c ...Capability) Caps {
 	var s Caps
 	for _, x := range c {

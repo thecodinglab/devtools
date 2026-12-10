@@ -14,4 +14,4 @@
 {"seq":14,"kind":"item","item":{"id":"msg_0042","turn":"00000000-0000-4000-8000-000000001001","type":"agent","state":"running","text":"STEERED"}}
 {"seq":15,"kind":"item","item":{"id":"msg_0042","turn":"00000000-0000-4000-8000-000000001001","type":"agent","state":"done","text":"STEERED","phase":"final"}}
 {"seq":16,"kind":"usage","usage":{"in":42897,"cached_in":38693,"out":174,"reasoning_out":75,"context_used":21645,"context_max":1000000,"cost_usd":0.00099933}}
-{"seq":17,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001001","ref":"00000000-0000-4000-8000-000000001001","phase":"ended","covers":["00000000-0000-4000-8000-000000001002"],"status":"ok","duration":12846000000}}
+{"seq":17,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001001","ref":"00000000-0000-4000-8000-000000001001","phase":"ended","covers":["00000000-0000-4000-8000-000000001002"],"status":"ok","duration":12846000000,"final":"STEERED"}}

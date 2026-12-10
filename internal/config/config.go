@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"devtools/internal/session"
@@ -45,6 +46,33 @@ type Color struct {
 	Line               int
 }
 
+// AISpawn is the `ai-spawn <depth> <per-conversation> <per-machine>
+// [<per-minute>]` line: the limits on spawned conversations of devtools ai
+// (section 9 of docs/ai-plan.md). Depth is how deep a chain of spawns may
+// go (a conversation a user started has depth 0), Children how many
+// spawned conversations one conversation may have live, Machine how many
+// may be live on the machine, and Rate how many one conversation may
+// spawn within a minute. Each is at least 1 and at most its bound
+// (MaxAISpawnDepth, MaxAISpawnChildren, MaxAISpawnMachine,
+// MaxAISpawnRate), except Rate, which is 0 when the line gives three
+// numbers. The line replaces every default it names, the one-per-GiB
+// bound of the machine limit included; a line of three leaves the rate
+// at its default (internal/ai/spawn).
+type AISpawn struct {
+	Depth, Children, Machine, Rate int
+}
+
+// The bounds of the ai-spawn line. Past them a limit is no safety net any
+// more: a chain of 16 spawns is far deeper than any task needs, 256
+// conversations of about 350 MiB each are some 90 GiB, and 600 spawns a
+// minute is ten a second.
+const (
+	MaxAISpawnDepth    = 16
+	MaxAISpawnChildren = 256
+	MaxAISpawnMachine  = 256
+	MaxAISpawnRate     = 600
+)
+
 type Config struct {
 	Roots     []string
 	Bookmarks []Bookmark
@@ -58,6 +86,11 @@ type Config struct {
 	// A line of the local file replaces one of the main file.
 	SSHAgent         string
 	SSHAgentFallback string
+
+	// AISpawn is the `ai-spawn` line, nil without one. A line of the
+	// local file replaces one of the main file, and a later line of one
+	// file an earlier one.
+	AISpawn *AISpawn
 
 	// The directives of 4.6, in file order, the main file before the local
 	// one. Line is the line number inside the file the line came from.
@@ -89,8 +122,8 @@ func LocalPath(path string) string {
 
 // Load reads path and then LocalPath(path), with the same grammar, into one
 // Config. List directives append, so the lines of the local file come after
-// those of the main file; a `multiplexer` line of the local file replaces
-// one of the main file. A missing file is no error. A malformed line or an
+// those of the main file; a `multiplexer`, `ssh-agent` or `ai-spawn` line
+// of the local file replaces one of the main file. A missing file is no error. A malformed line or an
 // unknown directive in either file is a fatal error that names the file and
 // the line, and so is a machine named twice, within a file or across both.
 func Load(path string) (Config, error) {
@@ -171,6 +204,12 @@ func (p *parser) parse(path, content string) error {
 			} else {
 				cfg.SSHAgentFallback = rest
 			}
+		case "ai-spawn":
+			a, err := aiSpawn(path, n, fields)
+			if err != nil {
+				return err
+			}
+			cfg.AISpawn = a
 		case "machine":
 			if err := p.machine(path, n, fields); err != nil {
 				return err
@@ -233,6 +272,27 @@ func (p *parser) machine(path string, n int, fields []string) error {
 	p.machines[key] = machineAt{machine: m, file: path, line: n}
 	p.cfg.Machines = append(p.cfg.Machines, m)
 	return nil
+}
+
+// aiSpawn checks one `ai-spawn <depth> <per-conversation> <per-machine>
+// [<per-minute>]` line: three or four decimal integers, each from 1 to its
+// bound.
+func aiSpawn(path string, n int, fields []string) (*AISpawn, error) {
+	if len(fields) != 3 && len(fields) != 4 {
+		return nil, fmt.Errorf("%s:%d: ai-spawn requires three numbers, and takes a fourth: the depth, the live children per conversation, the live spawned conversations per machine and the spawns per conversation a minute", path, n)
+	}
+	var v [4]int
+	for i, limit := range []struct {
+		name string
+		max  int
+	}{{"depth", MaxAISpawnDepth}, {"per-conversation limit", MaxAISpawnChildren}, {"per-machine limit", MaxAISpawnMachine}, {"per-minute limit", MaxAISpawnRate}}[:len(fields)] {
+		x, err := strconv.Atoi(fields[i])
+		if err != nil || x < 1 || x > limit.max {
+			return nil, fmt.Errorf("%s:%d: ai-spawn %s %q is not a whole number from 1 to %d", path, n, limit.name, fields[i], limit.max)
+		}
+		v[i] = x
+	}
+	return &AISpawn{Depth: v[0], Children: v[1], Machine: v[2], Rate: v[3]}, nil
 }
 
 func isHexColor(s string) bool {

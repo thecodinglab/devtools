@@ -56,6 +56,7 @@ type pane struct {
 	cols, rows int             // the size of the last Spawn or Resize; 0 while dormant
 	resume     *persist.Resume // nil: the next start is a plain shell
 	handed     bool            // resume went to a Spawn already; it stays saved until SetResume or DropHanded
+	launched   bool            // started at once by LaunchPane, not by a display: it may run in a session never displayed
 }
 
 // Result is the outcome of one operation.
@@ -92,7 +93,11 @@ func (k EffectKind) String() string {
 }
 
 // Effect is one thing the server carries out. Spawn has Session, Pane,
-// Cols, Rows and Dir, and Resume when the start resumes an agent; Resize has Session, Pane, Cols and Rows; Kill has
+// Cols, Rows and Dir, and Resume when the start resumes an agent, which the
+// pane's shell does unless Launch is set; with Launch (LaunchPane) the
+// pane's program is the conversation of Resume itself, started by the
+// argument vector the server builds, as the pane's leader and not under a
+// shell. Resize has Session, Pane, Cols and Rows; Kill has
 // Session and Pane and is given for every pane that goes and is not
 // dormant (a running pane's program is closed, an exited pane's terminal
 // is released); Retab has Session; Ended has Session and Dir (the fields
@@ -106,6 +111,7 @@ type Effect struct {
 	Cols, Rows    int
 	Dir           string
 	Resume        *persist.Resume // Spawn: the agent conversation the shell resumes, nil for none
+	Launch        bool            // Spawn: Resume is the program itself, not resumed through the shell (LaunchPane)
 }
 
 // Error is the error of an operation; Code is one of 4.1 (proto.Code*).

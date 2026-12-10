@@ -584,6 +584,7 @@ var unsupportedPhrases = map[string]string{
 	"pane-focus":    "move the pane focus for devtools",
 	"layout":        "list sessions and panes as JSON",
 	"detached-open": "open a session without showing it",
+	"ai-launch":     "open a spawned conversation in a pane",
 }
 
 // Message is what a command prints on the normal screen, without colour,
@@ -720,6 +721,8 @@ func Message(kind string, args ...string) string {
 //	resume-hint    the conversation's id
 //	not-an-id      the argument
 //	busy, no-record                                     the conversation's id
+//	busy-no-endpoint the conversation's id: open in a devtools ai that cannot be attached to
+//	goes-on        the conversation's id: a view of a running conversation closed, the conversation goes on
 //	no-harness     the name asked for
 //	not-started    the harness's name, the reason
 //	switched       the harness taking over, its model ("" when not known): the divider
@@ -736,9 +739,20 @@ func Message(kind string, args ...string) string {
 //	found          the number of conversations the picker lists
 //	found-more     the number shown when more matched
 //	resume-usage, no-search                             notices of /resume
+//	children-title, hint-children, hint-children-focused, hint-children-hide   the children sidebar
+//	children-more  the number of children the sidebar has no room for
+//	children-failed the reason: the notice of a listing of the children that failed
+//	not-attached   the reason: the notice of a child that could not be opened
+//	no-attach      none: that reason when children cannot be opened in the view
+//	not-attachable the child's id: that reason when the child has no endpoint
+//	child-title    the child's title: the header of a child shown in place
+//	child-of       the parent's title: the header of a child shown in place
+//	hint-child     none: the header of a child shown in place
 //	mcp-failed     the harness's name, its reason: the notice of a devtools MCP server that did not start
 //	mcp-local      the reason: the note before a result of devtools ai mcp that ran without its conversation
 //	mcp-no-endpoint none: that reason when the conversation has no endpoint
+//	mcp-no-spawn   the reason: a spawn refused by devtools ai mcp that cannot reach its conversation
+//	no-view        the conversation's id: the first line devtools ai host writes to its log
 func AI(kind string, args ...string) string {
 	arg := func(i int) string { return need("AI", kind, args, i) }
 	switch kind {
@@ -843,10 +857,17 @@ func AI(kind string, args ...string) string {
 		return "devtools ai"
 	case "resume-hint":
 		return "Resume this conversation with devtools ai resume " + arg(0)
+	case "no-view":
+		return "Conversation " + arg(0) + " goes on without a view. devtools ai resume " + arg(0) + " shows it."
 	case "not-an-id":
 		return oneLine(arg(0)) + " is not a conversation id."
 	case "busy":
 		return "Conversation " + arg(0) + " is open in another devtools ai. Close it there first."
+	case "busy-no-endpoint":
+		return "Conversation " + arg(0) + " is open in another devtools ai, which cannot be attached to: " +
+			"its socket path would be too long. Close it there first."
+	case "goes-on":
+		return "Conversation " + arg(0) + " goes on without this view."
 	case "adopting":
 		return "Another devtools ai is opening this session of " + harnessName(arg(0)) + " now. Try again once it has started."
 	case "no-record":
@@ -926,6 +947,30 @@ func AI(kind string, args ...string) string {
 		return "Use /resume alone, then choose the conversation."
 	case "no-search":
 		return "Conversations cannot be searched here."
+	case "children-title":
+		return "Spawned"
+	case "hint-children":
+		return "ctrl+t chooses"
+	case "hint-children-focused":
+		return "enter opens, esc returns"
+	case "hint-children-hide":
+		return "ctrl+t hides"
+	case "children-more":
+		return "and " + count(arg(0)) + " more"
+	case "children-failed":
+		return "The spawned conversations could not be listed: " + oneLine(arg(0))
+	case "not-attached":
+		return "The conversation could not be opened: " + oneLine(arg(0))
+	case "no-attach":
+		return "spawned conversations cannot be opened here"
+	case "not-attachable":
+		return "conversation " + arg(0) + " is not running, or cannot be attached to"
+	case "child-title":
+		return oneLine(arg(0))
+	case "child-of":
+		return "spawned by " + oneLine(arg(0))
+	case "hint-child":
+		return "esc returns"
 	// devtools ai list, search and read
 	case "col-title":
 		return "title"
@@ -998,6 +1043,8 @@ func AI(kind string, args ...string) string {
 		return "Note: devtools could not reach this conversation (" + oneLine(arg(0)) + "), so this tool ran on its own, as for a harness outside devtools ai."
 	case "mcp-no-endpoint":
 		return "it has no endpoint"
+	case "mcp-no-spawn":
+		return "devtools could not reach this conversation (" + oneLine(arg(0)) + "), so it cannot spawn a conversation for it: a spawn records the conversation that spawned it, and counts its depth and its children."
 	case "mcp-no-local":
 		return "devtools could not reach this conversation (" + oneLine(arg(0)) + "), and the tools cannot run on their own either: " + oneLine(arg(1))
 	case "mcp-failed":

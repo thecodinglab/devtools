@@ -12,3 +12,4 @@ color strong #111214 #e6e7eb
 color warning #b04a00 #ec8a3f
 ssh-agent ~/.ssh/agent.sock
 ssh-agent-fallback ~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock
+ai-spawn 4 16 32 10

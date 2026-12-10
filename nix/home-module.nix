@@ -159,6 +159,47 @@ in
       };
     };
 
+    ai.spawn = mkOption {
+      type = types.nullOr (
+        types.submodule {
+          options = {
+            depth = mkOption {
+              type = types.ints.between 1 16;
+              description = "How deep a chain of spawned conversations may go; a conversation you started has depth 0.";
+            };
+            perConversation = mkOption {
+              type = types.ints.between 1 256;
+              description = "How many spawned conversations one conversation may have live at once.";
+            };
+            perMachine = mkOption {
+              type = types.ints.between 1 256;
+              description = "How many spawned conversations may be live on the machine at once.";
+            };
+            perMinute = mkOption {
+              type = types.nullOr (types.ints.between 1 600);
+              default = null;
+              description = "How many conversations one conversation may spawn within a minute; null keeps the default of 10.";
+            };
+          };
+        }
+      );
+      default = null;
+      example = {
+        depth = 4;
+        perConversation = 16;
+        perMachine = 32;
+      };
+      description = ''
+        The limits on conversations of devtools ai that other conversations
+        start, written as the line `ai-spawn <depth> <per-conversation>
+        <per-machine> [<per-minute>]`. null writes no line and devtools'
+        defaults hold: depth 4, 16 per conversation, per machine one per
+        GiB of physical memory, at most 32, and 10 spawns a minute per
+        conversation. A line replaces the defaults it names, the one per
+        GiB included; without perMinute the rate stays at 10.
+      '';
+    };
+
     multiplexer = mkOption {
       type = types.nullOr (types.enum backends);
       default = null;
@@ -239,6 +280,7 @@ in
             ;
           sshAgent = if cfg.sshAgent.enable then cfg.sshAgent.socket else null;
           sshAgentFallback = if cfg.sshAgent.enable then cfg.sshAgent.fallback else null;
+          aiSpawn = cfg.ai.spawn;
         };
       }
 

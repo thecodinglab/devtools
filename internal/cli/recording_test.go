@@ -136,6 +136,19 @@ func (r *recordingMux) FocusPane(direction string) (bool, error) {
 	return false, nil
 }
 
+func (r *recordingMux) CanLaunch(ctx context.Context, state string) error {
+	r.record("CanLaunch %s", state)
+	return mux.Need(r, mux.CapAILaunch)
+}
+
+func (r *recordingMux) Launch(ctx context.Context, dir, id string, where mux.Placement, state string) (string, error) {
+	r.record("Launch %s %s %s %s", dir, id, where, state)
+	if err := mux.Need(r, mux.CapAILaunch); err != nil {
+		return "", err
+	}
+	return "p9", nil
+}
+
 // useRecording hands r to every command of the test through openBackend:
 // the selection runs as it does for real, and the backend it chose is
 // recorded in r.opened.

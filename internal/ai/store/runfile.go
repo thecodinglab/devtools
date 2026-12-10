@@ -1,13 +1,18 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+
+	"devtools/internal/platform"
 )
 
 // RunFile is <state>/ai/run/<pid>.json, the file a live host keeps for
@@ -134,22 +139,60 @@ func (d Dir) RunFiles(id string) ([]Run, error) {
 // once to tell which conversations are live. Files that cannot be read or
 // parsed, that are not regular files (never opened in a way that blocks),
 // and names that are not <pid>.json, are skipped. A run directory that
-// does not exist has no run files.
+// does not exist has no run files. A directory of more names gives the run
+// files among the first maxRunFiles the system lists, and no error.
 func (d Dir) Runs() ([]Run, error) {
+	runs, _, err := d.runs(context.Background())
+	return runs, err
+}
+
+// ErrTooManyFiles is the error of a directory that holds more names than
+// a count that must be complete reads of it (EveryRun, SpawnSpecs).
+var ErrTooManyFiles = errors.New("store: the directory holds more files than are read")
+
+// EveryRun is Runs for a reader that must see every run file or none, the
+// spawn quota, which counts live hosts: a run directory of more than
+// maxRunFiles names is an error matching ErrTooManyFiles, as the run files
+// beyond the first maxRunFiles names would go uncounted. Run files of
+// killed hosts stay behind, so a directory can grow past the bound over
+// time; the quota then refuses rather than count too few.
+func (d Dir) EveryRun() ([]Run, error) {
+	runs, complete, err := d.runs(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	if !complete {
+		return nil, fmt.Errorf("%w: %s has more than %d names", ErrTooManyFiles, d.Run(), maxRunFiles)
+	}
+	return runs, nil
+}
+
+// runs reads the run files of Runs and reports whether they are all of
+// the directory: it asks for one name more than maxRunFiles, and a
+// directory that has it is not complete. It looks at ctx before each run
+// file it reads and returns ctx's error once it is done, so that a reader
+// with a deadline (the children sidebar) stops within one file's read of
+// it on a slow volume.
+func (d Dir) runs(ctx context.Context) (_ []Run, complete bool, _ error) {
 	f, err := openDir(d.Run())
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil, true, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("store: %w", err)
+		return nil, false, fmt.Errorf("store: %w", err)
 	}
 	defer f.Close()
-	names, err := f.Readdirnames(maxRunFiles)
+	names, err := f.Readdirnames(maxRunFiles + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("store: %w", err)
+		return nil, false, fmt.Errorf("store: %w", err)
 	}
+	complete = len(names) <= maxRunFiles
+	names = names[:min(len(names), maxRunFiles)]
 	var out []Run
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
 		digits, ok := strings.CutSuffix(name, ".json")
 		if !ok {
 			continue
@@ -164,5 +207,59 @@ func (d Dir) Runs() ([]Run, error) {
 		}
 		out = append(out, Run{Pid: pid, RunFile: rf})
 	}
-	return out, nil
+	return out, complete, nil
+}
+
+// LiveRun returns the run file of the host that runs the conversation id
+// now: one whose pid is a process that started at the time the host
+// recorded for itself (platform.StartTime), as resume.AI and the index
+// take a run file. A run file left by a killed host names a pid that is
+// gone, or that another process has now, and is passed over; so is one
+// whose host could not read its own start time. Of two live run files,
+// which only a host that lost its lock without ending could leave, the
+// newer generation wins. The look is bounded as Runs bounds it: at most
+// maxRunFiles names and MaxRunFile bytes of each file.
+func (d Dir) LiveRun(id string) (Run, bool) {
+	runs, err := d.RunFiles(id)
+	if err != nil {
+		return Run{}, false
+	}
+	var best Run
+	ok := false
+	for _, r := range runs {
+		if r.HostStart == 0 {
+			continue
+		}
+		if start, err := platform.StartTime(r.Pid); err != nil || start != r.HostStart {
+			continue
+		}
+		if !ok || r.Gen > best.Gen {
+			best, ok = r, true
+		}
+	}
+	return best, ok
+}
+
+// Live returns the path of the endpoint of the host that runs the
+// conversation id now (LiveRun), and false when no host runs it or its
+// host has no endpoint: a socket path too long for the system, or one the
+// host has removed already, which it does first when it stops. The path is
+// taken only when it is absolute, named for this conversation's key and
+// the generation of the run file (SocketName), and, looked at with Lstat,
+// a socket of this user: a run file names a path, and a view must never
+// be pointed at another conversation's endpoint or at a file someone else
+// put there.
+func (d Dir) Live(id string) (string, bool) {
+	r, ok := d.LiveRun(id)
+	if !ok || r.Socket == "" || !filepath.IsAbs(r.Socket) || filepath.Base(r.Socket) != SocketName(Key(id), r.Gen) {
+		return "", false
+	}
+	fi, err := os.Lstat(r.Socket)
+	if err != nil || fi.Mode()&os.ModeSocket == 0 {
+		return "", false
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() {
+		return "", false
+	}
+	return r.Socket, true
 }

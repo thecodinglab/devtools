@@ -645,8 +645,11 @@ func runFakeFlood(args []string) int {
 
 // runOldDevtools is a devtools of a build before the bridge: its command
 // line knows no `bridge` and says so as cobra did in the build at 87d8dfb
-// (cmd/devtools/main.go printed the error and exited 1).
+// (cmd/devtools/main.go printed the error and exited 1). Started with
+// testkit.HelperVar set it is that helper instead, for the helpers that
+// must run under the name devtools (idleHost); RunHelper does not return.
 func runOldDevtools(args []string) int {
+	testkit.RunHelper()
 	if len(args) == 0 {
 		fmt.Println("Manage dev worktrees and their herdr or tmux sessions")
 		return 0

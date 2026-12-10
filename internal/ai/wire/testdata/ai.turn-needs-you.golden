@@ -1,0 +1,26 @@
+{
+  "t": "ok",
+  "id": 13,
+  "status": "needs_you",
+  "turn": "r4",
+  "pending_question": {
+    "kind": "question",
+    "questions": [
+      {
+        "id": "indentation",
+        "header": "Indentation",
+        "text": "Tabs or spaces?",
+        "options": [
+          {
+            "label": "Tabs"
+          },
+          {
+            "label": "Spaces",
+            "description": "Use spaces for indentation."
+          }
+        ],
+        "other": true
+      }
+    ]
+  }
+}

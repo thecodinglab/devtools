@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Event is one normalized event of a Session. Seq numbers the events of a
@@ -89,6 +90,33 @@ type Turn struct {
 	Status   TurnStatus    `json:"status,omitempty"`
 	Err      string        `json:"err,omitempty"`
 	Duration time.Duration `json:"duration,omitempty"`
+
+	// Final is the harness's own text of the answer of a turn that ended
+	// ok, when it reports one apart from the items (claude's
+	// result.result), cut to TurnFinalMax bytes; "" otherwise.
+	Final string `json:"final,omitempty"`
+
+	// Exited is set on the end of a turn that the driver ended because the
+	// harness's process ended before the turn did: the harness never
+	// completed it, whatever Status says.
+	Exited bool `json:"exited,omitempty"`
+}
+
+// TurnFinalMax bounds Turn.Final, in bytes. It is past the final message
+// that ai.turn reports (wire.FinalMax, 16 KiB), so that the host still
+// tells a text the driver cut from a whole one, and far below the size of
+// a message of the wire.
+const TurnFinalMax = 64 << 10
+
+// CutUTF8 returns s cut to at most n bytes at a UTF-8 boundary.
+func CutUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // TurnPhase is where a turn is.
@@ -223,10 +251,12 @@ type Notice struct {
 	Level NoticeLevel `json:"level"`
 	Code  string      `json:"code"`
 	Text  string      `json:"text,omitempty"`
-	// Ref is set on a notice that the driver dropped a message it held
-	// (a queued message whose turn the harness refused): the ref Send
-	// returned for it, whose turn will never start. The host takes the
-	// message out of its queue by it.
+	// Ref is set on a notice that the driver dropped a message it held:
+	// a queued message whose turn the harness refused, or one that an
+	// Interrupt cancelling the queue dropped (NoticeDropped). It is the
+	// ref Send returned for it, whose turn will never start. The host
+	// takes the message out of its queue by it, and ends its turn in the
+	// ledger.
 	Ref TurnRef `json:"ref,omitempty"`
 }
 
@@ -254,6 +284,11 @@ const (
 	// reports it. Text is the harness's own word for why, untrusted; each
 	// server's failure is told once per session.
 	NoticeMCPFailed = "mcp_failed"
+	// NoticeDropped, at level debug and with Ref: a message the driver
+	// held that an Interrupt cancelling the queue dropped. The driver
+	// emits it under the lock that drops the message, so that it names
+	// exactly the messages that will never run.
+	NoticeDropped = "dropped"
 )
 
 // Emitter numbers the events of one Session and hands them to the channel

@@ -14,6 +14,7 @@ import (
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/index"
 	"devtools/internal/ai/proc"
+	"devtools/internal/ai/spawn"
 	"devtools/internal/ai/store"
 	"devtools/internal/ai/tools"
 	"devtools/internal/ai/wire"
@@ -131,27 +132,34 @@ func (h *Host) credentialOK(cred string) bool {
 // defaultTools are the tools of a host whose Options.Tools is nil: an index
 // of the host's state directory and the user's home, without workspace
 // roots, so that a search's default scope is the caller's directory, and
-// codex's threads listed by a codex of the harness's environment.
+// codex's threads listed by a codex of the harness's environment; a spawn
+// tries Options.Launchers before the headless launcher, which starts this
+// executable with the harness's environment, under Options.Limits.
 func (h *Host) defaultTools() ToolRunner {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		h.logf("the devtools tools of %s find no home directory: %v", h.id, err)
 	}
+	launchers := h.launchers
 	return &tools.Tools{
-		Index: &index.Index{Dir: h.dir, Home: home, Codex: index.CodexApp{Spawner: proc.Spawner{}, Env: h.env}},
-		Env:   h.env,
+		Index:     &index.Index{Dir: h.dir, Home: home, Codex: index.CodexApp{Spawner: proc.Spawner{}, Env: h.env}},
+		Env:       h.env,
+		Dir:       h.dir,
+		Limits:    h.o.Limits,
+		Launchers: func() []spawn.Launcher { return launchers },
 	}
 }
 
 // runTool runs one ai.tool for the MCP process of the harness: the
-// caller is this conversation, in its directory. Arguments that do not fit
+// caller is this conversation, in its directory and at its depth, so that
+// a spawn records it as the parent and counts its depth and children. Arguments that do not fit
 // and a name that is no tool come back as the error of tools.Run
 // (tools.ErrBadArguments, tools.ErrUnknownTool); a tool that failed is a
 // reply with IsError set, its error the text the model reads. ctx is the
 // connection's: it ends when the MCP process closes the connection, which
 // it does when the harness cancels the call.
 func (h *Host) runTool(ctx context.Context, t wire.Tool) (wire.ToolReply, error) {
-	caller := tools.Caller{Conversation: h.id, Cwd: h.cwd}
+	caller := tools.Caller{Conversation: h.id, Cwd: h.cwd, Depth: h.depth}
 	res, err := h.tools.Run(ctx, caller, t.Name, t.Arguments)
 	switch {
 	case errors.Is(err, tools.ErrBadArguments), errors.Is(err, tools.ErrUnknownTool):

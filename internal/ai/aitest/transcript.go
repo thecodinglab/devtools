@@ -17,6 +17,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -38,10 +39,17 @@ import (
 //	# {"eof":true}                the client closes stdin here
 //	# {"barrier":true}            the client writes the next > line only after
 //	                              the harness has written every line above
+//	# {"mcp":{"tool":"<name>","arguments":{...}},"as":"<name>","expect":{...}}
+//	                              the harness calls a tool of its injected MCP
+//	                              server here (mcpcall.go)
 //
-// and "# stderr <text>" is a line the harness wrote to stderr. Any other
-// note, JSON or not, is a comment. Blank lines are skipped. The frames of
-// > and < lines must be valid JSON.
+// and "# stderr <text>" is a line the harness wrote to stderr. The keys
+// mcp, as and expect are reserved: an object with any of them at its top is
+// an mcp directive, and one with mcp missing or with a key besides these
+// three is an error, so that a misspelt key fails the parse instead of
+// turning the call into a comment the fake would pass over. Any other note,
+// JSON or not, is a comment. Blank lines are skipped. The frames of > and <
+// lines must be valid JSON.
 
 // Kind is the kind of a transcript line.
 type Kind int
@@ -57,6 +65,7 @@ const (
 	EOF                 // the client closes stdin here
 	Stderr              // the harness wrote Text to stderr
 	Barrier             // the next client line comes only after the lines above
+	MCP                 // the harness calls a tool of its MCP server: Call
 )
 
 func (k Kind) String() string {
@@ -79,6 +88,8 @@ func (k Kind) String() string {
 		return "stderr"
 	case Barrier:
 		return "barrier"
+	case MCP:
+		return "mcp"
 	}
 	return "#"
 }
@@ -93,6 +104,7 @@ type Line struct {
 	Cwd   string
 	Code  int
 	Delay time.Duration
+	Call  *ToolCall // the call of an mcp directive
 }
 
 // Transcript is a parsed transcript file.
@@ -197,9 +209,15 @@ func parseLine(n int, text string) (Line, error) {
 	return l, fmt.Errorf("a line starts with neither >, < nor #: %.40q", text)
 }
 
+// mcpKeys are the keys of an mcp directive, reserved for it at the top of
+// a note's object.
+var mcpKeys = []string{"mcp", "as", "expect"}
+
 // directive reads a note that is a JSON object of directive keys. A note
 // that is not an object, or has a key no directive knows, stays a note: the
-// recordings keep other JSON in notes (what an MCP server logged).
+// recordings keep other JSON in notes (what an MCP server logged, whose
+// objects have the key argv beside others). The keys of mcpKeys are the
+// exception: an object with one of them is an mcp directive or an error.
 func directive(l Line, body string) (Line, error) {
 	var m map[string]json.RawMessage
 	if json.Unmarshal([]byte(body), &m) != nil {
@@ -222,6 +240,21 @@ func directive(l Line, body string) (Line, error) {
 	}
 	bad := func(err error) (Line, error) {
 		return l, fmt.Errorf("the directive %s: %v", body, err)
+	}
+	if slices.ContainsFunc(mcpKeys, func(k string) bool { _, ok := m[k]; return ok }) {
+		var other []string
+		for k := range m {
+			if !slices.Contains(mcpKeys, k) {
+				other = append(other, k)
+			}
+		}
+		if len(other) > 0 {
+			slices.Sort(other)
+			return bad(fmt.Errorf("an mcp directive takes only the keys mcp, as and expect, not %s", strings.Join(other, ", ")))
+		}
+		if _, ok := m["mcp"]; !ok {
+			return bad(errors.New("as and expect belong to an mcp directive, which has no mcp"))
+		}
 	}
 	switch {
 	case is("argv", "cwd"):
@@ -264,6 +297,12 @@ func directive(l Line, body string) (Line, error) {
 		if err := json.Unmarshal(m[key], &on); err != nil || !on {
 			return bad(fmt.Errorf(`%s takes true`, key))
 		}
+	case is("mcp", "as", "expect"):
+		c, err := parseToolCall(m)
+		if err != nil {
+			return bad(err)
+		}
+		l.Kind, l.Call = MCP, c
 	}
 	return l, nil
 }

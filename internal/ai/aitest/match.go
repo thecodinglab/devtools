@@ -94,6 +94,9 @@ type tx struct {
 	fwd  map[string]string
 	rev  map[string]string
 	refs []ref
+	// subset lets an object of got have keys want does not name
+	// (MatchSubset).
+	subset bool
 }
 
 // ref is a string comparison left until the ids of the line are bound.
@@ -197,6 +200,12 @@ func (b *Binder) Match(want, got []byte) error {
 	if err := t.match("$", "", w, g, sp != ""); err != nil {
 		return err
 	}
+	return t.finish()
+}
+
+// finish compares the strings left until the line was bound, and keeps
+// the line's bindings when they all match.
+func (t *tx) finish() error {
 	for _, r := range t.refs {
 		if want := t.resolve(r.want); want != r.got {
 			return fmt.Errorf("%s: want %s, got %s", r.path, quote(want), quote(r.got))
@@ -204,6 +213,30 @@ func (b *Binder) Match(want, got []byte) error {
 	}
 	t.commit()
 	return nil
+}
+
+// MatchSubset is Match for a value that may say more than want: an object
+// of got may have keys that want does not name, at every depth, while
+// every key want names must be there and match; arrays still match element
+// by element, and ids bind as in Match, but no key is taken for the id of
+// a JSON-RPC frame. It is how the mcp directive holds a tool's result to
+// its expect (mcpcall.go): a result names its machine, its usage and more
+// that a scenario need not spell out.
+func (b *Binder) MatchSubset(want, got []byte) error {
+	w, err := parseNode(want)
+	if err != nil {
+		return fmt.Errorf("the expected value: %v", err)
+	}
+	g, err := parseNode(got)
+	if err != nil {
+		return fmt.Errorf("the value is no JSON: %v", err)
+	}
+	t := b.begin()
+	t.subset = true
+	if err := t.match("$", "", w, g, false); err != nil {
+		return err
+	}
+	return t.finish()
 }
 
 // rpcID reports whether a JSON-RPC id is of a form the protocols use: an
@@ -290,6 +323,9 @@ func (t *tx) match(path, key string, w, g *node, skipID bool) error {
 			}
 		}
 		for _, k := range g.keys {
+			if t.subset {
+				break
+			}
 			if w.get(k) == nil {
 				return fmt.Errorf("%s: the key %q is not expected", path, k)
 			}

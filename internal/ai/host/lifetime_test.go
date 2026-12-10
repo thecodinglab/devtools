@@ -69,10 +69,12 @@ func runSleeper([]string) int {
 // has ended, and Close half-closes stdin, waits a little for that end,
 // kills the harness and then waits for the end without a bound. With hold
 // its Start waits, once the harness has started, until its context ends,
-// as a handshake the harness never answers.
+// as a handshake the harness never answers. With release set instead it
+// waits until release is closed, as a handshake the harness answers late.
 type pipeDriver struct {
 	argv, env []string
 	hold      bool
+	release   chan struct{}
 	started   chan harness.Pipe // gets the process as soon as it runs
 }
 
@@ -110,6 +112,14 @@ func (d *pipeDriver) Start(ctx context.Context, sp harness.Spawner, o harness.Op
 		<-ctx.Done()
 		p.Close()
 		return nil, ctx.Err()
+	}
+	if d.release != nil {
+		select {
+		case <-d.release:
+		case <-ctx.Done():
+			p.Close()
+			return nil, ctx.Err()
+		}
 	}
 	s := &pipeSession{Fake: harness.NewFake(harness.SessionInfo{Harness: harness.Claude, Pid: p.Pid()}), pipe: p, read: make(chan struct{})}
 	go func() {

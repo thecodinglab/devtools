@@ -12,7 +12,7 @@ import (
 // itself is pinned by TestCapsOfIsTheTableOfTheSpec in
 // internal/backend/backend_test.go.
 var (
-	devtoolsSet = CapsOf(CapMachines, CapAgents, CapWindow, CapPaneFocus, CapLayout, CapDetached)
+	devtoolsSet = CapsOf(CapMachines, CapAgents, CapWindow, CapPaneFocus, CapLayout, CapDetached, CapAILaunch)
 	tmuxSet     = CapsOf(CapDetached)
 	herdrSet    = CapsOf(CapAgents)
 )
@@ -103,8 +103,8 @@ func TestParseAcceptsThreeNames(t *testing.T) {
 	}
 }
 
-func TestCapsTableHasSixCapabilities(t *testing.T) {
-	want := []Capability{"machines", "agent-status", "window", "pane-focus", "layout", "detached-open"}
+func TestCapsTableHasSevenCapabilities(t *testing.T) {
+	want := []Capability{"machines", "agent-status", "window", "pane-focus", "layout", "detached-open", "ai-launch"}
 	got := All()
 	if !slices.Equal(got, want) {
 		t.Fatalf("All() = %v, want %v", got, want)
@@ -120,7 +120,7 @@ func TestCapsTableHasSixCapabilities(t *testing.T) {
 		name string
 		caps Caps
 		n    int
-	}{{"devtools", devtoolsSet, 6}, {"tmux", tmuxSet, 1}, {"herdr", herdrSet, 1}} {
+	}{{"devtools", devtoolsSet, 7}, {"tmux", tmuxSet, 1}, {"herdr", herdrSet, 1}} {
 		if n := len(s.caps.List()); n != s.n {
 			t.Errorf("the set of %s has %d capabilities, want %d", s.name, n, s.n)
 		}

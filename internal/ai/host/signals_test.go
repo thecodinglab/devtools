@@ -1,7 +1,6 @@
 package host
 
 import (
-	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -106,25 +105,5 @@ func TestASigtermDuringTheStopKeepsStopping(t *testing.T) {
 	var ee *harness.ExitError
 	if err := h.Exit(); !errors.As(err, &ee) || ee.Signal != "killed" || alive(pid) {
 		t.Fatalf("the harness ended with %v, alive %v", err, alive(pid))
-	}
-}
-
-func TestAHangupOutsideAPaneStopsTheHostUntilP3(t *testing.T) {
-	f := newFakes()
-	o := options(t, f)
-	sigs := make(chan os.Signal, 1)
-	o.Signals = sigs
-	h := start(t, o)
-	sigs <- syscall.SIGHUP
-	select {
-	case <-h.Done():
-	case <-time.After(5 * time.Second):
-		t.Fatal("the host did not stop on a hangup outside a pane")
-	}
-	if calls := f.claude.Started()[0].Calls(); len(calls) != 1 || calls[0].Method != harness.CallClose {
-		t.Fatalf("the session was called %+v", calls)
-	}
-	if _, err := h.Conversation().Send(context.Background(), harness.Input{Text: "x"}); err == nil {
-		t.Fatal("a stopped host took a message")
 	}
 }

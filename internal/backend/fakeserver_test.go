@@ -16,8 +16,9 @@ import (
 
 // fakeServer is a scripted devtools server on a unix socket in a short
 // temporary directory. It records every hello and every request and answers
-// hello, state.get, ui.hub, ui.switch, session.open, session.close and
-// pane.focus from its fields. The fields are set before the code under test
+// hello, state.get, ui.hub, ui.switch, session.open, session.close,
+// pane.focus and ai.launch from its fields; its welcome announces caps,
+// none by default, as a server older than ai.launch. The fields are set before the code under test
 // connects.
 type fakeServer struct {
 	t      *testing.T
@@ -32,6 +33,10 @@ type fakeServer struct {
 	silent   bool            // accept, read, never answer
 	garbage  bool            // answer the hello with bytes that are no message
 	hangup   map[string]bool // close the connection instead of answering these types
+	caps     []string        // welcome.caps
+	aiState  string          // welcome.ai_state
+	launched string          // the pane ai.launch answers with
+	hold     chan struct{}   // when set, the welcome waits until it is closed
 	hellos   []proto.Hello
 	requests []string // "type {body}" of every request, in order
 	conns    []net.Conn
@@ -86,8 +91,11 @@ func (f *fakeServer) handle(conn net.Conn) {
 	msg.Decode(&hello)
 	f.mu.Lock()
 	f.hellos = append(f.hellos, hello)
-	silent, garbage, refuse := f.silent, f.garbage, f.refuse
+	silent, garbage, refuse, caps, aiState, hold := f.silent, f.garbage, f.refuse, f.caps, f.aiState, f.hold
 	f.mu.Unlock()
+	if hold != nil {
+		<-hold
+	}
 	switch {
 	case silent:
 		// hold the connection until the client gives up
@@ -104,7 +112,7 @@ func (f *fakeServer) handle(conn net.Conn) {
 		proto.WriteMsg(conn, proto.Encode(proto.Refuse{Code: refuse, Text: hello.Pane + " is not the pane of this process"}))
 		return
 	}
-	proto.WriteMsg(conn, proto.Encode(proto.Welcome{Gen: proto.Gen, Version: "fake", Boot: "b1", Host: "fakehost", Pid: 1, Client: "c1"}))
+	proto.WriteMsg(conn, proto.Encode(proto.Welcome{Gen: proto.Gen, Version: "fake", Caps: caps, Boot: "b1", Host: "fakehost", Pid: 1, Client: "c1", AIState: aiState}))
 	for {
 		msg, err := proto.ReadMsg(conn)
 		if err != nil {
@@ -148,6 +156,12 @@ func (f *fakeServer) answer(msg proto.Msg) proto.Msg {
 		var pf proto.PaneFocus
 		msg.Decode(&pf)
 		return proto.OKReply(msg.ID, proto.PaneFocusResult{Moved: f.moved, Pane: pf.Pane})
+	case proto.TypeAILaunch:
+		pane := f.launched
+		if pane == "" {
+			pane = "p9"
+		}
+		return proto.OKReply(msg.ID, proto.AILaunchResult{Session: "s1", Tab: "t9", Pane: pane})
 	}
 	return proto.ErrReply(msg.ID, proto.CodeUnsupported, "unsupported: "+msg.T)
 }

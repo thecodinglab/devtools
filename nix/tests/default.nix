@@ -4,7 +4,8 @@
 # repository (P3-06).
 #
 #   config-text     the generated text of both fixtures equals the expected
-#                   file, and the real binary parses it
+#                   file (every directive, ai-spawn included), and the real
+#                   binary parses it
 #   service-stable  no output of service.nix holds a store path
 #   service-shape   the unit and the agent have the properties of 8.4.3
 { pkgs, devtools }:

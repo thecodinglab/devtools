@@ -1,7 +1,10 @@
 package backend
 
 import (
+	"context"
+	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -14,6 +17,7 @@ import (
 	"devtools/internal/mux"
 	"devtools/internal/proto"
 	"devtools/internal/session"
+	"devtools/internal/testkit"
 	"devtools/internal/ui"
 )
 
@@ -484,4 +488,206 @@ func TestDevtoolsJumpShowsThePaneOfTheAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantRequests(t, f, `ui.switch {"pane":"p2","session":"s2","tab":"t2"}`)
+}
+
+// launchID is the id of the conversation the launch tests open, and
+// launchState the state directory of devtools ai of their caller, which
+// their servers announce unless a test says otherwise.
+const (
+	launchID    = "0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"
+	launchState = "/home/me/.local/state/devtools/ai"
+)
+
+func TestAnOlderServerWithoutAiLaunchIsRefusedBeforeAnythingIsSent(t *testing.T) {
+	for _, c := range []mux.Context{inDevtools, inTerminal} {
+		t.Run(whereName(c.Where), func(t *testing.T) {
+			f := newFakeServer(t, paneSnapshot) // its welcome announces nothing
+			m := openDevtools(t, f, c, "p1", Deps{})
+			if !m.Caps().Has(mux.CapAILaunch) {
+				t.Fatal("the devtools backend lacks ai-launch in its static set")
+			}
+			for _, call := range []struct {
+				name string
+				do   func() error
+			}{
+				{"CanLaunch", func() error { return m.CanLaunch(t.Context(), launchState) }},
+				{"Launch", func() error {
+					pane, err := m.Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementTab, launchState)
+					if pane != "" {
+						t.Errorf("a refused Launch returned the pane %q", pane)
+					}
+					return err
+				}},
+			} {
+				u, ok := errAs[*mux.ErrUnsupported](call.do())
+				if !ok || u.Backend != mux.Devtools || u.Capability != mux.CapAILaunch {
+					t.Fatalf("%s against an older server = %v, want *ErrUnsupported{devtools, ai-launch}", call.name, u)
+				}
+			}
+			// Each said its hello, claiming ai-launch, and sent nothing.
+			hellos := f.Hellos()
+			if len(hellos) != 2 {
+				t.Fatalf("%d hellos, want 2", len(hellos))
+			}
+			for _, h := range hellos {
+				if !slices.Contains(h.Caps, proto.CapAILaunch) || h.Kind != proto.KindOneshot {
+					t.Fatalf("the hello was %+v, want a one-shot claiming ai-launch", h)
+				}
+			}
+			wantRequests(t, f)
+		})
+	}
+}
+
+func TestLaunchSendsAiLaunchWithTheCallersPaneAndReturnsThePane(t *testing.T) {
+	f := newFakeServer(t, paneSnapshot)
+	f.set(func(f *fakeServer) { f.caps, f.launched, f.aiState = []string{proto.CapAILaunch}, "p7", launchState })
+
+	// Inside a devtools pane: the hello and the request name the pane,
+	// and the placement goes as asked.
+	m := openDevtools(t, f, inDevtools, "p1", Deps{})
+	if err := m.CanLaunch(t.Context(), launchState); err != nil {
+		t.Fatalf("CanLaunch = %v", err)
+	}
+	for _, where := range []mux.Placement{mux.PlacementTab, mux.PlacementSplit} {
+		pane, err := m.Launch(t.Context(), "/work/proj/feat", launchID, where, launchState)
+		if err != nil || pane != "p7" {
+			t.Fatalf("Launch(%s) = %q, %v; want p7", where, pane, err)
+		}
+	}
+	for i, h := range f.Hellos() {
+		if h.Pane != "p1" || len(h.Ancestors) == 0 || !slices.Contains(h.Caps, proto.CapAILaunch) {
+			t.Fatalf("hello %d was %+v, want the pane p1 with the ancestors, claiming ai-launch", i+1, h)
+		}
+	}
+	wantRequests(t, f,
+		`ai.launch {"conversation":"`+launchID+`","dir":"/work/proj/feat","pane":"p1","placement":"tab"}`,
+		`ai.launch {"conversation":"`+launchID+`","dir":"/work/proj/feat","pane":"p1","placement":"split"}`,
+	)
+
+	// Outside a pane there is no pane to name or to split: a tab in the
+	// session of dir.
+	g := newFakeServer(t, paneSnapshot)
+	g.set(func(f *fakeServer) { f.caps, f.aiState = []string{proto.CapAILaunch}, launchState })
+	out := openDevtools(t, g, inTerminal, "p1", Deps{})
+	if pane, err := out.Launch(t.Context(), "/work/proj/main", launchID, mux.PlacementSplit, launchState); err != nil || pane != "p9" {
+		t.Fatalf("Launch outside a pane = %q, %v; want p9", pane, err)
+	}
+	if h := g.Hellos(); len(h) != 1 || h[0].Pane != "" {
+		t.Fatalf("the hellos outside a pane were %+v", h)
+	}
+	wantRequests(t, g, `ai.launch {"conversation":"`+launchID+`","dir":"/work/proj/main","placement":"tab"}`)
+
+	// A pane the server does not take as the caller's: the hello is said
+	// again without it, and the conversation opens in a tab.
+	r := newFakeServer(t, paneSnapshot)
+	r.set(func(f *fakeServer) {
+		f.caps, f.refuse, f.aiState = []string{proto.CapAILaunch}, proto.CodeNoPane, launchState
+	})
+	refused := openDevtools(t, r, inDevtools, "p1", Deps{})
+	if pane, err := refused.Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementSplit, launchState); err != nil || pane != "p9" {
+		t.Fatalf("Launch from a refused pane = %q, %v; want p9", pane, err)
+	}
+	wantRequests(t, r, `ai.launch {"conversation":"`+launchID+`","dir":"/work/proj/feat","placement":"tab"}`)
+}
+
+func TestAServerOfAnotherStateDirectoryIsRefusedBeforeAnythingIsSent(t *testing.T) {
+	// The caller keeps its conversations, and the spec it is about to
+	// write, in launchState; a server whose launched panes look elsewhere
+	// (DEVTOOLS_AI_STATE of the service, another XDG_STATE_HOME), or that
+	// does not say where, would start a host that never finds them.
+	for _, state := range []string{"/home/me/elsewhere/ai", ""} {
+		f := newFakeServer(t, paneSnapshot)
+		f.set(func(f *fakeServer) { f.caps, f.launched, f.aiState = []string{proto.CapAILaunch}, "p7", state })
+		m := openDevtools(t, f, inDevtools, "p1", Deps{})
+		if u, ok := errAs[*mux.ErrUnsupported](m.CanLaunch(t.Context(), launchState)); !ok || u.Capability != mux.CapAILaunch {
+			t.Fatalf("CanLaunch against a server of %q = %v, want *ErrUnsupported", state, u)
+		}
+		pane, err := m.Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementTab, launchState)
+		if u, ok := errAs[*mux.ErrUnsupported](err); !ok || pane != "" || u.Capability != mux.CapAILaunch {
+			t.Fatalf("Launch against a server of %q = %q, %v; want *ErrUnsupported", state, pane, err)
+		}
+		wantRequests(t, f)
+	}
+
+	// Two names of one directory are the same state directory.
+	tmp := testkit.ShortTempDir(t)
+	real := filepath.Join(tmp, "state", "ai")
+	if err := os.MkdirAll(real, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tmp, "link")
+	if err := os.Symlink(filepath.Join(tmp, "state"), link); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeServer(t, paneSnapshot)
+	f.set(func(f *fakeServer) { f.caps, f.launched, f.aiState = []string{proto.CapAILaunch}, "p7", real })
+	m := openDevtools(t, f, inDevtools, "p1", Deps{})
+	if err := m.CanLaunch(t.Context(), filepath.Join(link, "ai")); err != nil {
+		t.Fatalf("CanLaunch through a link to the server's state directory = %v", err)
+	}
+}
+
+func TestALaunchCanceledWhileTheServerHoldsTheWelcomeSendsNoRequest(t *testing.T) {
+	// The spawn's tool call is canceled while the server has the hello and
+	// has not answered it yet. The welcome that comes afterwards must not
+	// lead to an ai.launch: the spawner has given up and removes the spec,
+	// and a pane opened now would run a host that finds nothing to start.
+	f := newFakeServer(t, paneSnapshot)
+	hold := make(chan struct{})
+	f.set(func(f *fakeServer) {
+		f.caps, f.launched, f.aiState, f.hold = []string{proto.CapAILaunch}, "p7", launchState, hold
+	})
+	m := openDevtools(t, f, inDevtools, "p1", Deps{})
+	ctx, cancel := context.WithCancel(t.Context())
+	type result struct {
+		pane string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		pane, err := m.Launch(ctx, "/work/proj/feat", launchID, mux.PlacementTab, launchState)
+		done <- result{pane, err}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(f.Hellos()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the launch said no hello")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	close(hold)
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the canceled launch did not return")
+	}
+	if !errors.Is(r.err, context.Canceled) || r.pane != "" {
+		t.Fatalf("the canceled Launch = %q, %v; want context.Canceled and no pane", r.pane, r.err)
+	}
+	// Give a request that was sent all the same the time to arrive.
+	time.Sleep(100 * time.Millisecond)
+	wantRequests(t, f)
+
+	// A ctx that has ended already says no hello at all.
+	if _, err := m.Launch(ctx, "/work/proj/feat", launchID, mux.PlacementTab, launchState); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Launch with an ended ctx = %v, want context.Canceled", err)
+	}
+	if n := len(f.Hellos()); n != 1 {
+		t.Fatalf("%d hellos, want the first launch's alone", n)
+	}
+	wantRequests(t, f)
+}
+
+func TestLaunchCarriesThePathOfTheCallerAndNothingElseOfItsEnvironment(t *testing.T) {
+	f := newFakeServer(t, paneSnapshot)
+	f.set(func(f *fakeServer) { f.caps, f.launched, f.aiState = []string{proto.CapAILaunch}, "p7", launchState })
+	const path = "/Users/me/.local/bin:/etc/profiles/per-user/me/bin:/usr/bin:/bin"
+	m := openDevtools(t, f, inDevtools, "p1", Deps{Env: []string{"PATH=" + path, "ANTHROPIC_API_KEY=secret", "HOME=/Users/me"}})
+	if pane, err := m.Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementTab, launchState); err != nil || pane != "p7" {
+		t.Fatalf("Launch = %q, %v; want p7", pane, err)
+	}
+	wantRequests(t, f, `ai.launch {"conversation":"`+launchID+`","dir":"/work/proj/feat","pane":"p1","path":"`+path+`","placement":"tab"}`)
 }

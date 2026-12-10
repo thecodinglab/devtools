@@ -5,9 +5,10 @@ package backend
 // every call it makes in the release,
 // docs/replace-herdr/experiments/p2-14-herdr-release.md). Its capability
 // set is agent-status only: it cannot open a session without showing it,
-// so Show outside herdr is refused, and Snapshot and FocusPane are refused
-// before anything runs (R14). Enter is the one method that starts a herdr
-// client, through herdr.Attach and only with a valid guard pass.
+// so Show outside herdr is refused, and Snapshot, FocusPane, Launch and
+// CanLaunch are refused before anything runs (R14). Enter is the one
+// method that starts a herdr client, through herdr.Attach and only with a
+// valid guard pass.
 
 import (
 	"context"
@@ -185,6 +186,17 @@ func (m *HerdrMultiplexer) Snapshot(ctx context.Context) (proto.Snapshot, error)
 
 func (m *HerdrMultiplexer) FocusPane(direction string) (bool, error) {
 	return false, m.refuse(mux.CapPaneFocus)
+}
+
+// Launch is refused: herdr cannot open a pane for a conversation of
+// devtools ai, which then runs headless.
+func (m *HerdrMultiplexer) Launch(ctx context.Context, dir, id string, where mux.Placement, state string) (string, error) {
+	return "", m.refuse(mux.CapAILaunch)
+}
+
+// CanLaunch is refused as Launch is.
+func (m *HerdrMultiplexer) CanLaunch(ctx context.Context, state string) error {
+	return m.refuse(mux.CapAILaunch)
 }
 
 // refuse is what the gated methods of herdr outside its set are: each

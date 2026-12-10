@@ -14,4 +14,4 @@
 {"seq":14,"kind":"item","item":{"id":"msg_0059","turn":"00000000-0000-4000-8000-000000001001","type":"agent","state":"running","text":"Blue"}}
 {"seq":15,"kind":"item","item":{"id":"msg_0059","turn":"00000000-0000-4000-8000-000000001001","type":"agent","state":"done","text":"Blue","phase":"final"}}
 {"seq":16,"kind":"usage","usage":{"in":53857,"cached_in":42078,"out":212,"reasoning_out":74,"context_used":27071,"context_max":1000000,"cost_usd":0.001999055}}
-{"seq":17,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001001","ref":"00000000-0000-4000-8000-000000001001","phase":"ended","status":"ok","duration":2337000000}}
+{"seq":17,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001001","ref":"00000000-0000-4000-8000-000000001001","phase":"ended","status":"ok","duration":2337000000,"final":"Blue"}}

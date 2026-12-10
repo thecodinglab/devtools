@@ -4,8 +4,8 @@ package backend
 // detached-open only (F39). Inside tmux it runs only switch-client,
 // new-session -d, kill-session and detach-client, none of which starts a
 // client; Enter is the one method that starts one, through tmux.Attach and
-// only with a valid guard pass. Agents, Jump, Snapshot and FocusPane are
-// refused before anything runs (R14).
+// only with a valid guard pass. Agents, Jump, Snapshot, FocusPane, Launch
+// and CanLaunch are refused before anything runs (R14).
 
 import (
 	"context"
@@ -144,7 +144,19 @@ func (m *TmuxMultiplexer) FocusPane(direction string) (bool, error) {
 	return false, m.refuse(mux.CapPaneFocus)
 }
 
-// refuse is what every gated method of tmux is: tmux has none of the four
+// Launch is refused: a tmux window for a spawned conversation, through
+// detached-open, is left to P6 of docs/ai-plan.md, and until then such a
+// conversation runs headless.
+func (m *TmuxMultiplexer) Launch(ctx context.Context, dir, id string, where mux.Placement, state string) (string, error) {
+	return "", m.refuse(mux.CapAILaunch)
+}
+
+// CanLaunch is refused as Launch is.
+func (m *TmuxMultiplexer) CanLaunch(ctx context.Context, state string) error {
+	return m.refuse(mux.CapAILaunch)
+}
+
+// refuse is what every gated method of tmux is: tmux has none of the
 // capabilities they need, so each returns *mux.ErrUnsupported and does
 // nothing else.
 func (m *TmuxMultiplexer) refuse(c mux.Capability) error {

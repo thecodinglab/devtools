@@ -9,6 +9,10 @@
 //	<state>/ai/run/<pid>.json                  the run file of the host with this pid
 //	<state>/ai/run/<key>.<gen>.sock            the host's unix endpoint
 //	<state>/ai/mcp/<key>.<session>.<kind>      a file a harness session reads by path (files.go)
+//	<state>/ai/spawn/<id>.json                 the spec of a spawned conversation, until its host takes it (spawn.go)
+//	<state>/ai/rate/<id>.json                  the times of a conversation's recent spawns, for its rate limit (spawn.go)
+//	<state>/ai/quota.lock                      the flock of the per-machine spawn quota (internal/ai/spawn)
+//	<state>/ai/log/<id>.log                    the output of a headless host (P3)
 //
 // The state directory is fixed once, by Resolve: DEVTOOLS_AI_STATE when it
 // is set to an absolute path, else proto.StateDir()/ai. The host passes it
@@ -82,6 +86,44 @@ func (d Dir) Conversations() string { return filepath.Join(d.root, "conversation
 
 // Run returns <root>/run, the directory of the run files and the sockets.
 func (d Dir) Run() string { return filepath.Join(d.root, "run") }
+
+// Spawn returns <root>/spawn, the directory of the spawn specs. Make
+// does not create it; WriteSpawnSpec does, 0700, when it writes the first.
+func (d Dir) Spawn() string { return filepath.Join(d.root, "spawn") }
+
+// SpawnSpecPath returns the path of the spawn spec of the conversation id.
+func (d Dir) SpawnSpecPath(id string) string { return filepath.Join(d.Spawn(), id+".json") }
+
+// Rate returns <root>/rate, the directory of the times of the recent
+// spawns of each conversation (SpawnTimes). Make does not create it;
+// WriteSpawnTimes does, 0700, when it writes the first.
+func (d Dir) Rate() string { return filepath.Join(d.root, "rate") }
+
+// SpawnTimesPath returns the path of the spawn times of the conversation
+// id, <root>/rate/<id>.json.
+func (d Dir) SpawnTimesPath(id string) string { return filepath.Join(d.Rate(), id+".json") }
+
+// QuotaLockPath returns <root>/quota.lock, the file whose flock serializes
+// the reservations of the per-machine spawn quota.
+func (d Dir) QuotaLockPath() string { return filepath.Join(d.root, "quota.lock") }
+
+// Logs returns <root>/log, the directory of the output of headless hosts.
+// Make does not create it; MakeLogs does.
+func (d Dir) Logs() string { return filepath.Join(d.root, "log") }
+
+// LogPath returns the path of the log of the headless host of the
+// conversation id, <root>/log/<id>.log. The id must be Valid; the caller
+// checks it, as for every path of this package.
+func (d Dir) LogPath(id string) string { return filepath.Join(d.Logs(), id+".log") }
+
+// MakeLogs makes the state directory as Make does, and the log directory
+// in it, 0700.
+func (d Dir) MakeLogs() error {
+	if err := d.Make(); err != nil {
+		return err
+	}
+	return ownDir(d.Logs())
+}
 
 // RecordPath returns the path of the record of the conversation id.
 func (d Dir) RecordPath(id string) string { return filepath.Join(d.Conversations(), id+".json") }

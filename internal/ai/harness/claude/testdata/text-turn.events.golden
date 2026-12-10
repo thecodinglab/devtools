@@ -8,4 +8,4 @@
 {"seq":8,"kind":"item","item":{"id":"msg_0011","turn":"00000000-0000-4000-8000-000000001001","type":"agent","state":"running","text":"pong"}}
 {"seq":9,"kind":"item","item":{"id":"msg_0011","turn":"00000000-0000-4000-8000-000000001001","type":"agent","state":"done","text":"pong","phase":"final"}}
 {"seq":10,"kind":"usage","usage":{"in":26571,"out":4,"context_used":26575,"context_max":1000000,"cost_usd":0.003323325}}
-{"seq":11,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001001","ref":"00000000-0000-4000-8000-000000001001","phase":"ended","status":"ok","duration":1026000000}}
+{"seq":11,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001001","ref":"00000000-0000-4000-8000-000000001001","phase":"ended","status":"ok","duration":1026000000,"final":"pong"}}
