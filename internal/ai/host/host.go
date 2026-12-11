@@ -224,12 +224,29 @@ type Options struct {
 	// DefaultSummaryWait.
 	SummaryWait time.Duration
 
+	// Live finds the endpoint of the host that runs the conversation id,
+	// for the note a conversation spawned with notify sends its parent at
+	// the end of a turn (notify.go); nil is Dir.Live. Tests that run a
+	// parent's host and a child's in one process, whose run files share
+	// the process's pid and so its name, point it at the parent's socket.
+	Live func(id string) (string, bool)
+
 	// Sockets overrides where the endpoint goes; nil is Dir.Sockets().
 	Sockets *store.Sockets
 	// OwnUID and PeerUID check a peer of the endpoint; nil is getuid and
 	// platform.PeerUID.
 	OwnUID  func() uint32
 	PeerUID func(*net.UnixConn) (uint32, error)
+
+	// Snapshot writes the files of the git worktree that holds dir into
+	// a tree object of its repository and returns the tree's id and the
+	// worktree's top level as git names it, touching nothing else of the
+	// repository but its objects (devgit.SnapshotTop, which the CLI sets). A message that starts a turn while nothing
+	// runs is held until the snapshot of the conversation's directory has
+	// been taken, at most snapshotWait, and the record keeps the tree as
+	// the base of that turn (store.Record.TurnBase; turnbase.go). nil
+	// takes no snapshots.
+	Snapshot func(ctx context.Context, dir string) (tree, top string, err error)
 
 	// Now stamps the record and the item log; nil is time.Now.
 	Now func() time.Time
@@ -368,9 +385,13 @@ type Host struct {
 	// A spawned conversation (spawned.go). spec is the spawn spec Start
 	// took, nil for every other start; strictMCP is set for a conversation
 	// whose record says it was spawned, on every harness start, resumes and
-	// switches included; launchers are Options.Launchers. All three are
-	// fixed by Start before any harness starts.
+	// switches included; launchers are Options.Launchers. carried is the
+	// carried context a spawn with continue_from started with: the spec's,
+	// or on a later start the one the store kept (store.ReadCarried); nil
+	// for any other conversation. All of them are fixed by Start before any
+	// harness starts.
 	spec      *store.SpawnSpec
+	carried   *store.SpawnCarry
 	strictMCP bool
 	launchers []spawn.Launcher
 	depth     int // the record's depth: a tool call's Caller.Depth
@@ -388,6 +409,8 @@ type Host struct {
 	subs      map[*conv.Sub]struct{}
 	running   map[string]bool
 	awaitTurn bool       // a message or a command was sent with nothing running; its turn has not started
+	claim     *baseClaim // the claim of the Send that began from idle and takes its turn's base, until its part in deliver (turnbase.go)
+	drops     uint64     // the Interrupts that cancelled the queue: a call that waits behind a claim since before one is dropped (claimWait)
 	inflight  int        // calls of Send in progress
 	controls  int        // control calls in progress (local.control); a switch waits for them as for inflight
 	started   uint64     // the turn starts folded in, which only grows: a control call tells a start meanwhile (endControl)
@@ -398,6 +421,21 @@ type Host struct {
 	logFull   bool
 	idleWait  chan struct{} // closed and cleared when the status changes, for a switch that waits
 	hidden    bool          // a switch's hidden summary turn runs: the machine is kept awake (keepAwake)
+
+	// The note of a turn to the parent (notify.go), also owned by the
+	// owner goroutine: noteRef is the ref of the last turn a note was
+	// started for, noting is set while the goroutine of a note runs, and
+	// notePending when a turn ended meanwhile, to be noted after it. A
+	// resumed host starts with noteRef the record's last turn, which its
+	// earlier host was the one to note. As a parent: noted holds, for each
+	// child, the ref of the last turn of it this host queued a note of,
+	// and notedOrder the children in the order they came, at most
+	// maxNoted of them, the oldest let go first.
+	noteRef     harness.TurnRef
+	noting      bool
+	notePending bool
+	noted       map[string]harness.TurnRef
+	notedOrder  []string
 
 	// The bytes of images the host holds for messages, owned by the owner
 	// goroutine too (images.go, reserveImages): sendingImages those of the calls of Send in
@@ -417,6 +455,11 @@ type Host struct {
 	runSp      *spawner        // the spawner of the newest harness process, which the run file names
 	stopped    bool            // the stop sequence has taken the lives; no harness starts after it
 	switchDone chan struct{}   // closed when the switch in progress has ended; nil when none runs
+
+	// Set while the goroutine of a snapshot runs, which may be past the
+	// wait of its Send: no other snapshot starts until it has ended
+	// (turnbase.go).
+	snapBusy atomic.Bool
 
 	// Headless mode (headless.go, idle.go, awake.go).
 	headlessOnce atomic.Bool             // set by the first hangup or GoHeadless; later ones do nothing
@@ -594,9 +637,13 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	}
 	o = h.o
 	h.turns.seed(h.rec.LastTurn)
+	if lt := h.rec.LastTurn; lt != nil {
+		h.noteRef = lt.Ref // noted, or not, by the host that recorded it (notify.go)
+	}
 	h.strictMCP = h.rec.Origin == store.OriginSpawn
 	h.spawnTurn = h.rec.SpawnTurn
 	h.depth = h.rec.Depth
+	h.loadCarried()
 
 	// 3. Leftovers of an earlier host of this conversation.
 	if err := h.endLeftovers(); err != nil {
@@ -677,6 +724,7 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		h.logf("the item log of %s: %v", h.id, err)
 		h.items = nil
 	}
+	h.noteContinued()
 
 	// 5. The harness. The spawner writes the run file as soon as the
 	// process exists; the driver's handshake comes after. A resume whose
@@ -695,11 +743,15 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	}
 	last := len(h.rec.Segments) - 1
 	opts := harness.Options{Cwd: h.rec.Cwd, Resume: seg.HarnessSession, Model: seg.Model, Effort: o.Effort}
+	h.continueOptions(&opts)
 	if o.Resume && !hasTurns(&h.rec, last, usersOf(entries)) {
-		c := carryFor(&h.rec, h.readLog(), seg.Harness)
-		opts.Resume = c.resume
+		c := carryFor(&h.rec, h.readLog(), seg.Harness, h.carried)
 		c.options(&opts)
-		h.logf("the last segment of %s had no turn: starting %s with %d items carried", h.id, seg.Harness, len(c.items))
+		if c.fork {
+			h.logf("the fork %s ran no turn: forking %s again from %s", h.id, seg.Harness, c.resume)
+		} else {
+			h.logf("the last segment of %s had no turn: starting %s with %d items carried", h.id, seg.Harness, len(c.items))
+		}
 	}
 	l, err := h.startLive(seg.Harness, opts)
 	if h.ctx.Err() != nil {
@@ -1231,6 +1283,7 @@ func (h *Host) apply(l *live, ev harness.Event) {
 		}
 		h.rec.Turns++
 		h.writeRecord()
+		h.notifyParent() // the record holds the turn's outcome now
 	case ev.Item != nil && ev.Item.State != harness.ItemRunning:
 		h.logItem(l, *ev.Item)
 	case ev.Notice != nil && ev.Notice.Ref != "":
@@ -1250,8 +1303,17 @@ func (h *Host) apply(l *live, ev harness.Event) {
 // noteSession writes what a Session event of l says into l's segment: the
 // session's id and model, and the first model it reports as the one that
 // took over (store.Segment.Took).
+//
+// No segment of a fork (store.SpawnFork) takes the session it was forked
+// from (Record.ForkedSession): a driver reports the new session, and
+// should one ever report the source instead, the segment keeps none
+// rather than one whose resume would continue the source conversation.
 func (h *Host) noteSession(l *live, info harness.SessionInfo) {
 	seg := &h.rec.Segments[l.seg]
+	if h.rec.Forked && h.rec.ForkedSession != "" && info.ID == h.rec.ForkedSession {
+		h.logf("the fork %s reported the session %s it was forked from; not recorded", h.id, info.ID)
+		info.ID = ""
+	}
 	if info.ID != "" && info.ID != seg.HarnessSession || info.Model != "" && (info.Model != seg.Model || seg.Took == "") {
 		if info.ID != "" {
 			seg.HarnessSession = info.ID

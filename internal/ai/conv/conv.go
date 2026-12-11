@@ -231,6 +231,41 @@ const MaxSegments = 1000
 // MCPFailedMax bounds the text State.MCPFailed keeps of a notice.
 const MCPFailedMax = 4 << 10
 
+// The ids of the notice that opens the item log of a conversation spawned
+// with continue_from (section 7 of the plan): a compaction item, done,
+// whose Text is the reference of the conversation it continues,
+// "<source>:<id>". ContinuedID marks one that began with that
+// conversation's newest turns carried, ForkedID one forked from its
+// harness session. A view draws it as a divider that names the source;
+// the carried context of a later switch, and of a conversation that
+// continues this one, leaves it out, since the reference alone tells a
+// model nothing.
+const (
+	ContinuedID = "devtools-continued"
+	ForkedID    = "devtools-forked"
+)
+
+// IsContinuedNotice reports whether it is the notice of ContinuedID or
+// ForkedID.
+func IsContinuedNotice(it harness.Item) bool {
+	return it.Type == harness.ItemCompaction && (it.ID == ContinuedID || it.ID == ForkedID)
+}
+
+// NoteMark opens the text of every note the host of a conversation
+// queues into it by itself, the note of a spawned child's turn (ai.notify,
+// section 2 of the plan, "Results back to the parent"): the harness echoes
+// the message back as a user item, and a view draws an item of that text
+// (IsNote) as a note from devtools rather than as the user's. A user who
+// types the mark gets the label too, which tells nobody anything false
+// they did not write themselves.
+const NoteMark = "[devtools note] "
+
+// IsNote reports whether it is a user item whose text is a note the host
+// queued (NoteMark).
+func IsNote(it harness.Item) bool {
+	return it.Type == harness.ItemUser && strings.HasPrefix(it.Text, NoteMark)
+}
+
 // MaxItems bounds the items a State holds. Beyond it the oldest are
 // dropped, a tenth at a time, and counted in Omitted; the item log of the
 // host keeps them on disk.

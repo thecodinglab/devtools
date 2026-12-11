@@ -230,8 +230,8 @@ type session struct {
 }
 
 // startWire starts a session over a wire: it answers initialize with
-// version, takes initialized and answers the thread/start or thread/resume
-// with threadID. It returns the session and the thread line the driver
+// version, takes initialized and answers the thread/start, thread/resume
+// or thread/fork with threadID. It returns the session and the thread line the driver
 // wrote.
 func startWire(t *testing.T, d *Driver, o harness.Options) (*session, message) {
 	t.Helper()
@@ -251,7 +251,10 @@ func startWire(t *testing.T, d *Driver, o harness.Options) (*session, message) {
 		t.Fatalf("after initialize the driver wrote %s, want the notification initialized", m.raw)
 	}
 	method := methodThreadStart
-	if o.Resume != "" {
+	switch {
+	case o.Fork:
+		method = methodThreadFork
+	case o.Resume != "":
 		method = methodThreadResume
 	}
 	thread := w.expect(method)

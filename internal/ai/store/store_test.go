@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -150,6 +151,64 @@ func TestTheRecordIsWrittenAtomicallyWithMode0600(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, r) {
 		t.Fatalf("read back %+v, want %+v", got, r)
+	}
+}
+
+func TestARecordWithATurnBaseRoundTripsAndAnOldRecordReadsWithout(t *testing.T) {
+	d := testDir(t)
+	id := NewID()
+	r := &Record{
+		ID: id, Cwd: "/w", Origin: OriginTUI, Created: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC),
+		TurnBase: &TurnBase{
+			Ref: "turn-2", Tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904", Dir: "/w/sub",
+			Started: time.Date(2026, 1, 2, 3, 4, 6, 0, time.UTC),
+		},
+		Segments: []Segment{{Harness: harness.Codex}},
+	}
+	if err := d.WriteRecord(r); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(d.RecordPath(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &members); err != nil {
+		t.Fatal(err)
+	}
+	var base map[string]any
+	if err := json.Unmarshal(members["turn_base"], &base); err != nil {
+		t.Fatalf("the record's turn_base is %s: %v", members["turn_base"], err)
+	}
+	if got := slices.Sorted(maps.Keys(base)); !slices.Equal(got, []string{"dir", "ref", "started", "tree"}) {
+		t.Fatalf("the turn_base has the members %v", got)
+	}
+	got, err := d.ReadRecord(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, r) {
+		t.Fatalf("read back %+v, want %+v", got.TurnBase, r.TurnBase)
+	}
+
+	// A record written before the base was kept has no turn_base, reads
+	// as one without, and is written back without the member.
+	old := NewID()
+	if err := os.WriteFile(d.RecordPath(old), []byte(`{"id":"`+old+`","origin":"tui","endpoint_gen":2,"segments":[{"harness":"claude","from_turn":0}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = d.ReadRecord(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.TurnBase != nil || got.EndpointGen != 2 || len(got.Segments) != 1 {
+		t.Fatalf("an old record reads as %+v", got)
+	}
+	if err := d.WriteRecord(got); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(d.RecordPath(old)); strings.Contains(string(raw), "turn_base") {
+		t.Fatalf("a record without a base is written with one:\n%s", raw)
 	}
 }
 
@@ -643,5 +702,105 @@ func TestLiveChildrenAreTheRecordsNamingTheParentWithALiveHost(t *testing.T) {
 	defer cancel()
 	if got, err := d.LiveChildren(expired, parent); !errors.Is(err, context.DeadlineExceeded) || got != nil {
 		t.Fatalf("LiveChildren past its deadline = %+v, %v", got, err)
+	}
+}
+
+func TestIsDescendantFollowsParentsAndStopsAtCyclesAndTheDepthBound(t *testing.T) {
+	d := testDir(t)
+	record := func(id, parent string) {
+		t.Helper()
+		now := time.Now()
+		if err := d.WriteRecord(&Record{ID: id, Parent: parent, Origin: OriginSpawn, Created: now, Updated: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// root spawned parent, which spawned child and sibling; child spawned
+	// grandchild. stranger is unrelated, and orphan names a parent that
+	// has no record.
+	root, parent, child, sibling, grandchild, stranger, orphan := NewID(), NewID(), NewID(), NewID(), NewID(), NewID(), NewID()
+	record(root, "")
+	record(parent, root)
+	record(child, parent)
+	record(sibling, parent)
+	record(grandchild, child)
+	record(stranger, "")
+	record(orphan, NewID())
+	is := func(ancestor, id string) bool {
+		t.Helper()
+		ok, err := d.IsDescendant(ancestor, id)
+		if err != nil {
+			t.Fatalf("IsDescendant(%s, %s): %v", ancestor, id, err)
+		}
+		return ok
+	}
+	for _, c := range []struct {
+		name         string
+		ancestor, id string
+		want         bool
+	}{
+		{"a child", parent, child, true},
+		{"a grandchild", parent, grandchild, true},
+		{"a great-grandchild", root, grandchild, true},
+		{"itself", child, child, false},
+		{"its parent", child, parent, false},
+		{"its sibling", child, sibling, false},
+		{"its grandparent", grandchild, root, false},
+		{"an unrelated conversation", child, stranger, false},
+		{"one whose parent has no record", child, orphan, false},
+		{"one with no record", child, NewID(), false},
+	} {
+		if got := is(c.ancestor, c.id); got != c.want {
+			t.Errorf("%s: IsDescendant = %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	// A record that cannot be read ends the walk.
+	broken, below := NewID(), NewID()
+	if err := os.WriteFile(d.RecordPath(broken), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	record(below, broken)
+	if is(root, below) {
+		t.Error("a walk through an unreadable record went on")
+	}
+
+	// A parent cycle in hand-written records ends false, also for an
+	// ancestor in the cycle seen from the conversation itself.
+	a, b, c := NewID(), NewID(), NewID()
+	for id, p := range map[string]string{a: b, b: c, c: a} {
+		raw := `{"id":"` + id + `","parent":"` + p + `","origin":"spawn","created":"2026-12-11T09:00:00Z","updated":"2026-12-11T09:00:00Z","segments":[]}`
+		if err := os.WriteFile(d.RecordPath(id), []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if is(root, a) || is(a, a) {
+		t.Error("a walk around a parent cycle did not end false")
+	}
+
+	// A chain of MaxSpawnDepth+2 spawns: the top is reached from MaxSpawnDepth+1
+	// below, the most records a walk reads, but not from one further down.
+	chain := []string{NewID()}
+	record(chain[0], "")
+	for range MaxSpawnDepth + 2 {
+		id := NewID()
+		record(id, chain[len(chain)-1])
+		chain = append(chain, id)
+	}
+	if !is(chain[0], chain[MaxSpawnDepth+1]) {
+		t.Error("the top of a chain at the depth bound is not an ancestor")
+	}
+	if is(chain[0], chain[MaxSpawnDepth+2]) {
+		t.Error("the walk read more than MaxSpawnDepth+1 records")
+	}
+	if !is(chain[1], chain[MaxSpawnDepth+2]) {
+		t.Error("a nearer ancestor in the long chain is not found")
+	}
+
+	// Ids that are none are errors.
+	if _, err := d.IsDescendant("../x", child); err == nil {
+		t.Error("IsDescendant took an invalid ancestor")
+	}
+	if _, err := d.IsDescendant(parent, ""); err == nil {
+		t.Error("IsDescendant took an empty id")
 	}
 }

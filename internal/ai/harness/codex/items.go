@@ -27,8 +27,20 @@ import (
 //   - commandExecution: command; fileChange: file_change; mcpToolCall:
 //     mcp; dynamicToolCall: tool; collabAgentToolCall: subagent;
 //     webSearch: web_search; plan: plan; contextCompaction: compaction;
+//   - exitedReviewMode: agent, Phase final, its review as the text: the
+//     findings of a review (Session.Review), which end the review's turn
+//     as its final message, so that the host's final_message is the
+//     review;
+//   - enteredReviewMode: no item, a debug notice NoticeReviewStarted with
+//     what the review looks at, told once per item;
 //   - any other type is a tool item named by the type, so nothing Codex
 //     does is lost from the transcript.
+//
+// Both review items are in 0.174.0's schema, {id, review}, and were
+// recorded with 0.174.0 after P0 (testdata/review.ndjson): Codex sends an
+// agentMessage with the same text after exitedReviewMode, and one with the
+// phase final_answer and no text that never completes before it, which
+// the turn's end leaves interrupted.
 //
 // Two notifications make items too: turn/plan/updated is the turn's one
 // plan item, "<turn id>/plan", its Steps the plan and its Text the
@@ -53,7 +65,14 @@ var itemTypes = map[string]harness.ItemType{
 	"webSearch":           harness.ItemWebSearch,
 	"plan":                harness.ItemPlan,
 	"contextCompaction":   harness.ItemCompaction,
+	itemExitedReview:      harness.ItemAgent,
 }
+
+// The item types of a review.
+const (
+	itemEnteredReview = "enteredReviewMode"
+	itemExitedReview  = "exitedReviewMode"
+)
 
 // Joins of the parts of one item's text.
 const (
@@ -68,6 +87,13 @@ func (s *Session) onItem(n itemNote, completed bool) {
 	t := s.cur
 	if t == nil {
 		t = s.beginTurn(n.TurnID)
+	}
+	if n.Item.Type == itemEnteredReview {
+		if t.entered != n.Item.ID || n.Item.ID == "" {
+			t.entered = n.Item.ID
+			s.notice(harness.NoticeDebug, NoticeReviewStarted, n.Item.Review)
+		}
+		return
 	}
 	it := mapItem(n.Item, n.TurnID, completed)
 	switch it.Type {
@@ -199,7 +225,7 @@ func stepStatus(s string) harness.StepStatus {
 // notifications came late. mu is held.
 func (s *Session) turnFor(turnID string) *turn {
 	if t := s.cur; t != nil {
-		if t.id == turnID {
+		if t.is(turnID) {
 			return t
 		}
 		return nil
@@ -247,6 +273,8 @@ func mapItem(c threadItem, turnID string, completed bool) harness.Item {
 				it.Phase = harness.PhaseCommentary
 			}
 		}
+	case itemExitedReview:
+		it.Text, it.Phase = c.Review, harness.PhaseFinal
 	case "plan":
 		it.Text = c.Text
 	case "reasoning":
@@ -577,9 +605,9 @@ func (s *Session) refuse(id json.RawMessage, msg string) {
 // after the end of its turn has nowhere to go. A request Codex resolves
 // itself is gone by then (serverRequest/resolved comes before
 // turn/completed). mu is held.
-func (s *Session) closeRequests(turnID string) {
+func (s *Session) closeRequests(t *turn) {
 	for _, id := range slices.Sorted(maps.Keys(s.requests)) {
-		if s.requests[id].turn == turnID {
+		if t.is(s.requests[id].turn) {
 			delete(s.requests, id)
 			s.emit(harness.Event{Resolved: &harness.Resolved{ID: id}})
 		}

@@ -359,3 +359,108 @@ func TestTheRateOfAConversationIsKeptAcrossItsHosts(t *testing.T) {
 		t.Errorf("AllowRate of a bad id = %v, want ErrInvalidID", err)
 	}
 }
+
+func TestAHeldPlaceIsRefusedByTheLimitsAndWritesNothingThen(t *testing.T) {
+	d := testDir(t)
+	l := Limits{Depth: DefaultDepth, Children: DefaultChildren, Machine: 1, Rate: DefaultRate}
+	other := newSpec(store.NewID(), t.TempDir())
+	if err := Reserve(d, l, other); err != nil {
+		t.Fatal(err)
+	}
+	if h, err := HoldPlace(d, l, newSpec(store.NewID(), t.TempDir())); !errors.Is(err, ErrMachineLimit) || h != nil {
+		t.Fatalf("a hold on a full machine = %v, %v; want ErrMachineLimit", h, err)
+	}
+	if list, _ := d.SpawnSpecs(); len(list) != 1 || list[0].ID != other.ID {
+		t.Fatalf("the specs are %+v, want only the other spawn's", list)
+	}
+}
+
+func TestAHeldPlaceStaysCountedBeyondTheSpecTTLUntilItIsReleased(t *testing.T) {
+	d := testDir(t)
+	l := Limits{Depth: DefaultDepth, Children: DefaultChildren, Machine: 1, Rate: DefaultRate}
+	placeholder := newSpec(store.NewID(), t.TempDir())
+	h, err := holdPlace(d, l, placeholder, time.Now, 10*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Release()
+	// A checkout longer than SpecTTL: the placeholder's time is set back
+	// past it, and the hold sets it to now again before a census sees it.
+	past := time.Now().Add(-SpecTTL - time.Minute)
+	if err := os.Chtimes(d.SpawnSpecPath(placeholder.ID), past, past); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		at, err := d.SpawnSpecTime(placeholder.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if time.Since(at) < SpecTTL {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the placeholder is still %v old", time.Since(at))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := Reserve(d, l, newSpec(store.NewID(), t.TempDir())); !errors.Is(err, ErrMachineLimit) {
+		t.Fatalf("a spawn beside the held place = %v, want ErrMachineLimit", err)
+	}
+	h.Release()
+	if list, _ := d.SpawnSpecs(); len(list) != 0 {
+		t.Fatalf("the released placeholder is left: %+v", list)
+	}
+	if err := Reserve(d, l, newSpec(store.NewID(), t.TempDir())); err != nil {
+		t.Fatalf("a spawn after the release: %v", err)
+	}
+}
+
+func TestTheFinalSpecTakesTheHeldPlaceWithoutAnotherAdmission(t *testing.T) {
+	d := testDir(t)
+	l := Limits{Depth: DefaultDepth, Children: DefaultChildren, Machine: 1, Rate: DefaultRate}
+	parent := store.NewID()
+	placeholder := newSpec(parent, t.TempDir())
+	placeholder.Prompt = ""
+	h, err := HoldPlace(d, l, placeholder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The machine is full with the held place itself, and the final spec
+	// still goes in.
+	final := *placeholder
+	final.Prompt = "look at the parser"
+	if err := h.replace(l, &final, time.Now); err != nil {
+		t.Fatalf("the final spec in the held place: %v", err)
+	}
+	got, err := d.ReadSpawnSpec(placeholder.ID)
+	if err != nil || got.Prompt != final.Prompt {
+		t.Fatalf("the spec is %+v, %v; want the final one", got, err)
+	}
+	if n, err := LiveChildren(d, parent); err != nil || n != 1 {
+		t.Fatalf("LiveChildren = %d, %v", n, err)
+	}
+	if list, _ := d.SpawnSpecs(); len(list) != 1 {
+		t.Fatalf("the specs are %+v, want the final one alone", list)
+	}
+	// A held place whose placeholder is gone, after a stall the census
+	// took for a stale spec, is admitted again, and refused on a full
+	// machine with nothing left behind.
+	d.RemoveSpawnSpec(placeholder.ID)
+	stalled, err := HoldPlace(d, l, newSpec(parent, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.RemoveSpawnSpec(stalled.id)
+	if err := Reserve(d, l, newSpec(store.NewID(), t.TempDir())); err != nil {
+		t.Fatal(err)
+	}
+	again := newSpec(parent, t.TempDir())
+	again.ID = stalled.id
+	if err := stalled.replace(l, again, time.Now); !errors.Is(err, ErrMachineLimit) {
+		t.Fatalf("the final spec of a lost place on a full machine = %v, want ErrMachineLimit", err)
+	}
+	if _, err := d.SpawnSpecTime(stalled.id); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the refused final spec is there: %v", err)
+	}
+}

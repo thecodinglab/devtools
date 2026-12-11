@@ -705,6 +705,7 @@ func Message(kind string, args ...string) string {
 //	compacting, compact-failed, compact-interrupted     the divider of a compaction that runs, failed or was cut
 //	compact-skipped  none: the divider of a compaction the harness skipped (a hook blocked it)
 //	compacted-how  the trigger (manual, auto or none), the tokens before (a decimal number, "" or 0 when unknown): the divider of a compaction done
+//	continued-from, forked-from   the reference of the conversation continued (source:id): the divider that opens a conversation spawned to continue another, with its turns carried or its session forked
 //	omitted        the number of earlier items not shown
 //	tool-command, tool-add, tool-update, tool-delete, tool-move, tool-search, tool-agent
 //	more-files     the number of files a card does not name
@@ -784,7 +785,7 @@ func Message(kind string, args ...string) string {
 //	mcp-failed     the harness's name, its reason: the notice of a devtools MCP server that did not start
 //	mcp-local      the reason: the note before a result of devtools ai mcp that ran without its conversation
 //	mcp-no-endpoint none: that reason when the conversation has no endpoint
-//	mcp-no-spawn   the reason: a spawn refused by devtools ai mcp that cannot reach its conversation
+//	mcp-no-write   the tool and the reason: a tool that is not read-only (a spawn, a send, an interrupt) refused by devtools ai mcp that cannot reach its conversation
 //	no-view        the conversation's id: the first line devtools ai host writes to its log
 func AI(kind string, args ...string) string {
 	arg := func(i int) string { return need("AI", kind, args, i) }
@@ -832,6 +833,14 @@ func AI(kind string, args ...string) string {
 			return "Conversation compacted"
 		}
 		return "Conversation compacted (" + strings.Join(parts, ", ") + ")"
+	case "continued-from":
+		return "Continues " + oneLine(arg(0))
+	case "forked-from":
+		return "Forked from " + oneLine(arg(0))
+	case "note-from-devtools":
+		// The label of a message devtools queued into the conversation
+		// itself: the note of a spawned conversation's finished turn.
+		return "Note from devtools"
 	case "plan":
 		return "Plan"
 	case "omitted":
@@ -1123,8 +1132,9 @@ func AI(kind string, args ...string) string {
 		return "Note: devtools could not reach this conversation (" + oneLine(arg(0)) + "), so this tool ran on its own, as for a harness outside devtools ai."
 	case "mcp-no-endpoint":
 		return "it has no endpoint"
-	case "mcp-no-spawn":
-		return "devtools could not reach this conversation (" + oneLine(arg(0)) + "), so it cannot spawn a conversation for it: a spawn records the conversation that spawned it, and counts its depth and its children."
+	case "mcp-no-write":
+		return "devtools could not reach this conversation (" + oneLine(arg(1)) + "), so it cannot run " + oneLine(arg(0)) +
+			" for it: a spawn records the conversation that spawned it and counts its depth and its children, and a send or an interrupt reaches only the conversations it spawned."
 	case "mcp-no-local":
 		return "devtools could not reach this conversation (" + oneLine(arg(0)) + "), and the tools cannot run on their own either: " + oneLine(arg(1))
 	case "mcp-failed":

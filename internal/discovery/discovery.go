@@ -32,39 +32,73 @@ func Scan(root string) ([]Target, error) {
 		if !entry.IsDir() {
 			continue
 		}
-		project := entry.Name()
-		projectPath := filepath.Join(root, project)
-		barePath := filepath.Join(projectPath, ".bare")
-		if isGitDir(barePath) {
-			worktrees, err := os.ReadDir(projectPath)
-			if err != nil {
-				return nil, err
-			}
-			for _, wt := range worktrees {
-				if !wt.IsDir() || wt.Name() == ".bare" {
-					continue
-				}
-				wtPath := filepath.Join(projectPath, wt.Name())
-				if isWorktree(wtPath) {
-					targets = append(targets, Target{
-						Label:    project + "/" + wt.Name(),
-						Project:  project,
-						Worktree: wt.Name(),
-						Path:     wtPath,
-						Kind:     "worktree",
-					})
-				}
-			}
-			continue
+		found, err := scanProject(root, entry.Name())
+		if err != nil {
+			return nil, err
 		}
-		if t, ok := RepoAt(root, project); ok {
-			targets = append(targets, t)
-		}
+		targets = append(targets, found...)
 	}
+	sortTargets(targets)
+	return targets, nil
+}
+
+// ScanProject returns the targets Scan lists for the one project
+// <root>/<project>, in Scan's order, looking at that directory alone: a
+// directory beside it that cannot be read, which makes Scan fail, does
+// not concern it. A project that is not a real directory (a symbolic link,
+// which Scan does not enter either) or that does not exist has none.
+func ScanProject(root, project string) ([]Target, error) {
+	if info, err := os.Lstat(filepath.Join(root, project)); err != nil || !info.IsDir() {
+		return nil, nil
+	}
+	targets, err := scanProject(root, project)
+	if err != nil {
+		return nil, err
+	}
+	sortTargets(targets)
+	return targets, nil
+}
+
+// scanProject lists the targets of the directory <root>/<project>: the
+// worktrees beside its .bare, or the directory itself as a plain
+// repository.
+func scanProject(root, project string) ([]Target, error) {
+	projectPath := filepath.Join(root, project)
+	barePath := filepath.Join(projectPath, ".bare")
+	if isGitDir(barePath) {
+		worktrees, err := os.ReadDir(projectPath)
+		if err != nil {
+			return nil, err
+		}
+		var targets []Target
+		for _, wt := range worktrees {
+			if !wt.IsDir() || wt.Name() == ".bare" {
+				continue
+			}
+			wtPath := filepath.Join(projectPath, wt.Name())
+			if isWorktree(wtPath) {
+				targets = append(targets, Target{
+					Label:    project + "/" + wt.Name(),
+					Project:  project,
+					Worktree: wt.Name(),
+					Path:     wtPath,
+					Kind:     "worktree",
+				})
+			}
+		}
+		return targets, nil
+	}
+	if t, ok := RepoAt(root, project); ok {
+		return []Target{t}, nil
+	}
+	return nil, nil
+}
+
+// sortTargets sorts targets by label, as Scan lists them.
+func sortTargets(targets []Target) {
 	sort.Slice(targets, func(i, j int) bool {
 		return targets[i].Label < targets[j].Label
 	})
-	return targets, nil
 }
 
 // RepoAt returns the target Scan lists for <root>/<project> when it is a

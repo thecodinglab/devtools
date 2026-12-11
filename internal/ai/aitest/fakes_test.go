@@ -435,3 +435,105 @@ func TestTheFakesAnswerCompletionsAndModelSwitchesWheneverTheyCome(t *testing.T)
 		t.Fatalf("a search elsewhere: exit %d, log %q", code, FakeLog(t, f.log))
 	}
 }
+
+func TestAWriteDirectiveWritesTheFileInTheFakesWorkingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const tr = `> {"id":1,"method":"turn/start"}
+# {"write":"docs/notes.md","text":"one\ntwo\n"}
+< {"id":1,"result":{}}
+# {"eof":true}
+`
+	f := startFakeIn(t, harness.Codex, tr, []string{"codex", "app-server"}, nil, dir)
+	f.write(t, `{"id":1,"method":"turn/start"}`)
+	if got := f.line(t); got != `{"id":1,"result":{}}` {
+		t.Fatalf("the fake wrote %s", got)
+	}
+	// The file is written before the line after the directive.
+	if b, err := os.ReadFile(filepath.Join(dir, "docs", "notes.md")); err != nil || string(b) != "one\ntwo\n" {
+		t.Fatalf("the file holds %q (%v)", b, err)
+	}
+	f.p.CloseWrite()
+	if code := f.exit(t); code != 0 {
+		t.Fatalf("exit code %d, log %q", code, FakeLog(t, f.log))
+	}
+
+	// A file whose directory is missing fails the fake.
+	g := startFakeIn(t, harness.Codex, `# {"write":"missing/notes.md","text":"x"}`+"\n", []string{"codex"}, nil, dir)
+	if code := g.exit(t); code != FakeFailed {
+		t.Fatalf("exit code %d, want %d", code, FakeFailed)
+	}
+	if l := FakeLog(t, g.log); !strings.Contains(l, "t.ndjson:1: writing missing/notes.md") {
+		t.Fatalf("the log holds %q", l)
+	}
+}
+
+func TestAnAwaitDirectiveHoldsTheFakeUntilItsFileExists(t *testing.T) {
+	dir := t.TempDir()
+	const tr = `> {"id":1,"method":"turn/start"}
+# {"await":"go-on"}
+< {"id":1,"result":{}}
+# {"eof":true}
+`
+	f := startFakeIn(t, harness.Codex, tr, []string{"codex", "app-server"}, nil, dir)
+	f.write(t, `{"id":1,"method":"turn/start"}`)
+	got := make(chan string, 1)
+	go func() {
+		s, _ := f.out.ReadString('\n')
+		got <- strings.TrimSuffix(s, "\n")
+	}()
+	select {
+	case l := <-got:
+		t.Fatalf("the fake wrote %s before the file existed", l)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go-on"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case l := <-got:
+		if l != `{"id":1,"result":{}}` {
+			t.Fatalf("the fake wrote %s", l)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake did not go on once the file existed")
+	}
+	f.p.CloseWrite()
+	if code := f.exit(t); code != 0 {
+		t.Fatalf("exit code %d, log %q", code, FakeLog(t, f.log))
+	}
+}
+
+func TestAWriteDirectiveCannotReachOutsideTheWorkingDirectoryThroughASymlink(t *testing.T) {
+	outside := t.TempDir()
+	target := filepath.Join(outside, "keep.txt")
+	if err := os.WriteFile(target, []byte("kept\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	// One link names the outside file, the other the outside directory:
+	// the parser passes both paths, as they are local in their text.
+	if err := os.Symlink(target, filepath.Join(dir, "file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "out")); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"file", "out/keep.txt", "out/new.txt"} {
+		f := startFakeIn(t, harness.Codex, `# {"write":"`+path+`","text":"x"}`+"\n", []string{"codex"}, nil, dir)
+		if code := f.exit(t); code != FakeFailed {
+			t.Fatalf("%s: exit code %d, want %d", path, code, FakeFailed)
+		}
+		if l := FakeLog(t, f.log); !strings.Contains(l, "t.ndjson:1: writing "+path) {
+			t.Fatalf("%s: the log holds %q", path, l)
+		}
+	}
+	if b, err := os.ReadFile(target); err != nil || string(b) != "kept\n" {
+		t.Fatalf("the outside file holds %q (%v)", b, err)
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "new.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a file was created outside: %v", err)
+	}
+}

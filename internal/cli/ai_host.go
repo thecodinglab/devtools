@@ -22,6 +22,7 @@ import (
 	"devtools/internal/ai/host"
 	"devtools/internal/ai/spawn"
 	"devtools/internal/ai/store"
+	"devtools/internal/devgit"
 	"devtools/internal/ui"
 
 	"github.com/spf13/cobra"
@@ -58,6 +59,9 @@ func (a *app) runAIHost(id string) error {
 		// A conversation spawned headless may itself spawn into a pane:
 		// the launcher asks the multiplexer only then.
 		Launchers: []spawn.Launcher{a.aiLauncher()},
+		// As in a view: each turn begun from idle starts from a snapshot
+		// of the worktree.
+		Snapshot: devgit.SnapshotTop,
 		Log: func(format string, args ...any) {
 			a.say(fmt.Sprintf(format, args...))
 		},

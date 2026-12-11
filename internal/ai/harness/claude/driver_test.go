@@ -53,6 +53,98 @@ func TestResumeAddsTheSessionToTheArgv(t *testing.T) {
 	}
 }
 
+// forkArgv is the command line of a fork of the session ...0004 with the
+// model haiku: --fork-session right after --resume and its id.
+var forkArgv = []string{
+	"claude", "-p",
+	"--input-format", "stream-json",
+	"--output-format", "stream-json",
+	"--verbose",
+	"--include-partial-messages",
+	"--permission-prompt-tool", "stdio",
+	"--permission-mode", "bypassPermissions",
+	"--replay-user-messages",
+	"--resume", "00000000-0000-4000-8000-000000000004", "--fork-session",
+	"--model", "haiku",
+}
+
+// TestAForkedClaudeSessionResumesWithForkSessionAndReportsItsNewID plays
+// a fork that no recording has: claude 2.1.336 lists --fork-session in its
+// --help, but P0 forked nothing, so the frames after the user message are
+// provisional, shaped as the resume of p0/mcp-resumed.ndjson with the new
+// id in system/init's session_id and in the frames after it.
+func TestAForkedClaudeSessionResumesWithForkSessionAndReportsItsNewID(t *testing.T) {
+	const old, forked = "00000000-0000-4000-8000-000000000004", "00000000-0000-4000-8000-000000000020"
+	argv, _ := json.Marshal(forkArgv)
+	text := strings.Join([]string{
+		`# A fork of the session ` + old + `: provisional, not recorded (P0 forked nothing).`,
+		fmt.Sprintf(`# {"argv":%s,"cwd":"/w"}`, argv),
+		`> {"type":"control_request","request_id":"req_0001","request":{"subtype":"initialize"}}`,
+		`< ` + initFrame("req_0001", TestedVersion),
+		`> {"type":"user","message":{"role":"user","content":"Go on from here."},"parent_tool_use_id":null,"session_id":"","uuid":"00000000-0000-4000-8000-000000000010"}`,
+		`< {"type":"system","subtype":"init","cwd":"/w","session_id":"` + forked + `","model":"claude-haiku-5-5","mcp_servers":[],"claude_code_version":"2.1.336"}`,
+		`< {"type":"assistant","message":{"id":"msg_0011","type":"message","role":"assistant","content":[{"type":"text","text":"Going on."}]},"session_id":"` + forked + `","parent_tool_use_id":null,"uuid":"00000000-0000-4000-8000-000000000012"}`,
+		`< {"type":"result","subtype":"success","is_error":false,"result":"Going on.","duration_ms":5,"session_id":"` + forked + `","user_message_uuids":["00000000-0000-4000-8000-000000000010"],"uuid":"00000000-0000-4000-8000-000000000013"}`,
+		`# {"eof":true}`,
+		`# {"exit":0}`,
+	}, "\n")
+	tr, err := aitest.Parse("fork.ndjson", strings.NewReader(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := Argv("claude", harness.Options{Resume: old, Fork: true, Model: "haiku"}, Paths{}); !slices.Equal(got, forkArgv) {
+		t.Fatalf("argv\n got %q\nwant %q", got, forkArgv)
+	}
+	r := aitest.NewReplay(t, tr)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	hs, err := testDriver().Start(ctx, r, harness.Options{Cwd: "/w", Resume: old, Fork: true, Model: "haiku"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Last().Argv(); !slices.Equal(got, tr.Argv) {
+		t.Fatalf("the driver ran\n %q\nnot\n %q", got, tr.Argv)
+	}
+	if id := hs.Info().ID; id != "" {
+		t.Fatalf("before system/init the fork reports the id %q", id)
+	}
+	if _, ok := hs.(harness.Reviewer); ok {
+		t.Fatal("a claude session claims to review; claude has no review/start")
+	}
+	ref, err := hs.Send(ctx, harness.Input{Text: "Go on from here."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for ev := range hs.Events() {
+		if ev.Session != nil {
+			ids = append(ids, ev.Session.ID)
+		}
+		if ev.Turn != nil && ev.Turn.Phase == harness.TurnEnded {
+			if ev.Turn.Ref != ref || ev.Turn.Status != harness.TurnOK {
+				t.Fatalf("the turn ended as %+v", ev.Turn)
+			}
+			break
+		}
+	}
+	// The first Session event, from initialize, has no id; system/init
+	// gives the fork's.
+	if !slices.Equal(ids, []string{"", forked}) {
+		t.Fatalf("the Session events carry the ids %q", ids)
+	}
+	if id := hs.Info().ID; id != forked {
+		t.Fatalf("the fork reports the id %q, not %q", id, forked)
+	}
+	hs.Close()
+
+	if _, err := testDriver().Start(ctx, aitest.NewReplay(t), harness.Options{Cwd: "/w", Fork: true}); !errors.Is(err, harness.ErrForkWithoutResume) {
+		t.Fatalf("a fork of nothing: %v", err)
+	}
+	if slices.Contains(Argv("claude", harness.Options{Fork: true}, Paths{}), "--fork-session") {
+		t.Fatal("--fork-session without --resume")
+	}
+}
+
 func TestProbeReadsVersionModelsAndPidFromInitialize(t *testing.T) {
 	tr, err := aitest.Load("testdata/probe.ndjson")
 	if err != nil {

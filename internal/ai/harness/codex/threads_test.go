@@ -654,3 +654,74 @@ func TestARequestGivenUpBeforeItIsWrittenIsNeverSent(t *testing.T) {
 	}
 	s.quiet(100*time.Millisecond, "nothing else was asked")
 }
+
+func TestReadNewestPagesTheTurnsNewestFirstAndStopsOnceItHasEnough(t *testing.T) {
+	ctx := testContext(t)
+	// A thread of four turns, two to a page in this replay: the carried
+	// context of a continuation wants its newest turns, so the pages go
+	// newest first, and the read stops once the caller has enough. The
+	// items come back in the order of the conversation.
+	tr := listerTranscript(t, TestedVersion, append(slices.Clone(readHead),
+		`> {"id":3,"method":"thread/turns/list","params":{"threadId":"t","limit":16,"sortDirection":"desc","itemsView":"full"}}`,
+		`< {"id":3,"result":{"data":[`+turnLine("d", "four", "4")+`,`+turnLine("c", "three", "3")+`],"nextCursor":"c1"}}`,
+		`> {"id":4,"method":"thread/turns/list","params":{"threadId":"t","limit":16,"sortDirection":"desc","itemsView":"full","cursor":"c1"}}`,
+		`< {"id":4,"result":{"data":[`+turnLine("b", "two", "2")+`],"nextCursor":"c2"}}`,
+		`# {"eof":true}`,
+		`# {"exit":0}`,
+	)...)
+	th, _ := openReplay(t, ctx, 10*time.Second, tr)
+	var given [][]string
+	thread, items, cut, err := th.ReadNewest(ctx, "t", func(page []harness.Item) bool {
+		given = append(given, texts(page))
+		return len(given) == 2
+	})
+	if err != nil || !cut {
+		t.Fatalf("ReadNewest = cut %v, %v; want the newest turns, cut", cut, err)
+	}
+	if thread.ID != "t" || thread.Cwd != "/w" {
+		t.Fatalf("the thread = %+v", thread)
+	}
+	want := []string{"b:two", "b:2", "c:three", "c:3", "d:four", "d:4"}
+	if got := texts(items); !slices.Equal(got, want) {
+		t.Fatalf("the items = %q, want %q", got, want)
+	}
+	if fmt.Sprint(given) != fmt.Sprint([][]string{{"c:three", "c:3", "d:four", "d:4"}, {"b:two", "b:2"}}) {
+		t.Fatalf("the pages given = %q, want each in the order of the conversation, the newest first", given)
+	}
+}
+
+func TestReadNewestOfAThreadReadToItsFirstTurnIsNotCut(t *testing.T) {
+	ctx := testContext(t)
+	tr := listerTranscript(t, TestedVersion, append(slices.Clone(readHead),
+		`> {"id":3,"method":"thread/turns/list","params":{"threadId":"t","limit":16,"sortDirection":"desc","itemsView":"full"}}`,
+		`< {"id":3,"result":{"data":[`+turnLine("b", "two", "2")+`,`+turnLine("a", "one", "1")+`],"nextCursor":null}}`,
+		`# {"eof":true}`,
+		`# {"exit":0}`,
+	)...)
+	th, _ := openReplay(t, ctx, 10*time.Second, tr)
+	_, items, cut, err := th.ReadNewest(ctx, "t", func([]harness.Item) bool { return true })
+	if err != nil || cut {
+		t.Fatalf("ReadNewest = cut %v, %v; want the whole thread", cut, err)
+	}
+	if got, want := texts(items), []string{"a:one", "a:1", "b:two", "b:2"}; !slices.Equal(got, want) {
+		t.Fatalf("the items = %q, want %q", got, want)
+	}
+}
+
+func TestThreadReadsTheThreadWithoutAnyOfItsTurns(t *testing.T) {
+	ctx := testContext(t)
+	// The replay fails on any line it does not expect: a thread/turns/list
+	// after the thread/read would be one.
+	tr := listerTranscript(t, TestedVersion, append(slices.Clone(readHead),
+		`# {"eof":true}`,
+		`# {"exit":0}`,
+	)...)
+	th, _ := openReplay(t, ctx, 10*time.Second, tr)
+	if _, err := th.Thread(ctx, ""); err == nil {
+		t.Fatal("a thread without an id was read")
+	}
+	thread, err := th.Thread(ctx, "t")
+	if err != nil || thread.ID != "t" || thread.Cwd != "/w" || thread.Title != "one" {
+		t.Fatalf("Thread = %+v, %v", thread, err)
+	}
+}

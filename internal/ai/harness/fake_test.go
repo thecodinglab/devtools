@@ -248,3 +248,95 @@ func TestTheFakeHoldsCommandsAsClaudesDriverAndMayIgnoreTheContext(t *testing.T)
 		t.Fatalf("SetModel with an ended context, ignored = %v", err)
 	}
 }
+
+func TestTheFakeRecordsForkAndReviewTargets(t *testing.T) {
+	ctx := context.Background()
+	d := &FakeDriver{Harness: Codex}
+	s, err := d.Start(ctx, nil, Options{Cwd: "/w", Resume: "thread-a", Fork: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Start(ctx, nil, Options{Cwd: "/w", Resume: "thread-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Start(ctx, nil, Options{Cwd: "/w", Fork: true}); !errors.Is(err, ErrForkWithoutResume) {
+		t.Fatalf("a fork of nothing started: %v", err)
+	}
+	opts := d.Options()
+	if len(opts) != 3 || !opts[0].Fork || opts[0].Resume != "thread-a" || opts[1].Fork || !opts[2].Fork {
+		t.Fatalf("the options recorded: %+v", opts)
+	}
+	started := d.Started()
+	if len(started) != 2 || started[0].Info().ID != "fork-1" || started[1].Info().ID != "thread-a" {
+		t.Fatalf("the forked session reports %q and the resumed one %q", started[0].Info().ID, started[1].Info().ID)
+	}
+
+	r, ok := s.(Reviewer)
+	if !ok {
+		t.Fatal("the Fake is no Reviewer")
+	}
+	f := s.(*Fake)
+	ref1, _ := f.Send(ctx, Input{Text: "hello"})
+	targets := []ReviewTarget{
+		{Kind: ReviewBase, Branch: "main"},
+		{Kind: ReviewUncommitted},
+		{Kind: ReviewCustom, Instructions: "Look at the locking."},
+	}
+	var refs []TurnRef
+	for _, target := range targets {
+		ref, err := r.Review(ctx, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, ref)
+	}
+	if ref1 != "turn-1" || !reflect.DeepEqual(refs, []TurnRef{"turn-2", "turn-3", "turn-4"}) {
+		t.Fatalf("Send gave %q and the reviews %q", ref1, refs)
+	}
+	for _, bad := range []ReviewTarget{{Kind: ReviewBase}, {Kind: ReviewCustom}, {Kind: ReviewUncommitted, Branch: "main"}, {Kind: "commit"}} {
+		if _, err := r.Review(ctx, bad); err == nil {
+			t.Errorf("the target %+v was taken", bad)
+		}
+	}
+	f.FailNext(CallReview, errors.ErrUnsupported)
+	if _, err := r.Review(ctx, targets[1]); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("a scripted refusal: %v", err)
+	}
+	var got []Call
+	for _, c := range f.Calls() {
+		if c.Method == CallReview {
+			got = append(got, c)
+		}
+	}
+	want := []Call{
+		{Method: CallReview, Review: targets[0], Ref: "turn-2"},
+		{Method: CallReview, Review: targets[1], Ref: "turn-3"},
+		{Method: CallReview, Review: targets[2], Ref: "turn-4"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("the reviews recorded\n %+v\nwant\n %+v", got, want)
+	}
+}
+
+func TestTheFakeRefusesAReviewWhileAPushedTurnRunsAsCodexDoes(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake(SessionInfo{Harness: Codex, ID: "thread-1"})
+	one, _ := f.Send(ctx, Input{Text: "hello"})
+	f.Push(Event{Turn: &Turn{ID: "t1", Ref: one, Phase: TurnStarted}})
+	target := ReviewTarget{Kind: ReviewUncommitted}
+	if ref, err := f.Review(ctx, target); !errors.Is(err, ErrReviewBusy) || ref != "" {
+		t.Fatalf("a review while a turn runs = %q, %v; want ErrReviewBusy", ref, err)
+	}
+	for _, c := range f.Calls() {
+		if c.Method == CallReview {
+			t.Fatalf("the refused review was recorded: %+v", c)
+		}
+	}
+
+	// Once the turn has ended the review starts, with the ref the refused
+	// one did not take.
+	f.Push(Event{Turn: &Turn{ID: "t1", Ref: one, Phase: TurnEnded, Status: TurnOK}})
+	if ref, err := f.Review(ctx, target); err != nil || ref != "turn-2" {
+		t.Fatalf("a review after the turn = %q, %v; want turn-2", ref, err)
+	}
+}

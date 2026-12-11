@@ -1,6 +1,6 @@
 # Plan: `devtools ai`
 
-**Status: draft, revision 5, 2026-12-09.** Revision 4 took in the independent review and the user's answers to two rounds of questions, which are listed in section 11. This revision takes in the P0 results, recorded in `docs/ai-p0-results.md`; where the two disagree, the results win.
+**Status: draft, revision 6, 2026-12-11.** Revision 4 took in the independent review and the user's answers to two rounds of questions, which are listed in section 11. Revision 5 took in the P0 results, recorded in `docs/ai-p0-results.md`; where the two disagree, the results win. This revision records P5 as built: the inputs and outputs of the wider tools in section 7 are those of `internal/ai/tools`, and section 10 says what moved to later phases.
 
 `devtools ai` is a chat UI written in Go over terminal AI harnesses: Claude Code and Codex now, others later.
 - It runs the real `claude` and `codex` binaries in their machine-readable modes and draws everything above them itself.
@@ -16,7 +16,8 @@ How this plan was made:
 2. A fourth agent verified Codex live, after the user logged in.
 3. An Opus agent drafted the design.
 4. GPT Sol reviewed it independently against the code; its confirmed findings are in revision 4.
-5. Four P0 spikes checked the open items live (`docs/ai-p0-results.md`); their results are in this revision.
+5. Four P0 spikes checked the open items live (`docs/ai-p0-results.md`); their results are in revision 5.
+6. P5 was built against the fakes; revision 6 brings section 7 in line with the tool schemas it ended with.
 
 ## 1. What the investigation found
 
@@ -208,6 +209,8 @@ A socket path may have at most 103 bytes on macOS and 107 on Linux (verified on 
 - stdout and stderr are drained on goroutines of their own.
 - Tool calls run off the reader and can be cancelled. A waiting `conversation_wait` therefore never blocks an interrupt or an answer.
 - So do `ai.switch`, `ai.send` and the control calls (the messages and control calls of one connection one at a time, in order): a switch waits for the running turn, a message or a control call for the switch, and the turn may wait for an answer or an interrupt that comes on the same connection. A switch takes the queue back from the outgoing driver only once no message and no control call is on its way to it. A call that `ai.cancel` gave up while it waited is answered with its cancellation and never made. An error reply is cut to a few KiB so that it always fits the wire.
+- Each connection's requests are read on a goroutine of their own, one ahead of the request being answered, so the end of the connection cancels its calls even while one is answered on the reader: an `ai.interrupt` whose harness never answers is given up as soon as its caller goes, and fails after 30 seconds otherwise.
+- The queue is bounded: at most 32 queued messages, those on their way included, and 16 MiB of their text. A program that sends to a conversation blocked on a question cannot grow it without end.
 - Every view and watcher has a bounded queue. One that falls behind is told to resync and reads `ai.state` again.
 - Shutdown half-closes stdin first, then drains what the harness still sends.
 
@@ -226,6 +229,7 @@ The spawn tool tries the launchers in order. Each launcher is capability-checked
 1. **devtools server on the machine.** The tool sends `ai.launch{dir, id, placement}` (capability `ai-launch`).
    - From a devtools pane the child gets a new tab in the session of the caller's worktree, or `placement: split`.
    - From outside devtools the request arrives as a one-shot connection, and the child gets a detached session for the caller's directory.
+   - A spawn into a worktree (P5) sends no pane and `placement: tab`, even from a pane, so the child opens as a tab of the session of its worktree, which the server opens when there is none.
    - The server validates the id and builds the argv itself. It starts the pane at once, never via the dormant path or the fallback to the configured shell (`server/model/ops.go:14-20`, `server/resume.go:119-135`).
    - It answers once the pane is allocated.
 2. **tmux** (P6). A new tmux window, through `detached-open`.
@@ -245,7 +249,7 @@ A parent's TUI lists its live children in a sidebar, with each child's harness, 
 ### Results back to the parent
 
 - `conversation_status` and `conversation_wait` read the child over its endpoint. Both are bound to the turn that the spawn or send started (section 7).
-- As an option, a finished child queues a short message into its idle parent (P5).
+- With `notify` (P5), a child tells its parent's host each time it finishes a turn (`ai.notify {child, turn}`). The parent checks the child's record and, only while it is idle, queues a short note composed from that record: the child's id, title, turn and status, and its final message cut to 2 KiB in a fence it cannot close, marked untrusted. A busy parent drops the note: one waiting with `conversation_wait` gets the result that way. Notes are never held for later.
 
 ### Machines
 
@@ -494,8 +498,10 @@ A devtools conversation has an id of its own and one or more **segments**. Each 
 
 ```
 {id, machine, cwd, project, worktree, parent, depth, title, origin: tui|spawn,
- created, updated, status_last, endpoint_gen,
+ created, updated, status_last, endpoint_gen, spawn_turn?,
  last_turn?: {ref, also?, ended?, status?, err?, final?, final_truncated?, usage?},
+ turn_base?: {ref, tree, dir, top, started},
+ continued_from?: {source, id}, forked?, forked_session?, notify_parent?,
  segments: [{harness, harness_session, model, from_turn, to_turn?}]}
 ```
 
@@ -521,6 +527,10 @@ The record lives at `<state>/ai/conversations/<id>.json`: mode 0600, written ato
 5. The TUI shows one continuous transcript, with a thin divider at each switch that names the harness and model.
 
 **Forking** stays inside one harness: `--fork-session` or `thread/fork`. It creates a new devtools conversation.
+- Claude finds a session only under the project directory of its cwd, so a Claude fork runs in the directory the session ran in, and a Claude fork into a worktree is refused (P5).
+- `forked_session` is the source's session a fork was made from. A fork whose first segment has run no turn is forked again from it on a later start, since its harness may not have stored the new session yet (P5).
+- A spawn that carries turns instead (`continue_from` without fork) keeps them in `<state>/ai/conversations/<id>.carried.json`, and every later session of the conversation that starts new rather than resumed (a switch, a start after a first segment without a turn) gets them first in its preamble. A foreign source is read from its end for them: the last 16 MiB of a Claude session's file, Codex's turns newest first (P5).
+- `turn_base` is the git snapshot of the worktree taken before the latest turn that began from idle; `worktree_diff` with `last_turn` diffs from it (section 7). `top` is the top level of the worktree git took it of (`rev-parse --show-toplevel`), which tells a nested repository or a submodule from the worktree around it.
 
 ### The index
 
@@ -673,9 +683,9 @@ The tools come from the stdio MCP server, under the name `devtools`.
 
 | Tool | Input | Output |
 | --- | --- | --- |
-| `conversations_search` | `{query?, scope: worktree\|project\|directory\|all, dir?, harness?, live_only?, limit≤50, cursor?}` | `[{ref, harnesses, title, snippet?, cwd, worktree, updated, parent?, live, status?}], next?`. Snippets are untrusted. |
-| `conversation_read` | `{ref, mode: summary\|transcript, from_turn?, max_bytes?}` | `{title, segments, cwd, turns: [{role, harness, text, tools: [{name, brief}]}], truncated, next_turn?, untrusted: true}` |
-| `harnesses_list` | `{}` | `[{harness, version, logged_in, models: [{id, efforts}]}]` |
+| `conversations_search` | `{query?, scope?: worktree\|project\|directory\|all, dir?, harness?: claude\|codex, live_only?, limit? ≤ 50, cursor?}` | `{scope, conversations: [{ref, harnesses, title, snippet?, cwd, worktree, updated, parent?, live, status?, machine}], next?, notices, untrusted}`. Snippets are untrusted. |
+| `conversation_read` | `{ref, mode: summary\|transcript, from_turn?, max_bytes? ≤ 262144}` | `{ref, title, cwd, segments: [{harness, session?, model?}], turns: [{turn, role, harness, text, tools: [{name, brief}]}], truncated, next_turn?, untrusted: true}` |
+| `harnesses_list` | `{}` | `{harnesses: [{harness, available, version?, logged_in, provisional?, models: [{id, efforts}], error?}]}` |
 
 The default `scope` is the caller's worktree, or its directory outside a project.
 
@@ -683,24 +693,32 @@ The default `scope` is the caller's worktree, or its directory outside a project
 
 | Tool | Input | Output |
 | --- | --- | --- |
-| `conversation_spawn` | `{harness, prompt, model?, effort?, placement?: tab\|split, title?}`. It runs in the caller's worktree. | `{ref, turn, pane, machine}` |
-| `conversation_status` | `{ref, turn?}`. It never blocks. | `{status: working\|needs_you\|idle\|ended\|unknown\|unavailable, turn, final_message? (bounded), usage, pending_question?}` |
-| `conversation_wait` | `{refs[], turn?, until: done\|any\|needs_you, timeout_s}` | Status for each ref. A ref still running at timeout reports `working`; one whose host runs but cannot be asked reports `unavailable`, which never counts as done. |
+| `conversation_spawn` | `{harness: claude\|codex, prompt, model?, effort?, placement?: tab\|split, title?}`. It runs in the caller's worktree. | `{ref, turn, pane, launcher, harness, depth, machine}` |
+| `conversation_status` | `{ref, turn?}`. It never blocks. | `{ref, status: working\|needs_you\|idle\|ended\|unknown\|unavailable, turn, turn_status?: ok\|interrupted\|failed, error?, final_message? (bounded), final_truncated?, usage?, pending_question?, live, note?}` |
+| `conversation_wait` | `{refs[1..16], turn? (one ref only), until: done\|any\|needs_you, timeout_s ≤ 600}` | `{until, timed_out, conversations}`, the status of each ref. A ref still running at timeout reports `working`; one whose host runs but cannot be asked reports `unavailable`, which never counts as done. |
+
+A ref of these tools, and of `conversation_send` and `conversation_interrupt`, is `{source: devtools, id}`.
 
 **Wider tools (P5)**
 
 | Tool | Input | Output |
 | --- | --- | --- |
-| `conversation_send` | `{ref, text, delivery: queue\|steer}`. Only to descendants. | `{turn}` |
-| `conversation_interrupt` | `{ref}`. Only to descendants. | `{ok}` |
-| `conversation_spawn` (extended) | Adds `worktree: {project, branch, from?}`, which goes through `devgit.AddWorktree` with the project's root. Also adds `continue_from: ref` (carried context, section 5), `fork: bool` and `preset: review`. | the same |
-| `worktree_diff` | `{project, worktree?, base: main\|upstream\|uncommitted\|last_turn, max_bytes?}` | `{stat, diff, truncated}` |
-| `worktrees_list` | `{project?}` | `[{project, worktree, path, branch, changed, ahead, behind}]` |
+| `conversation_send` | `{ref, text, delivery: queue\|steer}`. Only to descendants. `now` is not offered: interrupt, then send. An ordinary message: it does not answer a `pending_question`. A send or interrupt whose answer is lost (timeout, closed connection) is reported as of unknown outcome, never as not done. | `{ref, turn, delivery, machine}` |
+| `conversation_interrupt` | `{ref}`. Only to descendants. Messages queued for the target are kept. | `{ok, ref, machine}` |
+| `conversation_spawn` (extended) | Adds `worktree?: {project, branch, from?}`, made with `devgit.AddWorktreeContext` under the project's root, or reused when that worktree is on that branch; `continue_from?: {source: devtools\|claude\|codex, id}` (carried context, section 5); `fork?: bool` (with `continue_from`); `preset?: review` with `review_base?: main\|upstream\|uncommitted` (main by default; `prompt` becomes optional, the focus); and `notify?: bool`. A split with `worktree`, `fork` without `continue_from` or with `preset`, `review_base` without `preset`, and `notify` from an external caller are refused. | Adds `worktree?: {project, worktree, path, branch, created}`, `continued_from?`, `forked?` or `carried?`, `preset?` with `review?: {base, branch?, base_commit, files, insertions, deletions, truncated}`, and `notify?` |
+| `worktree_diff` | `{project, worktree?, base: main\|upstream\|uncommitted\|last_turn, max_bytes? ≤ 262144}` | `{project, worktree, path, base, base_ref, last_turn?: {conversation, turn, started}, stat, diff, files, insertions, deletions, truncated, untrusted}` |
+| `worktrees_list` | `{project?}` | `{project?, worktrees: [{project, worktree, path, branch, detached?, changed, ahead, behind, upstream?, error?}], truncated, notices?, untrusted}` |
+
+- `send` and `interrupt` reach only strict descendants of the calling conversation, following the parents of the records. The caller itself, its parent, a sibling, another parent's child and every conversation of an external caller are refused before anything is dialled.
+- `worktree_diff` diffs from the base to a fresh snapshot of the worktree, so untracked files that are not ignored count. The patch is 32 KiB by default; `files`, `insertions` and `deletions` count the whole diff.
+- `last_turn` is the snapshot the host takes before a message starts a turn from idle (`turn_base`), whatever its `delivery`: a message sent with `queue` or `steer` to an idle conversation starts a turn at once and takes a new base. A message steered into a running turn or queued behind it, and a slash command, take none, so a steer leaves the base of the turn it joined. The base is the caller's own when the caller lies in that worktree and its snapshot's `top` is that worktree, and otherwise the newest of the records whose `top` is that worktree. With none, the tool says there is no recorded turn there; when the record listing was cut at its bound, it says the latest turn could not be determined.
+- `worktrees_list` counts tracked files with changes in `changed`, and lists the caller's project by default, or every project outside one. Its `upstream` is the tracked branch, else `origin/<branch>`, and `worktree_diff` with `upstream` takes the same. Both tools refuse a worktree git does not take for a checkout of its own (its top level is another directory), and keep names, paths and git's messages inside the fence, in errors too.
 
 ### Turn semantics
 
 - `spawn` and `send` return the `turn` they started, and `status` and `wait` answer for that turn. A wait can never return the previous turn's answer.
-- `final_message` is the turn's last agent message: `phase: final_answer` for Codex, `result.result` for Claude. A Claude message that was steered into a running turn shares that turn's `result`.
+- A steer returns the turn it joined. For Codex that is the running turn's id; for Claude it is the message's own ref, which the running turn's `result` covers.
+- `final_message` is the turn's last agent message: `phase: final_answer` for Codex, `result.result` for Claude. A message steered into a running turn shares that turn's result.
 
 ### Left out
 
@@ -1041,12 +1059,23 @@ Each result becomes a golden or a "provisional" comment.
 
 ### P5: wider tools
 
+**Done on 2026-12-11, on Darwin, against the fakes.**
 - `conversation_send` and `conversation_interrupt`.
 - Spawn into a new worktree.
 - `continue_from` and fork.
 - Review preset.
 - `worktree_diff` and `worktrees_list`.
 - Notifying the parent.
+
+**Accept**
+- Tool tests for each input and refusal, and the backend test of a spawn into a new worktree (`internal/ai/tools`).
+- e2e, with no server and headless children (`internal/e2e/ai_wider_test.go`): a parent spawns a child into a new worktree with `notify`, steers it with `conversation_send`, waits for the returned turn and gets its answer, sees the child's change with `worktrees_list` and `worktree_diff` (`uncommitted` and `last_turn`), and, idle, receives the note of the child's next turn. A second test interrupts a child's running turn and is refused `send` and `interrupt` to another parent's child.
+
+These move to later phases:
+- Live recordings of a fork (`--fork-session`, `thread/fork`) and a Codex steer (`turn/steer`): no live harness has run them yet. Their transcripts are written by hand from the schema and marked provisional. A Codex review (`review/start`) was recorded with 0.174.0 on 2026-12-11: its `turn/started` names an execution id with the review's turn as `rootTurnId`, `turn/interrupt` takes only that execution id, and Codex refuses to steer a review's turn.
+- A Claude fork across directories: Claude finds a session only under its project directory, so a fork runs where the session ran and is refused into a worktree.
+- The e2e of a spawn into a worktree inside a devtools pane and outside one with a server, which needs a real server pane: the placement is covered only by the backend test.
+- P3's e2e tests on Linux are still to run.
 
 ### P6: later
 

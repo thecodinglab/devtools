@@ -81,3 +81,51 @@ func (d Dir) LiveChildren(ctx context.Context, parent string) ([]LiveChild, erro
 	})
 	return out, nil
 }
+
+// IsDescendant reports whether the conversation id descends from the
+// conversation ancestor: whether walking Record.Parent upwards from id
+// reaches ancestor. It is strict, so a conversation is never its own
+// descendant. conversation_send and conversation_interrupt reach only the
+// descendants of their caller (section 9 of docs/ai-plan.md, "Identity").
+//
+// The walk is bounded: it reads at most MaxSpawnDepth+1 records, each at
+// most MaxRecord bytes, as no spawn makes a chain deeper than
+// MaxSpawnDepth. It ends false at a record that is missing or cannot be
+// read, at one without a parent, at a parent that is no valid id, at a
+// record it has read already (a cycle, which only hand-written records
+// make) and at the bound. Only an id or an ancestor that is no valid id is
+// an error.
+//
+// Each record is written by its conversation's own host, and any process
+// of the user can write one that names any parent: a forged record makes a
+// conversation a descendant of another. That is accepted, since both
+// harnesses run with every permission of the user anyway (section 9,
+// "Every permission, explicitly"); the walk guards against mistakes and
+// runaway models, not against the user's own processes.
+func (d Dir) IsDescendant(ancestor, id string) (bool, error) {
+	if err := checkID(ancestor); err != nil {
+		return false, err
+	}
+	if err := checkID(id); err != nil {
+		return false, err
+	}
+	if ancestor == id {
+		return false, nil
+	}
+	seen := map[string]bool{id: true}
+	cur := id
+	for range MaxSpawnDepth + 1 {
+		rec, err := d.ReadRecord(cur)
+		switch {
+		case err != nil || rec.Parent == "":
+			return false, nil
+		case rec.Parent == ancestor:
+			return true, nil
+		case seen[rec.Parent] || !Valid(rec.Parent):
+			return false, nil
+		}
+		seen[rec.Parent] = true
+		cur = rec.Parent
+	}
+	return false, nil
+}

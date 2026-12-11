@@ -20,6 +20,8 @@ const (
 	methodAccountRead   = "account/read"
 	methodThreadStart   = "thread/start"
 	methodThreadResume  = "thread/resume"
+	methodThreadFork    = "thread/fork"
+	methodReviewStart   = "review/start"
 	methodTurnStart     = "turn/start"
 	methodTurnSteer     = "turn/steer"
 	methodTurnInterrupt = "turn/interrupt"
@@ -194,7 +196,27 @@ type threadResumeParams struct {
 	ExcludeTurns   bool           `json:"excludeTurns"`
 }
 
-// threadResponse answers thread/start and thread/resume.
+// threadForkParams forks a thread: Codex copies the thread ThreadID into a
+// new one, which the answer names, and the old thread stays as it was
+// (section 5, Forking). It takes what threadResumeParams takes, and for
+// the same reasons: the MCP servers again in Config, approvalPolicy never
+// and the sandbox off, and no developerInstructions, which the copied
+// history holds already. ExcludeTurns is always set: without it the
+// answer carries the whole history of the thread in thread.turns, one
+// line that can pass the 64 MiB bound of a line (section 5, Codex limits).
+// thread/fork is in 0.174.0's schema; P0 did not record a fork, so what
+// Codex sends around it is provisional (testdata/fork.ndjson).
+type threadForkParams struct {
+	ThreadID       string         `json:"threadId"`
+	Cwd            string         `json:"cwd,omitempty"`
+	Model          string         `json:"model,omitempty"`
+	Config         map[string]any `json:"config,omitempty"`
+	ApprovalPolicy string         `json:"approvalPolicy"`
+	Sandbox        string         `json:"sandbox"`
+	ExcludeTurns   bool           `json:"excludeTurns"`
+}
+
+// threadResponse answers thread/start, thread/resume and thread/fork.
 type threadResponse struct {
 	Thread          threadEntry `json:"thread"`
 	Model           string      `json:"model"`
@@ -256,13 +278,52 @@ type compactParams struct {
 	ThreadID string `json:"threadId"`
 }
 
+// reviewStartParams starts a review of Target on the thread ThreadID.
+// Delivery is always inline, the one value 0.174.0 knows: the review runs
+// as a turn of the same thread, which the driver follows as it follows
+// any turn, but for the execution id its turn/started names
+// (Session.onTurnStarted). review/start is in 0.174.0's schema, and a
+// review was recorded with 0.174.0 after P0 (testdata/review.ndjson).
+type reviewStartParams struct {
+	ThreadID string       `json:"threadId"`
+	Target   reviewTarget `json:"target"`
+	Delivery string       `json:"delivery"`
+}
+
+// reviewTarget is the union ReviewTarget, told by Type: baseBranch with
+// Branch, uncommittedChanges with neither field, custom with
+// Instructions. The schema's fourth kind, commit, is not used.
+type reviewTarget struct {
+	Type         string `json:"type"`
+	Branch       string `json:"branch,omitempty"`
+	Instructions string `json:"instructions,omitempty"`
+}
+
+// The values of reviewStartParams.
+const (
+	reviewInline      = "inline"
+	reviewBaseBranch  = "baseBranch"
+	reviewUncommitted = "uncommittedChanges"
+	reviewCustom      = "custom"
+)
+
+// reviewStartResponse answers review/start with the review's turn. Its
+// reviewThreadId, the thread the review runs on, is the request's own
+// with an inline delivery, so it is not read.
+type reviewStartResponse struct {
+	Turn turnEntry `json:"turn"`
+}
+
 // emptyResponse is the answer of turn/interrupt and thread/compact/start.
 type emptyResponse struct{}
 
 // turnEntry is a turn as turn/start, turn/started and turn/completed carry
-// it; its items are not read.
+// it; its items are not read. RootTurnID is the first turn of the chain of
+// work that led to it, "" when null: a review's turn/started names its
+// execution in ID and the review's own turn here (Session.onTurnStarted).
 type turnEntry struct {
 	ID         string     `json:"id"`
+	RootTurnID string     `json:"rootTurnId"`
 	Status     string     `json:"status"`
 	Error      *turnError `json:"error"`
 	DurationMs *int64     `json:"durationMs"`
@@ -332,7 +393,7 @@ type threadReadResponse struct {
 }
 
 // threadTurnsParams asks for one page of a thread's turns, oldest first
-// (SortDirection "asc"), each with its items as ItemsView says: "full" is
+// (SortDirection "asc") or newest first ("desc", Codex's default), each with its items as ItemsView says: "full" is
 // every item, the same turns and items thread/read with includeTurns
 // gives (verified on 0.174.0 by comparing both on the same thread);
 // "notLoaded" is the turn without its items. thread/items/list, the other
@@ -348,6 +409,7 @@ type threadTurnsParams struct {
 // The values of threadTurnsParams.
 const (
 	sortAscending  = "asc"
+	sortDescending = "desc"
 	itemsFull      = "full"
 	itemsNotLoaded = "notLoaded"
 )
@@ -413,6 +475,10 @@ type threadItem struct {
 	Content json.RawMessage `json:"content"`
 	Text    string          `json:"text"`  // agentMessage, plan
 	Phase   *string         `json:"phase"` // agentMessage
+
+	// Review is the text of a review item: for enteredReviewMode what
+	// the review looks at, for exitedReviewMode the review itself.
+	Review string `json:"review"`
 
 	Summary  []string `json:"summary"`  // reasoning
 	Query    string   `json:"query"`    // webSearch

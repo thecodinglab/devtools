@@ -691,3 +691,30 @@ func TestLaunchCarriesThePathOfTheCallerAndNothingElseOfItsEnvironment(t *testin
 	}
 	wantRequests(t, f, `ai.launch {"conversation":"`+launchID+`","dir":"/work/proj/feat","pane":"p1","path":"`+path+`","placement":"tab"}`)
 }
+
+func TestALaunchIntoAWorktreeAsksTheServerWithoutThePane(t *testing.T) {
+	// A conversation spawned into another worktree opens in a tab of that
+	// worktree's session, not beside the caller: from a pane the hello
+	// still names it, but the request names none, so the server opens the
+	// tab in the session of dir, opening one when there is none.
+	f := newFakeServer(t, paneSnapshot)
+	f.set(func(f *fakeServer) { f.caps, f.launched, f.aiState = []string{proto.CapAILaunch}, "p7", launchState })
+	m := openDevtools(t, f, inDevtools, "p1", Deps{})
+	const dir = "/work/proj/spawn-review"
+	if pane, err := m.Launch(t.Context(), dir, launchID, mux.PlacementWorktree, launchState); err != nil || pane != "p7" {
+		t.Fatalf("Launch into a worktree = %q, %v; want p7", pane, err)
+	}
+	if h := f.Hellos(); len(h) != 1 || h[0].Pane != "p1" {
+		t.Fatalf("the hellos were %+v, want one naming the pane p1", h)
+	}
+	wantRequests(t, f, `ai.launch {"conversation":"`+launchID+`","dir":"`+dir+`","placement":"tab"}`)
+
+	// Outside a pane it is the same request.
+	g := newFakeServer(t, paneSnapshot)
+	g.set(func(f *fakeServer) { f.caps, f.aiState = []string{proto.CapAILaunch}, launchState })
+	out := openDevtools(t, g, inTerminal, "p1", Deps{})
+	if pane, err := out.Launch(t.Context(), dir, launchID, mux.PlacementWorktree, launchState); err != nil || pane != "p9" {
+		t.Fatalf("Launch into a worktree outside a pane = %q, %v; want p9", pane, err)
+	}
+	wantRequests(t, g, `ai.launch {"conversation":"`+launchID+`","dir":"`+dir+`","placement":"tab"}`)
+}

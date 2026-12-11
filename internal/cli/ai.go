@@ -66,6 +66,7 @@ import (
 	"devtools/internal/ai/tui"
 	"devtools/internal/ai/wire"
 	"devtools/internal/config"
+	"devtools/internal/devgit"
 	"devtools/internal/mux"
 	"devtools/internal/platform"
 	"devtools/internal/ui"
@@ -372,6 +373,9 @@ func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
 	o.Log = logs.add
 	o.InPane = host.InPane()
 	o.Launchers = []spawn.Launcher{a.aiLauncher()}
+	// Each turn begun from idle starts from a snapshot of the worktree,
+	// the base of the diff of what the turn changed.
+	o.Snapshot = devgit.SnapshotTop
 	// A hangup outside a pane makes the host go headless: it ends the view
 	// through viewCtx and waits, bounded, for tui.Run to return, so that
 	// nothing draws on standard output once it points at the log.
@@ -788,7 +792,8 @@ func (l *aiMuxLauncher) Ready(ctx context.Context, d store.Dir) error {
 }
 
 // Launch opens the conversation's pane through the backend Ready chose,
-// or one selected now when Ready was not asked.
+// or one selected now when Ready was not asked, placed where says
+// (aiMuxPlacement).
 func (l *aiMuxLauncher) Launch(ctx context.Context, d store.Dir, dir, id string, where spawn.Placement) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -802,8 +807,28 @@ func (l *aiMuxLauncher) Launch(ctx context.Context, d store.Dir, dir, id string,
 			return "", err
 		}
 	}
-	pane, err := m.Launch(ctx, dir, id, mux.Placement(where), d.Root())
+	p, err := aiMuxPlacement(where)
+	if err != nil {
+		return "", err
+	}
+	pane, err := m.Launch(ctx, dir, id, p, d.Root())
 	return pane, aiLaunchError(err)
+}
+
+// aiMuxPlacement is the placement of mux for a placement of a spawn, here
+// since internal/ai may not import mux (import rule 14): a tab, a split,
+// or a tab in the session of the conversation's worktree. A placement it
+// does not know is an error, and nothing is launched for it.
+func aiMuxPlacement(where spawn.Placement) (mux.Placement, error) {
+	switch where {
+	case spawn.PlacementTab:
+		return mux.PlacementTab, nil
+	case spawn.PlacementSplit:
+		return mux.PlacementSplit, nil
+	case spawn.PlacementWorktree:
+		return mux.PlacementWorktree, nil
+	}
+	return "", fmt.Errorf("spawn: no placement %q", where)
 }
 
 // aiLaunchError is err with *mux.ErrUnsupported turned into

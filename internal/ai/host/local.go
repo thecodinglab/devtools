@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"devtools/internal/ai/conv"
@@ -82,12 +83,14 @@ const (
 
 // session returns the harness's session for a call into it, or ErrEnded
 // once the host is stopping. pre runs on the owner goroutine first, in
-// the same step that picks the session.
-func (l local) session(ctx context.Context, kind callKind, pre func()) (harness.Session, error) {
+// the same step that picks the session; a channel it returns is waited
+// for, as the end of a switch is, before the step is taken again, pre
+// with it.
+func (l local) session(ctx context.Context, kind callKind, pre func() <-chan struct{}) (harness.Session, error) {
 	h := l.h
 	for {
 		var s harness.Session
-		var wait chan struct{}
+		var wait <-chan struct{}
 		err := h.do(ctx, func() {
 			select {
 			case <-h.stopping:
@@ -103,7 +106,9 @@ func (l local) session(ctx context.Context, kind callKind, pre func()) (harness.
 			}
 			s = h.cur.session()
 			if pre != nil {
-				pre()
+				if wait = pre(); wait != nil {
+					s = nil
+				}
 			}
 		})
 		if err != nil {
@@ -132,8 +137,22 @@ func (l local) session(ctx context.Context, kind callKind, pre func()) (harness.
 // refused before anything of it is counted or sent, and so is one whose
 // images the host has no room for beside those it holds already
 // (reserveImages). They then go as the harness of the session takes them
-// (imagesFor): Codex gets the host's copy of each by its path.
+// (imagesFor): Codex gets the host's copy of each by its path. A message
+// that begins a turn from idle waits, at most snapshotWait, for the
+// snapshot of its turn's base before it goes, and one that comes
+// meanwhile waits for it to have gone (turnbase.go).
 func (l local) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
+	return l.send(ctx, in, nil)
+}
+
+// send is Send, and with review set the start of that review instead of
+// the message (the first turn of a spawned review, spawned.go): the
+// review goes through every step of a message from idle, its turn's base
+// included, and only its call into the harness differs (deliver), which
+// sends in as a message when the session does not review. in is
+// then the review's text, which titles a conversation that has no title,
+// and no image.
+func (l local) send(ctx context.Context, in harness.Input, review *harness.ReviewTarget) (harness.TurnRef, error) {
 	if !in.Delivery.Valid() {
 		return "", fmt.Errorf("host: no delivery %q", in.Delivery)
 	}
@@ -144,34 +163,103 @@ func (l local) Send(ctx context.Context, in harness.Input) (harness.TurnRef, err
 	h := l.h
 	n := imageBytes(in)
 	var wasIdle, reserved bool
-	var full int64 // the bound of the images, when they are past it
+	var full int64    // the bound of the images, when they are past it
+	var crowded error // the queue is full: the message is refused
 	var name harness.Name
-	s, err := l.session(ctx, callSend, func() {
+	var claim *baseClaim
+	var behind claimWait
+	var dropped error
+	s, err := l.session(ctx, callSend, func() <-chan struct{} {
+		if wait, err := h.behindClaim(&behind); wait != nil || err != nil {
+			dropped = err
+			return wait
+		}
+		if in.Delivery == harness.Queue {
+			if crowded = h.queueRoom(in.Text); crowded != nil {
+				return nil
+			}
+		}
 		if !h.reserveImages(n) {
 			full = h.imageMax
-			return
+			return nil
 		}
 		reserved = true
 		name, wasIdle = h.cur.name, h.beginSend()
+		claim = h.claimBase(wasIdle && (review != nil || !isCommand(name, in.Text)))
+		return nil
 	})
 	switch {
+	case dropped != nil:
+		return "", dropped
+	case crowded != nil:
+		return "", crowded
 	case full > 0:
 		return "", fmt.Errorf("host: the messages that wait hold %d MiB of images already: send this one once they have gone", full>>20)
 	case err != nil:
 		if reserved {
-			h.do(context.Background(), func() { h.sendingImages -= n })
+			h.do(context.Background(), func() {
+				h.sendingImages -= n
+				h.settleBase(claim, "", false)
+			})
 		}
 		return "", err
 	}
-	if in, err = h.imagesFor(name, in); err != nil {
+	unsend := func() {
 		h.do(context.Background(), func() {
 			h.sendingImages -= n
 			h.inflight--
+			h.settleBase(claim, "", false)
 			h.updateStatus()
 		})
+	}
+	if in, err = h.imagesFor(name, in); err != nil {
+		unsend()
 		return "", fmt.Errorf("host: %w", err)
 	}
-	return h.deliver(ctx, s, in, wasIdle, nil, n)
+	if claim != nil {
+		var cut bool
+		if wasIdle, cut = h.takeBase(ctx, claim); cut {
+			unsend()
+			return "", errCut
+		}
+	}
+	return h.deliver(ctx, s, in, wasIdle, nil, n, claim, review)
+}
+
+// The messages that wait behind a running turn (section 4, "The user's
+// queue") are held, text and all, by the driver until their turn starts,
+// and a turn may wait for hours, on a question to the user say, while a
+// sender that is a program (conversation_send of a parent, over the
+// wire) may go on sending. The host refuses a queued message, with an
+// error the sender sees, when maxWaiting messages wait already, those of
+// the queue and those of the calls of Send on their way together, or
+// when the text of the queue and its own would be more than
+// queuedTextMax bytes. A message leaves the count when it leaves the
+// queue: its turn started, or it was dropped. The bound is the owner's
+// count, as that of the images is: the messages a driver holds that the
+// queue does not list and those a switch hands over are not counted
+// against it, and the text of the calls on their way (each at most
+// proto.MaxMessage) is above queuedTextMax. A steered message is not
+// held by the host and is not bounded here.
+const (
+	maxWaiting    = 32
+	queuedTextMax = 16 << 20
+)
+
+// queueRoom returns nil when a message of the text may join the queue,
+// and the error that refuses it otherwise. Owner goroutine.
+func (h *Host) queueRoom(text string) error {
+	if n := len(h.st.Queue) + h.inflight; n >= maxWaiting {
+		return fmt.Errorf("host: %d messages wait already: send this one once they have gone", n)
+	}
+	held := len(text)
+	for _, q := range h.st.Queue {
+		held += len(q.Text)
+	}
+	if held > queuedTextMax {
+		return fmt.Errorf("host: the messages that wait hold %d MiB of text already: send this one once they have gone", (held-len(text))>>20)
+	}
+	return nil
 }
 
 // beginSend is the owner's part of a message before it goes to the
@@ -190,13 +278,44 @@ func (h *Host) beginSend() (wasIdle bool) {
 // one (noteQueuedImages). was is
 // the message a switch took back from the outgoing harness, nil for a new
 // message: from now on its refs answer for the turn of the ref s returns,
-// or for a failed turn when s refused it.
+// or for a failed turn when s refused it. claim is the Send's part in the
+// base of its turn, nil for none: let go here, and its snapshot written
+// into the record under the message's public ref once s took it
+// (settleBase).
+//
+// review, nil for a message, starts that review in place of the message
+// (harness.Reviewer). A session that does not offer reviews, or whose
+// harness answers errors.ErrUnsupported, as one too old for them does,
+// gets in as a message instead, in this same call: the message goes on
+// the claim and the snapshot already taken for the review, within the
+// same ctx, and the base is never taken twice for one turn. A review
+// that started is a turn about to start, whatever the host saw before:
+// the harness starts it at once, and it never waits in the queue.
 //
 // It returns the ledger's public ref of the message (turns.go), which is
 // the ref s returned unless an earlier session gave that ref too; the
 // ref s returned when the host has ended meanwhile.
-func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input, wasIdle bool, was *takenMsg, reserved int64) (harness.TurnRef, error) {
-	ref, err := s.Send(ctx, in)
+func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input, wasIdle bool, was *takenMsg, reserved int64, claim *baseClaim, review *harness.ReviewTarget) (harness.TurnRef, error) {
+	var ref harness.TurnRef
+	var err error
+	send := review == nil
+	if review != nil {
+		if r, ok := s.(harness.Reviewer); ok {
+			ref, err = r.Review(ctx, *review)
+		} else {
+			err = fmt.Errorf("host: the session of %s does not review: %w", s.Info().Harness, errors.ErrUnsupported)
+		}
+		switch {
+		case err == nil:
+			wasIdle = true
+		case errors.Is(err, errors.ErrUnsupported):
+			h.logf("%s: the harness does not review (%v); the review goes as a message", h.id, err)
+			send = true
+		}
+	}
+	if send {
+		ref, err = s.Send(ctx, in)
+	}
 	pub := ref
 	h.do(context.Background(), func() {
 		h.inflight--
@@ -218,6 +337,7 @@ func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input,
 		case was != nil:
 			h.turns.drop(was.seg, was.Ref, harness.TurnFailed, conv.CutText("the message did not reach the harness: "+err.Error(), wire.TurnErrMax))
 		}
+		h.settleBase(claim, pub, err == nil)
 		h.updateStatus()
 	})
 	if err != nil {
@@ -234,7 +354,14 @@ func (l local) Answer(ctx context.Context, requestID string, a harness.Answer) e
 	return s.Answer(ctx, requestID, a)
 }
 
+// Interrupt stops the running turn, or the one about to start: first the
+// message of a Send that holds the claim of its turn's base (cutClaim,
+// turnbase.go), which the harness has not seen yet, and then whatever
+// the harness runs or is about to.
 func (l local) Interrupt(ctx context.Context, cancelQueued bool) error {
+	if err := l.h.cutClaim(ctx, cancelQueued); err != nil {
+		return err
+	}
 	s, err := l.session(ctx, callOther, nil)
 	if err != nil {
 		return err
@@ -300,12 +427,30 @@ func (l local) Item(ctx context.Context, id string) (harness.Item, error) {
 // as a Send does (beginControl), so that a switch waits for it although
 // its start has not been folded in yet.
 //
+// A call that may start a turn waits, as a Send does, while another Send
+// holds the claim of its turn's base (behindClaim, turnbase.go), so that
+// it never starts its turn ahead of that Send's message.
+//
 // A ctx that has ended by the time the session is picked calls nothing:
 // a call ai.cancel gave up while it waited is never made.
 func (l local) control(ctx context.Context, startsTurn bool) (harness.Session, func(error), error) {
 	h := l.h
 	var m controlMark
-	s, err := l.session(ctx, callControl, func() { m = h.beginControl(startsTurn) })
+	var behind claimWait
+	var dropped error
+	s, err := l.session(ctx, callControl, func() <-chan struct{} {
+		if startsTurn {
+			if wait, err := h.behindClaim(&behind); wait != nil || err != nil {
+				dropped = err
+				return wait
+			}
+		}
+		m = h.beginControl(startsTurn)
+		return nil
+	})
+	if dropped != nil {
+		return nil, nil, dropped
+	}
 	if err != nil {
 		return nil, nil, err
 	}

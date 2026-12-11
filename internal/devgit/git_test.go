@@ -1,6 +1,8 @@
 package devgit
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -564,5 +566,198 @@ func TestRemoveWorktreeRefusesALockedWorktree(t *testing.T) {
 	}
 	if _, err := os.Stat(added.WorktreePath); err != nil {
 		t.Fatalf("locked worktree removed: %v", err)
+	}
+}
+
+func TestAStartPointThatLooksLikeAnOptionIsRefused(t *testing.T) {
+	root := t.TempDir()
+	if _, err := Clone(root, createRemote(t, "main"), "widgets"); err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(root, "widgets", ".bare")
+	before := gitOut(t, root, "--git-dir", bare, "worktree", "list", "--porcelain")
+	for _, c := range []struct{ branch, from, dir string }{
+		{"feature", "--orphan", "feature"},
+		{"-x", "main", "-x"},
+		{"-x", "", "-x"},
+	} {
+		if _, err := AddWorktreeContext(context.Background(), root, "widgets", c.branch, c.from); err == nil {
+			t.Errorf("branch %q from %q was not refused", c.branch, c.from)
+		}
+		if _, err := os.Stat(filepath.Join(root, "widgets", c.dir)); !os.IsNotExist(err) {
+			t.Errorf("branch %q from %q left a directory: %v", c.branch, c.from, err)
+		}
+	}
+	if after := gitOut(t, root, "--git-dir", bare, "worktree", "list", "--porcelain"); after != before {
+		t.Errorf("the worktrees changed from\n%s\nto\n%s", before, after)
+	}
+	if out := gitOut(t, root, "--git-dir", bare, "for-each-ref", "refs/heads/feature", "refs/heads/-x"); strings.TrimSpace(out) != "" {
+		t.Errorf("a branch was created: %q", out)
+	}
+}
+
+func TestAnExistingCommitIsAStartPointAndAMissingOneIsRefused(t *testing.T) {
+	root := t.TempDir()
+	if _, err := Clone(root, createRemote(t, "main"), "widgets"); err != nil {
+		t.Fatal(err)
+	}
+	mainPath := filepath.Join(root, "widgets", "main")
+	start := strings.TrimSpace(gitOut(t, mainPath, "rev-parse", "HEAD"))
+	gitCmd(t, mainPath, "commit", "-q", "--allow-empty", "-m", "later")
+
+	added, err := AddWorktreeContext(context.Background(), root, "widgets", "feature/from-commit", start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added.Worktree != "feature-from-commit" {
+		t.Errorf("worktree = %q, want feature-from-commit", added.Worktree)
+	}
+	if head := strings.TrimSpace(gitOut(t, added.WorktreePath, "rev-parse", "HEAD")); head != start {
+		t.Errorf("HEAD = %s, want the start point %s", head, start)
+	}
+	if branch := strings.TrimSpace(gitOut(t, added.WorktreePath, "branch", "--show-current")); branch != "feature/from-commit" {
+		t.Errorf("branch = %q", branch)
+	}
+
+	if _, err := AddWorktreeContext(context.Background(), root, "widgets", "missing", "no-such-commit"); err == nil || !strings.Contains(err.Error(), "not a commit") {
+		t.Errorf("err = %v, want one that says the start point is not a commit", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "widgets", "missing")); !os.IsNotExist(err) {
+		t.Errorf("a missing start point left a directory: %v", err)
+	}
+}
+
+func TestAProjectInTwoRootsIsAmbiguous(t *testing.T) {
+	first, second := t.TempDir(), t.TempDir()
+	for _, dir := range []string{
+		filepath.Join(first, "widgets", ".bare"),
+		filepath.Join(second, "widgets", ".git"),
+		filepath.Join(second, "gadgets", ".git"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := ProjectRoot([]string{first, second}, "widgets"); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Errorf("err = %v, want an ambiguous project", err)
+	}
+	if root, err := ProjectRoot([]string{first, second, first}, "gadgets"); err != nil || root != second {
+		t.Errorf("gadgets = %q, %v; want %s", root, err, second)
+	}
+	if root, err := ProjectRoot([]string{first, first}, "widgets"); err != nil || root != first {
+		t.Errorf("a root named twice = %q, %v; want %s once", root, err, first)
+	}
+	if _, err := ProjectRoot([]string{first, second}, "nothing"); err == nil {
+		t.Error("a project no root holds was found")
+	}
+	if err := os.MkdirAll(filepath.Join(first, "plain-dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ProjectRoot([]string{first}, "plain-dir"); err == nil {
+		t.Error("a directory that is no repository was taken for a project")
+	}
+}
+
+func TestAProjectNameWithASeparatorIsRefused(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "a", "b", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a/b", "", ".", ".."} {
+		if _, err := ProjectRoot([]string{root}, name); err == nil {
+			t.Errorf("project %q was not refused", name)
+		}
+	}
+}
+
+func TestOneRootSpelledInTwoCasesIsOneRoot(t *testing.T) {
+	parent := t.TempDir()
+	upper := filepath.Join(parent, "Workspace")
+	if err := os.MkdirAll(filepath.Join(upper, "widgets", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lower := filepath.Join(parent, "workspace")
+	if _, err := os.Stat(lower); err != nil {
+		t.Skipf("the file system of %s tells cases apart: %v", parent, err)
+	}
+	if root, err := ProjectRoot([]string{upper, lower}, "widgets"); err != nil || root != upper {
+		t.Errorf("ProjectRoot = %q, %v; want %s, the first spelling", root, err, upper)
+	}
+}
+
+func TestAStartPointIsRefusedForAnExistingBranchAndRequiredForANewOne(t *testing.T) {
+	root := t.TempDir()
+	if _, err := Clone(root, createRemote(t, "main"), "widgets"); err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(root, "widgets", ".bare")
+	mainPath := filepath.Join(root, "widgets", "main")
+	first := strings.TrimSpace(gitOut(t, mainPath, "rev-parse", "HEAD"))
+	gitCmd(t, mainPath, "commit", "-q", "--allow-empty", "-m", "later")
+	// a local branch that no worktree has, at the first commit, and a
+	// branch only on origin
+	gitCmd(t, root, "--git-dir", bare, "branch", "local", first)
+	gitCmd(t, mainPath, "push", "-q", "origin", "HEAD:refs/heads/remote")
+	gitCmd(t, root, "--git-dir", bare, "fetch", "-q", "origin")
+	before := gitOut(t, root, "--git-dir", bare, "for-each-ref", "--format=%(refname) %(objectname)")
+	for _, branch := range []string{"local", "remote"} {
+		_, err := AddWorktreeContext(context.Background(), root, "widgets", branch, "main")
+		if !errors.Is(err, ErrExistingBranch) {
+			t.Errorf("the existing branch %s with a start point = %v, want ErrExistingBranch", branch, err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "widgets", branch)); !os.IsNotExist(err) {
+			t.Errorf("the refused add of %s left a directory: %v", branch, err)
+		}
+	}
+
+	// A tag named origin/<branch> is not the branch on origin: without
+	// a start point a new branch is refused rather than made at it.
+	gitCmd(t, root, "--git-dir", bare, "tag", "origin/tagged", first)
+	before = gitOut(t, root, "--git-dir", bare, "for-each-ref", "--format=%(refname) %(objectname)")
+	if _, err := AddWorktreeContext(context.Background(), root, "widgets", "tagged", ""); !errors.Is(err, ErrNoStartPoint) {
+		t.Errorf("a new branch without a start point = %v, want ErrNoStartPoint", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "widgets", "tagged")); !os.IsNotExist(err) {
+		t.Errorf("the refused add left a directory: %v", err)
+	}
+	if after := gitOut(t, root, "--git-dir", bare, "for-each-ref", "--format=%(refname) %(objectname)"); after != before {
+		t.Errorf("the refs went from\n%s\nto\n%s", before, after)
+	}
+
+	// The local branch is checked out where it is without a start point.
+	added, err := AddWorktreeContext(context.Background(), root, "widgets", "local", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head := strings.TrimSpace(gitOut(t, added.WorktreePath, "rev-parse", "HEAD")); head != first {
+		t.Errorf("local's worktree is at %s, want its tip %s", head, first)
+	}
+}
+
+func TestABranchOnOriginIsTrackedEvenWhenATagSharesItsName(t *testing.T) {
+	root := t.TempDir()
+	if _, err := Clone(root, createRemote(t, "main"), "widgets"); err != nil {
+		t.Fatal(err)
+	}
+	bare := filepath.Join(root, "widgets", ".bare")
+	mainPath := filepath.Join(root, "widgets", "main")
+	first := strings.TrimSpace(gitOut(t, mainPath, "rev-parse", "HEAD"))
+	gitCmd(t, mainPath, "commit", "-q", "--allow-empty", "-m", "later")
+	want := strings.TrimSpace(gitOut(t, mainPath, "rev-parse", "HEAD"))
+	gitCmd(t, mainPath, "push", "-q", "origin", "HEAD:refs/heads/topic")
+	gitCmd(t, root, "--git-dir", bare, "fetch", "-q", "origin")
+	// git takes refs/tags/origin/topic before refs/remotes/origin/topic
+	// for the revision origin/topic
+	gitCmd(t, root, "--git-dir", bare, "tag", "origin/topic", first)
+
+	added, err := AddWorktreeContext(context.Background(), root, "widgets", "topic", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head := strings.TrimSpace(gitOut(t, added.WorktreePath, "rev-parse", "HEAD")); head != want {
+		t.Errorf("topic's worktree is at %s, want origin's topic %s, not the tag's %s", head, want, first)
+	}
+	if upstream := strings.TrimSpace(gitOut(t, added.WorktreePath, "rev-parse", "--symbolic-full-name", "topic@{upstream}")); upstream != "refs/remotes/origin/topic" {
+		t.Errorf("topic tracks %q, want refs/remotes/origin/topic", upstream)
 	}
 }

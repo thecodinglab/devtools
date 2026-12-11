@@ -1,0 +1,11 @@
+{"seq":1,"kind":"session","session":{"harness":"codex","id":"00000000-0000-4000-8000-000000000007","version":"0.174.0","pid":4000,"cwd":"/tmp/p0cx.w1","model":"gpt-6-luna"}}
+{"seq":2,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":3,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000008","ref":"00000000-0000-4000-8000-000000000008","phase":"started"}}
+{"seq":4,"kind":"notice","notice":{"level":"debug","code":"review_started","text":"current changes"}}
+{"seq":5,"kind":"status","status":{"state":"working","text":"active"}}
+{"seq":6,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000011","turn":"00000000-0000-4000-8000-000000000008","type":"agent","state":"running","text":"Reviewer failed to output a response.","phase":"final"}}
+{"seq":7,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000011","turn":"00000000-0000-4000-8000-000000000008","type":"agent","state":"done","text":"Reviewer failed to output a response.","phase":"final"}}
+{"seq":8,"kind":"item","item":{"id":"msg_00000000-0000-4000-8000-000000000012","turn":"00000000-0000-4000-8000-000000000008","type":"agent","state":"running","text":"Review was interrupted. Please re-run /review and wait for it to complete."}}
+{"seq":9,"kind":"item","item":{"id":"msg_00000000-0000-4000-8000-000000000012","turn":"00000000-0000-4000-8000-000000000008","type":"agent","state":"done","text":"Review was interrupted. Please re-run /review and wait for it to complete."}}
+{"seq":10,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":11,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000008","ref":"00000000-0000-4000-8000-000000000008","phase":"ended","status":"interrupted","duration":228000000}}

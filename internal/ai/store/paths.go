@@ -5,6 +5,7 @@
 //	<state>/ai/conversations/<id>.json         the record, written only by its host
 //	<state>/ai/conversations/<id>.lock         the host's exclusive flock
 //	<state>/ai/conversations/<id>.items.ndjson the item log, append-only and bounded
+//	<state>/ai/conversations/<id>.carried.json the turns a spawn with continue_from carried in (spawn.go)
 //	<state>/ai/conversations/adopt-<hash>.lock the flock of an adoption of a harness's session (lock.go)
 //	<state>/ai/run/<pid>.json                  the run file of the host with this pid
 //	<state>/ai/run/<key>.<gen>.sock            the host's unix endpoint
@@ -135,6 +136,12 @@ func (d Dir) LockPath(id string) string { return filepath.Join(d.Conversations()
 // ItemsPath returns the path of the item log of the conversation id.
 func (d Dir) ItemsPath(id string) string {
 	return filepath.Join(d.Conversations(), id+".items.ndjson")
+}
+
+// CarriedPath returns the path of the carried context of the conversation
+// id, which a spawn with continue_from started with (WriteCarried).
+func (d Dir) CarriedPath(id string) string {
+	return filepath.Join(d.Conversations(), id+".carried.json")
 }
 
 // RunPath returns the path of the run file of the host with this pid.

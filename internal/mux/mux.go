@@ -114,14 +114,18 @@ type Multiplexer interface {
 }
 
 // Placement says where Launch opens a conversation: a new tab in the
-// session of the caller's pane, or a split beside that pane. A caller
-// outside every pane gets a new tab in the session of dir, whatever it
-// asks for, since there is no pane to split.
+// session of the caller's pane, a split beside that pane, or a new tab in
+// the session of dir, opened when there is none, even from a pane of
+// another session (PlacementWorktree: a conversation spawned into another
+// worktree than the caller's belongs in that worktree's session). A
+// caller outside every pane gets a new tab in the session of dir,
+// whatever it asks for, since there is no pane to split.
 type Placement string
 
 const (
-	PlacementTab   Placement = "tab"
-	PlacementSplit Placement = "split"
+	PlacementTab      Placement = "tab"
+	PlacementSplit    Placement = "split"
+	PlacementWorktree Placement = "worktree"
 )
 
 var ErrNoPass = guard.ErrNoPass

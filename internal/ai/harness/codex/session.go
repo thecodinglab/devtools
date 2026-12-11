@@ -103,7 +103,10 @@ type Session struct {
 	stderrDone chan struct{}
 }
 
-var _ harness.Session = (*Session)(nil)
+var (
+	_ harness.Session  = (*Session)(nil)
+	_ harness.Reviewer = (*Session)(nil)
+)
 
 // eventQueue bounds the events the reader queues before it waits for the
 // consumer.
@@ -128,12 +131,32 @@ const (
 	// the message is dropped, the notice carries its ref, and the next one
 	// is tried.
 	NoticeHeldFailed = "held_failed"
+	// NoticeReviewStarted, at level debug, is the enteredReviewMode item
+	// of a review's turn: Text is what Codex says the review looks at.
+	// The review's findings come as its exitedReviewMode item, the turn's
+	// final agent message; this one has no place in the transcript.
+	NoticeReviewStarted = "review_started"
 )
 
 // turn is the running turn.
 type turn struct {
 	id  string // Codex's turn id, the TurnRef of a message that started it at once
 	ref string // the ref Send returned for the message that started it, or ""
+	// exec is the id turn/interrupt has to name: id for every turn but a
+	// review's. review/start answers with the review's turn, which its
+	// items, its turn/completed and a refused turn/steer name; turn/started
+	// then announces another id, the execution, with the review's turn as
+	// its rootTurnId, and turn/interrupt refuses the review's id ("expected
+	// active turn id <execution> but found <review>") and takes the
+	// execution's (recorded with 0.174.0, testdata/review*.ndjson). A
+	// review's exec is "" until its turn/started; an interrupt asked for
+	// meanwhile is left for it (interruptLater).
+	exec           string
+	interruptLater bool
+	// review marks the turn of a Review. Codex refuses to steer it
+	// ("cannot steer a review turn", 0.174.0), so Send holds a message
+	// sent with Steer during it, as with Queue.
+	review bool
 
 	items        harness.Items
 	covers       []harness.TurnRef // refs of the messages steered into it
@@ -161,20 +184,32 @@ type turn struct {
 	// manual is set for the turn a Compact of the driver's runs as: its
 	// compactions are the user's.
 	manual bool
+	// entered is the id of the enteredReviewMode item of the turn once its
+	// notice is out, so that its item/started and item/completed tell it
+	// once.
+	entered string
 }
 
 // compactAsk is one Compact whose compaction turn has not begun; accepted
 // is set once Codex has answered it without an error. mu guards it.
 type compactAsk struct{ accepted bool }
 
-// starting is a turn/start the driver has written whose turn has not
-// begun: ref is the ref Send returned for its message ("" when Send
-// returns the turn's id), interrupt that an Interrupt came meanwhile, and
-// carried the catch-up block it put before the message's text.
+// starting is a turn/start or review/start the driver has written whose
+// turn has not begun: ref is the ref Send returned for its message (""
+// when Send or Review returns the turn's id), interrupt that an Interrupt
+// came meanwhile, carried the catch-up block it put before the message's
+// text, and review that it is a review/start.
 type starting struct {
 	ref       string
 	interrupt bool
 	carried   string
+	review    bool
+}
+
+// is reports whether a turn id Codex names belongs to the turn t: its own
+// id, or the id of its execution (exec).
+func (t *turn) is(id string) bool {
+	return id == t.id || (t.exec != "" && id == t.exec)
 }
 
 // heldMsg is a message the driver holds until the running turn ends.
@@ -206,7 +241,7 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
 		effort:     o.Effort,
 		catchUp:    strings.TrimRight(harness.RenderCatchUp(o.CatchUp, o.From, o.CarryMax), "\n"),
 		info: harness.SessionInfo{
-			Harness: harness.Codex, ID: o.Resume, Cwd: o.Cwd, Model: o.Model, Effort: o.Effort, Pid: p.Pid(),
+			Harness: harness.Codex, ID: resumedID(o), Cwd: o.Cwd, Model: o.Model, Effort: o.Effort, Pid: p.Pid(),
 		},
 		injected: map[string]bool{},
 	}
@@ -220,6 +255,17 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
 	go s.drainStderr()
 	go s.read()
 	return s
+}
+
+// resumedID is the thread id a session reports before thread/start,
+// thread/resume or thread/fork has answered: the resumed thread's, or ""
+// for a new thread and for a fork, whose thread Codex makes and names in
+// the answer.
+func resumedID(o harness.Options) string {
+	if o.Fork {
+		return ""
+	}
+	return o.Resume
 }
 
 // Events returns the session's events; the channel is closed after the
@@ -571,7 +617,7 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		if err := decode(&n); err != nil {
 			return true, err
 		}
-		s.beginTurn(n.Turn.ID)
+		s.onTurnStarted(n.Turn)
 	case noteTurnCompleted:
 		var n turnNote
 		if err := decode(&n); err != nil {
@@ -583,7 +629,7 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		if err := decode(&n); err != nil {
 			return true, err
 		}
-		if t := s.cur; t != nil && t.id == n.TurnID {
+		if t := s.cur; t != nil && t.is(n.TurnID) {
 			t.diff = n.Diff
 		} else if s.lastDiff.Turn == n.TurnID {
 			s.lastDiff.Diff = n.Diff
@@ -804,35 +850,84 @@ func (s *Session) onTokenUsage(u tokenUsage) {
 }
 
 // beginTurn makes a turn the running one and emits its start, once: the
-// turn/start answer and turn/started both begin it, whichever comes first.
-// A turn the driver did not start gets no ref. mu is held.
+// turn/start or review/start answer, turn/started and the turn's first
+// item all begin it, whichever comes first. A turn the driver did not
+// start gets no ref. The turn of a review/start does not know its
+// execution yet (turn.exec); every other turn is its own. mu is held.
 func (s *Session) beginTurn(id string) *turn {
 	if t := s.cur; t != nil {
-		if t.id == id {
+		if t.is(id) {
 			return t
 		}
 		// Codex runs one turn of a thread at a time; a new one ends the
 		// old, which can only have been cut.
 		s.endTurn(t, harness.TurnInterrupted, "", 0)
 	}
-	ref, interrupt, carried := "", false, ""
+	ref, interrupt, carried, review := "", false, "", false
 	started := s.starting != nil
 	if st := s.starting; st != nil {
-		ref, interrupt, carried = st.ref, st.interrupt, st.carried
+		ref, interrupt, carried, review = st.ref, st.interrupt, st.carried, st.review
 		if ref == "" {
 			ref = id
 		}
 		s.starting = nil
 	}
-	t := &turn{id: id, ref: ref, base: s.total, carried: carried}
+	t := &turn{id: id, ref: ref, base: s.total, carried: carried, review: review}
+	if !review {
+		t.exec = id
+	}
 	s.claimCompact(t, started)
 	s.cur = t
 	s.emit(harness.Event{Turn: &harness.Turn{ID: id, Ref: harness.TurnRef(ref), Phase: harness.TurnStarted}})
 	if interrupt {
 		t.interrupting = true
-		s.startCall(methodTurnInterrupt, turnInterruptParams{ThreadID: s.info.ID, TurnID: id}, nil)
+		s.interruptTurn(t, nil)
 	}
 	return t
+}
+
+// onTurnStarted takes turn/started. For a review it names the execution
+// of the review's turn: its rootTurnId is the turn review/start answered
+// with, and its id the one turn/interrupt takes (turn.exec), so it neither
+// ends that turn nor begins another. One that comes before the answer
+// begins the review's turn under its root, as the answer would. Any other
+// begins its turn, once. mu is held.
+func (s *Session) onTurnStarted(e turnEntry) {
+	t := s.cur
+	switch {
+	case t != nil && t.review && (e.ID == t.id || e.RootTurnID == t.id):
+		s.setExec(t, e.ID)
+	case t == nil && s.starting != nil && s.starting.review && e.RootTurnID != "" && e.RootTurnID != e.ID:
+		s.setExec(s.beginTurn(e.RootTurnID), e.ID)
+	default:
+		s.beginTurn(e.ID)
+	}
+}
+
+// setExec records the execution of the turn t, and writes the interrupt
+// that waited for it. mu is held.
+func (s *Session) setExec(t *turn, exec string) {
+	t.exec = exec
+	if t.interruptLater {
+		t.interruptLater = false
+		s.interruptTurn(t, func(_ json.RawMessage, err error) {
+			if err != nil && s.cur == t {
+				t.interrupting = false // a refused interrupt leaves the turn running
+			}
+		})
+	}
+}
+
+// interruptTurn writes turn/interrupt for the running turn t, naming its
+// execution, with then as the answer's handler. A review's turn whose
+// turn/started has not come yet cannot be named: the interrupt waits for
+// it (setExec), and interruptTurn returns no call. mu is held.
+func (s *Session) interruptTurn(t *turn, then func(json.RawMessage, error)) (*call, error) {
+	if t.exec == "" {
+		t.interruptLater = true
+		return nil, nil
+	}
+	return s.startCall(methodTurnInterrupt, turnInterruptParams{ThreadID: s.info.ID, TurnID: t.exec}, then)
 }
 
 // onTurnCompleted ends the running turn with the status Codex gives it,
@@ -843,7 +938,7 @@ func (s *Session) onTurnCompleted(e turnEntry) {
 	switch {
 	case t == nil:
 		t = s.beginTurn(e.ID)
-	case t.id != e.ID:
+	case !t.is(e.ID):
 		return
 	}
 	var status harness.TurnStatus
@@ -885,7 +980,7 @@ func (s *Session) endTurn(t *turn, status harness.TurnStatus, errText string, d 
 	for _, it := range t.items.EndTurn() {
 		s.emitItem(it)
 	}
-	s.closeRequests(t.id)
+	s.closeRequests(t)
 	s.emit(harness.Event{Turn: &harness.Turn{
 		ID: t.id, Ref: harness.TurnRef(t.ref), Phase: harness.TurnEnded, Covers: t.covers,
 		Status: status, Err: errText, Duration: d,
@@ -924,9 +1019,9 @@ func (s *Session) heldFailed(ref string, err error) {
 // Permissions), the model and effort when set, and the pending catch-up
 // block before the message's text (section 5, step 4). ref is the ref
 // Send returned for the message, "" when Send returns the turn's id. When
-// Codex refuses the turn/start, a held message is dropped with a notice
-// and the next one is tried, and the catch-up block it carried is pending
-// again. mu is held.
+// Codex refuses the turn/start, or answers it without a turn and begins
+// none, a held message is dropped with a notice and the next one is
+// tried, and the catch-up block it carried is pending again. mu is held.
 func (s *Session) startTurn(ref string, in harness.Input) (*call, error) {
 	block := s.catchUp
 	wire := in
@@ -935,23 +1030,30 @@ func (s *Session) startTurn(ref string, in harness.Input) (*call, error) {
 		ThreadID: s.info.ID, Input: userInputs(wire), Model: s.model, Effort: s.effort,
 		ApprovalPolicy: approvalNever, SandboxPolicy: sandboxPolicy{Type: sandboxPolicyFull},
 	}
-	s.starting = &starting{ref: ref, carried: block}
+	st := &starting{ref: ref, carried: block}
+	s.starting = st
 	c, err := s.startCall(methodTurnStart, params, func(result json.RawMessage, err error) {
-		if err != nil {
+		if err == nil {
+			var r turnResponse
+			if json.Unmarshal(result, &r) == nil && r.Turn.ID != "" {
+				s.beginTurn(r.Turn.ID)
+				return
+			}
+			if s.starting != st {
+				return // a notification has begun the turn
+			}
+			err = noTurn(methodTurnStart, result)
+		}
+		if s.starting == st {
 			s.starting = nil
-			if block != "" && s.catchUp == "" {
-				s.catchUp = block
-			}
-			if ref != "" && !s.ended {
-				s.heldFailed(ref, err)
-			}
-			s.advance()
-			return
 		}
-		var r turnResponse
-		if json.Unmarshal(result, &r) == nil && r.Turn.ID != "" {
-			s.beginTurn(r.Turn.ID)
+		if block != "" && s.catchUp == "" {
+			s.catchUp = block
 		}
+		if ref != "" && !s.ended {
+			s.heldFailed(ref, err)
+		}
+		s.advance()
 	})
 	if err != nil {
 		s.starting = nil
@@ -1000,7 +1102,8 @@ func userInputs(in harness.Input) []userInput {
 //   - Steer during a turn writes turn/steer, which 0.174.0's schema
 //     offers (not exercised in P0), and returns the running turn's id; the
 //     turn's end lists it in Covers when that turn started with another
-//     ref;
+//     ref. A review's turn cannot be steered, so Steer during it holds the
+//     message as Queue does;
 //   - Now during a turn holds the message first in line and interrupts the
 //     running turn, so it runs next: "interrupt and send". An error means
 //     that the message will not run (interruptAndSend).
@@ -1043,7 +1146,7 @@ func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, 
 			return "", fmt.Errorf("codex: turn/start answered without a turn: %s", raw)
 		}
 		return harness.TurnRef(r.Turn.ID), nil
-	case t != nil && in.Delivery == harness.Steer:
+	case t != nil && in.Delivery == harness.Steer && !t.review:
 		// The steered turn's Covers take the ref as the reader handles the
 		// answer, before the notification after it can end the turn.
 		c, err := s.startCall(methodTurnSteer, turnSteerParams{ThreadID: s.info.ID, ExpectedTurnID: t.id, Input: userInputs(in)},
@@ -1099,7 +1202,7 @@ func (s *Session) interruptAndSend(ctx context.Context, t *turn, in harness.Inpu
 	}
 	t.interrupting = true
 	var withdrawn bool // set under mu by the reader when the refusal took the message back
-	c, err := s.startCall(methodTurnInterrupt, turnInterruptParams{ThreadID: s.info.ID, TurnID: t.id}, func(_ json.RawMessage, err error) {
+	c, err := s.interruptTurn(t, func(_ json.RawMessage, err error) {
 		if err == nil {
 			return
 		}
@@ -1108,6 +1211,10 @@ func (s *Session) interruptAndSend(ctx context.Context, t *turn, in harness.Inpu
 		}
 		withdrawn = s.withdraw(ref)
 	})
+	if c == nil && err == nil {
+		s.mu.Unlock()
+		return harness.TurnRef(ref), nil // the interrupt waits for the review's execution
+	}
 	if err != nil {
 		t.interrupting = false
 		s.withdraw(ref)
@@ -1143,7 +1250,9 @@ func (s *Session) withdraw(ref string) bool {
 // interrupted}, and its running items end interrupted. cancelQueued also
 // drops the held messages; without it the first of them starts once the
 // interrupted turn has completed. A turn/start still in flight is
-// interrupted as soon as its turn begins. With no turn nothing is sent.
+// interrupted as soon as its turn begins, and a review's turn as soon as
+// turn/started names its execution (turn.exec); Interrupt returns without
+// waiting then. With no turn nothing is sent.
 func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
 	s.mu.Lock()
 	if s.ended {
@@ -1168,7 +1277,7 @@ func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
 		return nil
 	}
 	t.interrupting = true
-	c, err := s.startCall(methodTurnInterrupt, turnInterruptParams{ThreadID: s.info.ID, TurnID: t.id}, func(_ json.RawMessage, err error) {
+	c, err := s.interruptTurn(t, func(_ json.RawMessage, err error) {
 		if err != nil && s.cur == t {
 			t.interrupting = false // a refused interrupt leaves the turn running
 		}
@@ -1177,7 +1286,7 @@ func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
 		t.interrupting = false
 	}
 	s.mu.Unlock()
-	if err != nil {
+	if err != nil || c == nil {
 		return err
 	}
 	_, err = s.await(ctx, c)
@@ -1317,6 +1426,100 @@ func (s *Session) claimCompact(t *turn, started bool) {
 		return
 	}
 	s.compactAsks = slices.DeleteFunc(s.compactAsks, func(a *compactAsk) bool { return a.accepted })
+}
+
+// Review starts a review of target with review/start{threadId, target,
+// delivery: inline} and returns the TurnRef of its turn, the turn's id as
+// Send returns it for a message that starts a turn at once: the review
+// runs as a turn of the session's own thread, and the Turn events of that
+// turn carry the ref. That id is the one the review's items and its
+// turn/completed name; its turn/started names the execution instead, with
+// the id as its rootTurnId, and the turn stays one turn (onTurnStarted).
+// The review's findings are its exitedReviewMode item, which ends the turn
+// as the final agent message (items.go).
+//
+// It is refused with harness.ErrReviewBusy while a turn runs or a
+// turn/start is in flight, since a review is not a message the driver
+// could hold; a message sent while the review/start is in flight or the
+// review runs is held, as behind a turn/start, and starts once the
+// review's turn has ended. A Codex that does not know review/start
+// answers -32601, which Review returns as errors.ErrUnsupported, the
+// RPCError wrapped as well; after any refusal, or an answer that names no
+// turn, no turn is starting and the held messages go on. The catch-up
+// block of a resumed session is not carried by a review: it waits for the
+// next message. A ctx that has ended already sends nothing; one that ends
+// while the answer is awaited leaves the review to run, and its turn is
+// followed all the same. review/start is in 0.174.0's schema, and a review
+// and an interrupted one were recorded with 0.174.0 after P0
+// (testdata/review.ndjson, testdata/review-interrupt.ndjson).
+func (s *Session) Review(ctx context.Context, rt harness.ReviewTarget) (harness.TurnRef, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := rt.Check(); err != nil {
+		return "", err
+	}
+	target := reviewTarget{Type: reviewUncommitted}
+	switch rt.Kind {
+	case harness.ReviewBase:
+		target = reviewTarget{Type: reviewBaseBranch, Branch: rt.Branch}
+	case harness.ReviewCustom:
+		target = reviewTarget{Type: reviewCustom, Instructions: rt.Instructions}
+	}
+	s.mu.Lock()
+	if s.ended {
+		s.mu.Unlock()
+		return "", harness.ErrClosed
+	}
+	if s.cur != nil || s.starting != nil {
+		s.mu.Unlock()
+		return "", harness.ErrReviewBusy
+	}
+	st := &starting{review: true}
+	s.starting = st
+	params := reviewStartParams{ThreadID: s.info.ID, Target: target, Delivery: reviewInline}
+	c, err := s.startCall(methodReviewStart, params, func(result json.RawMessage, err error) {
+		if err == nil {
+			var r reviewStartResponse
+			if json.Unmarshal(result, &r) == nil && r.Turn.ID != "" {
+				s.beginTurn(r.Turn.ID)
+				return
+			}
+		}
+		// A refusal, or an answer that names no turn: unless a notification
+		// has begun the review's turn, nothing runs, and the messages held
+		// behind the review/start go on.
+		if s.starting == st {
+			s.starting = nil
+			s.advance()
+		}
+	})
+	if err != nil {
+		s.starting = nil
+	}
+	s.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	raw, err := s.await(ctx, c)
+	if err != nil {
+		var rerr *RPCError
+		if errors.As(err, &rerr) && rerr.Code == codeMethodNotFound {
+			return "", fmt.Errorf("%w: %w", errors.ErrUnsupported, err)
+		}
+		return "", err
+	}
+	var r reviewStartResponse
+	if err := json.Unmarshal(raw, &r); err != nil || r.Turn.ID == "" {
+		return "", noTurn(methodReviewStart, raw)
+	}
+	return harness.TurnRef(r.Turn.ID), nil
+}
+
+// noTurn is the error of a turn/start or review/start answered with
+// success and without a turn id: no ref can follow such a turn.
+func noTurn(method string, raw json.RawMessage) error {
+	return fmt.Errorf("codex: %s answered without a turn: %.200s", method, raw)
 }
 
 // Command is not served: the app-server has no slash commands; what the

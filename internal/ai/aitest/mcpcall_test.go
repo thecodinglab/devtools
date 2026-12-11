@@ -208,6 +208,10 @@ func TestAnMcpResultThatDoesNotMatchExpectIsLoggedAsAFakeFailure(t *testing.T) {
 		{"a result no call bound", `{"mcp":{"tool":"echo","arguments":{"ref":"$spawn.ref"}}}`,
 			`$spawn.ref: no call before it is bound as "spawn"`, nil, false},
 		{"no --mcp-config", `{"mcp":{"tool":"spawn"}}`, `no --mcp-config on the argv`, []string{"claude", "-p"}, false},
+		{"a refusal that does not come", `{"mcp":{"tool":"spawn"},"error":"the stub fails"}`,
+			`t.ndjson:1: the tool spawn was not refused, which the directive expects ("the stub fails")`, nil, true},
+		{"a refusal that says something else", `{"mcp":{"tool":"fail"},"error":"not one of them"}`,
+			`t.ndjson:1: the refusal of fail does not say "not one of them": the stub fails`, nil, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			stubLog := filepath.Join(t.TempDir(), "stub.log")
@@ -227,6 +231,72 @@ func TestAnMcpResultThatDoesNotMatchExpectIsLoggedAsAFakeFailure(t *testing.T) {
 				t.Fatalf("the stub was not ended with SIGINT: %q", readStubLog(t, stubLog))
 			}
 		})
+	}
+}
+
+func TestARefusedCallBoundResultsInExpectAndInClientLinesPlayThrough(t *testing.T) {
+	stubLog := filepath.Join(t.TempDir(), "stub.log")
+	cfg := stubConfig(t, stubLog)
+	// The refusal is expected, the expect of the echo names the spawn's
+	// ref by its binding, and the client's next message is expected to
+	// name the spawned id and the whole ref inside its text.
+	const tr = `> {"type":"user","message":"go"}
+# {"mcp":{"tool":"spawn"},"as":"spawn"}
+# {"mcp":{"tool":"fail"},"error":"the stub fails"}
+# {"mcp":{"tool":"echo","arguments":{"ref":"$spawn.ref"}},"expect":{"arguments":{"ref":"$spawn.ref"}}}
+< {"type":"result","result":"done"}
+> {"type":"user","message":"${spawn.ref.id} ended its turn ${spawn.turn} of ${spawn.ref}; ${nobody.id} stays"}
+< {"type":"result","result":"noted ${spawn.ref.id}"}
+# {"eof":true}
+# {"exit":0}
+`
+	f := startFakeArgs(t, harness.Claude, tr, []string{"claude", "-p", "--mcp-config", cfg})
+	f.write(t, `{"type":"user","message":"go"}`)
+	if got := f.line(t); got != `{"type":"result","result":"done"}` {
+		t.Fatalf("the fake wrote %s; log %q", got, FakeLog(t, f.log))
+	}
+	f.write(t, `{"type":"user","message":"c-1 ended its turn t-1 of {\"id\":\"c-1\",\"source\":\"devtools\"}; ${nobody.id} stays"}`)
+	if got := f.line(t); got != `{"result":"noted c-1","type":"result"}` {
+		t.Fatalf("the fake wrote %s; log %q", got, FakeLog(t, f.log))
+	}
+	f.p.CloseWrite()
+	if code := f.exit(t); code != 0 {
+		t.Fatalf("exit code %d, log %q", code, FakeLog(t, f.log))
+	}
+	if l := FakeLog(t, f.log); l != "" {
+		t.Fatalf("the fake logged %q", l)
+	}
+}
+
+func TestAClientLineThatDoesNotNameTheBoundIdFailsTheFake(t *testing.T) {
+	stubLog := filepath.Join(t.TempDir(), "stub.log")
+	const tr = `# {"mcp":{"tool":"spawn"},"as":"spawn"}
+> {"type":"user","message":"about ${spawn.ref.id}"}
+# {"eof":true}
+`
+	f := startFakeArgs(t, harness.Claude, tr, []string{"claude", "-p", "--mcp-config", stubConfig(t, stubLog)})
+	f.write(t, `{"type":"user","message":"about c-2"}`)
+	if code := f.exit(t); code != FakeFailed {
+		t.Fatalf("exit code %d, want %d", code, FakeFailed)
+	}
+	if l := FakeLog(t, f.log); !strings.Contains(l, `want {"message":"about c-1","type":"user"}`) {
+		t.Fatalf("the log holds %q, want the line with the bound id in it", l)
+	}
+}
+
+func TestInterpolateReplacesReferencesInsideStringsOnly(t *testing.T) {
+	bound := map[string]json.RawMessage{"a": json.RawMessage(`{"id":"c-<1>","n":2,"list":[true]}`)}
+	got, err := interpolate(`{"k":"${a.id}/${a.n}/${a.list}/${a.list.0}","${a.id}":1,"m":["${a.missing} ${b} $a.id"],"x":1.50}`, bound)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v, w any
+	want := `{"k":"c-<1>/2/[true]/true","${a.id}":1,"m":["${a.missing} ${b} $a.id"],"x":1.50}`
+	if json.Unmarshal([]byte(got), &v) != nil || json.Unmarshal([]byte(want), &w) != nil || fmt.Sprint(v) != fmt.Sprint(w) {
+		t.Fatalf("got  %s\nwant %s", got, want)
+	}
+	if got, err := interpolate(`{"k":"${a.id}"}`, nil); err != nil || got != `{"k":"${a.id}"}` {
+		t.Fatalf("with nothing bound: %s %v", got, err)
 	}
 }
 

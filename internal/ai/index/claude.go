@@ -1335,21 +1335,29 @@ func rawMayHide(b []byte) bool {
 
 // ReadBounds bound ReadClaude.
 type ReadBounds struct {
-	// Bytes is the most bytes of the file read, from its start: 0 is
-	// 64 MiB.
+	// Bytes is the most bytes of the file read, from its start, or from
+	// its end with Tail: 0 is 64 MiB.
 	Bytes int64
 	// Text is the most bytes of text kept, over every prompt, agent text,
-	// tool name and brief together: 0 is 1 MiB.
+	// tool name and brief together: 0 is 1 MiB. A prompt or a text is
+	// never longer than the line it is decoded from, nor a tool's name or
+	// brief, so a Text of at least Bytes never stops a read.
 	Text int
+	// Tail reads the last Bytes bytes of a longer file rather than its
+	// first, and leaves out the line they begin inside of: the newest
+	// turns of a session, for a carried context, where a Read wants the
+	// oldest so that every turn keeps its number.
+	Tail bool
 }
 
 // ClaudeTranscript is one session read whole, within its bounds.
 type ClaudeTranscript struct {
 	ID     string
-	Cwd    string // the first cwd, as recorded
+	Cwd    string // the first cwd, as recorded, of the part read
 	Branch string // the last gitBranch
 	Turns  []Turn
-	// Cut is set when a bound stopped the read before the file's end.
+	// Cut is set when a bound stopped the read before the file's end, or
+	// with ReadBounds.Tail began it after the file's start.
 	Cut bool
 	// Skipped counts the lines that were not a record (corrupt, binary,
 	// the line the byte bound cut) or longer than 8 MiB.
@@ -1373,12 +1381,14 @@ type Part struct {
 	Brief string // the tool's main argument, folded to one line, at most briefMax bytes
 }
 
-// ReadClaude reads the session at path into turns, within b. Sidechain,
-// meta and compaction records are left out, as are tool results: a tool
-// use keeps only its name and a brief of its input, and toolUseResult,
-// with the originalFile that can hold a whole file, is never decoded. A
-// line that is not a record is skipped and counted. Only a path that is
-// not a regular file, or cannot be opened or read, is an error.
+// ReadClaude reads the session at path into turns, within b: from the
+// start of its file, or with b.Tail its newest turns, from the first line
+// that begins within its last b.Bytes. Sidechain, meta and compaction
+// records are left out, as are tool results: a tool use keeps only its
+// name and a brief of its input, and toolUseResult, with the
+// originalFile that can hold a whole file, is never decoded. A line that
+// is not a record is skipped and counted. Only a path that is not a
+// regular file, or cannot be opened or read, is an error.
 func ReadClaude(path string, b ReadBounds) (ClaudeTranscript, error) {
 	if b.Bytes <= 0 {
 		b.Bytes = readBytesDefault
@@ -1403,9 +1413,25 @@ func ReadClaude(path string, b ReadBounds) (ClaudeTranscript, error) {
 		left -= len(s)
 		return s
 	}
-	lr := harness.NewLineReader(io.LimitReader(f, b.Bytes), int(min(b.Bytes, readLineMax)))
+	// A tail read begins one byte before the last Bytes, so that the line
+	// it begins inside of, left out, is at least that byte, a newline when
+	// a line begins at the cut: no whole line within the bound is lost.
+	r, skip := io.Reader(io.LimitReader(f, b.Bytes)), false
+	if b.Tail && info.Size() > b.Bytes {
+		if _, err := f.Seek(info.Size()-b.Bytes-1, io.SeekStart); err != nil {
+			return ClaudeTranscript{}, err
+		}
+		r, skip = io.LimitReader(f, b.Bytes+1), true
+	}
+	lr := harness.NewLineReader(r, int(min(b.Bytes, readLineMax)))
 	for !t.Cut {
 		line, err := lr.Next()
+		if skip && !errors.Is(err, io.EOF) {
+			skip = false
+			if err == nil || errors.Is(err, harness.ErrLineTooLong) {
+				continue
+			}
+		}
 		if errors.Is(err, harness.ErrLineTooLong) {
 			t.Skipped++
 			continue

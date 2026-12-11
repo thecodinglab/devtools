@@ -179,7 +179,7 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
 		pumpDone:   make(chan struct{}),
 		done:       make(chan struct{}),
 		stderrDone: make(chan struct{}),
-		info:       harness.SessionInfo{Harness: harness.Claude, ID: o.Resume, Cwd: o.Cwd, Model: o.Model, Effort: o.Effort, Pid: p.Pid()},
+		info:       harness.SessionInfo{Harness: harness.Claude, ID: resumedID(o), Cwd: o.Cwd, Model: o.Model, Effort: o.Effort, Pid: p.Pid()},
 		catchUp:    harness.RenderCatchUp(o.CatchUp, o.From, o.CarryMax),
 		injected:   map[string]bool{},
 		mcpTold:    map[string]string{},
@@ -196,6 +196,16 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
 	go s.drainStderr()
 	go s.read()
 	return s
+}
+
+// resumedID is the session id a session reports before its first
+// system/init: the resumed session's, or "" for a new session and for a
+// fork, whose id claude makes and tells only in system/init.
+func resumedID(o harness.Options) string {
+	if o.Fork {
+		return ""
+	}
+	return o.Resume
 }
 
 // Events returns the session's events; the channel is closed after the
@@ -717,13 +727,18 @@ func (s *Session) writeUser(ref string, in harness.Input) (chan error, error) {
 // pending for the next message. The caller clears the block once a line
 // that carries it is queued. mu is held.
 func (s *Session) messageLine(ref string, in harness.Input, priority string) (line []byte, carried bool, err error) {
-	if s.catchUp != "" && !strings.HasPrefix(in.Text, "/") {
+	if s.catchUp != "" && !IsCommand(in.Text) {
 		in.Text = harness.PrependCatchUp(s.catchUp, in.Text)
 		carried = true
 	}
 	line, err = encodeUser(ref, in, priority)
 	return line, carried, err
 }
+
+// IsCommand reports whether claude reads the text of a user message as
+// one of its slash commands: whether it begins with "/". Command's
+// messages do, and so does one the user typed as a message.
+func IsCommand(text string) bool { return strings.HasPrefix(text, "/") }
 
 func userItem(ref, turnID string, in harness.Input) harness.Item {
 	return harness.Item{

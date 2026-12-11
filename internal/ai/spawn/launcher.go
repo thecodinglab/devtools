@@ -22,13 +22,18 @@ import (
 )
 
 // Placement says where a launcher opens a conversation: a new tab in the
-// session of the caller's worktree, or a split beside the caller's pane.
-// The headless launcher has no pane and takes neither into account.
+// session of the caller's worktree, a split beside the caller's pane, or
+// a new tab in the session of the directory the conversation runs in,
+// opened when there is none, whatever pane the caller runs in
+// (PlacementWorktree, the spawn into another worktree, whose conversation
+// belongs with that worktree and not beside the caller). The headless
+// launcher has no pane and takes none of them into account.
 type Placement string
 
 const (
-	PlacementTab   Placement = store.PlacementTab
-	PlacementSplit Placement = store.PlacementSplit
+	PlacementTab      Placement = store.PlacementTab
+	PlacementSplit    Placement = store.PlacementSplit
+	PlacementWorktree Placement = store.PlacementWorktree
 )
 
 // ErrUnsupported is what a launcher that cannot open a conversation here
@@ -139,22 +144,57 @@ func Start(ctx context.Context, d store.Dir, l Limits, spec *store.SpawnSpec, la
 // ready instead of ReadyWait; a ready of zero or less is ReadyWait. The
 // tests of the spawn tool shorten it. It sets spec.ReadyBy.
 func StartWithin(ctx context.Context, d store.Dir, l Limits, spec *store.SpawnSpec, launchers []Launcher, headless Launcher, ready time.Duration) (Started, error) {
+	return start(ctx, d, l, spec, nil, launchers, headless, ready)
+}
+
+// StartHeld is StartWithin for a spawn that took its place of the quota
+// before with h (HoldPlace): the final spec is written in the place of
+// h's placeholder (Hold.replace) instead of reserving one, so that the
+// spawn is not refused for the limits now. A spawn that fails before the
+// launch gives the place back; after it, it fails as StartWithin does. h
+// is StartHeld's from the call on, and its Release does nothing.
+func StartHeld(ctx context.Context, d store.Dir, l Limits, spec *store.SpawnSpec, h *Hold, launchers []Launcher, headless Launcher, ready time.Duration) (Started, error) {
+	if h == nil {
+		return Started{}, errors.New("spawn: no place held")
+	}
+	return start(ctx, d, l, spec, h, launchers, headless, ready)
+}
+
+// start is StartWithin, with the place of h when it is not nil.
+func start(ctx context.Context, d store.Dir, l Limits, spec *store.SpawnSpec, h *Hold, launchers []Launcher, headless Launcher, ready time.Duration) (Started, error) {
+	if h != nil {
+		h.passed.Store(true)
+	}
+	// release gives back the place of h, for an error before the spec is
+	// written.
+	release := func(err error) (Started, error) {
+		if h != nil {
+			h.end()
+			_, _ = Withdraw(d, h.id)
+		}
+		return Started{}, err
+	}
 	if ready <= 0 {
 		ready = ReadyWait
 	}
 	if err := spec.Check(); err != nil {
-		return Started{}, err
+		return release(err)
 	}
 	chosen, err := Choose(ctx, d, launchers, headless)
 	if err != nil {
-		return Started{}, err
+		return release(err)
 	}
 	// The bound is taken from the wall clock, the one a host compares
 	// ReadyBy with, and counts from just before the spec is written: the
 	// launch is part of it.
 	readyBy := time.Now().Add(ready)
 	spec.ReadyBy = readyBy.UTC().Round(0)
-	if err := Reserve(d, l, spec); err != nil {
+	if h != nil {
+		err = h.replace(l, spec, time.Now)
+	} else {
+		err = Reserve(d, l, spec)
+	}
+	if err != nil {
 		return Started{}, err
 	}
 	// fail gives the place back, or says that the host has it.

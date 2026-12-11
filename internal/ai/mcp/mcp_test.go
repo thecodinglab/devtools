@@ -618,7 +618,7 @@ func replayClient(t *testing.T, p *mcpProcess, file string) (map[string]rpc, []s
 }
 
 // checkConformance checks the answers of a replay: server/discover's id,
-// the version initialize agreed, exactly the three tools, and an answer to
+// the version initialize agreed, exactly the eight tools, and an answer to
 // each call.
 func checkConformance(t *testing.T, answers map[string]rpc, discover, initialize, list, harnesses, search, version string) {
 	t.Helper()
@@ -656,7 +656,8 @@ func checkConformance(t *testing.T, answers map[string]rpc, discover, initialize
 			t.Errorf("the tool %s has no description or a schema that takes any field", tool.Name)
 		}
 	}
-	if strings.Join(names, " ") != "conversations_search conversation_read harnesses_list conversation_spawn conversation_status conversation_wait" {
+	if strings.Join(names, " ") != "conversations_search conversation_read harnesses_list conversation_spawn conversation_status conversation_wait "+
+		"worktrees_list worktree_diff conversation_send conversation_interrupt" {
 		t.Errorf("tools/list lists %v", names)
 	}
 

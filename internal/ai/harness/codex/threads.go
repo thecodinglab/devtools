@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -333,51 +334,117 @@ func threadLimit(n int) int {
 // reach maxReadBytes. cut reports that the items do not reach the
 // thread's last turn, or miss the items of a turn.
 func (t *Threads) Read(ctx context.Context, threadID string) (thread Thread, items []harness.Item, cut bool, err error) {
+	thread, err = t.Thread(ctx, threadID)
+	if err != nil {
+		return Thread{}, nil, false, err
+	}
+	var turns []threadTurn
+	cut, err = t.pageTurns(ctx, threadID, sortAscending, func(page []threadTurn) bool {
+		turns = append(turns, page...)
+		return false
+	})
+	if err != nil {
+		return Thread{}, nil, false, err
+	}
+	return thread, turnItems(turns), cut, nil
+}
+
+// ReadNewest reads the thread as Read does, but pages its turns newest
+// first (sortDirection "desc") and stops once enough says it has had
+// enough of them: enough gets the items of each page, in the order of the
+// conversation, before the next page is asked for. It returns the items
+// of the pages it read in the order of the conversation, so that a thread
+// longer than the bounds of a Read (maxReadPages, maxReadBytes) still
+// gives its newest turns rather than its oldest. cut reports that the
+// items do not reach back to the thread's first turn, or miss the items
+// of a turn longer than the line bound.
+func (t *Threads) ReadNewest(ctx context.Context, threadID string, enough func([]harness.Item) bool) (thread Thread, items []harness.Item, cut bool, err error) {
+	thread, err = t.Thread(ctx, threadID)
+	if err != nil {
+		return Thread{}, nil, false, err
+	}
+	// pages holds the pages read, newest first, each in the order of the
+	// conversation.
+	var pages [][]threadTurn
+	cut, err = t.pageTurns(ctx, threadID, sortDescending, func(page []threadTurn) bool {
+		page = slices.Clone(page)
+		slices.Reverse(page)
+		pages = append(pages, page)
+		return enough(turnItems(page))
+	})
+	if err != nil {
+		return Thread{}, nil, false, err
+	}
+	var turns []threadTurn
+	for _, p := range slices.Backward(pages) {
+		turns = append(turns, p...)
+	}
+	return thread, turnItems(turns), cut, nil
+}
+
+// Thread calls thread/read for the thread alone, without its turns: what
+// a caller that needs only the thread's id and cwd asks, at the cost of
+// one call whatever the length of the thread.
+func (t *Threads) Thread(ctx context.Context, threadID string) (Thread, error) {
 	if threadID == "" {
-		return Thread{}, nil, false, errors.New("codex: reading a thread without an id")
+		return Thread{}, errors.New("codex: reading a thread without an id")
 	}
 	var r threadReadResponse
 	if err := t.call(ctx, methodThreadRead, threadReadParams{ThreadID: threadID}, &r); err != nil {
-		return Thread{}, nil, false, err
+		return Thread{}, err
 	}
+	return r.Thread.thread(), nil
+}
+
+// pageTurns pages the turns of the thread with thread/turns/list in the
+// direction dir, giving each page to fn, until fn returns true, the pages
+// end, or a bound of a Read stops it (see Read): maxReadPages pages, or
+// maxReadBytes of answers. A page longer than the line bound is asked again
+// one turn at a time, and so is every page after it; a single turn longer
+// than the bound is given without its items. cut reports that the pages
+// did not reach the last turn in dir, or that a turn lost its items.
+func (t *Threads) pageTurns(ctx context.Context, threadID, dir string, fn func([]threadTurn) bool) (cut bool, err error) {
 	var (
-		turns  []threadTurn
 		cursor *string
 		kept   int
 		limit  = readTurnPage
 	)
 	for range maxReadPages {
-		page, n, err := t.turnsPage(ctx, threadID, cursor, limit, itemsFull)
+		page, n, err := t.turnsPage(ctx, threadID, cursor, limit, dir, itemsFull)
 		var long *harness.LineTooLongError
 		if errors.As(err, &long) {
 			if limit > 1 {
 				limit = 1
 				continue
 			}
-			page, n, err = t.turnsPage(ctx, threadID, cursor, 1, itemsNotLoaded)
+			page, n, err = t.turnsPage(ctx, threadID, cursor, 1, dir, itemsNotLoaded)
 			cut = true
 		}
 		if err != nil {
-			return Thread{}, nil, false, err
+			return false, err
 		}
-		turns = append(turns, page.Data...)
 		kept += n
-		if page.NextCursor == nil || *page.NextCursor == "" || (cursor != nil && *page.NextCursor == *cursor) {
-			return r.Thread.thread(), turnItems(turns), cut, nil
+		last := page.NextCursor == nil || *page.NextCursor == "" || (cursor != nil && *page.NextCursor == *cursor)
+		if fn(page.Data) && !last {
+			return true, nil
+		}
+		if last {
+			return cut, nil
 		}
 		cursor = page.NextCursor
 		if kept >= maxReadBytes {
 			break
 		}
 	}
-	return r.Thread.thread(), turnItems(turns), true, nil
+	return true, nil
 }
 
 // turnsPage asks thread/turns/list for limit turns of the thread from
-// cursor, and returns the page and the bytes of its answer.
-func (t *Threads) turnsPage(ctx context.Context, threadID string, cursor *string, limit int, view string) (threadTurnsResponse, int, error) {
+// cursor in the direction dir, and returns the page and the bytes of its
+// answer.
+func (t *Threads) turnsPage(ctx context.Context, threadID string, cursor *string, limit int, dir, view string) (threadTurnsResponse, int, error) {
 	var raw json.RawMessage
-	params := threadTurnsParams{ThreadID: threadID, Limit: limit, SortDirection: sortAscending, ItemsView: view, Cursor: cursor}
+	params := threadTurnsParams{ThreadID: threadID, Limit: limit, SortDirection: dir, ItemsView: view, Cursor: cursor}
 	if err := t.call(ctx, methodThreadTurns, params, &raw); err != nil {
 		return threadTurnsResponse{}, 0, err
 	}

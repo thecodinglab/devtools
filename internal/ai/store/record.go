@@ -65,6 +65,37 @@ type Record struct {
 	// answers ai.turn for it.
 	LastTurn *LastTurn `json:"last_turn,omitempty"`
 
+	// TurnBase is the git snapshot of the conversation's directory taken
+	// before the message that started the latest turn begun from idle
+	// reached the harness, nil before the first such turn, outside a git
+	// worktree, and in a record written before it was kept. A steered or
+	// queued message and a slash command take none, and a snapshot that
+	// failed or took too long leaves the one before in place, so Ref says
+	// which turn it was taken for.
+	TurnBase *TurnBase `json:"turn_base,omitempty"`
+
+	// ContinuedFrom is the conversation a spawn with continue_from made
+	// this one continue (section 7 of the plan), nil for any other; Forked
+	// says that it was forked from that conversation's harness session
+	// rather than started with its newest turns carried. The session of a
+	// fork is the new one its harness reports, in the first segment, never
+	// the source's: a resume of this conversation must not continue the
+	// source. ForkedSession is the source's session the fork was made from
+	// (SpawnFork.Session), "" for a record written before it was kept: a
+	// fork whose first segment never ran a turn is made again from it,
+	// since the new session may not be stored by its harness yet, and a
+	// session the harness reports that is this one is never recorded.
+	ContinuedFrom *SourceRef `json:"continued_from,omitempty"`
+	Forked        bool       `json:"forked,omitempty"`
+	ForkedSession string     `json:"forked_session,omitempty"`
+
+	// NotifyParent is set for a conversation spawned with notify (section
+	// 2 of the plan, "Results back to the parent"): at the end of each of
+	// its turns its host asks the host of Parent to queue a short note of
+	// it (ai.notify). It is never set without a Parent, and a parent
+	// queues a note only for a child whose record has it.
+	NotifyParent bool `json:"notify_parent,omitempty"`
+
 	Segments []Segment `json:"segments"`
 }
 
@@ -84,6 +115,24 @@ type LastTurn struct {
 	Final          string             `json:"final,omitempty"`
 	FinalTruncated bool               `json:"final_truncated,omitempty"`
 	Usage          *harness.Usage     `json:"usage,omitempty"`
+}
+
+// TurnBase is a snapshot of the worktree a turn began from: Tree is the
+// id of the git tree object that holds every file of the worktree as it
+// was (tracked ones and untracked ones that are not ignored), written as
+// an unreachable object of the repository; Dir is the directory it was
+// taken in, the conversation's; Top is the top level of the worktree git
+// took it of, as git names it (rev-parse --show-toplevel), which is not
+// the worktree Dir lies in when Dir is in a nested repository or a
+// submodule, and "" in a record written before it was kept; Started is
+// when it was taken; Ref is the public ref of the message whose turn it
+// precedes.
+type TurnBase struct {
+	Ref     harness.TurnRef `json:"ref"`
+	Tree    string          `json:"tree"`
+	Dir     string          `json:"dir"`
+	Top     string          `json:"top,omitempty"`
+	Started time.Time       `json:"started"`
 }
 
 // MaxLastRefs bounds LastTurn.Also: a turn shares its outcome with few
@@ -179,9 +228,9 @@ func (d Dir) ReadRecord(id string) (*Record, error) {
 	return &r, nil
 }
 
-// Discard removes the record of the conversation id, and its item log
-// when the log is empty: what a host leaves of a new conversation whose
-// start failed, so that the record does not claim a harness session (an
+// Discard removes the record of the conversation id, its carried context,
+// and its item log when the log is empty: what a host leaves of a new
+// conversation whose start failed, so that the record does not claim a harness session (an
 // adopted one, above all) that nothing runs. The caller holds the
 // conversation's lock. A log that holds entries, of a conversation this
 // is not the first start of, is left alone; files that are gone already
@@ -191,6 +240,9 @@ func (d Dir) Discard(id string) error {
 		return err
 	}
 	if err := os.Remove(d.RecordPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("store: %w", err)
+	}
+	if err := os.Remove(d.CarriedPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("store: %w", err)
 	}
 	if fi, err := os.Lstat(d.ItemsPath(id)); err == nil && fi.Mode().IsRegular() && fi.Size() == 0 {
@@ -223,9 +275,9 @@ func (d Dir) Owner(h harness.Name, session string) (string, error) {
 	return owner, nil
 }
 
-// The bounds of Records. A conversation has up to three files in the
-// conversations directory (record, lock, item log), so the names read are
-// bounded by a multiple of the records kept: a directory of millions of
+// The bounds of Records. A conversation has up to four files in the
+// conversations directory (record, lock, item log, carried context), so
+// the names read are bounded by a multiple of the records kept: a directory of millions of
 // stray files costs no more than maxRecordNames of them.
 const (
 	MaxRecords     = 10000

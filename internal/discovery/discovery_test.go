@@ -195,3 +195,38 @@ func gitCmd(t *testing.T, dir string, args ...string) {
 		t.Fatalf("git %s failed: %v\n%s", strings.Join(args, " "), err, out)
 	}
 }
+
+func TestScanProjectLooksAtItsProjectAlone(t *testing.T) {
+	root := t.TempDir()
+	proj := bareProject(t, root, "proj")
+	for _, wt := range []string{"main", "feat"} {
+		if err := os.MkdirAll(filepath.Join(proj, wt), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(proj, wt, ".git"), []byte("gitdir: ../.bare/worktrees/"+wt+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	makeRepo(t, filepath.Join(root, "plain"))
+	// A bare-layout project that can be entered but not listed fails a
+	// Scan of the root, not a look at another project.
+	locked := bareProject(t, root, "locked")
+	if err := os.Chmod(locked, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o755) })
+	if _, err := os.ReadDir(locked); err == nil {
+		t.Skip("the directory can be listed all the same (running as root?)")
+	}
+	if _, err := Scan(root); err == nil {
+		t.Fatal("Scan read a root with a project it cannot list")
+	}
+	for project, want := range map[string]string{"proj": "proj/feat,proj/main", "plain": "plain", "nothing": ""} {
+		if got, err := ScanProject(root, project); err != nil || labels(got) != want {
+			t.Errorf("ScanProject(%s) = %s, %v; want %s", project, labels(got), err, want)
+		}
+	}
+	if _, err := ScanProject(root, "locked"); err == nil {
+		t.Error("ScanProject read the project it cannot list")
+	}
+}

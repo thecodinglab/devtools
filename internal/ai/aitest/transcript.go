@@ -41,12 +41,22 @@ import (
 //	                              the harness has written every line above
 //	# {"mcp":{"tool":"<name>","arguments":{...}},"as":"<name>","expect":{...}}
 //	                              the harness calls a tool of its injected MCP
-//	                              server here (mcpcall.go)
+//	                              server here (mcpcall.go); with "error" in
+//	                              place of as and expect the call must fail
+//	# {"write":"<path>","text":"..."}
+//	                              the harness writes text to the file at path,
+//	                              relative to its working directory, as a
+//	                              harness's edit tool does
+//	# {"await":"<path>"}          the harness goes on only once a file exists
+//	                              at path, relative to its working directory,
+//	                              which the test creates when what it waits
+//	                              for has happened elsewhere; at most a
+//	                              minute (AwaitMax), past which it fails
 //
 // and "# stderr <text>" is a line the harness wrote to stderr. The keys
-// mcp, as and expect are reserved: an object with any of them at its top is
-// an mcp directive, and one with mcp missing or with a key besides these
-// three is an error, so that a misspelt key fails the parse instead of
+// mcp, as, expect and error are reserved: an object with any of them at its
+// top is an mcp directive, and one with mcp missing or with a key besides
+// these four is an error, so that a misspelt key fails the parse instead of
 // turning the call into a comment the fake would pass over. Any other note,
 // JSON or not, is a comment. Blank lines are skipped. The frames of > and <
 // lines must be valid JSON.
@@ -66,7 +76,14 @@ const (
 	Stderr              // the harness wrote Text to stderr
 	Barrier             // the next client line comes only after the lines above
 	MCP                 // the harness calls a tool of its MCP server: Call
+	Write               // the harness writes Text to the file Path
+	Await               // the harness waits until the file Path exists
 )
+
+// AwaitMax bounds how long a fake waits at an await directive for its
+// file: the tests that create it do so within their own waits, which are
+// shorter, so a fake still waiting past it has been left behind.
+const AwaitMax = time.Minute
 
 func (k Kind) String() string {
 	switch k {
@@ -90,6 +107,10 @@ func (k Kind) String() string {
 		return "barrier"
 	case MCP:
 		return "mcp"
+	case Write:
+		return "write"
+	case Await:
+		return "await"
 	}
 	return "#"
 }
@@ -105,6 +126,7 @@ type Line struct {
 	Code  int
 	Delay time.Duration
 	Call  *ToolCall // the call of an mcp directive
+	Path  string    // the file of a write or await directive, relative and local
 }
 
 // Transcript is a parsed transcript file.
@@ -211,7 +233,7 @@ func parseLine(n int, text string) (Line, error) {
 
 // mcpKeys are the keys of an mcp directive, reserved for it at the top of
 // a note's object.
-var mcpKeys = []string{"mcp", "as", "expect"}
+var mcpKeys = []string{"mcp", "as", "expect", "error"}
 
 // directive reads a note that is a JSON object of directive keys. A note
 // that is not an object, or has a key no directive knows, stays a note: the
@@ -250,10 +272,10 @@ func directive(l Line, body string) (Line, error) {
 		}
 		if len(other) > 0 {
 			slices.Sort(other)
-			return bad(fmt.Errorf("an mcp directive takes only the keys mcp, as and expect, not %s", strings.Join(other, ", ")))
+			return bad(fmt.Errorf("an mcp directive takes only the keys mcp, as, expect and error, not %s", strings.Join(other, ", ")))
 		}
 		if _, ok := m["mcp"]; !ok {
-			return bad(errors.New("as and expect belong to an mcp directive, which has no mcp"))
+			return bad(errors.New("as, expect and error belong to an mcp directive, which has no mcp"))
 		}
 	}
 	switch {
@@ -297,12 +319,37 @@ func directive(l Line, body string) (Line, error) {
 		if err := json.Unmarshal(m[key], &on); err != nil || !on {
 			return bad(fmt.Errorf(`%s takes true`, key))
 		}
-	case is("mcp", "as", "expect"):
+	case is("mcp", "as", "expect", "error"):
 		c, err := parseToolCall(m)
 		if err != nil {
 			return bad(err)
 		}
 		l.Kind, l.Call = MCP, c
+	case is("await"):
+		l.Kind = Await
+		if err := json.Unmarshal(m["await"], &l.Path); err != nil || !filepath.IsLocal(l.Path) {
+			return bad(fmt.Errorf("await is not a relative path that stays inside the working directory: %s", m["await"]))
+		}
+	case is("write", "text"):
+		// Both keys are required: a write without its text would
+		// truncate the file, which no scenario means.
+		l.Kind = Write
+		if err := json.Unmarshal(m["write"], &l.Path); err != nil || !filepath.IsLocal(l.Path) {
+			return bad(fmt.Errorf("write is not a relative path that stays inside the working directory: %s", m["write"]))
+		}
+		// A JSON null decodes into a Go string without error and leaves
+		// it empty, so the text must be a string literal on the line,
+		// though the empty string remains a deliberate truncation.
+		raw, ok := m["text"]
+		if !ok {
+			return bad(errors.New("a write directive needs its text"))
+		}
+		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return bad(errors.New("the text of a write is null, not a string"))
+		}
+		if err := json.Unmarshal(raw, &l.Text); err != nil {
+			return bad(fmt.Errorf("the text of a write is not a string: %v", err))
+		}
 	}
 	return l, nil
 }

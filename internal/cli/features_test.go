@@ -674,3 +674,30 @@ func TestAServerOfAnotherStateDirectoryMakesThePaneLauncherNotReady(t *testing.T
 		t.Fatalf("the server was asked %q", got)
 	}
 }
+
+func TestThePaneLauncherOpensASpawnIntoAWorktreeInThatWorktreesSession(t *testing.T) {
+	// From a devtools pane, a conversation spawned into another worktree
+	// goes to the session of its directory: the request names no pane, a
+	// tab of the session of dir. A placement no launcher knows launches
+	// nothing.
+	d := store.At(filepath.Join(t.TempDir(), "ai"))
+	w := newWorld(t)
+	w.server.set(func(f *fakeServer) { f.caps, f.aiState = []string{proto.CapAILaunch}, d.Root() })
+	w.inside(mux.Devtools)
+	a := &app{stdout: io.Discard, stderr: io.Discard}
+	l := a.aiLauncher()
+	if err := l.Ready(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := l.Launch(t.Context(), d, w.project, launchedID, spawn.PlacementWorktree); err != nil || got != "p9" {
+		t.Fatalf("Launch into a worktree = %q, %v; want p9", got, err)
+	}
+	if _, err := l.Launch(t.Context(), d, w.project, launchedID, spawn.Placement("window")); err == nil {
+		t.Fatal("Launch with an unknown placement succeeded")
+	}
+	wantContains(t, "requests", strings.Join(w.serverWrites(), "\n"),
+		`ai.launch {"conversation":"`+launchedID+`","dir":"`+w.project+`","path":"`+os.Getenv("PATH")+`","placement":"tab"}`)
+	if n := strings.Count(strings.Join(w.serverWrites(), "\n"), "ai.launch"); n != 1 {
+		t.Fatalf("the server was asked to launch %d times, want once", n)
+	}
+}

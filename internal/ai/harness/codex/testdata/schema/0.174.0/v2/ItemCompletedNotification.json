@@ -864,6 +864,9 @@
             "id": {
               "type": "string"
             },
+            "review": {
+              "type": "string"
+            },
             "type": {
               "enum": [
                 "enteredReviewMode"
@@ -883,6 +886,9 @@
         {
           "properties": {
             "id": {
+              "type": "string"
+            },
+            "review": {
               "type": "string"
             },
             "type": {

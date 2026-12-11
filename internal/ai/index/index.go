@@ -70,6 +70,9 @@ type Index struct {
 	// readKeep, when positive, is what a Read keeps of a source in place
 	// of readKeep; the tests choose a smaller one.
 	readKeep int64
+	// carryTail, when positive, is what Carry reads of the end of a Claude
+	// session in place of claudeCarryTail; the tests choose a smaller one.
+	carryTail int64
 
 	once   sync.Once
 	claude *Claude

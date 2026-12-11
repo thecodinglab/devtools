@@ -24,6 +24,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -116,9 +117,18 @@ type Driver interface {
 	Start(ctx context.Context, sp Spawner, o Options) (Session, error)
 }
 
-// Options describes the session a Driver starts. Fork is not used yet
-// (thread/fork and --fork-session come with forking), and StrictMCP is
-// claude's alone; both drivers honour every other field.
+// Options describes the session a Driver starts. StrictMCP is claude's
+// alone; both drivers honour every other field.
+//
+// Fork, with Resume, continues in a new harness session forked from the
+// one Resume names, which stays as it was (section 5: forking stays
+// inside one harness): claude gets --fork-session after --resume, codex
+// thread/fork in place of thread/resume. The session's id (SessionInfo.ID)
+// is then the new session's, never Resume: claude's from the system/init
+// of the first turn, so it is "" until then; codex's from the answer to
+// thread/fork. A fork is a resume in all else, so Instructions and
+// Preamble are dropped and CatchUp is honoured. Fork without Resume is an
+// error of the caller's, ErrForkWithoutResume.
 //
 // What a resumed session takes differs from a new one (section 5, steps 3
 // and 4): Instructions and Preamble go in as instructions, which claude
@@ -130,7 +140,7 @@ type Driver interface {
 type Options struct {
 	Cwd    string // the working directory of the harness
 	Resume string // the harness session to resume: a claude session id or a codex thread id
-	Fork   bool   // with Resume: continue in a new session forked from it
+	Fork   bool   // with Resume: continue in a new session forked from it, which takes a new id
 	Model  string // "" is the harness's default
 	Effort string // "" is the model's default
 
@@ -181,6 +191,20 @@ type Options struct {
 	// Start fails without it then. The drivers open no files themselves
 	// (import rule 15).
 	Files Files
+}
+
+// ErrForkWithoutResume is the error of a Start whose Options set Fork and
+// name no session to fork in Resume. It is refused before any process
+// starts: a fork of nothing would otherwise silently start a new session.
+var ErrForkWithoutResume = errors.New("harness: Options.Fork needs Options.Resume, the session to fork")
+
+// CheckFork returns ErrForkWithoutResume when o sets Fork without Resume,
+// and nil otherwise.
+func (o Options) CheckFork() error {
+	if o.Fork && o.Resume == "" {
+		return ErrForkWithoutResume
+	}
+	return nil
 }
 
 // Files writes the files a driver passes to its harness by path, so that
@@ -257,6 +281,74 @@ type Session interface {
 	// Close ends the session: it half-closes stdin, drains what the
 	// harness still sends for a bounded time, then kills it.
 	Close() error
+}
+
+// Reviewer is the optional interface of a Session whose harness reviews
+// code on its own (section 7, preset review): codex's review/start. A
+// caller finds it with a type assertion; a session without it (claude's,
+// which has no counterpart) does not review, and a session that has it
+// may still answer errors.ErrUnsupported when its harness's version does
+// not know the request.
+//
+// Review starts the review as a turn of the session, on the same thread,
+// and returns the TurnRef of that turn in the driver's own ref scheme, as
+// Send does: the Turn events of the review carry it, so the host follows
+// the review's turn, and takes its final agent message, as it follows a
+// message's. The review's findings end the turn as its final agent item.
+// A review is refused with ErrReviewBusy while a turn runs or starts,
+// since it is not a message the driver could hold, and a session that has
+// ended answers ErrClosed.
+type Reviewer interface {
+	Review(ctx context.Context, t ReviewTarget) (TurnRef, error)
+}
+
+// ErrReviewBusy is a Review refused because a turn of the session runs or
+// starts; the review can be asked for again once that turn has ended.
+var ErrReviewBusy = errors.New("harness: a review starts only when no turn runs")
+
+// ReviewKind says what a review looks at.
+type ReviewKind string
+
+const (
+	// ReviewBase reviews the changes of the current branch against the
+	// base branch Branch.
+	ReviewBase ReviewKind = "base"
+	// ReviewUncommitted reviews the working tree: staged, unstaged and
+	// untracked files.
+	ReviewUncommitted ReviewKind = "uncommitted"
+	// ReviewCustom reviews what Instructions ask for, in free form.
+	ReviewCustom ReviewKind = "custom"
+)
+
+// ReviewTarget is what a Review looks at: Branch is set for ReviewBase
+// only and Instructions for ReviewCustom only.
+type ReviewTarget struct {
+	Kind         ReviewKind
+	Branch       string
+	Instructions string
+}
+
+// Check reports a target that is not one of the three kinds with exactly
+// the field its kind needs: a base review without a branch, a custom one
+// without instructions, or a field its kind does not take.
+func (t ReviewTarget) Check() error {
+	switch t.Kind {
+	case ReviewBase:
+		if t.Branch == "" || t.Instructions != "" {
+			return errors.New("harness: a base review needs a branch and takes no instructions")
+		}
+	case ReviewUncommitted:
+		if t.Branch != "" || t.Instructions != "" {
+			return errors.New("harness: a review of uncommitted changes takes no branch and no instructions")
+		}
+	case ReviewCustom:
+		if t.Instructions == "" || t.Branch != "" {
+			return errors.New("harness: a custom review needs instructions and takes no branch")
+		}
+	default:
+		return fmt.Errorf("harness: unknown review kind %q", t.Kind)
+	}
+	return nil
 }
 
 // Delivery says when a message written while a turn runs reaches the

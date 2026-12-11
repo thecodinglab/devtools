@@ -259,22 +259,34 @@ func probeInitialize(p harness.Pipe, id string) (initResponse, error) {
 //     go into a file o.Files writes, passed as --append-system-prompt-file,
 //     for a new session only: claude keeps the system prompt of a
 //     session's first request and ignores another on --resume (P0).
+//
 //   - o.MCP goes into a --mcp-config file o.Files writes, on every start
 //     and every resume, since a resume starts the servers again; the
 //     servers' env, the credential among it, is in that file only.
 //     MCP_TOOL_TIMEOUT in claude's environment is the longest ToolTimeout
 //     of the servers; when d.Env is nil it is added to this process's
 //     environment.
+//
 //   - o.CatchUp, rendered by harness.RenderCatchUp, goes before the text of
 //     the first message the session writes that is not a slash command.
+//
 //   - o.Effort goes on the command line as --effort (Argv). An effort
 //     thinkingTokens does not know fails before claude starts, as it does
 //     in SetModel: claude would warn of it and run its default, while the
 //     session reported the effort it was given.
 //
+//   - o.Fork adds --fork-session after --resume (Argv). The session then
+//     reports no id until the system/init of its first turn gives the new
+//     one, so that the id it reports is never o.Resume, the session it
+//     was forked from, which goes on as it was. Fork without Resume fails
+//     with harness.ErrForkWithoutResume before claude starts.
+//
 // A session that needs a file fails before claude starts when o.Files is
-// nil or cannot write it. o.Fork adds nothing yet: forking comes later.
+// nil or cannot write it.
 func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Options) (harness.Session, error) {
+	if err := o.CheckFork(); err != nil {
+		return nil, err
+	}
 	if _, err := thinkingBudget(o.Effort); err != nil {
 		return nil, err
 	}

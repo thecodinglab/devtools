@@ -24,6 +24,7 @@
 //	ai.compact    -> ok              compacts the harness's context
 //	ai.command    -> ok              runs one of the harness's slash commands
 //	ai.complete   -> ok CompleteReply the files an @ mention may complete a prefix to
+//	ai.notify     -> ok NotifyReply  a child's turn ended: a note for its idle parent
 //
 // A view's connection takes every request but ai.tool; a tool's takes
 // ai.tool only. A tool's hello is accepted only with the credential of the
@@ -82,6 +83,20 @@
 // answers it with an err of code unsupported, which Client.Turn returns
 // as ErrTurnUnsupported.
 //
+// ai.notify comes from the host of a conversation spawned with notify,
+// on a view's connection to its parent's endpoint, once one of its turns
+// has ended (section 2 of the plan, "Results back to the parent"). It
+// names the child and the turn, never any text: the parent reads the
+// child's record, and refuses a child whose record does not name it as
+// the parent to notify (NotifyNotChild) and a turn that is not the one the
+// record keeps as its last (NotifyNoTurn). It queues a note it composes
+// itself from that record only while it is idle, and answers queued false
+// with the reason NotifyBusy otherwise: a parent that is busy learns of
+// the turn through conversation_wait or conversation_status. A turn it
+// queued a note of already is not noted again (NotifyNoted), so a request
+// sent twice starts no second turn of the parent. A host older
+// than ai.notify answers it with an err of code unsupported.
+//
 // No message has a member "id" of its own: the envelope's "id" is the
 // request's.
 //
@@ -135,6 +150,7 @@ const (
 	TypeCompact   = "ai.compact"
 	TypeCommand   = "ai.command"
 	TypeComplete  = "ai.complete"
+	TypeNotify    = "ai.notify"
 )
 
 // Error codes of the family besides those of internal/proto
@@ -471,6 +487,42 @@ type ToolReply struct {
 	Result  json.RawMessage `json:"result,omitempty"`
 	IsError bool            `json:"isError,omitempty"`
 }
+
+// Notify tells the parent's host that the turn Turn of the conversation
+// Child has ended, and asks it to queue a note of it. It carries no text
+// of the turn: whatever the note says, the parent reads from the child's
+// record.
+type Notify struct {
+	Child string          `json:"child"`
+	Turn  harness.TurnRef `json:"turn"`
+}
+
+func (Notify) Type() string { return TypeNotify }
+
+// NotifyReply is the ok reply to Notify: Queued says that the parent
+// queued the note; Reason, one of the Notify reasons, says why not
+// otherwise.
+type NotifyReply struct {
+	Queued bool   `json:"queued"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// The reasons of a NotifyReply that queued nothing.
+const (
+	// NotifyBusy: the parent was not idle (a turn running or about to
+	// start, a queued message, a waiting request, a switch), and the note
+	// is dropped rather than held.
+	NotifyBusy = "busy"
+	// NotifyNotChild: the child's record is not there, or does not name
+	// the parent as the conversation to notify.
+	NotifyNotChild = "not-child"
+	// NotifyNoTurn: the turn is not the last turn the child's record
+	// keeps, under its ref or one of its other refs.
+	NotifyNoTurn = "no-turn"
+	// NotifyNoted: the parent queued a note of that turn already, asked
+	// under any of its refs; a turn is noted once.
+	NotifyNoted = "noted"
+)
 
 // Turn asks how the turn of a ref stands: the ref ai.send returned for a
 // message, or "" for the conversation's latest turn. It never waits.
@@ -1102,6 +1154,14 @@ func (c *Client) Turn(ctx context.Context, ref harness.TurnRef) (TurnReply, erro
 	if errors.As(err, &we) && we.Code == proto.CodeUnsupported {
 		return TurnReply{}, fmt.Errorf("%w: %w", ErrTurnUnsupported, err)
 	}
+	return r, err
+}
+
+// Notify asks the parent's host to queue a note of the turn turn of the
+// conversation child; the reply says whether it did.
+func (c *Client) Notify(ctx context.Context, child string, turn harness.TurnRef) (NotifyReply, error) {
+	var r NotifyReply
+	err := c.Call(ctx, Notify{Child: child, Turn: turn}, &r)
 	return r, err
 }
 

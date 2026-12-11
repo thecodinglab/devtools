@@ -19,6 +19,12 @@ import (
 // queue drops it. With SetAdvance it starts the first held message itself
 // when the pushed end of a turn leaves none running, in the same step, as
 // the drivers do.
+//
+// It implements Reviewer as codex's session does: Review records the
+// target and returns the next ref of Send, which a test pushes as the
+// review's turn, and refuses a review while a pushed turn runs. A test
+// that plays a harness without reviews, or a codex too old for them,
+// makes it fail with FailNext(CallReview, errors.ErrUnsupported).
 type Fake struct {
 	em *Emitter
 
@@ -34,21 +40,23 @@ type Fake struct {
 	advance  bool
 	commands bool // Compact and Command are held as slash commands, as claude's driver holds them
 	noCtx    bool // calls do not look at their context
+	mute     bool // Interrupt is recorded and then waits for its context: the harness does not answer it
 }
 
 // Call is one recorded call of a Fake's methods. Method is the method's
 // name; the fields its arguments set are filled, the others are zero.
 type Call struct {
 	Method       string
-	Input        Input   // Send
-	Ref          TurnRef // Send: the ref it returned
-	CancelQueued bool    // Interrupt
-	RequestID    string  // Answer
-	Answer       Answer  // Answer
-	Model        string  // SetModel
-	Effort       string  // SetModel
-	Name, Args   string  // Command
-	Prefix       string  // Complete
+	Input        Input        // Send
+	Ref          TurnRef      // Send: the ref it returned
+	CancelQueued bool         // Interrupt
+	RequestID    string       // Answer
+	Answer       Answer       // Answer
+	Model        string       // SetModel
+	Effort       string       // SetModel
+	Name, Args   string       // Command
+	Prefix       string       // Complete
+	Review       ReviewTarget // Review; Ref is the ref it returned
 }
 
 // The names of the methods of a Session, as Call.Method and FailNext spell
@@ -62,6 +70,7 @@ const (
 	CallCompact   = "Compact"
 	CallCommand   = "Command"
 	CallComplete  = "Complete"
+	CallReview    = "Review"
 	CallClose     = "Close"
 )
 
@@ -74,7 +83,10 @@ func NewFake(info SessionInfo) *Fake {
 // FakeTime is the At of every event of a Fake.
 var FakeTime = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
-var _ Session = (*Fake)(nil)
+var (
+	_ Session  = (*Fake)(nil)
+	_ Reviewer = (*Fake)(nil)
+)
 
 // Push delivers an event as the harness would have sent it; Seq, At and
 // Kind are filled. It blocks while the buffer of Events is full and
@@ -134,6 +146,16 @@ func (f *Fake) SetIgnoreContext(on bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.noCtx = on
+}
+
+// SetInterruptUnanswered makes Interrupt behave as a driver's whose
+// harness never answers the interrupt: it is recorded, and then it waits
+// for its context to end, whatever SetIgnoreContext says, and returns
+// the context's error, dropping nothing.
+func (f *Fake) SetInterruptUnanswered(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mute = on
 }
 
 // End closes Events as a harness that exits does. Every method then
@@ -212,11 +234,17 @@ func (f *Fake) Send(ctx context.Context, in Input) (TurnRef, error) {
 
 // Interrupt records the call; cancelQueued drops the held messages, each
 // with a notice of code NoticeDropped that names it, as the drivers do.
+// With SetInterruptUnanswered it then waits for ctx instead.
 func (f *Fake) Interrupt(ctx context.Context, cancelQueued bool) error {
 	f.mu.Lock()
 	if err := f.record(ctx, Call{Method: CallInterrupt, CancelQueued: cancelQueued}); err != nil {
 		f.mu.Unlock()
 		return err
+	}
+	if f.mute {
+		f.mu.Unlock()
+		<-ctx.Done()
+		return ctx.Err()
 	}
 	var dropped []Held
 	if cancelQueued {
@@ -246,6 +274,30 @@ func (f *Fake) Held() []Held {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.held)
+}
+
+// Review records the target and returns the next ref of Send ("turn-3"
+// after two Sends). A target that fails ReviewTarget.Check is refused, as
+// the drivers refuse it, and so is a review while a turn the test pushed
+// runs (started and not ended), with ErrReviewBusy as codex's session
+// refuses it; neither is recorded or takes a ref, and a FailNext waits for
+// a review that is let through. It holds nothing: a test pushes the
+// review's turn with the ref.
+func (f *Fake) Review(ctx context.Context, t ReviewTarget) (TurnRef, error) {
+	if err := t.Check(); err != nil {
+		return "", err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.running) > 0 && !f.ended {
+		return "", ErrReviewBusy
+	}
+	ref := TurnRef(fmt.Sprintf("turn-%d", f.turns+1))
+	if err := f.record(ctx, Call{Method: CallReview, Review: t, Ref: ref}); err != nil {
+		return "", err
+	}
+	f.turns++
+	return ref, nil
 }
 
 func (f *Fake) Answer(ctx context.Context, requestID string, a Answer) error {
@@ -334,6 +386,12 @@ func (f *Fake) Close() error {
 // host. Probe returns ProbeInfo and ProbeErr; Start returns StartErr, or a
 // new Fake reporting the options' cwd and model, which Started then lists.
 // It never touches its Spawner.
+//
+// Options records every Start's options, Fork among them. A Fake started
+// with Fork reports a new session id, "fork-1" for the driver's first
+// fork and so on, never Resume, as the drivers report the forked
+// session's own; Fork without Resume fails with ErrForkWithoutResume, as
+// the drivers fail it.
 type FakeDriver struct {
 	Harness   Name
 	ProbeInfo Info
@@ -343,6 +401,7 @@ type FakeDriver struct {
 	mu      sync.Mutex
 	started []*Fake
 	options []Options
+	forks   int
 }
 
 var _ Driver = (*FakeDriver)(nil)
@@ -366,7 +425,15 @@ func (d *FakeDriver) Start(ctx context.Context, sp Spawner, o Options) (Session,
 	if d.StartErr != nil {
 		return nil, d.StartErr
 	}
-	f := NewFake(SessionInfo{Harness: d.Harness, ID: o.Resume, Cwd: o.Cwd, Model: o.Model, Effort: o.Effort})
+	if err := o.CheckFork(); err != nil {
+		return nil, err
+	}
+	id := o.Resume
+	if o.Fork {
+		d.forks++
+		id = fmt.Sprintf("fork-%d", d.forks)
+	}
+	f := NewFake(SessionInfo{Harness: d.Harness, ID: id, Cwd: o.Cwd, Model: o.Model, Effort: o.Effort})
 	d.started = append(d.started, f)
 	return f, nil
 }

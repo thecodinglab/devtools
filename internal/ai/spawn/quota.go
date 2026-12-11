@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"devtools/internal/ai/store"
@@ -81,6 +83,120 @@ func admit(d store.Dir, l Limits, parent string, now time.Time) error {
 		return fmt.Errorf("%w (%d live, at most %d)", ErrMachineLimit, c.spawned, l.Machine)
 	}
 	return nil
+}
+
+// holdRefresh is how often a Hold sets the time of the spec that holds
+// its place: a quarter of SpecTTL, so that a refresh late by more than a
+// whole interval still finds the spec counted.
+const holdRefresh = SpecTTL / 4
+
+// Hold is a place of the quota taken before a spawn's spec is final: a
+// spawn into a worktree it has yet to make takes its place first, so that
+// a spawn the limits refuse makes no worktree, and one they admit is not
+// refused once the worktree is there. The place is held by a placeholder
+// spec, written under the quota lock as Reserve writes a spec, whose time
+// the Hold sets to now every holdRefresh (store.Dir.TouchSpawnSpec), so
+// that the census never takes it for stale (SpecTTL) however long the
+// work before the launch takes, and without holding the lock meanwhile.
+// No host is launched for the placeholder, and its ReadyBy is not set:
+// the readiness clock starts in StartHeld, which writes the final spec in
+// its place. Release takes it back. A process that dies holding a Hold
+// leaves a placeholder that goes stale SpecTTL later.
+type Hold struct {
+	d    store.Dir
+	id   string
+	stop chan struct{}
+	done chan struct{}
+	once sync.Once
+	// passed is set once StartHeld took the place over; Release then
+	// leaves it to StartHeld.
+	passed atomic.Bool
+}
+
+// HoldPlace takes a place of the quota for placeholder as Reserve does,
+// with the same refusals (ErrDepth, ErrChildren, ErrMachineLimit,
+// ErrCensus, ErrQuotaBusy), and keeps it fresh until Release or StartHeld.
+// placeholder must pass store.SpawnSpec.Check and carry the id, parent and
+// depth of the spawn's final spec; the census reads its parent.
+func HoldPlace(d store.Dir, l Limits, placeholder *store.SpawnSpec) (*Hold, error) {
+	return holdPlace(d, l, placeholder, time.Now, holdRefresh)
+}
+
+func holdPlace(d store.Dir, l Limits, placeholder *store.SpawnSpec, now func() time.Time, every time.Duration) (*Hold, error) {
+	if err := reserve(d, l, placeholder, now); err != nil {
+		return nil, err
+	}
+	h := &Hold{d: d, id: placeholder.ID, stop: make(chan struct{}), done: make(chan struct{})}
+	go h.refresh(now, every)
+	return h, nil
+}
+
+// refresh sets the time of the placeholder to now every interval until
+// stop is closed. A placeholder that is gone, taken back or removed by a
+// census after a stall, is not written again, as only an admission may
+// write one; StartHeld finds it gone and admits the spawn again.
+func (h *Hold) refresh(now func() time.Time, every time.Duration) {
+	defer close(h.done)
+	tick := time.NewTicker(every)
+	defer tick.Stop()
+	for {
+		select {
+		case <-h.stop:
+			return
+		case <-tick.C:
+			_ = h.d.TouchSpawnSpec(h.id, now())
+		}
+	}
+}
+
+// end stops the refresh and waits for it; it may be called many times.
+func (h *Hold) end() {
+	h.once.Do(func() { close(h.stop) })
+	<-h.done
+}
+
+// Release gives the place back: it stops the refresh and removes the
+// placeholder under the quota lock (Withdraw). After StartHeld it does
+// nothing, as the place is StartHeld's then. A lock that cannot be taken
+// within QuotaWait leaves the placeholder to go stale. Release may be
+// called many times.
+func (h *Hold) Release() {
+	if h.passed.Load() {
+		return
+	}
+	h.end()
+	_, _ = Withdraw(h.d, h.id)
+}
+
+// replace writes spec, the final spec of the spawn, in the place of the
+// placeholder under the quota lock, with no admission while the
+// placeholder is there and fresh: it holds the place already. A
+// placeholder that went stale or is gone is admitted again as Reserve
+// admits a spec, with its refusals. On any error the placeholder is
+// removed, still under the lock; no host was launched for it.
+func (h *Hold) replace(l Limits, spec *store.SpawnSpec, now func() time.Time) error {
+	h.end()
+	if spec.ID != h.id {
+		_, _ = Withdraw(h.d, h.id)
+		return fmt.Errorf("spawn: the spec of %s is not that of the place held for %s", spec.ID, h.id)
+	}
+	lock, err := lockQuota(h.d)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	err = func() error {
+		if written, err := h.d.SpawnSpecTime(h.id); err != nil || now().Sub(written) > SpecTTL {
+			if err := admit(h.d, l, spec.Parent, now()); err != nil {
+				return err
+			}
+		}
+		return h.d.WriteSpawnSpec(spec)
+	}()
+	if err != nil {
+		h.d.RemoveSpawnSpec(h.id)
+	}
+	return err
 }
 
 // Claim is how the host started for the spawned conversation id takes its

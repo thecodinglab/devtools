@@ -41,6 +41,9 @@ type fakeCodex struct {
 	lists    []codex.ListQuery
 	searches []codex.SearchQuery
 	readCut  map[string]bool // the threads whose Read a bound of the lister cut
+	// reads counts the calls that asked for turns of a thread (Read,
+	// ReadNewest), threadReads those that asked for the thread alone.
+	reads, threadReads int
 	// searchErr, when set, is the error of every thread/search.
 	searchErr error
 }
@@ -121,12 +124,57 @@ func (f *fakeCodex) Search(ctx context.Context, q codex.SearchQuery) ([]codex.Se
 func (f *fakeCodex) Read(ctx context.Context, id string) (codex.Thread, []harness.Item, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reads++
 	for _, t := range f.threads {
 		if t.ID == id {
 			return t, f.items[id], f.readCut[id], nil
 		}
 	}
 	return codex.Thread{}, nil, false, errors.New("fake codex: no thread " + id)
+}
+
+// ReadNewest gives the items of the thread one turn a page, the newest
+// first, as long as enough asks for more, and returns those it gave in the
+// order of the conversation, cut when they do not reach its first turn.
+func (f *fakeCodex) ReadNewest(ctx context.Context, id string, enough func([]harness.Item) bool) (codex.Thread, []harness.Item, bool, error) {
+	f.mu.Lock()
+	f.reads++
+	var thread *codex.Thread
+	for _, t := range f.threads {
+		if t.ID == id {
+			thread = &t
+		}
+	}
+	items := f.items[id]
+	f.mu.Unlock()
+	if thread == nil {
+		return codex.Thread{}, nil, false, errors.New("fake codex: no thread " + id)
+	}
+	from := len(items)
+	for from > 0 {
+		start := from - 1
+		for start > 0 && items[start-1].Turn == items[from-1].Turn {
+			start--
+		}
+		page := items[start:from]
+		from = start
+		if enough(page) {
+			break
+		}
+	}
+	return *thread, items[from:], from > 0, nil
+}
+
+func (f *fakeCodex) Thread(ctx context.Context, id string) (codex.Thread, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.threadReads++
+	for _, t := range f.threads {
+		if t.ID == id {
+			return t, nil
+		}
+	}
+	return codex.Thread{}, errors.New("fake codex: no thread " + id)
 }
 
 func (f *fakeCodex) Close() error { return nil }

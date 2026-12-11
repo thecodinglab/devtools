@@ -1248,3 +1248,61 @@ func TestTheControlCallsOfAConnectionRunInLineWithItsMessages(t *testing.T) {
 		t.Fatalf("claude got the calls %v, want %v", got, want)
 	}
 }
+
+// endpointConns returns the number of connections h's endpoint serves.
+func endpointConns(h *Host) int {
+	h.ep.mu.Lock()
+	defer h.ep.mu.Unlock()
+	return len(h.ep.conns)
+}
+
+// interrupted reports whether the fake got an Interrupt.
+func interrupted(f *harness.Fake) bool {
+	return slices.ContainsFunc(f.Calls(), func(c harness.Call) bool { return c.Method == harness.CallInterrupt })
+}
+
+func TestClosingTheConnectionReleasesAnInterruptTheHarnessDoesNotAnswer(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	claude := f.claude.Started()[0]
+	claude.SetInterruptUnanswered(true)
+	c := rawView(t, h)
+	if err := proto.WriteMsg(c, proto.Request(2, wire.Interrupt{})); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the interrupt to reach claude", func() bool { return interrupted(claude) })
+	if n := endpointConns(h); n != 1 {
+		t.Fatalf("the endpoint serves %d connections, want 1", n)
+	}
+	// The caller gives up, as the MCP call past its deadline does: the
+	// host sees the close while the interrupt still waits, gives the
+	// interrupt up and lets the connection go, well before interruptWait.
+	c.Close()
+	waitFor(t, "the connection to be let go", func() bool { return endpointConns(h) == 0 })
+}
+
+func TestAnInterruptTheHarnessDoesNotAnswerFailsWithinItsBoundAndTheConnectionGoesOn(t *testing.T) {
+	was := interruptWait
+	interruptWait = 200 * time.Millisecond
+	t.Cleanup(func() { interruptWait = was })
+	f := newFakes()
+	h := start(t, options(t, f))
+	claude := f.claude.Started()[0]
+	claude.SetInterruptUnanswered(true)
+	c := rawView(t, h)
+	// The request behind the interrupt is read before the interrupt is
+	// answered, so the close after it is not seen until then: the bound
+	// answers the interrupt, and the requests after it are answered too.
+	for i, r := range []proto.Typed{wire.Interrupt{}, wire.State{}} {
+		if err := proto.WriteMsg(c, proto.Request(uint64(i+2), r)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replies := rawReplies(t, c, 2)
+	if m := replies[2]; m.T != proto.TypeErr || !strings.Contains(string(m.Body), context.DeadlineExceeded.Error()) {
+		t.Fatalf("the unanswered ai.interrupt = %s %s", m.T, m.Body)
+	}
+	if m := replies[3]; m.T != proto.TypeOK {
+		t.Fatalf("ai.state after it = %s %s", m.T, m.Body)
+	}
+}

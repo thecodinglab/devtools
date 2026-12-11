@@ -26,7 +26,7 @@ type Paths struct {
 //	claude -p --input-format stream-json --output-format stream-json --verbose
 //	  --include-partial-messages --permission-prompt-tool stdio
 //	  --permission-mode bypassPermissions --replay-user-messages
-//	  [--resume <id>] [--model <model>] [--effort <level>]
+//	  [--resume <id> [--fork-session]] [--model <model>] [--effort <level>]
 //	  [--append-system-prompt-file <path>] [--mcp-config <path>] [--strict-mcp-config]
 //
 // The permission mode is always passed, so the user's own default mode
@@ -51,6 +51,14 @@ type Paths struct {
 // of the session's first request and silently ignores another (P0).
 // --strict-mcp-config, set by o.StrictMCP, keeps the user's own MCP
 // servers out (section 11).
+//
+// --fork-session, set by o.Fork, follows --resume: claude loads the
+// session o.Resume names and continues it under a new session id, leaving
+// the old one as it was (section 5, Forking). It is left out without
+// o.Resume, which Driver.Start refuses before Argv is made. Claude Code
+// 2.1.336's --help lists the flag; a fork was not recorded in P0, so what
+// follows on the wire is provisional: the new id is expected in the
+// session_id of the first system/init, as on a resume.
 func Argv(program string, o harness.Options, p Paths) []string {
 	argv := []string{
 		program, "-p",
@@ -64,6 +72,9 @@ func Argv(program string, o harness.Options, p Paths) []string {
 	}
 	if o.Resume != "" {
 		argv = append(argv, "--resume", o.Resume)
+		if o.Fork {
+			argv = append(argv, "--fork-session")
+		}
 	}
 	if o.Model != "" {
 		argv = append(argv, "--model", o.Model)

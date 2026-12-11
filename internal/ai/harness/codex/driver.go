@@ -10,9 +10,9 @@
 //
 //   - Probe asks initialize, then model/list and account/read; the version
 //     is in initialize's user agent.
-//   - A session is one thread: thread/start, or thread/resume with
-//     Options.Resume, both with approvalPolicy never and sandbox
-//     danger-full-access, and every turn/start repeats both, so the user's
+//   - A session is one thread: thread/start, thread/resume with
+//     Options.Resume, or thread/fork with Options.Resume and Fork, each
+//     with approvalPolicy never and sandbox danger-full-access, and every turn/start repeats both, so the user's
 //     own defaults change nothing. The thread's config carries the dotted
 //     keys of SeenConfigKeys only: the injected MCP servers and,
 //     provisionally, the feature that lets the model ask questions outside
@@ -25,6 +25,9 @@
 //   - An approval that arrives despite approvalPolicy never is shown with
 //     exactly the decisions Codex offers, never answered by the driver, and
 //     counted.
+//   - A Session is a harness.Reviewer: Review starts review/start on the
+//     session's thread, and the review's findings end its turn as the
+//     final agent message.
 package codex
 
 import (
@@ -347,9 +350,9 @@ func (c *probeConn) call(method string, params, result any) error {
 }
 
 // Start starts a session: it spawns the app-server in o.Cwd, asks
-// initialize, starts the thread (thread/start, or thread/resume of
-// o.Resume) and returns once Codex has answered, with the first Session
-// event emitted. The spawner kills the harness when ctx ends, so ctx must
+// initialize, starts the thread (thread/start, thread/resume of o.Resume,
+// or thread/fork of o.Resume with o.Fork) and returns once Codex has
+// answered, with the first Session event emitted. The spawner kills the harness when ctx ends, so ctx must
 // last as long as the session. A version below MinVersion ends the
 // session and returns a *harness.VersionError.
 //
@@ -365,10 +368,18 @@ func (c *probeConn) call(method string, params, result any) error {
 //     resend duplicates them is unknown.
 //   - o.CatchUp, rendered by harness.RenderCatchUp, goes before the text of
 //     the first turn/start.
+//   - o.Fork sends thread/fork in place of thread/resume, with the same
+//     config, policies and excludeTurns (threadForkParams). The session's
+//     id is the new thread's, from the answer; until then it has none, so
+//     it never reports o.Resume, the thread it was forked from, which
+//     goes on as it was. Fork without Resume fails with
+//     harness.ErrForkWithoutResume before the app-server starts.
 //
-// o.Fork adds nothing yet (thread/fork comes with forking), nor does
-// o.StrictMCP, which has no counterpart in Codex.
+// o.StrictMCP adds nothing; it has no counterpart in Codex.
 func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Options) (harness.Session, error) {
+	if err := o.CheckFork(); err != nil {
+		return nil, err
+	}
 	cfg, err := threadConfig(o.MCP)
 	if err != nil {
 		return nil, err
@@ -419,7 +430,13 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 		Cwd: o.Cwd, Model: o.Model, Config: cfg, ApprovalPolicy: approvalNever, Sandbox: sandboxFullAccess,
 		DeveloperInstructions: o.StartInstructions(),
 	})
-	if o.Resume != "" {
+	switch {
+	case o.Fork:
+		method, params = methodThreadFork, threadForkParams{
+			ThreadID: o.Resume, Cwd: o.Cwd, Model: o.Model, Config: cfg,
+			ApprovalPolicy: approvalNever, Sandbox: sandboxFullAccess, ExcludeTurns: true,
+		}
+	case o.Resume != "":
 		method, params = methodThreadResume, threadResumeParams{
 			ThreadID: o.Resume, Cwd: o.Cwd, Model: o.Model, Config: cfg,
 			ApprovalPolicy: approvalNever, Sandbox: sandboxFullAccess, ExcludeTurns: true,

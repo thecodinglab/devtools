@@ -20,15 +20,23 @@ import (
 // The scenarios in testdata/*.ndjson are cut from the P0 recordings in
 // testdata/p0; each file's header says from where and what was changed.
 // A scenario is played to a session as the user would drive it: the
-// options of the session come from the thread/start or thread/resume line
-// the transcript expects, and every later > line is produced by the
-// Session call that writes it (turn/start by Send, turn/interrupt by
-// Interrupt, the answer to a question by Answer). A note "# act queue"
+// options of the session come from the thread/start, thread/resume or
+// thread/fork line the transcript expects, and every later > line is
+// produced by the Session call that writes it (turn/start by Send,
+// turn/interrupt by Interrupt, review/start by Review, the answer to a
+// question by Answer). A note "# act queue"
 // sends the next user message with Delivery queue at that point, and
 // thread/compact/start is written by Compact. The
 // events go to testdata/<scenario>.events.golden, written by go test
 // -update and reviewed by hand. The probe scenario and the lister's
 // transcripts (thread-*) make no events; their own tests play them.
+//
+// One scenario is provisional, not cut from a recording: fork.ndjson
+// (thread/fork) is written by hand from 0.174.0's schema, since P0 forked
+// no thread, and its golden follows from it. Its header says so; it is to
+// be replaced by a cut of a live recording once one is made. The review
+// scenarios (review.ndjson, review-interrupt.ndjson) are cut from
+// recordings made with 0.174.0 after P0.
 //
 // The scenarios of carriedOptions add the context those options carry:
 // their thread/start line expects the developerInstructions the driver
@@ -61,12 +69,20 @@ func playScenario(t *testing.T, path string) []harness.Event {
 
 // scenarioCalls holds what the Session calls of a played scenario
 // returned that are not events: the paths of every Complete, in the order
-// of the transcript's fuzzyFileSearch lines. wg counts the calls act runs,
+// of the transcript's fuzzyFileSearch lines, and the refs of every Review,
+// in the order of its review/start lines. wg counts the calls act runs,
 // so that the play waits for every one of them.
 type scenarioCalls struct {
 	wg          sync.WaitGroup
 	mu          sync.Mutex
 	completions [][]string
+	reviews     []harness.TurnRef
+}
+
+func (c *scenarioCalls) reviewed(ref harness.TurnRef) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reviews = append(c.reviews, ref)
 }
 
 func (c *scenarioCalls) completed(paths []string) {
@@ -162,8 +178,9 @@ func stderrLast(evs []harness.Event) []harness.Event {
 	return out
 }
 
-// scenarioOptions reads the options of the session from the thread/start
-// or thread/resume line of a transcript: its cwd, model and thread, the
+// scenarioOptions reads the options of the session from the thread/start,
+// thread/resume or thread/fork line of a transcript: its cwd, model and
+// thread (and Fork for thread/fork), the
 // MCP servers of its dotted keys (with a stand-in value for every variable
 // of env_vars), and the effort of its first turn/start.
 func scenarioOptions(t *testing.T, tr *aitest.Transcript) harness.Options {
@@ -189,10 +206,10 @@ func scenarioOptions(t *testing.T, tr *aitest.Transcript) harness.Options {
 			t.Fatalf("line %d: %v", l.N, err)
 		}
 		switch m.Method {
-		case methodThreadStart, methodThreadResume:
+		case methodThreadStart, methodThreadResume, methodThreadFork:
 			o.Cwd, o.Model = m.Params.Cwd, m.Params.Model
-			if m.Method == methodThreadResume {
-				o.Resume = m.Params.ThreadID
+			if m.Method != methodThreadStart {
+				o.Resume, o.Fork = m.Params.ThreadID, m.Method == methodThreadFork
 			}
 			for k, v := range m.Params.Config {
 				rest, ok := strings.CutPrefix(k, "mcp_servers.")
@@ -274,7 +291,8 @@ func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block str
 		ID     json.RawMessage `json:"id"`
 		Method string          `json:"method"`
 		Params struct {
-			Query string `json:"query"`
+			Query  string       `json:"query"`
+			Target reviewTarget `json:"target"`
 		} `json:"params"`
 		Result struct {
 			Answers map[string]struct {
@@ -287,7 +305,8 @@ func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block str
 	}
 	var call func() error
 	switch {
-	case f.Method == methodInitialize || f.Method == methodInitialized || f.Method == methodThreadStart || f.Method == methodThreadResume:
+	case f.Method == methodInitialize || f.Method == methodInitialized || f.Method == methodThreadStart ||
+		f.Method == methodThreadResume || f.Method == methodThreadFork:
 		// Start wrote it.
 	case f.Method == methodTurnStart:
 		text := lineText(t, l.Text)
@@ -303,6 +322,21 @@ func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block str
 		call = func() error { return s.Interrupt(ctx, false) }
 	case f.Method == methodCompact:
 		call = func() error { return s.Compact(ctx) }
+	case f.Method == methodReviewStart:
+		target := harness.ReviewTarget{Kind: harness.ReviewUncommitted}
+		switch f.Params.Target.Type {
+		case reviewBaseBranch:
+			target = harness.ReviewTarget{Kind: harness.ReviewBase, Branch: f.Params.Target.Branch}
+		case reviewCustom:
+			target = harness.ReviewTarget{Kind: harness.ReviewCustom, Instructions: f.Params.Target.Instructions}
+		}
+		call = func() error {
+			ref, err := s.Review(ctx, target)
+			if err == nil {
+				calls.reviewed(ref)
+			}
+			return err
+		}
 	case f.Method == methodFuzzySearch:
 		query := f.Params.Query
 		call = func() error {

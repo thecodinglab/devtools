@@ -224,7 +224,7 @@ func (h *Host) runSwitch(ctx context.Context, sw *switching, old *live, to conv.
 
 	// 4. The context of the new harness.
 	lr := h.readLog()
-	c := carryFor(&rec, lr, to.Harness)
+	c := carryFor(&rec, lr, to.Harness, h.carried)
 
 	// 5. Its budget, and a summary when it is over.
 	h.fit(ctx, old, &c)
@@ -245,7 +245,7 @@ func (h *Host) runSwitch(ctx context.Context, sw *switching, old *live, to conv.
 			return conv.ErrEnded
 		}
 		h.logf("starting %s for %s: %v; going on with %s", to.Harness, h.id, startErr, old.name)
-		back := carryFor(&rec, lr, old.name)
+		back := carryFor(&rec, lr, old.name, h.carried)
 		bopts := harness.Options{Cwd: rec.Cwd, Model: back.model}
 		back.options(&bopts)
 		var err error
@@ -468,7 +468,7 @@ func (h *Host) redeliver(l *live, to string) {
 		}
 		in.Delivery = harness.Queue
 		ctx, cancel := context.WithTimeout(context.Background(), redeliverWait)
-		_, err = h.deliver(ctx, s, in, wasIdle, &m, 0)
+		_, err = h.deliver(ctx, s, in, wasIdle, &m, 0, nil, nil)
 		cancel()
 		if err != nil {
 			h.logf("a queued message of %s did not reach %s: %v", h.id, to, err)
@@ -519,6 +519,7 @@ func cloneRecord(r *store.Record) store.Record {
 // carry is what a harness session gets of the conversation it joins.
 type carry struct {
 	resume string         // the harness session to resume; "" starts a new one
+	fork   bool           // resume is the session a fork is made from again (Record.ForkedSession)
 	model  string         // the model of the harness's latest segment, "" for none
 	items  []harness.Item // the catch-up of a resume, the preamble of a new session
 	from   harness.Name   // who held those items; "" for more than one harness
@@ -528,7 +529,7 @@ type carry struct {
 
 // options sets the carried context of c in o.
 func (c carry) options(o *harness.Options) {
-	o.Resume = c.resume
+	o.Resume, o.Fork = c.resume, c.fork
 	o.CatchUp, o.Preamble = nil, nil
 	if c.resume != "" {
 		o.CatchUp = c.items
@@ -584,6 +585,9 @@ func (h *Host) readLog() *logRead {
 	at := map[string]int{}
 	base, size := 0, 0
 	err := h.dir.ScanItems(h.id, func(e store.Entry) {
+		if conv.IsContinuedNotice(e.Item) {
+			return // the reference of a source, which tells the new harness nothing
+		}
 		e.Item = harness.CarryItem(e.Item)
 		if e.Item.Type == harness.ItemUser {
 			lr.users[e.Segment] = true
@@ -677,9 +681,16 @@ const (
 // carryFor works out what a session of name gets of the conversation in r
 // and its item log: the latest session of name in a segment that had a
 // turn, resumed with the items of every segment after it, or a new
-// session with every item. Turns of those segments that the log read left
-// out are counted in unread, and said to be left out by a first item.
-func carryFor(r *store.Record, lr *logRead, name harness.Name) carry {
+// session with every item. A fork whose first segment, of name, never ran
+// a turn is forked again from the source's session (Record.ForkedSession)
+// with the items after that segment, since the session the fork reported
+// may not be stored by its harness yet. Turns of those segments that the
+// log read left out are counted in unread, and said to be left out by a
+// first item. A new session gets the carried context the conversation
+// started with (inherited, nil for none) before every item, unless the
+// log read left turns out: those come after it, and a carried context
+// with a gap after it would misplace the turns that are left.
+func carryFor(r *store.Record, lr *logRead, name harness.Name, inherited *store.SpawnCarry) carry {
 	c := carry{max: budgetFor(r, name)}
 	from := -1
 	for i := len(r.Segments) - 1; i >= 0; i-- {
@@ -692,6 +703,10 @@ func carryFor(r *store.Record, lr *logRead, name harness.Name) carry {
 		}
 		if s.HarnessSession != "" && hasTurns(r, i, lr.users) {
 			c.resume, c.model, from = s.HarnessSession, s.Model, i
+			break
+		}
+		if i == 0 && r.Forked && r.ForkedSession != "" && !hasTurns(r, i, lr.users) {
+			c.resume, c.fork, c.model, from = r.ForkedSession, true, s.Model, i
 			break
 		}
 	}
@@ -713,6 +728,11 @@ func carryFor(r *store.Record, lr *logRead, name harness.Name) carry {
 	if c.unread > 0 {
 		c.items = append([]harness.Item{{ID: unreadID, Type: harness.ItemCompaction, State: harness.ItemDone,
 			Text: fmt.Sprintf(unreadText, c.unread)}}, c.items...)
+	} else if c.resume == "" && inherited != nil && len(inherited.Items) > 0 {
+		c.items = append(slices.Clone(inherited.Items), c.items...)
+		// A carried context of more than one harness has no From, which
+		// counts as two.
+		held[inherited.From] = true
 	}
 	if len(held) == 1 {
 		for n := range held {

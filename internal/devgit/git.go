@@ -519,6 +519,63 @@ func InferProject(root, cwd string) (string, error) {
 	return project, nil
 }
 
+// ProjectRoot is the one root of roots that holds project, as a bare-layout
+// project (<root>/<project>/.bare) or as a plain repository
+// (<root>/<project>/.git, a directory or a worktree's file). It looks only
+// at the file system and runs no git. Roots that are the same directory
+// count once, under the spelling that comes first: through a symbolic
+// link, say, or as two spellings of one name on a file system that ignores
+// case (os.SameFile, for the roots that exist; by their absolute canonical
+// path for those that do not). A project name that is empty, . or .., or
+// that holds a path separator, is refused; so are a project no root holds
+// and one that more than one holds, which is ambiguous.
+func ProjectRoot(roots []string, project string) (string, error) {
+	if err := validateName(project, "project"); err != nil {
+		return "", err
+	}
+	var found []string
+	seen := map[string]bool{}
+	var seenDirs []os.FileInfo
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		if info, err := os.Stat(root); err == nil {
+			same := false
+			for _, s := range seenDirs {
+				if os.SameFile(s, info) {
+					same = true
+				}
+			}
+			if same {
+				continue
+			}
+			seenDirs = append(seenDirs, info)
+		} else {
+			key := canonicalPath(root)
+			if abs, err := filepath.Abs(key); err == nil {
+				key = abs
+			}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		path := filepath.Join(root, project)
+		if exists(filepath.Join(path, bareDirName)) || exists(filepath.Join(path, ".git")) {
+			found = append(found, root)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return "", fmt.Errorf("no root holds project %q", project)
+	case 1:
+		return found[0], nil
+	default:
+		return "", fmt.Errorf("project %q is ambiguous: it is in %s", project, strings.Join(found, " and "))
+	}
+}
+
 func InferProjectWorktree(root, cwd string) (string, string, error) {
 	project, err := InferProject(root, cwd)
 	if err != nil {

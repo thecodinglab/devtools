@@ -1311,3 +1311,45 @@ func TestTheDividerOfACompactionSaysHowItEnded(t *testing.T) {
 		}
 	}
 }
+
+func TestAConversationThatContinuesAnotherOpensWithADividerNamingIt(t *testing.T) {
+	for _, c := range []struct {
+		id, ref, want string
+	}{
+		{conv.ContinuedID, "claude:00000000-0000-4000-8000-000000000001", ui.AI("continued-from", "claude:00000000-0000-4000-8000-000000000001")},
+		{conv.ForkedID, "codex:thread-9", ui.AI("forked-from", "codex:thread-9")},
+	} {
+		st := fakeState(harness.Codex)
+		st.Items = []harness.Item{
+			{ID: c.id, Type: harness.ItemCompaction, State: harness.ItemDone, Text: c.ref},
+			{ID: "u1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: "Go on with the parser."},
+		}
+		m := newModel(t, aitest.NewConversation(st), 80, 24, nil)
+		s := screenText(m)
+		if !strings.Contains(s, c.want) || strings.Contains(s, ui.AI("compacted")) {
+			t.Errorf("a conversation opened by %s does not show %q:\n%s", c.id, c.want, s)
+		}
+		if at, user := strings.Index(s, c.want), strings.Index(s, "Go on with the parser."); at < 0 || user < at {
+			t.Errorf("the divider of %s is not above the first message:\n%s", c.id, s)
+		}
+	}
+}
+
+func TestANoteDevtoolsQueuedShowsUnderItsLabelWithoutItsMark(t *testing.T) {
+	st := fakeState(harness.Claude)
+	st.Items = []harness.Item{
+		{ID: "u1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone,
+			Text: conv.NoteMark + "The conversation c1 that you spawned has finished its turn."},
+		{ID: "u2", Turn: "t2", Type: harness.ItemUser, State: harness.ItemDone, Text: "Go on with the parser."},
+	}
+	m := newModel(t, aitest.NewConversation(st), 100, 24, nil)
+	s := screenText(m)
+	label := ui.AI("note-from-devtools")
+	if strings.Count(s, label) != 1 || strings.Contains(s, strings.TrimSpace(conv.NoteMark)) {
+		t.Fatalf("the note is not shown once under its label, without its mark:\n%s", s)
+	}
+	at, note, user := strings.Index(s, label), strings.Index(s, "The conversation c1"), strings.Index(s, "Go on with the parser.")
+	if at < 0 || note < at || user < note {
+		t.Fatalf("the label is not above the note, or the user's message is labelled:\n%s", s)
+	}
+}

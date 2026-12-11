@@ -470,11 +470,25 @@ func (t *transcript) build(e *entry) *widget.Element {
 	case harness.ItemAgent:
 		return t.agentElement(e)
 	case harness.ItemCompaction:
+		if conv.IsContinuedNotice(it) {
+			return t.dividerElement(continuedLabel(it))
+		}
 		return t.dividerElement(compactionLabel(it))
 	case harness.ItemPlan:
 		return t.planElement(e)
 	}
 	return t.cardElement(e)
+}
+
+// continuedLabel is the label of the divider that opens a conversation
+// spawned to continue another (conv.ContinuedID, conv.ForkedID): that it
+// continues the conversation the item's text names, or was forked from
+// it.
+func continuedLabel(it harness.Item) string {
+	if it.ID == conv.ForkedID {
+		return ui.AI("forked-from", it.Text)
+	}
+	return ui.AI("continued-from", it.Text)
 }
 
 // gutter is the column of the mark before a row of a picker or a card:
@@ -513,12 +527,23 @@ func (st *styles) markCol(glyph string, style, ground screen.Style) *widget.Elem
 
 // userElement is a message of the user: the prompt mark and the text as
 // it was typed, then its images below it (image.go), on the raised ground
-// where the theme has one.
+// where the theme has one. A note devtools queued itself (conv.IsNote, the
+// note of a spawned conversation's turn) is not the user's: its text goes
+// without the mark it opens with, under a muted label that says so.
 func (t *transcript) userElement(e *entry) *widget.Element {
 	st := t.st
 	it := e.item
-	text := widget.Text(widget.Span{Text: strings.TrimRight(it.Text, "\n"), Style: st.ink})
+	body := it.Text
+	note := conv.IsNote(it)
+	if note {
+		body = strings.TrimPrefix(body, conv.NoteMark)
+	}
+	text := widget.Text(widget.Span{Text: strings.TrimRight(body, "\n"), Style: st.ink})
 	text.W = widget.Fill(1)
+	if note {
+		text = widget.Col(widget.Label(ui.AI("note-from-devtools"), st.muted), text)
+		text.W = widget.Fill(1)
+	}
 	if len(e.images) > 0 {
 		images := t.imageElements(e.images, st.userGround)
 		if strings.TrimSpace(it.Text) != "" {

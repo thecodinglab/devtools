@@ -27,6 +27,13 @@ const helloTimeout = 10 * time.Second
 // so it never has more than one on a connection.
 const maxToolCalls = 16
 
+// interruptWait bounds how long an ai.interrupt waits for the harness to
+// take it (and before that for a switch that swaps the harness, or for a
+// message about to go): a harness that never answers is reported as an
+// error rather than holding the connection's requests for good. It is a
+// variable for the tests only.
+var interruptWait = 30 * time.Second
+
 // endpoint is a host's unix socket (section 2, "Host endpoint"): it
 // serves the host's Conversation to wire clients. A peer is accepted only
 // when its uid, as the kernel recorded it, is this process's.
@@ -237,16 +244,27 @@ func (p *peer) fail(id uint64, code, text string) error {
 
 // handle serves one connection: ai.hello first, then requests one at a
 // time, in order, except ai.tool, ai.switch, ai.send and the control
-// calls, which run off this loop so that the loop sees the connection
-// close while they run and cancels them, and so that an answer or an
-// interrupt that a turn a switch waits for needs gets through, also while
-// a message or a control call of this connection waits for that switch.
+// calls, which run off this loop so that an answer or an interrupt that a
+// turn a switch waits for needs gets through, also while a message or a
+// control call of this connection waits for that switch.
+//
+// The requests are read by a goroutine of their own (read), one ahead of
+// the one answered, so that the end of the connection is seen while a
+// request is answered too: it ends ctx, and with it every call of the
+// connection, the one this loop waits for among them (an ai.interrupt
+// whose harness does not answer, say), so that a peer that gave up is
+// released at once. A connection thus holds at most two requests read,
+// each of at most proto.MaxMessage bytes; a peer that writes a third
+// before the first is answered waits, and its close is seen once one is.
 func (e *endpoint) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &peer{e: e, c: c, ctx: ctx}
+	reading := make(chan struct{})
+	close(reading) // no reader until the hello is taken
 	defer func() {
 		cancel()
 		c.Close()
+		<-reading
 		if p.sub != nil {
 			p.sub.Close()
 		}
@@ -267,15 +285,36 @@ func (e *endpoint) handle(c *net.UnixConn) {
 	if !p.hello(m) {
 		return
 	}
+	reqs := make(chan proto.Msg)
+	reading = make(chan struct{})
+	go p.read(reqs, reading, cancel)
+	for m := range reqs {
+		if err := p.request(m); err != nil {
+			return
+		}
+	}
+}
+
+// read reads the requests of the connection and hands them to handle on
+// reqs, one at a time, until the connection ends or ctx does; then it
+// ends ctx with cancel, which gives up every call of the connection, and
+// closes reqs and done. Messages that are no request are dropped: only
+// requests are sent to a host.
+func (p *peer) read(reqs chan<- proto.Msg, done chan struct{}, cancel context.CancelFunc) {
+	defer close(done)
+	defer close(reqs)
+	defer cancel()
 	for {
-		m, err := proto.ReadMsg(c)
+		m, err := proto.ReadMsg(p.c)
 		if err != nil {
 			return
 		}
 		if m.ID == 0 {
-			continue // only requests are read; nothing else is sent to a host
+			continue
 		}
-		if err := p.request(m); err != nil {
+		select {
+		case reqs <- m:
+		case <-p.ctx.Done():
 			return
 		}
 	}
@@ -439,7 +478,13 @@ func (p *peer) request(m proto.Msg) error {
 		if err := m.Decode(&r); err != nil {
 			return p.fail(m.ID, proto.CodeInvalid, err.Error())
 		}
-		if err := cv.Interrupt(p.ctx, r.CancelQueued); err != nil {
+		// The wait is bounded, beside the end of the connection, which
+		// read sees meanwhile: a harness that does not answer the
+		// interrupt leaves the turn as it was, and the peer is told so.
+		ctx, stop := context.WithTimeout(p.ctx, interruptWait)
+		err := cv.Interrupt(ctx, r.CancelQueued)
+		stop()
+		if err != nil {
 			return p.failWith(m.ID, err)
 		}
 		return p.write(proto.OKReply(m.ID, nil))
@@ -479,6 +524,19 @@ func (p *peer) request(m proto.Msg) error {
 			return p.fail(m.ID, proto.CodeInvalid, err.Error())
 		}
 		reply, err := p.e.h.Turn(p.ctx, r.Turn)
+		if err != nil {
+			return p.failWith(m.ID, err)
+		}
+		return p.write(proto.OKReply(m.ID, reply))
+	case wire.TypeNotify:
+		// A child's host notes the end of its turn (notify.go): the
+		// answer is the owner's, at once; the note, when queued, goes to
+		// the harness off this loop.
+		var r wire.Notify
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		reply, err := p.e.h.takeNote(p.ctx, r.Child, r.Turn)
 		if err != nil {
 			return p.failWith(m.ID, err)
 		}

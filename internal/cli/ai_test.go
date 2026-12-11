@@ -1319,18 +1319,24 @@ func TestAiMcpServesTheToolsWithoutACredential(t *testing.T) {
 			} `json:"annotations"`
 		} `json:"tools"`
 	}
-	if err := json.Unmarshal(call("tools/list", `{}`, false), &list); err != nil || len(list.Tools) != 6 {
+	if err := json.Unmarshal(call("tools/list", `{}`, false), &list); err != nil || len(list.Tools) != 10 {
 		t.Fatalf("tools/list = %+v, %v", list, err)
 	}
 	var names []string
 	for _, tool := range list.Tools {
 		names = append(names, tool.Name)
-		// Every tool only reads but the spawn, which starts a conversation.
-		if tool.Annotations.ReadOnlyHint != (tool.Name != tools.NameSpawn) {
+		// Every tool only reads but the spawn, which starts a conversation,
+		// and the send and the interrupt, which change what one does;
+		// worktree_diff writes only unreachable git objects.
+		writes := tool.Name == tools.NameSpawn || tool.Name == tools.NameSend || tool.Name == tools.NameInterrupt
+		if tool.Annotations.ReadOnlyHint == writes {
 			t.Errorf("the tool %s is marked read-only %v", tool.Name, tool.Annotations.ReadOnlyHint)
 		}
 	}
-	if want := []string{tools.NameSearch, tools.NameRead, tools.NameHarnesses, tools.NameSpawn, tools.NameStatus, tools.NameWait}; !slices.Equal(names, want) {
+	if want := []string{
+		tools.NameSearch, tools.NameRead, tools.NameHarnesses, tools.NameSpawn, tools.NameStatus, tools.NameWait,
+		tools.NameWorktrees, tools.NameDiff, tools.NameSend, tools.NameInterrupt,
+	}; !slices.Equal(names, want) {
 		t.Errorf("tools/list lists %v, want %v", names, want)
 	}
 
@@ -1581,16 +1587,25 @@ func TestAiMcpWithoutAnEndpointRunsTheToolsItself(t *testing.T) {
 	if !strings.Contains(stderr.String(), "conversations_search runs in this process") {
 		t.Errorf("the log does not say where the tool ran:\n%s", stderr)
 	}
-	// A spawn is not: it could not be tied to the conversation, its depth
-	// and its children, and nothing is written for it.
-	raw := call("tools/call", `{"name":"conversation_spawn","arguments":{"harness":"claude","prompt":"hold"}}`, false)
-	var res struct {
-		Content []struct{ Text string } `json:"content"`
-		IsError bool                    `json:"isError"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil || !res.IsError || len(res.Content) != 1 ||
-		res.Content[0].Text != ui.AI("mcp-no-spawn", ui.AI("mcp-no-endpoint")) {
-		t.Fatalf("a spawn without an endpoint = %s", raw)
+	// A spawn, a send and an interrupt are not: they could not be tied to
+	// the conversation, its depth, its children and its descendants, and
+	// nothing is written or sent for them.
+	child := w.record(w.main, "A child")
+	ref := `{"source":"devtools","id":"` + child + `"}`
+	for _, c := range []struct{ name, args string }{
+		{tools.NameSpawn, `{"harness":"claude","prompt":"hold"}`},
+		{tools.NameSend, `{"ref":` + ref + `,"text":"more","delivery":"queue"}`},
+		{tools.NameInterrupt, `{"ref":` + ref + `}`},
+	} {
+		raw := call("tools/call", `{"name":"`+c.name+`","arguments":`+c.args+`}`, false)
+		var res struct {
+			Content []struct{ Text string } `json:"content"`
+			IsError bool                    `json:"isError"`
+		}
+		if err := json.Unmarshal(raw, &res); err != nil || !res.IsError || len(res.Content) != 1 ||
+			res.Content[0].Text != ui.AI("mcp-no-write", c.name, ui.AI("mcp-no-endpoint")) {
+			t.Fatalf("%s without an endpoint = %s", c.name, raw)
+		}
 	}
 	if list, err := w.state.SpawnSpecs(); err != nil || len(list) != 0 {
 		t.Fatalf("the refused spawn wrote the specs %v (%v)", list, err)

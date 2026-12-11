@@ -339,13 +339,21 @@ func (ix *Index) readDevtools(id string, b *turnsBuilder) (Transcript, bool, err
 // message, an agent message as a text, a tool of any kind as a tool call;
 // reasoning, plans and compactions are left out.
 func addItem(b *turnsBuilder, it harness.Item, h harness.Name) {
+	if p, ok := itemPart(it, h); ok {
+		b.add(it.ID, it.Turn, p)
+	}
+}
+
+// itemPart is the part of a turn an item of the harness h is, as addItem
+// adds it; ok is false for an item addItem leaves out.
+func itemPart(it harness.Item, h harness.Name) (rawPart, bool) {
 	p := rawPart{harness: h}
 	switch it.Type {
 	case harness.ItemUser:
 		p.user, p.text = true, it.Text
 	case harness.ItemAgent:
 		if strings.TrimSpace(it.Text) == "" {
-			return
+			return rawPart{}, false
 		}
 		p.text, p.final = it.Text, it.Phase == harness.PhaseFinal
 	case harness.ItemCommand:
@@ -365,10 +373,10 @@ func addItem(b *turnsBuilder, it harness.Item, h harness.Name) {
 	case harness.ItemSubagent:
 		p.tool, p.brief = "subagent", oneLine(strings.TrimSpace(it.Agent+" "+it.Text), briefMax)
 	default:
-		return
+		return rawPart{}, false
 	}
 	p.tool = oneLine(p.tool, briefMax)
-	b.add(it.ID, it.Turn, p)
+	return p, true
 }
 
 // readClaude reads a Claude session through ReadClaude: the session's
@@ -383,6 +391,18 @@ func (ix *Index) readClaude(id string, b *turnsBuilder) (Transcript, bool, error
 	if err != nil {
 		return Transcript{}, false, err
 	}
+	addClaude(b, ct)
+	t := Transcript{
+		Title:    ix.claude.title(path),
+		Segments: []store.Segment{{Harness: harness.Claude, HarnessSession: id}},
+		Cwd:      ct.Cwd,
+	}
+	return t, ct.Cut, nil
+}
+
+// addClaude adds the turns of a Claude session to b: each prompt as a
+// user message, each text and tool use of the agent's after it.
+func addClaude(b *turnsBuilder, ct ClaudeTranscript) {
 	for _, turn := range ct.Turns {
 		if turn.User != "" {
 			b.add("", "", rawPart{harness: harness.Claude, user: true, text: turn.User})
@@ -391,12 +411,6 @@ func (ix *Index) readClaude(id string, b *turnsBuilder) (Transcript, bool, error
 			b.add("", "", rawPart{harness: harness.Claude, text: p.Text, tool: p.Tool, brief: p.Brief})
 		}
 	}
-	t := Transcript{
-		Title:    ix.claude.title(path),
-		Segments: []store.Segment{{Harness: harness.Claude, HarnessSession: id}},
-		Cwd:      ct.Cwd,
-	}
-	return t, ct.Cut, nil
 }
 
 // find returns the path of the session id: <projects>/<dir>/<id>.jsonl of

@@ -59,6 +59,8 @@ type CodexThreads interface {
 	List(ctx context.Context, q codex.ListQuery) ([]codex.Thread, string, error)
 	Search(ctx context.Context, q codex.SearchQuery) ([]codex.SearchHit, string, error)
 	Read(ctx context.Context, threadID string) (codex.Thread, []harness.Item, bool, error)
+	ReadNewest(ctx context.Context, threadID string, enough func([]harness.Item) bool) (codex.Thread, []harness.Item, bool, error)
+	Thread(ctx context.Context, threadID string) (codex.Thread, error)
 	Close() error
 }
 

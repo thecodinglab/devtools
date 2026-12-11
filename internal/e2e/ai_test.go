@@ -78,15 +78,8 @@ func aiFake(t *testing.T, m *Machine, name harness.Name, scenario, cwd string) s
 // pane, which is not the link m.Bin(devtools) a command starts.
 func aiFakeRunBy(t *testing.T, m *Machine, name harness.Name, scenario, cwd, exe string) string {
 	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", "ai", scenario))
-	if err != nil {
-		t.Fatal(err)
-	}
 	path := m.fakeDir("ai-" + scenario)
-	raw = bytes.ReplaceAll(raw, []byte(recordedDevtools), []byte(exe))
-	if err := os.WriteFile(path, bytes.ReplaceAll(raw, []byte(recordedCwd), []byte(cwd)), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeScenario(t, path, scenario, cwd, exe)
 	log := m.fakeDir("ai-fakes.log")
 	// The fakes of one machine share the log, which is checked once.
 	checked := valueOf(m.Env(), aitest.LogVar) == log
@@ -105,6 +98,34 @@ func aiFakeRunBy(t *testing.T, m *Machine, name harness.Name, scenario, cwd, exe
 		})
 	}
 	return path
+}
+
+// writeScenario writes the scenario testdata/ai/<scenario> to path, for
+// the next start of the fake harness, with recordedCwd replaced by cwd,
+// recordedDevtools by exe, and each further pair of more (old, new) of the
+// placeholders the scenario names, such as the id of a conversation the
+// test has started meanwhile. A fake reads its scenario once, when it
+// starts, so a harness that runs already plays on what it read.
+func writeScenario(t *testing.T, path, scenario, cwd, exe string, more ...string) {
+	t.Helper()
+	if len(more)%2 != 0 {
+		t.Fatalf("the replacements %q are not pairs", more)
+	}
+	raw, err := os.ReadFile(filepath.Join("testdata", "ai", scenario))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = bytes.ReplaceAll(raw, []byte(recordedDevtools), []byte(exe))
+	raw = bytes.ReplaceAll(raw, []byte(recordedCwd), []byte(cwd))
+	for i := 0; i < len(more); i += 2 {
+		if !bytes.Contains(raw, []byte(more[i])) {
+			t.Fatalf("the scenario %s does not name %q", scenario, more[i])
+		}
+		raw = bytes.ReplaceAll(raw, []byte(more[i]), []byte(more[i+1]))
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // setScenario writes the scenario testdata/ai/<scenario> to path, for the

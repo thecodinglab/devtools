@@ -6,8 +6,10 @@ package tools_test
 // one host that does not answer.
 
 import (
+	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -24,9 +26,10 @@ import (
 // fakeHost plays a host of a conversation that this test process runs: its
 // record, its run file with this process's pid and start time, so that it
 // counts as running, and an endpoint that answers a view's hello and
-// ai.watch, and gives every ai.turn to the test's turn. Only one fakeHost
-// runs at a time, as a pid has one run file. It ends with the test, or
-// with stop.
+// ai.watch, gives every ai.turn to the test's turn, and keeps every ai.send
+// and ai.interrupt it gets, answering a send with the turn "sent-<n>" of its
+// n-th message, or as setTake says. Only one fakeHost runs at a time, as a
+// pid has one run file. It ends with the test, or with stop.
 type fakeHost struct {
 	t  *testing.T
 	w  *spawnWorld
@@ -35,20 +38,48 @@ type fakeHost struct {
 	mu sync.Mutex
 	// turn answers ai.turn of the ref with the reply to write, or nil to
 	// leave it unanswered.
-	turn  func(id uint64, ref harness.TurnRef) *proto.Msg
-	conns []net.Conn
-	ln    net.Listener
+	turn       func(id uint64, ref harness.TurnRef) *proto.Msg
+	sends      []wire.Send
+	interrupts []wire.Interrupt
+	take       string // how a send or an interrupt is answered after it is kept: takeOK and so on
+	conns      []net.Conn
+	ln         net.Listener
+}
+
+// How a fakeHost answers each ai.send and ai.interrupt, once it has kept
+// it: as done (the default), with an error reply, not at all, or by
+// closing the connection, as a host whose answer is lost does.
+const (
+	takeOK     = ""
+	takeRefuse = "refuse"
+	takeMute   = "mute"
+	takeClose  = "close"
+)
+
+// setTake sets how the host answers the next sends and interrupts.
+func (f *fakeHost) setTake(take string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.take = take
 }
 
 // newFakeHost starts a fakeHost of a new conversation that was not
 // spawned. With endpoint false it has no endpoint: its run file names no
 // socket, as that of a host whose socket path does not fit.
 func newFakeHost(w *spawnWorld, endpoint bool, turn func(id uint64, ref harness.TurnRef) *proto.Msg) *fakeHost {
+	w.t.Helper()
+	return newFakeHostOf(w, store.NewID(), "", endpoint, turn)
+}
+
+// newFakeHostOf starts a fakeHost of the conversation id, whose record
+// names parent as its parent ("" for none) and replaces any record of id
+// there was.
+func newFakeHostOf(w *spawnWorld, id, parent string, endpoint bool, turn func(id uint64, ref harness.TurnRef) *proto.Msg) *fakeHost {
 	t := w.t
 	t.Helper()
-	f := &fakeHost{t: t, w: w, id: store.NewID(), turn: turn}
+	f := &fakeHost{t: t, w: w, id: id, turn: turn}
 	now := time.Now()
-	if err := w.dir.WriteRecord(&store.Record{ID: f.id, Origin: store.OriginTUI, Created: now, Updated: now}); err != nil {
+	if err := w.dir.WriteRecord(&store.Record{ID: f.id, Parent: parent, Origin: store.OriginTUI, Created: now, Updated: now}); err != nil {
 		t.Fatal(err)
 	}
 	start, err := platform.StartTime(os.Getpid())
@@ -87,8 +118,8 @@ func (f *fakeHost) serve() {
 	}
 }
 
-// conn answers the requests of one connection: hello, ai.watch and
-// ai.turn.
+// conn answers the requests of one connection: hello, ai.watch, ai.turn,
+// ai.send and ai.interrupt.
 func (f *fakeHost) conn(c net.Conn) {
 	defer c.Close()
 	var wmu sync.Mutex
@@ -118,8 +149,51 @@ func (f *fakeHost) conn(c net.Conn) {
 			if r := turn(m.ID, req.Turn); r != nil {
 				write(*r)
 			}
+		case wire.TypeSend:
+			var req wire.Send
+			if err := m.Decode(&req); err != nil {
+				return
+			}
+			f.mu.Lock()
+			f.sends = append(f.sends, req)
+			ref := harness.TurnRef(fmt.Sprintf("sent-%d", len(f.sends)))
+			take := f.take
+			f.mu.Unlock()
+			if !answer(take, m.ID, write) {
+				return
+			}
+			if take == takeOK {
+				write(proto.OKReply(m.ID, wire.SendReply{Ref: ref}))
+			}
+		case wire.TypeInterrupt:
+			var req wire.Interrupt
+			if err := m.Decode(&req); err != nil {
+				return
+			}
+			f.mu.Lock()
+			f.interrupts = append(f.interrupts, req)
+			take := f.take
+			f.mu.Unlock()
+			if !answer(take, m.ID, write) {
+				return
+			}
+			if take == takeOK {
+				write(proto.OKReply(m.ID, nil))
+			}
 		}
 	}
+}
+
+// answer answers the request id as take says, but for takeOK, which the
+// caller answers itself, and reports whether the connection goes on.
+func answer(take string, id uint64, write func(proto.Msg)) bool {
+	switch take {
+	case takeRefuse:
+		write(proto.ErrReply(id, proto.CodeInternal, "the fake host refuses it"))
+	case takeClose:
+		return false
+	}
+	return true
 }
 
 // setTurn replaces how the host answers ai.turn, and tells every watcher
@@ -132,6 +206,13 @@ func (f *fakeHost) setTurn(turn func(id uint64, ref harness.TurnRef) *proto.Msg)
 	for _, c := range conns {
 		proto.WriteMsg(c, wire.EncodeEvent(conv.Event{Kind: conv.KindStatus, Status: conv.Working}))
 	}
+}
+
+// got returns the messages and the interrupts the host has got.
+func (f *fakeHost) got() ([]wire.Send, []wire.Interrupt) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.sends), slices.Clone(f.interrupts)
 }
 
 // stop ends the host: its endpoint, its connections and its run file.

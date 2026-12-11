@@ -28,6 +28,10 @@
 // same lock, and writes its record and run file before it lets go, so
 // the place it holds passes from the spec to the live host without a gap;
 // a spec older than SpecTTL is no longer counted and cannot be claimed.
+// A spawn that has work to do before its spec is final, a worktree to
+// check out, takes its place first with HoldPlace, under the same lock and
+// limits, as a placeholder spec whose time it keeps fresh meanwhile, and
+// StartHeld writes the final spec in that place.
 // A spawned conversation that stopped and is resumed starts a new host,
 // which takes a place again with Admit, under the same lock and the same
 // limits. The count is complete or refused (ErrCensus): a run or spawn

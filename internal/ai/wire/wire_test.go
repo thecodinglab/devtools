@@ -92,6 +92,8 @@ func examples() []example {
 			Code string `json:"code"`
 			Text string `json:"text"`
 		}{}},
+		{"ai.notify", proto.Request(20, Notify{Child: "7c4f2a9e-1d3b-4e5f-8a6b-9c0d1e2f3a4b", Turn: "r3"}), &Notify{}},
+		{"ai.notify-reply", proto.OKReply(20, NotifyReply{Queued: false, Reason: NotifyBusy}), &NotifyReply{}},
 		{"ai.err", proto.ErrReply(8, CodeSameHarness, "conv: the conversation runs on that harness already"), &struct {
 			Code string `json:"code"`
 			Text string `json:"text"`

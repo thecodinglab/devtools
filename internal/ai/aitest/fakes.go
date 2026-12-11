@@ -42,7 +42,11 @@ import (
 // for stdin to end at an eof directive, and exits with the code of the exit
 // directive. At an mcp directive fake-claude calls a tool of the MCP
 // server its --mcp-config names, as claude does when its model uses the
-// tool, and holds the result to the directive's expect (mcpcall.go).
+// tool, and holds the result to the directive's expect (mcpcall.go). At a
+// write directive a fake writes the file, relative to its working
+// directory (the harness's cwd, which its host chose), as the edit tool of
+// a harness changes a file within a turn; the directive's path never
+// leaves that directory, and the file's directory must exist.
 // Anything it does not expect (a line that does not match, a line where
 // stdin should end, a line after the last input the transcript expects
 // while the fake still writes or pauses, stdin ending while a line is
@@ -297,7 +301,11 @@ func (f *fake) play(tr *Transcript, stdin io.Reader) int {
 			if code, failed := wait(i, pace); failed {
 				return code
 			}
-			line, err := bind.Substitute([]byte(l.Text))
+			text, err := interpolate(l.Text, f.bound)
+			if err != nil {
+				return f.fail("%s:%d: the harness line cannot take the results bound so far: %v", tr.Name, l.N, err)
+			}
+			line, err := bind.Substitute([]byte(text))
 			if err != nil {
 				return f.fail("%s:%d: the harness line cannot take the client's ids: %v", tr.Name, l.N, err)
 			}
@@ -310,7 +318,36 @@ func (f *fake) play(tr *Transcript, stdin io.Reader) int {
 			if code, failed := f.callTool(tr, l); failed {
 				return code
 			}
+		case Write:
+			if err := writeInside(l.Path, l.Text); err != nil {
+				return f.fail("%s:%d: writing %s: %v", tr.Name, l.N, l.Path, err)
+			}
+		case Await:
+			// The file is looked for every awaitPoll, through the same
+			// root as a write, and stdin is watched in between as in a
+			// pause.
+			deadline := time.Now().Add(AwaitMax)
+			for {
+				there, err := existsInside(l.Path)
+				if err != nil {
+					return f.fail("%s:%d: awaiting %s: %v", tr.Name, l.N, l.Path, err)
+				}
+				if there {
+					break
+				}
+				if time.Now().After(deadline) {
+					return f.fail("%s:%d: %s did not appear within %v", tr.Name, l.N, l.Path, AwaitMax)
+				}
+				if code, failed := wait(i, awaitPoll); failed {
+					return code
+				}
+			}
 		case Client:
+			want, err := interpolate(l.Text, f.bound)
+			if err != nil {
+				return f.fail("%s:%d: the client line cannot take the results bound so far: %v", tr.Name, l.N, err)
+			}
+			l.Text = want
 			for {
 				in := <-lines
 				if in.err != nil {
@@ -506,6 +543,40 @@ func sameDir(dir string) bool {
 	a, err1 := filepath.EvalSymlinks(dir)
 	b, err2 := filepath.EvalSymlinks(wd)
 	return err1 == nil && err2 == nil && a == b
+}
+
+// writeInside writes text to path, a local path the parser has already
+// checked, under the working directory of the process. The lexical check
+// alone lets a symbolic link in a checked-out fixture lead the write to a
+// file outside, so the write goes through an os.Root of the working
+// directory, which refuses any path, link or ".." that resolves outside
+// it; links that stay inside are followed as before.
+func writeInside(path, text string) error {
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.WriteFile(path, []byte(text), 0o644)
+}
+
+// awaitPoll is how often a fake at an await directive looks for its file.
+const awaitPoll = 10 * time.Millisecond
+
+// existsInside reports whether a file exists at path, a local path the
+// parser has already checked, under the working directory of the process,
+// looked up through an os.Root as writeInside writes.
+func existsInside(path string) (bool, error) {
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	_, err = root.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // hang waits until the fake is killed: the behaviour of ModeIgnoreEOF.

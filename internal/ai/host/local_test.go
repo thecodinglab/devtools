@@ -295,3 +295,74 @@ func TestAQueuedMessageTheDriverDropsLeavesTheQueueAndTheStatus(t *testing.T) {
 		t.Fatalf("the conversation is %s with %d queued", s.Status, len(s.Queue))
 	}
 }
+
+func TestQueuedMessagesBeyondTheirBoundAreRefusedUntilOneLeavesTheQueue(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	c := h.Conversation()
+	fake := f.claude.Started()[0]
+	ctx := context.Background()
+
+	// A turn waits on a question to the user, and a program goes on
+	// queueing messages behind it: the host holds maxWaiting of them and
+	// refuses the next, the turn going on.
+	fake.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnStarted}})
+	fake.Push(harness.Event{Request: &harness.Request{ID: "q1", Kind: harness.RequestQuestion,
+		Questions: []harness.Question{{ID: "x", Text: "Which?", Options: []harness.Option{{Label: "a"}}}}}})
+	waitFor(t, "the question", func() bool { return c.Snapshot().Status == conv.Blocked })
+	var queued []harness.TurnRef
+	for i := range maxWaiting {
+		ref, err := c.Send(ctx, harness.Input{Text: fmt.Sprint("message ", i), Delivery: harness.Queue})
+		if err != nil {
+			t.Fatalf("message %d: %v", i, err)
+		}
+		queued = append(queued, ref)
+	}
+	if _, err := c.Send(ctx, harness.Input{Text: "one too many", Delivery: harness.Queue}); err == nil ||
+		!strings.Contains(err.Error(), fmt.Sprintf("%d messages wait already", maxWaiting)) {
+		t.Fatalf("a message beyond the bound = %v", err)
+	}
+	if n := len(fake.Held()); n != maxWaiting {
+		t.Fatalf("the driver holds %d messages, want %d", n, maxWaiting)
+	}
+	// A steered message is no queued one and goes to the harness.
+	if _, err := c.Send(ctx, harness.Input{Text: "steer", Delivery: harness.Steer}); err != nil {
+		t.Fatalf("a steer with the queue full = %v", err)
+	}
+	// Once one has left the queue, its turn started, there is room again.
+	fake.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	fake.Push(harness.Event{Turn: &harness.Turn{ID: "t2", Ref: queued[0], Phase: harness.TurnStarted}})
+	waitFor(t, "the first message to leave the queue", func() bool { return len(c.Snapshot().Queue) == maxWaiting-1 })
+	if _, err := c.Send(ctx, harness.Input{Text: "room again", Delivery: harness.Queue}); err != nil {
+		t.Fatalf("a message once one had left the queue = %v", err)
+	}
+}
+
+func TestTheTextOfQueuedMessagesIsBoundedTogether(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	c := h.Conversation()
+	fake := f.claude.Started()[0]
+	ctx := context.Background()
+
+	fake.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnStarted}})
+	waitFor(t, "the turn", func() bool { return c.Snapshot().Status == conv.Working })
+	big := strings.Repeat("x", 1<<20)
+	for i := range queuedTextMax >> 20 {
+		if _, err := c.Send(ctx, harness.Input{Text: big, Delivery: harness.Queue}); err != nil {
+			t.Fatalf("message %d of 1 MiB: %v", i, err)
+		}
+	}
+	if _, err := c.Send(ctx, harness.Input{Text: "x", Delivery: harness.Queue}); err == nil ||
+		!strings.Contains(err.Error(), "MiB of text already") {
+		t.Fatalf("a message past the bound of the text = %v", err)
+	}
+	// Dropped with the queue, the messages leave the count.
+	if err := c.Interrupt(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the queue to be dropped", func() bool { return len(c.Snapshot().Queue) == 0 })
+	if _, err := c.Send(ctx, harness.Input{Text: big, Delivery: harness.Queue}); err != nil {
+		t.Fatalf("a message once the queue was dropped = %v", err)
+	}
+}

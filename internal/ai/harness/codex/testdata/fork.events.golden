@@ -1,0 +1,12 @@
+{"seq":1,"kind":"session","session":{"harness":"codex","id":"00000000-0000-4000-8000-000000000020","version":"0.174.0","pid":4000,"cwd":"/tmp/p0cx.w1","model":"gpt-6-luna","effort":"low"}}
+{"seq":2,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":3,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000021","ref":"00000000-0000-4000-8000-000000000021","phase":"started"}}
+{"seq":4,"kind":"status","status":{"state":"working","text":"active"}}
+{"seq":5,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000022","turn":"00000000-0000-4000-8000-000000000021","type":"user","state":"running","text":"Try the other approach from here: reply with only the word forked."}}
+{"seq":6,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000022","turn":"00000000-0000-4000-8000-000000000021","type":"user","state":"done","text":"Try the other approach from here: reply with only the word forked."}}
+{"seq":7,"kind":"item","item":{"id":"msg_0023","turn":"00000000-0000-4000-8000-000000000021","type":"agent","state":"running","phase":"final"}}
+{"seq":8,"kind":"delta","delta":{"item":"msg_0023","field":"text","text":"forked"}}
+{"seq":9,"kind":"item","item":{"id":"msg_0023","turn":"00000000-0000-4000-8000-000000000021","type":"agent","state":"done","text":"forked","phase":"final"}}
+{"seq":10,"kind":"usage","usage":{"in":40210,"out":25,"context_used":16145,"context_max":258400}}
+{"seq":11,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":12,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000021","ref":"00000000-0000-4000-8000-000000000021","phase":"ended","status":"ok","duration":1210000000}}

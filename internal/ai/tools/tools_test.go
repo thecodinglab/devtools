@@ -25,7 +25,8 @@ import (
 // harnesses_list, and the host of a spawned conversation when testkit's
 // variable names helperChild (spawn_test.go); and HOME is an empty
 // directory of its own, so that nothing that slips through finds the
-// developer's ~/.claude.
+// developer's ~/.claude; git is kept away from the developer's
+// configuration (testkit.IsolateGit) for the worktree tools.
 func TestMain(m *testing.M) {
 	if run, ok := aitest.Fakes()[filepath.Base(os.Args[0])]; ok {
 		os.Exit(run(os.Args[1:]))
@@ -37,6 +38,10 @@ func TestMain(m *testing.M) {
 		os.Exit(2)
 	}
 	os.Setenv("HOME", home)
+	if err := testkit.IsolateGit(home); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	code := m.Run()
 	os.RemoveAll(home)
 	os.Exit(code)
@@ -166,7 +171,7 @@ func TestUnknownFieldsAreRefused(t *testing.T) {
 			t.Errorf("%s %s = %v, want ErrBadArguments", c.name, c.args, err)
 		}
 	}
-	if _, err := w.run(w.plain, "conversation_send", `{}`); !errors.Is(err, ErrUnknownTool) {
+	if _, err := w.run(w.plain, "conversation_fork", `{}`); !errors.Is(err, ErrUnknownTool) {
 		t.Errorf("an unknown tool = %v", err)
 	}
 	// The schemas say the same: no tool takes a field it does not name.
@@ -650,18 +655,19 @@ func (d *slowDriver) Probe(ctx context.Context, sp harness.Spawner) (harness.Inf
 	return harness.Info{}, ctx.Err()
 }
 
-func TestTheToolsAreTheSixOfSectionSevenAndOnlyTheSpawnWrites(t *testing.T) {
+func TestTheToolsAreTheTenOfSectionSevenAndOnlyTheSpawnSendAndInterruptWrite(t *testing.T) {
 	var names []string
 	for _, s := range Specs() {
 		names = append(names, s.Name)
-		if s.ReadOnly != (s.Name != NameSpawn) {
+		writes := s.Name == NameSpawn || s.Name == NameSend || s.Name == NameInterrupt
+		if s.ReadOnly == writes {
 			t.Errorf("%s is marked read-only %v", s.Name, s.ReadOnly)
 		}
 		if len(s.Description) < 200 {
 			t.Errorf("the description of %s is too short to be found by a search: %q", s.Name, s.Description)
 		}
 	}
-	want := []string{NameSearch, NameRead, NameHarnesses, NameSpawn, NameStatus, NameWait}
+	want := []string{NameSearch, NameRead, NameHarnesses, NameSpawn, NameStatus, NameWait, NameWorktrees, NameDiff, NameSend, NameInterrupt}
 	if strings.Join(names, " ") != strings.Join(want, " ") {
 		t.Fatalf("the tools are %v, want %v", names, want)
 	}

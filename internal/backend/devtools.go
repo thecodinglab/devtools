@@ -581,6 +581,11 @@ var launchCaps = append(slices.Clone(oneshotCaps), proto.CapAILaunch)
 // that pane; outside one, or when the server does not take the pane as the
 // caller's, it opens in a new tab of the session of dir, which the server
 // opens when there is none and no window shows, and a split becomes a tab.
+// PlacementWorktree asks for that tab in the session of dir from a pane
+// too: the request names no pane (the hello still does), so the server
+// takes the branch of a caller outside devtools, and a conversation
+// spawned into another worktree opens in that worktree's session, not in
+// the caller's.
 //
 // The welcome decides before anything is sent: a server that does not
 // announce ai-launch (one older than the request), or whose launched panes
@@ -615,7 +620,10 @@ func (m *DevtoolsMultiplexer) Launch(ctx context.Context, dir, id string, where 
 		return "", err
 	}
 	placement := proto.PlacementTab
-	if where == mux.PlacementSplit && pane != "" {
+	switch {
+	case where == mux.PlacementWorktree:
+		pane = ""
+	case where == mux.PlacementSplit && pane != "":
 		placement = proto.PlacementSplit
 	}
 	reply, err := conn.request(proto.AILaunch{Dir: dir, ID: id, Placement: placement, Pane: pane, Path: m.launchPath()})

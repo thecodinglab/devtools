@@ -2,6 +2,7 @@ package codex
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -172,4 +173,378 @@ func TestStartReportsTheThreadAsTheSession(t *testing.T) {
 		t.Fatalf("after SetModel: %+v", ev)
 	}
 	s.w.quiet(30*time.Millisecond, "SetModel")
+}
+
+func TestACodexForkSendsThreadForkWithoutTurnsAndTheMCPKeys(t *testing.T) {
+	o := everyOption
+	o.Resume, o.Fork = "thread-0", true
+	o.Instructions = "Use the devtools tools."
+	s, fork := startWire(t, testDriver(), o)
+	p := fork.Params
+	if p["threadId"] != "thread-0" || p["excludeTurns"] != true || p["approvalPolicy"] != "never" ||
+		p["sandbox"] != "danger-full-access" || p["cwd"] != "/w" || p["model"] != "gpt-6-luna" {
+		t.Fatalf("thread/fork = %s", fork.raw)
+	}
+	if _, ok := p["developerInstructions"]; ok {
+		t.Fatalf("a fork sent instructions its copied history holds already: %s", fork.raw)
+	}
+	// The MCP keys go again, exactly those a resume sends.
+	_, resume := startWire(t, testDriver(), withResume(everyOption))
+	if got, want := fmt.Sprint(p["config"]), fmt.Sprint(resume.Params["config"]); got != want || !strings.Contains(got, "mcp_servers.devtools.command") {
+		t.Fatalf("the fork's config %s, the resume's %s", got, want)
+	}
+	// The session is the fork's thread, from the answer, not the thread
+	// it was forked from.
+	if id := s.Info().ID; id != threadID {
+		t.Fatalf("the forked session reports the thread %q, want %q", id, threadID)
+	}
+	if m := s.start("go on", turnOne); m.Params["threadId"] != threadID {
+		t.Fatalf("the fork's first turn/start = %s", m.raw)
+	}
+
+	// The scenario, provisional: the first Session event is the fork's
+	// thread, and its first turn runs there.
+	evs := playScenario(t, "testdata/fork.ndjson")
+	aitest.AssertEvents(t, "testdata/fork.events.golden", evs)
+	if len(evs) == 0 || evs[0].Session == nil || evs[0].Session.ID != "00000000-0000-4000-8000-000000000020" {
+		t.Fatalf("the fork's first event: %+v", evs)
+	}
+
+	if _, err := testDriver().Start(context.Background(), aitest.NewReplay(t), harness.Options{Fork: true}); !errors.Is(err, harness.ErrForkWithoutResume) {
+		t.Fatalf("a fork of nothing: %v", err)
+	}
+}
+
+func TestACodexReviewStartsWithReviewStartAndItsExitedReviewIsTheFinalMessage(t *testing.T) {
+	evs, calls := playScenarioCalls(t, "testdata/review.ndjson")
+	aitest.AssertEvents(t, "testdata/review.events.golden", evs)
+	if len(calls.reviews) != 1 {
+		t.Fatalf("the reviews returned %q", calls.reviews)
+	}
+	ref := calls.reviews[0]
+	var refs []harness.TurnRef
+	var final *harness.Item
+	for _, ev := range evs {
+		if ev.Turn != nil {
+			refs = append(refs, ev.Turn.Ref)
+		}
+		if it := ev.Item; it != nil && it.Type == harness.ItemAgent && it.Phase == harness.PhaseFinal && it.State == harness.ItemDone {
+			final = it
+		}
+	}
+	if !slices.Equal(refs, []harness.TurnRef{ref, ref}) {
+		t.Fatalf("Review returned %q, the turn events carry %q", ref, refs)
+	}
+	if final == nil || !strings.HasPrefix(final.Text, "A negative input leaves the global mutex locked") {
+		t.Fatalf("the final agent message of the review: %+v", final)
+	}
+}
+
+// review starts a review of the uncommitted changes and returns the
+// review/start line, and a channel that gets what Review returned.
+func (s *session) review() (message, chan reviewed) {
+	s.t.Helper()
+	ch := make(chan reviewed, 1)
+	go func() {
+		ref, err := s.Review(context.Background(), harness.ReviewTarget{Kind: harness.ReviewUncommitted})
+		ch <- reviewed{ref, err}
+	}()
+	return s.w.expect(methodReviewStart), ch
+}
+
+type reviewed struct {
+	ref harness.TurnRef
+	err error
+}
+
+// reviewAnswer is review/start's answer as 0.174.0 gives it: the review's
+// turn with no rootTurnId.
+func reviewAnswer(turn string) string {
+	return `{"turn":{"id":"` + turn + `","rootTurnId":null,"items":[],"status":"inProgress","error":null,"durationMs":null},"reviewThreadId":"` + threadID + `"}`
+}
+
+// reviewExecStarted is the turn/started of a review's execution as 0.174.0
+// sends it: another id, with the review's turn as its root.
+func reviewExecStarted(exec, review string) string {
+	return fmt.Sprintf(`{"method":"turn/started","params":{"threadId":%q,"turn":{"id":%q,"rootTurnId":%q,"items":[],"status":"inProgress","error":null}}}`, threadID, exec, review)
+}
+
+func TestAReviewIsOneTurnUnderItsOwnIDThoughItsExecutionHasAnother(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+	// A call the driver should not wait on fails the test instead of
+	// hanging it.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	m, ch := s.review()
+	s.w.answer(m, reviewAnswer("review-1"))
+	if r := <-ch; r.err != nil || r.ref != "review-1" {
+		t.Fatalf("Review = %q, %v; want review-1", r.ref, r.err)
+	}
+	// Codex cannot steer a review's turn: a message sent with Steer is held
+	// as one sent with Queue, and both start once the review has ended.
+	queued, err := s.Send(ctx, harness.Input{Text: "then fix it", Delivery: harness.Queue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	steered, err := s.Send(ctx, harness.Input{Text: "be brief", Delivery: harness.Steer})
+	if err != nil || steered == "review-1" {
+		t.Fatalf("a steer during a review = %q, %v; want a held message", steered, err)
+	}
+	s.w.frame(
+		itemNotification(noteItemStarted, "review-1", `{"type":"enteredReviewMode","id":"e1","review":"current changes"}`),
+		reviewExecStarted("exec-1", "review-1"),
+		itemNotification(noteItemCompleted, "review-1", `{"type":"exitedReviewMode","id":"x1","review":"- [P1] Unlock mu — lock.go:9"}`),
+		`{"method":"turn/diff/updated","params":{"threadId":"`+threadID+`","turnId":"exec-1","diff":"d"}}`,
+		turnCompletedNote("review-1", "completed"),
+	)
+	evs := s.until("the review's end", endedTurn)
+	var turns []harness.Turn
+	var final *harness.Item
+	for _, ev := range evs {
+		if ev.Turn != nil {
+			turns = append(turns, *ev.Turn)
+		}
+		if it := ev.Item; it != nil && it.Type == harness.ItemAgent && it.Phase == harness.PhaseFinal {
+			final = it
+		}
+	}
+	if len(turns) != 2 || turns[0].Phase != harness.TurnStarted || turns[1].Status != harness.TurnOK {
+		t.Fatalf("the review's turn events: %+v", turns)
+	}
+	for _, tu := range turns {
+		if tu.ID != "review-1" || tu.Ref != "review-1" {
+			t.Fatalf("a turn event of the review names %q with the ref %q", tu.ID, tu.Ref)
+		}
+	}
+	if final == nil || final.Text != "- [P1] Unlock mu — lock.go:9" {
+		t.Fatalf("the findings did not reach the review's turn: %s", eventsText(evs))
+	}
+	if d := s.Diff(); d.Turn != "review-1" || d.Diff != "d" {
+		t.Fatalf("the review's diff = %+v", d)
+	}
+
+	// The end of the review starts the held messages, one per turn.
+	next := s.w.expect(methodTurnStart)
+	if lineText(t, next.raw) != "then fix it" {
+		t.Fatalf("after the review the driver wrote %s", next.raw)
+	}
+	s.w.answer(next, `{"turn":{"id":"turn-2","status":"inProgress","error":null,"durationMs":null}}`)
+	if ev := s.until("the next turn", func(ev harness.Event) bool { return ev.Turn != nil }); ev[len(ev)-1].Turn.Ref != queued {
+		t.Fatalf("the held message's turn: %+v", ev[len(ev)-1].Turn)
+	}
+	s.w.frame(turnCompletedNote("turn-2", "completed"))
+	s.until("the next turn's end", endedTurn)
+	if m := s.w.expect(methodTurnStart); lineText(t, m.raw) != "be brief" {
+		t.Fatalf("the steered message started as %s", m.raw)
+	}
+}
+
+func TestAnInterruptOfAReviewNamesItsExecution(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+	// A call the driver should not wait on fails the test instead of
+	// hanging it.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	m, ch := s.review()
+	s.w.answer(m, reviewAnswer("review-1"))
+	<-ch
+	// Before turn/started the execution is unknown: the interrupt waits
+	// for it, and Interrupt does not wait for an answer.
+	if err := s.Interrupt(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	s.w.quiet(30*time.Millisecond, "the review's execution is not known yet")
+	s.w.frame(reviewExecStarted("exec-1", "review-1"))
+	in := s.w.expect(methodTurnInterrupt)
+	if in.Params["turnId"] != "exec-1" {
+		t.Fatalf("the interrupt of a review: %s", in.raw)
+	}
+	// Codex refuses it; another interrupt names the execution at once.
+	s.w.frame(`{"id":` + string(in.ID) + `,"error":{"code":-32600,"message":"no"}}`)
+	done := make(chan error, 1)
+	go func() { done <- s.Interrupt(ctx, false) }()
+	in = s.w.expect(methodTurnInterrupt)
+	if in.Params["turnId"] != "exec-1" {
+		t.Fatalf("the second interrupt of a review: %s", in.raw)
+	}
+	s.w.answer(in, `{}`)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	s.w.frame(turnCompletedNote("review-1", "interrupted"))
+	evs := s.until("the review's end", endedTurn)
+	if e := evs[len(evs)-1].Turn; e.ID != "review-1" || e.Status != harness.TurnInterrupted {
+		t.Fatalf("the review ended as %+v", e)
+	}
+
+	// A turn/started that comes before the answer begins the review's turn
+	// under its root, once.
+	m, ch = s.review()
+	s.w.frame(reviewExecStarted("exec-2", "review-2"))
+	s.w.answer(m, reviewAnswer("review-2"))
+	if r := <-ch; r.err != nil || r.ref != "review-2" {
+		t.Fatalf("Review = %q, %v; want review-2", r.ref, r.err)
+	}
+	go func() { done <- s.Interrupt(ctx, false) }()
+	if in := s.w.expect(methodTurnInterrupt); in.Params["turnId"] != "exec-2" {
+		t.Fatalf("the interrupt of a review begun by turn/started: %s", in.raw)
+	} else {
+		s.w.answer(in, `{}`)
+	}
+	<-done
+	s.w.frame(turnCompletedNote("review-2", "interrupted"))
+	evs = s.until("the second review's end", endedTurn)
+	var turns []harness.Turn
+	for _, ev := range evs {
+		if ev.Turn != nil {
+			turns = append(turns, *ev.Turn)
+		}
+	}
+	if len(turns) != 2 || turns[0].ID != "review-2" || turns[0].Ref != "review-2" || turns[1].ID != "review-2" {
+		t.Fatalf("the second review's turn events: %+v", turns)
+	}
+}
+
+func TestAStartAnsweredWithoutATurnLeavesNoTurnStarting(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+	// A call the driver should not wait on fails the test instead of
+	// hanging it.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	m, ch := s.review()
+	held, err := s.Send(ctx, harness.Input{Text: "held behind the review", Delivery: harness.Queue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.w.answer(m, `null`)
+	if r := <-ch; r.err == nil {
+		t.Fatalf("a review answered without a turn = %q", r.ref)
+	}
+	// The held message goes on, and once it has ended a review starts.
+	next := s.w.expect(methodTurnStart)
+	if lineText(t, next.raw) != "held behind the review" {
+		t.Fatalf("after the empty answer the driver wrote %s", next.raw)
+	}
+	s.w.answer(next, `{"turn":{"id":"turn-1","status":"inProgress","error":null,"durationMs":null}}`)
+	if evs := s.until("the held message's turn", func(ev harness.Event) bool { return ev.Turn != nil }); evs[len(evs)-1].Turn.Ref != held {
+		t.Fatalf("the held message's turn: %+v", evs[len(evs)-1].Turn)
+	}
+	s.w.frame(turnCompletedNote("turn-1", "completed"))
+	s.until("the turn's end", endedTurn)
+	m, ch = s.review()
+	s.w.answer(m, `{"reviewThreadId":"`+threadID+`"}`)
+	if r := <-ch; r.err == nil {
+		t.Fatalf("a review answered without a turn id = %q", r.ref)
+	}
+
+	// turn/start alike: the message after it starts at once.
+	type sent struct {
+		ref harness.TurnRef
+		err error
+	}
+	sc := make(chan sent, 1)
+	go func() {
+		ref, err := s.Send(ctx, harness.Input{Text: "first"})
+		sc <- sent{ref, err}
+	}()
+	first := s.w.expect(methodTurnStart)
+	second, err := s.Send(ctx, harness.Input{Text: "second", Delivery: harness.Queue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.w.answer(first, `{}`)
+	if r := <-sc; r.err == nil {
+		t.Fatalf("a turn/start answered without a turn = %q", r.ref)
+	}
+	m2 := s.w.expect(methodTurnStart)
+	if lineText(t, m2.raw) != "second" {
+		t.Fatalf("after the empty turn/start answer the driver wrote %s", m2.raw)
+	}
+	s.w.answer(m2, `{"turn":{"id":"turn-2","status":"inProgress","error":null,"durationMs":null}}`)
+	if evs := s.until("the second message's turn", func(ev harness.Event) bool { return ev.Turn != nil }); evs[len(evs)-1].Turn.Ref != second {
+		t.Fatalf("the second message's turn: %+v", evs[len(evs)-1].Turn)
+	}
+}
+
+func TestEachReviewTargetGoesOnTheWireAsTheSchemaSpellsIt(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+	ctx := context.Background()
+	schema := newChecker(t, "testdata/schema/"+TestedVersion)
+	file := "v2/ReviewStartParams.json"
+	for i, c := range []struct {
+		target harness.ReviewTarget
+		want   string
+	}{
+		{harness.ReviewTarget{Kind: harness.ReviewBase, Branch: "main"}, `{"threadId":"thread-1","target":{"type":"baseBranch","branch":"main"},"delivery":"inline"}`},
+		{harness.ReviewTarget{Kind: harness.ReviewUncommitted}, `{"threadId":"thread-1","target":{"type":"uncommittedChanges"},"delivery":"inline"}`},
+		{harness.ReviewTarget{Kind: harness.ReviewCustom, Instructions: "Look at the locking."}, `{"threadId":"thread-1","target":{"type":"custom","instructions":"Look at the locking."},"delivery":"inline"}`},
+	} {
+		turn := fmt.Sprintf("review-%d", i)
+		ch := make(chan reviewed, 1)
+		go func() {
+			ref, err := s.Review(ctx, c.target)
+			ch <- reviewed{ref, err}
+		}()
+		m := s.w.expect(methodReviewStart)
+		var line struct {
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.Unmarshal([]byte(m.raw), &line); err != nil || string(line.Params) != c.want {
+			t.Fatalf("review/start of %+v\n got %s\nwant %s", c.target, line.Params, c.want)
+		}
+		var params any
+		json.Unmarshal(line.Params, &params)
+		schema.validate(file, "", schema.root(file), params, fmt.Sprintf("the params of %s", c.target.Kind))
+
+		// Codex has started the review's turn; another review, like a
+		// message sent now, has to wait for it.
+		s.w.answer(m, `{"turn":{"id":"`+turn+`","status":"inProgress","error":null,"durationMs":null},"reviewThreadId":"thread-1"}`)
+		if r := <-ch; r.err != nil || string(r.ref) != turn {
+			t.Fatalf("Review(%+v) = %q, %v; want the turn %s", c.target, r.ref, r.err, turn)
+		}
+		if _, err := s.Review(ctx, c.target); err == nil {
+			t.Fatal("a review started while one ran")
+		}
+		s.w.frame(turnCompletedNote(turn, "completed"))
+		s.until("the review's end", endedTurn)
+	}
+	for _, e := range schema.errs {
+		t.Error(e)
+	}
+	if _, err := s.Review(ctx, harness.ReviewTarget{Kind: harness.ReviewBase}); err == nil {
+		t.Fatal("a base review without a branch was sent")
+	}
+	s.w.quiet(30*time.Millisecond, "a refused target")
+}
+
+func TestACodexWithoutReviewStartAnswersUnsupported(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+	ctx := context.Background()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Review(ctx, harness.ReviewTarget{Kind: harness.ReviewUncommitted})
+		done <- err
+	}()
+	m := s.w.expect(methodReviewStart)
+	s.w.frame(`{"id":` + string(m.ID) + `,"error":{"code":-32601,"message":"method not found: review/start"}}`)
+	err := <-done
+	var rerr *RPCError
+	if !errors.Is(err, errors.ErrUnsupported) || !errors.As(err, &rerr) || rerr.Method != methodReviewStart {
+		t.Fatalf("Review on a Codex without review/start = %v", err)
+	}
+	// The refusal left no turn starting: a message starts at once.
+	s.start("then just look", turnOne)
+
+	// Another error is the RPC error alone.
+	s.w.frame(turnCompletedNote(turnOne, "completed"))
+	s.until("the turn's end", endedTurn)
+	go func() {
+		_, err := s.Review(ctx, harness.ReviewTarget{Kind: harness.ReviewUncommitted})
+		done <- err
+	}()
+	m = s.w.expect(methodReviewStart)
+	s.w.frame(`{"id":` + string(m.ID) + `,"error":{"code":-32600,"message":"not a git repository"}}`)
+	if err := <-done; errors.Is(err, errors.ErrUnsupported) || !errors.As(err, &rerr) {
+		t.Fatalf("a review Codex refused otherwise = %v", err)
+	}
 }

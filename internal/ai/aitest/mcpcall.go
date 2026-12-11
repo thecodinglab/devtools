@@ -36,9 +36,23 @@ import (
 // result a call binds, and the one expect is held to, is the call's
 // structuredContent, or its text as a JSON string when it has none;
 // expect is matched with MatchSubset, so it names only what the scenario
-// is about. A result marked isError, a JSON-RPC error and a result that
-// does not match fail the fake, into its log, as every other surprise
-// does.
+// is about, and its "$<as>" strings are replaced first as those of the
+// arguments are. A result marked isError, a JSON-RPC error and a result
+// that does not match fail the fake, into its log, as every other surprise
+// does. The one exception is a directive with "error" in place of as and
+// expect: the call must then be refused, a result marked isError whose
+// text holds that text, and anything else fails the fake.
+//
+//	# {"mcp":{"tool":"conversation_send","arguments":{"ref":{"source":"devtools","id":"c-x"},"text":"hi","delivery":"queue"}},"error":"is not one of them"}
+//
+// The results bound with as also reach the frames: in a > or < line of
+// fake-claude, "${<as>}" or "${<as>.<path>}" inside a string is replaced
+// by the value it refers to, a string as it is and any other value as its
+// JSON (interpolate), before a > line is matched and before a < line is
+// written, so that a scenario can expect a message that names an id a tool
+// returned, and echo it as claude does. A reference to a name no call
+// bound is left as it is, and a > line then fails to match with the
+// reference in sight.
 //
 // Only fake-claude knows the directive: it finds the server in the
 // --mcp-config files on its argv, as claude does, each read to at most
@@ -103,6 +117,10 @@ type ToolCall struct {
 	// Expect is what the result must hold (MatchSubset); nil checks
 	// nothing.
 	Expect json.RawMessage
+	// Error, when it is not "", is a text the call's refusal must hold:
+	// the call must fail with a result marked isError. It never goes with
+	// As or Expect.
+	Error string
 }
 
 // asForm is the form of the name a result is bound to.
@@ -140,6 +158,14 @@ func parseToolCall(m map[string]json.RawMessage) (*ToolCall, error) {
 	}
 	if raw, ok := m["expect"]; ok {
 		c.Expect = raw
+	}
+	if raw, ok := m["error"]; ok {
+		if err := json.Unmarshal(raw, &c.Error); err != nil || c.Error == "" {
+			return nil, fmt.Errorf("error is not the non-empty text the refusal must hold: %s", raw)
+		}
+		if c.As != "" || c.Expect != nil {
+			return nil, errors.New("error goes with neither as nor expect: a refused call has no result")
+		}
 	}
 	return c, nil
 }
@@ -179,36 +205,7 @@ func substitute(args json.RawMessage, bound map[string]json.RawMessage) (json.Ra
 			if sm == nil {
 				return x, nil
 			}
-			raw, ok := bound[sm[1]]
-			if !ok {
-				return nil, fmt.Errorf("%s: no call before it is bound as %q", x, sm[1])
-			}
-			r, err := decodeAny(raw)
-			if err != nil {
-				return nil, err
-			}
-			if sm[2] == "" {
-				return r, nil
-			}
-			for _, step := range strings.Split(sm[2][1:], ".") {
-				switch c := r.(type) {
-				case map[string]any:
-					e, ok := c[step]
-					if !ok {
-						return nil, fmt.Errorf("%s: the result of %s has no key %q", x, sm[1], step)
-					}
-					r = e
-				case []any:
-					i, err := strconv.Atoi(step)
-					if err != nil || i < 0 || i >= len(c) {
-						return nil, fmt.Errorf("%s: the result of %s has no element %q", x, sm[1], step)
-					}
-					r = c[i]
-				default:
-					return nil, fmt.Errorf("%s: the result of %s has nothing under %q", x, sm[1], step)
-				}
-			}
-			return r, nil
+			return lookupBound(x, sm[1], sm[2], bound)
 		}
 		return v, nil
 	}
@@ -217,6 +214,96 @@ func substitute(args json.RawMessage, bound map[string]json.RawMessage) (json.Ra
 		return nil, err
 	}
 	return json.Marshal(out)
+}
+
+// lookupBound returns the value the reference ref names: the result bound
+// as name, or the value at path (".<key or index>..." or "") in it.
+func lookupBound(ref, name, path string, bound map[string]json.RawMessage) (any, error) {
+	raw, ok := bound[name]
+	if !ok {
+		return nil, fmt.Errorf("%s: no call before it is bound as %q", ref, name)
+	}
+	r, err := decodeAny(raw)
+	if err != nil {
+		return nil, err
+	}
+	if path == "" {
+		return r, nil
+	}
+	for _, step := range strings.Split(path[1:], ".") {
+		switch c := r.(type) {
+		case map[string]any:
+			e, ok := c[step]
+			if !ok {
+				return nil, fmt.Errorf("%s: the result of %s has no key %q", ref, name, step)
+			}
+			r = e
+		case []any:
+			i, err := strconv.Atoi(step)
+			if err != nil || i < 0 || i >= len(c) {
+				return nil, fmt.Errorf("%s: the result of %s has no element %q", ref, name, step)
+			}
+			r = c[i]
+		default:
+			return nil, fmt.Errorf("%s: the result of %s has nothing under %q", ref, name, step)
+		}
+	}
+	return r, nil
+}
+
+// inlineForm is a reference to a bound result inside a string of a client
+// line: "${<as>}" or "${<as>.<path>}", the path without a closing brace.
+var inlineForm = regexp.MustCompile(`\$\{([a-z][a-z0-9_]*)((?:\.[^.{}]+)*)\}`)
+
+// interpolate returns the client line line with every reference of
+// inlineForm inside its strings replaced by the value it names among
+// bound: a string as it is, any other value as its JSON. A reference to a
+// name bound to nothing, or to a path its result does not have, is left
+// as it is. A line without a reference, or before any call was bound, is
+// returned unchanged.
+func interpolate(line string, bound map[string]json.RawMessage) (string, error) {
+	if len(bound) == 0 || !inlineForm.MatchString(line) {
+		return line, nil
+	}
+	v, err := decodeAny([]byte(line))
+	if err != nil {
+		return "", err
+	}
+	var walk func(v any) any
+	walk = func(v any) any {
+		switch x := v.(type) {
+		case map[string]any:
+			for k, e := range x {
+				x[k] = walk(e)
+			}
+		case []any:
+			for i, e := range x {
+				x[i] = walk(e)
+			}
+		case string:
+			return inlineForm.ReplaceAllStringFunc(x, func(ref string) string {
+				sm := inlineForm.FindStringSubmatch(ref)
+				r, err := lookupBound(ref, sm[1], sm[2], bound)
+				if err != nil {
+					return ref
+				}
+				if s, ok := r.(string); ok {
+					return s
+				}
+				b, err := json.Marshal(r)
+				if err != nil {
+					return ref
+				}
+				return string(b)
+			})
+		}
+		return v
+	}
+	b, err := json.Marshal(walk(v))
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 // decodeAny decodes one JSON value, its numbers kept as they are written.
@@ -249,13 +336,25 @@ func (f *fake) callTool(tr *Transcript, l Line) (int, bool) {
 	if err != nil {
 		return f.fail("%s:%d: calling %s of %s: %v", tr.Name, l.N, c.Tool, c.Server, err), true
 	}
-	if res.isError {
+	switch {
+	case c.Error != "" && !res.isError:
+		return f.fail("%s:%d: the tool %s was not refused, which the directive expects (%q): %s",
+			tr.Name, l.N, c.Tool, c.Error, res.value), true
+	case c.Error != "" && !strings.Contains(res.text, c.Error):
+		return f.fail("%s:%d: the refusal of %s does not say %q: %s", tr.Name, l.N, c.Tool, c.Error, res.text), true
+	case c.Error != "":
+		return 0, false
+	case res.isError:
 		return f.fail("%s:%d: the tool %s failed: %s", tr.Name, l.N, c.Tool, res.text), true
 	}
 	if c.Expect != nil {
-		if err := NewBinder().MatchSubset(c.Expect, res.value); err != nil {
+		expect, err := substitute(c.Expect, f.bound)
+		if err != nil {
+			return f.fail("%s:%d: the expect of %s: %v", tr.Name, l.N, c.Tool, err), true
+		}
+		if err := NewBinder().MatchSubset(expect, res.value); err != nil {
 			return f.fail("%s:%d: the result of %s does not match expect: %v\n  want %s\n  got  %s",
-				tr.Name, l.N, c.Tool, err, c.Expect, res.value), true
+				tr.Name, l.N, c.Tool, err, expect, res.value), true
 		}
 	}
 	if c.As != "" {
