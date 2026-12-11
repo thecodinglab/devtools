@@ -22,7 +22,7 @@ func TestMain(m *testing.M) {
 var paletteTheme = ui.Theme{}
 
 // truecolorTheme is the truecolor tier: a dark terminal that reported
-// 24-bit colour and a config with three colour tokens.
+// 24-bit colour and a config with five colour tokens.
 func truecolorTheme(t testing.TB) ui.Theme {
 	t.Helper()
 	th, err := ui.NewTheme(ui.ThemeOptions{
@@ -31,6 +31,7 @@ func truecolorTheme(t testing.TB) ui.Theme {
 			{Name: "muted", Light: 0x5f6368, Dark: 0x9aa0a6},
 			{Name: "warning", Light: 0xb06000, Dark: 0xf9ab00},
 			{Name: "raised", Light: 0xf1f3f4, Dark: 0x30323a},
+			{Name: "selection", Light: 0xc8d7f5, Dark: 0x264f78},
 		},
 		Dark: true, Known: true, Colors: 1 << 24, UTF8: true,
 	})

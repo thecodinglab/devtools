@@ -62,6 +62,24 @@ type Painter struct {
 	modals    []modalSave
 	hover     string
 	animating bool
+
+	// roots are the boxes of the last frame, the tree and the overlays,
+	// for the selection and the marks to find their elements in.
+	roots []frameRoot
+	// path is the place of the box being painted: its layer, then the
+	// index of every box on the way down (the item index in a scroll
+	// view), the order the selection compares places in.
+	path []int
+	sel  selection
+	drag drag
+}
+
+// frameRoot is a laid-out root of the last frame: the tree (layer 0) or an
+// overlay (layer i), at r on the screen.
+type frameRoot struct {
+	b     *Box
+	r     screen.Rect
+	layer int
 }
 
 // NewPainter returns a painter drawing with theme t.
@@ -79,11 +97,12 @@ func (p *Painter) Animating() bool { return p.animating }
 // what it painted.
 func (p *Painter) Frame(c *screen.Canvas, root *Element, overlays ...Overlay) {
 	p.hits, p.layers, p.ring, p.animating = p.hits[:0], p.layers[:0], p.ring[:0], false
+	clear(p.roots)
+	p.roots = p.roots[:0]
 	w, h := c.Size()
 	full := screen.Rect{W: w, H: h}
 	if root != nil {
-		b := p.layout(root, w, h)
-		p.paintBox(c, b, 0, 0, full, 0, screen.Style{})
+		p.roots = append(p.roots, frameRoot{b: p.layout(root, w, h), r: full})
 	}
 	for i, o := range overlays {
 		if o.El == nil {
@@ -91,7 +110,18 @@ func (p *Painter) Frame(c *screen.Canvas, root *Element, overlays ...Overlay) {
 		}
 		r, b := p.placeOverlay(o, w, h)
 		p.layers = append(p.layers, layer{key: o.El.Key, r: r, modal: o.Modal, n: i + 1})
-		p.paintBox(c.Sub(r), b, r.X, r.Y, intersect(r, full), i+1, screen.Style{})
+		p.roots = append(p.roots, frameRoot{b: b, r: r, layer: i + 1})
+	}
+	// the selection is found in the boxes of this frame before they are
+	// painted: its ends are anchored by key, not by where they were
+	p.resolveSelection()
+	for _, fr := range p.roots {
+		p.path = append(p.path[:0], fr.layer)
+		if fr.layer == 0 {
+			p.paintBox(c, fr.b, 0, 0, full, 0, screen.Style{})
+		} else {
+			p.paintBox(c.Sub(fr.r), fr.b, fr.r.X, fr.r.Y, intersect(fr.r, full), fr.layer, screen.Style{})
+		}
 	}
 	p.settleFocus()
 	p.cache.sweep()
@@ -151,14 +181,37 @@ func (p *Painter) paintBox(c *screen.Canvas, b *Box, ax, ay int, clip screen.Rec
 	in := e.insets()
 	content := screen.Rect{X: in.Left, Y: in.Top, W: max(b.w-in.Left-in.Right, 0), H: max(b.h-in.Top-in.Bottom, 0)}
 	ry0, ry1 := max(y0, inner.Y), min(y1, inner.Y+inner.H)
+	// a capped panel shows its content from row off, and keeps the last
+	// column of the content for its indicator
+	off, ind := 0, indicator{x: -1}
+	if e.capped() {
+		off = e.Panel.settle(b.content, content.H)
+		ind = panelIndicator(b, content, off)
+	}
 
 	switch {
-	case e.Scroll == nil && (e.Stream != nil || len(e.Spans) > 0):
+	case e.isText():
+		tx1 := content.X + content.W
+		if ind.x >= 0 {
+			tx1 = ind.x
+		}
+		var ts textStyle
+		styled := p.textStyles(b, &ts)
 		for y := ry0; y < ry1; y++ {
 			x := inner.X
-			if li := y - content.Y; li >= 0 && li < len(b.lines) && y < content.Y+content.H && content.W > 0 {
+			inContent := y >= content.Y && y < content.Y+content.H && content.W > 0
+			if li := y - content.Y + off; inContent && li >= 0 && li < len(b.lines) {
 				fillRow(c, x, content.X, y, g)
-				x = p.drawLine(c, content.X, y, content.X+content.W, b.lines[li], g)
+				if styled {
+					x = p.drawStyledLine(c, content.X, y, tx1, b.lines[li], g, &ts)
+				} else {
+					x = p.drawLine(c, content.X, y, tx1, b.lines[li], g)
+				}
+			}
+			if ind.x >= 0 && inContent {
+				fillRow(c, x, ind.x, y, g)
+				p.drawIndicator(c, ind, y, g)
+				x = ind.x + panelGutter
 			}
 			fillRow(c, x, inner.X+inner.W, y, g)
 		}
@@ -174,13 +227,35 @@ func (p *Painter) paintBox(c *screen.Canvas, b *Box, ax, ay int, clip screen.Rec
 		// whose top is above the view does not reach into the border
 		cc := c.Sub(content)
 		cclip := intersect(vis, screen.Rect{X: ax + content.X, Y: ay + content.Y, W: content.W, H: content.H})
-		for _, k := range b.kids {
+		kids := b.kids
+		if e.capped() {
+			// the kids moved up by the window's offset, and the
+			// indicator's column as one more, so no cell is written twice
+			kids = make([]kid, len(b.kids), len(b.kids)+1)
+			for i, k := range b.kids {
+				kids[i] = kid{b: k.b, x: k.x, y: k.y - off}
+			}
+		}
+		depth := len(p.path)
+		for i, k := range kids {
 			kr := k.rect()
 			kr.X -= content.X
 			kr.Y -= content.Y
+			idx := i
+			if b.items != nil {
+				idx = b.items[i]
+			}
+			p.path = append(p.path[:depth], idx)
 			p.paintBox(cc.Sub(kr), k.b, ax+k.x, ay+k.y, cclip, layer, g)
 		}
-		fillExcept(c, inner, content, b.kids, ry0, ry1, g)
+		p.path = p.path[:depth]
+		if ind.x >= 0 {
+			kids = append(kids, kid{b: &Box{w: panelGutter, h: content.H}, x: ind.x, y: content.Y})
+			for y := max(ry0, content.Y); y < min(ry1, content.Y+content.H); y++ {
+				p.drawIndicator(c, ind, y, g)
+			}
+		}
+		fillExcept(c, inner, content, kids, ry0, ry1, g)
 	}
 }
 
@@ -225,6 +300,8 @@ func DrawText(c *screen.Canvas, x, y, maxX int, s string, st screen.Style, mode2
 		if x+w > maxX {
 			break
 		}
+		// drawCluster's body, written out: this loop draws every cell of
+		// text and a call per cluster costs the frame several per cent
 		if !utf8.ValidString(cl) || (!mode2027 && len(cl) > 1 && disagrees(cl, w)) {
 			c.Set(x, y, screen.Cell{S: replacement, W: 1, Style: st})
 			for k := 1; k < w; k++ {
@@ -236,6 +313,19 @@ func DrawText(c *screen.Canvas, x, y, maxX int, s string, st screen.Style, mode2
 		x += w
 	}
 	return x
+}
+
+// drawCluster draws cluster cl, w cells wide, at x, y in style st, as
+// DrawText does; the styled lines of a selection or marks draw with it.
+func drawCluster(c *screen.Canvas, x, y int, cl string, w int, st screen.Style, mode2027 bool) {
+	if !utf8.ValidString(cl) || (!mode2027 && len(cl) > 1 && disagrees(cl, w)) {
+		c.Set(x, y, screen.Cell{S: replacement, W: 1, Style: st})
+		for k := 1; k < w; k++ {
+			c.Set(x+k, y, screen.Cell{S: " ", W: 1, Style: st})
+		}
+		return
+	}
+	c.Set(x, y, screen.Cell{S: cl, W: uint8(w), Style: st})
 }
 
 // disagrees reports whether WcWidth gives cluster cl another width than w,

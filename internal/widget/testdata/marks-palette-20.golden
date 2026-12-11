@@ -1,0 +1,16 @@
+size 20x8 cursor 0,0 hidden
+search: needle|
+find the needle in|
+the haystack,|
+another needle here,|
+and a third needle|
+that is long enough|
+to wrap:|
+needle-needle|
+styles
+1 9 6 reverse p3
+3 0 8 bold
+3 8 6 bold reverse p4
+4 12 6 reverse p3
+7 0 6 reverse p3
+7 7 6 reverse p3

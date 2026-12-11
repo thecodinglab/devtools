@@ -1,0 +1,58 @@
+size 160x48 cursor 0,0 hidden
+|
+ › Write a parser for the config format.|
+|
+ ● Reading the format first.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+  ▸ steered Keep the old parser as a fallback.|
+  ○ queued  Then add tests for every error the parser reports, with the line and the column of each, and a table of the cases so that a new case is one line.|
+  ○ queued  Commit it.|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.                                                                                     │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
+ ● working · Claude Code · claude-opus-5-5 · high effort                           ──────── 21% context · 12.3k tokens · $0.42 · 2 queued · devtools/feature-ai|
+styles
+41 2 1 p4
+41 4 7 p4
+45 2 1 p4
+47 1 9 p4
+47 13 11 bold
+47 83 2 p4
+47 129 8 p3
+47 140 19 p8

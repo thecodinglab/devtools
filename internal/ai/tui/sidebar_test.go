@@ -18,6 +18,7 @@ import (
 	"devtools/internal/ai/store"
 	"devtools/internal/config"
 	"devtools/internal/ui"
+	"devtools/internal/widget"
 )
 
 // The children of the tests: one working, one waiting on a question, one
@@ -957,5 +958,146 @@ func TestAChildShownInPlaceListsAndOpensItsOwnChildren(t *testing.T) {
 	}
 	if m.child != nil {
 		t.Fatal("B's late attach changed the view")
+	}
+}
+
+// clipboardThrough is clipboardOf of a parent's command whose messages may
+// be those of its child: each is handed back to the parent, as its program
+// would, and the copy is looked for in what the parent makes of them.
+func clipboardThrough(t *testing.T, m *Model, cmd tea.Cmd) (string, bool) {
+	t.Helper()
+	if s, ok := clipboardOf(t, cmd); ok {
+		return s, true
+	}
+	if cmd == nil {
+		return "", false
+	}
+	switch msg := cmd().(type) {
+	case tea.BatchMsg:
+		for _, c := range msg {
+			if s, ok := clipboardThrough(t, m, c); ok {
+				return s, true
+			}
+		}
+	case childMsg:
+		_, next := m.Update(msg)
+		return clipboardThrough(t, m, next)
+	}
+	return "", false
+}
+
+// showSecondChild opens the second of the rig's children, which said
+// one thing, in place.
+func showSecondChild(t *testing.T, r *attachRig) *Model {
+	t.Helper()
+	m := r.m
+	kid := r.kids[someChildren[1].ID]
+	userSaid(kid.Conversation, "u1", "Write the release notes.")
+	press(t, m, keyCtrlT)
+	press(t, m, keyDown)
+	press(t, m, keyEnter)
+	if m.child == nil {
+		t.Fatalf("the child is not shown:\n%s", screenText(m))
+	}
+	feedChild(m)
+	return m.child.m
+}
+
+func TestACopyInAChildReachesTheClipboard(t *testing.T) {
+	r := newAttachRig(t)
+	m := r.m
+	cm := showSecondChild(t, r)
+	keyAltUp := tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt}
+	press(t, m, keyAltUp)
+	if !cm.lines.on {
+		t.Fatal("alt+up did not put the line cursor in the child")
+	}
+	_, cmd := m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if got, ok := clipboardThrough(t, m, cmd); !ok || got != "Write the release notes." {
+		t.Fatalf("y in the child copied %q (%v)", got, ok)
+	}
+	// So does a drag.
+	x, y := cellOf(t, cm, "release notes.")
+	mouse(m, widget.Press, x, y)
+	mouse(m, widget.Motion, x+6, y)
+	_, cmd = m.Update(tea.MouseReleaseMsg(tea.Mouse{X: x + 6, Y: y, Button: tea.MouseLeft}))
+	if got, ok := clipboardThrough(t, m, cmd); !ok || got != "release" {
+		t.Fatalf("a drag in the child copied %q (%v)", got, ok)
+	}
+	// A copy of a child the parent left since is not made.
+	press(t, m, keyAltUp)
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
+	if cmd == nil {
+		t.Fatal("y in the child made no command")
+	}
+	msg := cmd()
+	press(t, m, keyEsc) // the line cursor
+	press(t, m, keyEsc) // the child
+	if m.child != nil {
+		t.Fatal("esc did not leave the child")
+	}
+	if got, ok := clipboardThrough(t, m, func() tea.Msg { return msg }); ok {
+		t.Fatalf("a copy of a child left since reached the clipboard: %q", got)
+	}
+}
+
+func TestEscInAChildClosesItsSearchAndItsLineCursorFirst(t *testing.T) {
+	r := newAttachRig(t)
+	m := r.m
+	cm := showSecondChild(t, r)
+	press(t, m, keyCtrlR)
+	if cm.find == nil {
+		t.Fatal("ctrl+r did not open the child's search")
+	}
+	press(t, m, keyEsc)
+	if m.child == nil || cm.find != nil {
+		t.Fatalf("esc with the child's search open: the child shown %v, its search open %v", m.child != nil, cm.find != nil)
+	}
+	press(t, m, tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
+	if !cm.lines.on {
+		t.Fatal("alt+up did not put the line cursor in the child")
+	}
+	press(t, m, keyEsc)
+	if m.child == nil || cm.lines.on {
+		t.Fatalf("esc with the child's line cursor: the child shown %v, the cursor on %v", m.child != nil, cm.lines.on)
+	}
+	// ctrl+c with the search open closes the search too.
+	press(t, m, keyCtrlR)
+	press(t, m, tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
+	if m.child == nil || cm.find != nil {
+		t.Fatalf("ctrl+c with the child's search open: the child shown %v, its search open %v", m.child != nil, cm.find != nil)
+	}
+	// So does the palette of the child's composer.
+	typeText(t, m, "/")
+	if cm.pal == nil {
+		t.Fatal("/ did not open the child's palette")
+	}
+	press(t, m, keyEsc)
+	if m.child == nil || cm.pal != nil {
+		t.Fatalf("esc with the child's palette open: the child shown %v, its palette open %v", m.child != nil, cm.pal != nil)
+	}
+	cm.comp.Reset()
+	press(t, m, keyEsc)
+	if m.child != nil {
+		t.Fatal("esc with nothing open in the child did not leave it")
+	}
+}
+
+func TestEscInAChildClosesItsModelPickerBeforeLeavingIt(t *testing.T) {
+	r := newAttachRig(t)
+	m := r.m
+	cm := showSecondChild(t, r)
+	typeText(t, m, "/model")
+	press(t, m, keyEnter)
+	if cm.models == nil {
+		t.Fatalf("/model did not open the child's model picker:\n%s", screenText(m))
+	}
+	press(t, m, keyEsc)
+	if m.child == nil || cm.models != nil {
+		t.Fatalf("esc with the child's model picker open: the child shown %v, its picker open %v", m.child != nil, cm.models != nil)
+	}
+	press(t, m, keyEsc)
+	if m.child != nil {
+		t.Fatal("esc with nothing open in the child did not leave it")
 	}
 }

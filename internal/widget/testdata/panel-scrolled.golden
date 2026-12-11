@@ -1,0 +1,14 @@
+size 12x8 cursor 0,0 hidden
+header|
+line 4     │|
+line 5     │|
+line 6     │|
+line 7     │|
+footer|
+|
+|
+styles
+1 11 1 p8
+2 11 1 bold p4
+3 11 1 p8
+4 11 1 p8

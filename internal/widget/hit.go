@@ -3,7 +3,7 @@ package widget
 import "devtools/internal/screen"
 
 // The hit map: the rectangles of the last frame's elements with a Key, and
-// of its scroll views, in the order they were painted. A parent is painted
+// of its scroll views and capped panels, in the order they were painted. A parent is painted
 // before its children and the tree before the overlays, so the last entry
 // that holds a cell is the innermost, topmost element there. Only the part
 // of an element that was on screen holds cells: an item of a scroll view
@@ -18,15 +18,20 @@ type hit struct {
 	vis    screen.Rect // the part of it that was shown
 	layer  int
 	scroll *Scroll
+	panel  *Panel // a capped panel
 }
 
 // record adds e, painted at r and shown in vis, to the hit map and, when it
 // is focusable, to the focus ring.
 func (p *Painter) record(e *Element, r, vis screen.Rect, layer int) {
-	if e.Key == "" && e.Scroll == nil {
+	var pn *Panel
+	if e.capped() {
+		pn = e.Panel
+	}
+	if e.Key == "" && e.Scroll == nil && pn == nil {
 		return
 	}
-	p.hits = append(p.hits, hit{key: e.Key, r: r, vis: vis, layer: layer, scroll: e.Scroll})
+	p.hits = append(p.hits, hit{key: e.Key, r: r, vis: vis, layer: layer, scroll: e.Scroll, panel: pn})
 	if e.Focusable && e.Key != "" {
 		p.ring = append(p.ring, ringEntry{key: e.Key, layer: layer})
 	}

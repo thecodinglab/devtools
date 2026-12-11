@@ -1,0 +1,26 @@
+size 20x11 cursor 0,0 hidden
+╭─ output ─────────╮|
+│$ step 12 of the ││|
+│build writes a   ││|
+│line that wraps  ││|
+│on a narrow      ││|
+│screen           ││|
+╰──────────────────╯|
+ child 1          │|
+ child 2          │|
+ child 3          │|
+a short output|
+styles
+1 1 16 p3
+1 18 1 p8
+2 1 14 p3
+2 18 1 p8
+3 1 15 p3
+3 18 1 p8
+4 1 11 p3
+4 18 1 p8
+5 1 6 p3
+5 18 1 bold p4
+7 18 1 bold p4
+8 18 1 p8
+9 18 1 p8

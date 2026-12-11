@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -934,5 +936,315 @@ func TestAiCancelGivesUpAWaitingSwitchAndTheConnectionGoesOn(t *testing.T) {
 	}
 	if _, err := cl.State(ctx); err != nil {
 		t.Fatalf("the connection after the cancel: %v", err)
+	}
+}
+
+func TestARemoteViewSetsTheModelCompactsAndCompletesThroughTheEndpoint(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	claude := f.claude.Started()[0]
+	claude.SetComplete(func(prefix string) []string { return []string{prefix + "a.go", prefix + "b\x1b.go"} })
+	r := dialRemote(t, h)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := r.SetModel(ctx, "claude-opus-5-5", "high"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Compact(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Command(ctx, "review", "main"); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := r.Complete(ctx, "internal/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(paths, []string{"internal/a.go", "internal/b.go"}) {
+		t.Fatalf("Complete = %q", paths)
+	}
+	var got []harness.Call
+	for _, c := range claude.Calls() {
+		if c.Method != harness.CallSend {
+			got = append(got, c)
+		}
+	}
+	want := []harness.Call{
+		{Method: harness.CallSetModel, Model: "claude-opus-5-5", Effort: "high"},
+		{Method: harness.CallCompact},
+		{Method: harness.CallCommand, Name: "review", Args: "main"},
+		{Method: harness.CallComplete, Prefix: "internal/"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("claude got %+v, want %+v", got, want)
+	}
+}
+
+func TestAnUnsupportedCallStaysUnsupportedAcrossTheWire(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	claude := f.claude.Started()[0]
+	r := dialRemote(t, h)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	claude.FailNext(harness.CallComplete, fmt.Errorf("claude: completing files: %w", errors.ErrUnsupported))
+	_, err := r.Complete(ctx, "x")
+	if !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("an unsupported Complete over the wire = %v, want errors.ErrUnsupported", err)
+	}
+	var we *wire.Error
+	if !errors.As(err, &we) || we.Code != wire.CodeNotOffered || !strings.Contains(we.Text, "completing files") {
+		t.Fatalf("an unsupported Complete is not the host's err of code %s: %v", wire.CodeNotOffered, err)
+	}
+	// A failure stays a failure.
+	claude.FailNext(harness.CallCommand, errors.New("claude: the command failed"))
+	if err := r.Command(ctx, "review", ""); err == nil || errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("a failed Command over the wire = %v", err)
+	}
+	// The connection goes on.
+	if err := r.Compact(ctx); err != nil {
+		t.Fatalf("a Compact after the refusals = %v", err)
+	}
+}
+
+// rawView connects to h and says hello as a view, for a test that writes
+// the requests itself; the connection closes when the test ends.
+func rawView(t *testing.T, h *Host) net.Conn {
+	t.Helper()
+	c, err := net.Dial("unix", h.Socket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if err := proto.WriteMsg(c, proto.Request(1, wire.Hello{Version: wire.Version, Role: wire.RoleView})); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := proto.ReadMsg(c); err != nil || m.T != proto.TypeOK {
+		t.Fatalf("ai.hello = %+v, %v", m, err)
+	}
+	return c
+}
+
+// rawReplies reads n replies from c, within ten seconds, by their ids.
+func rawReplies(t *testing.T, c net.Conn, n int) map[uint64]proto.Msg {
+	t.Helper()
+	c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	defer c.SetReadDeadline(time.Time{})
+	out := map[uint64]proto.Msg{}
+	for len(out) < n {
+		m, err := proto.ReadMsg(c)
+		if err != nil {
+			t.Fatalf("after the replies %v: %v", slices.Sorted(maps.Keys(out)), err)
+		}
+		out[m.ID] = m
+	}
+	return out
+}
+
+func TestAiCancelGivesUpACompleteThatWaitsForASwitch(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	ctx := context.Background()
+	claude := f.claude.Started()[0]
+	ref, err := h.Conversation().Send(ctx, harness.Input{Text: "long"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnStarted}})
+	switched := make(chan error, 1)
+	go func() { switched <- h.Conversation().Switch(ctx, conv.SwitchTo{Harness: harness.Codex}) }()
+	waitFor(t, "the switch to wait", func() bool { return aSwitchRuns(t, h) })
+
+	// That the client sends ai.cancel when the context of its call ends
+	// is wire's test; here the host gets it, and both replies come while
+	// the switch still waits.
+	c := rawView(t, h)
+	for _, req := range []proto.Msg{proto.Request(2, wire.Complete{Prefix: "internal/"}), proto.Request(3, wire.Cancel{Request: 2})} {
+		if err := proto.WriteMsg(c, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replies := rawReplies(t, c, 2)
+	if m := replies[3]; m.T != proto.TypeOK {
+		t.Fatalf("ai.cancel = %s %s", m.T, m.Body)
+	}
+	if m := replies[2]; m.T != proto.TypeErr {
+		t.Fatalf("the cancelled ai.complete = %s %s", m.T, m.Body)
+	}
+	if !aSwitchRuns(t, h) {
+		t.Fatal("the switch ended before the turn")
+	}
+	// The host gave it up: a call behind it on the same connection runs
+	// once the switch is over, and the given-up one never reaches a harness.
+	if err := proto.WriteMsg(c, proto.Request(4, wire.Model{Model: "gpt-6-luna"})); err != nil {
+		t.Fatal(err)
+	}
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	select {
+	case err := <-switched:
+		if err != nil {
+			t.Fatalf("the switch = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the switch did not end after the turn")
+	}
+	if m := rawReplies(t, c, 1)[4]; m.T != proto.TypeOK {
+		t.Fatalf("ai.model behind the given-up call = %s %s", m.T, m.Body)
+	}
+	codex := f.codex.Started()[0]
+	for _, fk := range []*harness.Fake{claude, codex} {
+		for _, c := range fk.Calls() {
+			if c.Method == harness.CallComplete {
+				t.Fatalf("a given-up Complete reached a harness: %+v", c)
+			}
+		}
+	}
+	if !slices.ContainsFunc(codex.Calls(), func(c harness.Call) bool { return c.Method == harness.CallSetModel }) {
+		t.Fatalf("the SetModel behind the given-up Complete did not reach codex: %+v", codex.Calls())
+	}
+}
+
+func TestAControlCallCancelledWhileItWaitsBehindAnotherIsNeverMade(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	claude := f.claude.Started()[0]
+	// As codex's SetModel, the harness's calls do not look at the context.
+	claude.SetIgnoreContext(true)
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	claude.SetComplete(func(string) []string {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil
+	})
+	c := rawView(t, h)
+	if err := proto.WriteMsg(c, proto.Request(2, wire.Complete{Prefix: "p"})); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first call did not reach the harness")
+	}
+	// Behind it wait the control calls, each cancelled before the sender
+	// reaches it; many, since the owner may take one whose context ended.
+	var queued []proto.Typed
+	for range 4 {
+		queued = append(queued, wire.Model{Model: "m", Effort: "high"}, wire.Compact{}, wire.Command{Name: "review"}, wire.Complete{Prefix: "q"})
+	}
+	id := uint64(3)
+	var ids []uint64
+	for _, r := range queued {
+		if err := proto.WriteMsg(c, proto.Request(id, r)); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+		id++
+	}
+	for _, q := range ids {
+		if err := proto.WriteMsg(c, proto.Request(id, wire.Cancel{Request: q})); err != nil {
+			t.Fatal(err)
+		}
+		id++
+	}
+	cancels := rawReplies(t, c, len(ids))
+	for i := range ids {
+		if m := cancels[ids[len(ids)-1]+1+uint64(i)]; m.T != proto.TypeOK {
+			t.Fatalf("ai.cancel %d = %s %s", i, m.T, m.Body)
+		}
+	}
+	close(release)
+	replies := rawReplies(t, c, len(ids)+1)
+	if m := replies[2]; m.T != proto.TypeOK {
+		t.Fatalf("the first call = %s %s", m.T, m.Body)
+	}
+	for i, q := range ids {
+		if m := replies[q]; m.T != proto.TypeErr {
+			t.Fatalf("the cancelled %s = %s %s", queued[i].Type(), m.T, m.Body)
+		}
+	}
+	var made []harness.Call
+	for _, call := range claude.Calls() {
+		if call.Method != harness.CallSend {
+			made = append(made, call)
+		}
+	}
+	if len(made) != 1 || made[0].Method != harness.CallComplete || made[0].Prefix != "p" {
+		t.Fatalf("claude got the calls %+v, want only the first Complete", made)
+	}
+}
+
+func TestAnUnsupportedCommandWithALongNameIsRefusedAndTheConnectionGoesOn(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	claude := f.claude.Started()[0]
+	r := dialRemote(t, h)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// The request fits the wire; the error, which echoes the name as
+	// codex's does, would not.
+	long := strings.Repeat("x", proto.MaxMessage-64)
+	unsupported := fmt.Errorf("codex: running /%s: %w", long, errors.ErrUnsupported)
+	if req, reply := proto.Request(2, wire.Command{Name: long}), proto.ErrReply(2, wire.CodeNotOffered, unsupported.Error()); len(req.Body) > proto.MaxMessage || len(reply.Body) <= proto.MaxMessage {
+		t.Fatalf("the request has %d bytes and the whole error's reply %d, around the bound of %d", len(req.Body), len(reply.Body), proto.MaxMessage)
+	}
+	claude.FailNext(harness.CallCommand, unsupported)
+	err := r.Command(ctx, long, "")
+	var we *wire.Error
+	if !errors.Is(err, errors.ErrUnsupported) || !errors.As(err, &we) || we.Code != wire.CodeNotOffered {
+		t.Fatalf("an unsupported Command with a long name = %v, want the code %s", err, wire.CodeNotOffered)
+	}
+	if len(we.Text) > errTextMax || !strings.HasPrefix(we.Text, "codex: running /xxx") {
+		t.Fatalf("the error's text has %d bytes and begins %q", len(we.Text), conv.CutText(we.Text, 40))
+	}
+	if err := r.Compact(ctx); err != nil {
+		t.Fatalf("a Compact after the refusal = %v", err)
+	}
+}
+
+func TestTheControlCallsOfAConnectionRunInLineWithItsMessages(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	c, err := net.Dial("unix", h.Socket())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := proto.WriteMsg(c, proto.Request(1, wire.Hello{Version: wire.Version, Role: wire.RoleView})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := proto.ReadMsg(c); err != nil {
+		t.Fatal(err)
+	}
+	// Written at once, without waiting for a reply between them.
+	reqs := []proto.Typed{
+		wire.Send{Text: "0", Delivery: harness.Queue},
+		wire.Model{Model: "m1"},
+		wire.Send{Text: "1", Delivery: harness.Queue},
+		wire.Command{Name: "review"},
+		wire.Compact{},
+		wire.Send{Text: "2", Delivery: harness.Queue},
+		wire.Complete{Prefix: "p"},
+		wire.Model{Effort: "low"},
+	}
+	for i, r := range reqs {
+		if err := proto.WriteMsg(c, proto.Request(uint64(i+2), r)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range reqs {
+		if m, err := proto.ReadMsg(c); err != nil || m.T != proto.TypeOK {
+			t.Fatalf("a reply = %s, %v", m.Body, err)
+		}
+	}
+	var got []string
+	for _, call := range f.claude.Started()[0].Calls() {
+		got = append(got, call.Method+":"+call.Input.Text+call.Model+call.Effort+call.Name+call.Prefix)
+	}
+	want := []string{"Send:0", "SetModel:m1", "Send:1", "Command:review", "Compact:", "Send:2", "Complete:p", "SetModel:low"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("claude got the calls %v, want %v", got, want)
 	}
 }

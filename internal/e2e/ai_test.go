@@ -11,11 +11,13 @@ package e2e
 //
 // Inside a devtools pane: the view streams, the server sees the pane as an
 // agent of the kind ai (working, needs you, idle), a resize reflows, a
-// bracketed paste reaches the composer, a click opens a card, and a cold
-// restart of the server brings the pane back with devtools ai resume.
+// bracketed paste reaches the composer, a click opens a card, an image is
+// drawn in half blocks, and a cold restart of the server brings the pane
+// back with devtools ai resume.
 // Outside devtools, in a plain terminal: a chat with the fake Codex, a
-// question answered, an interrupt, a resize while streaming, and quitting
-// ends the harness; a terminal closed mid-turn leaves the conversation
+// question answered, an interrupt, a resize while streaming, the command
+// palette, an image attached and drawn with kitty graphics or in half
+// blocks, and quitting ends the harness; a terminal closed mid-turn leaves the conversation
 // running headless, and devtools ai resume in a new terminal attaches to
 // it. Nothing here depends on the platform: the lifecycle checks run the
 // same on Linux.
@@ -231,6 +233,141 @@ func TestAiOutsideDevtoolsChatsAsksAndInterrupts(t *testing.T) {
 	eventually(t, 5*time.Second, "the fake Codex has ended", func() bool { return gone(rf.HarnessPid) })
 	if _, err := os.Stat(filepath.Join(m.StateDir, "ai", "run", strconv.Itoa(x.Pid())+".json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the run file of the host is left: %v", err)
+	}
+}
+
+func TestAiOutsideDevtoolsOpensThePaletteAndResumesFromIt(t *testing.T) {
+	m := newMachine(t, "desktop")
+	aiFake(t, m, harness.Claude, "claude-text.ndjson", realDir(t, m.Home))
+	x := Attach(t, m, plain(m, 100, 30), "ai")
+	waitText(t, x, 15*time.Second, ui.AI("placeholder"))
+
+	// A / opens the palette: the view's commands, then those the fake
+	// Claude Code reported in its answer to initialize.
+	x.Type("/")
+	waitText(t, x, 10*time.Second, ui.AI("hint-palette"))
+	waitUntil(t, x, 5*time.Second, "the view's and the harness's commands", func(rows []string) bool {
+		all := strings.Join(rows, "\n")
+		return strings.Contains(all, ui.AI("palette-resume")) && strings.Contains(all, ui.AI("palette-harness")) &&
+			strings.Contains(all, "/clear") && strings.Contains(all, "Start a new session with empty context")
+	})
+
+	// Enter on /resume opens the conversation picker, as typing it does.
+	x.Type("resume")
+	waitUntil(t, x, 5*time.Second, "the palette filtered to /resume", func(rows []string) bool {
+		all := strings.Join(rows, "\n")
+		return strings.Contains(all, ui.AI("palette-resume")) && !strings.Contains(all, "/clear")
+	})
+	x.Key("enter")
+	waitText(t, x, 10*time.Second, ui.AI("resume-title"))
+	x.Key("escape")
+	waitUntil(t, x, 10*time.Second, "the picker closed", func(rows []string) bool {
+		all := strings.Join(rows, "\n")
+		return !strings.Contains(all, ui.AI("resume-title")) && strings.Contains(all, ui.AI("placeholder"))
+	})
+
+	// The scenario's turn, so that the fake ends as it expects.
+	send(t, x, "Remember the word heron.")
+	waitText(t, x, 15*time.Second, "I will remember the word heron.")
+	x.Key("ctrl+d")
+	if code, out := x.Exit(); code != 0 {
+		t.Fatalf("devtools ai exited %d:\n%s", code, out)
+	}
+}
+
+// placeImage writes the image of the scenario claude-image into dir and
+// returns its path.
+func placeImage(t *testing.T, dir string) string {
+	t.Helper()
+	png, err := os.ReadFile(filepath.Join("testdata", "ai", "sunset.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	img := filepath.Join(dir, "sunset.png")
+	if err := os.WriteFile(img, png, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return img
+}
+
+// sendImage pastes the path of img into the composer, where it becomes a
+// chip, and sends it with the text of claude-image; the fake's answer
+// comes back.
+func sendImage(t *testing.T, x *Term, img string) {
+	t.Helper()
+	x.Type("\x1b[200~" + img + "\x1b[201~")
+	waitText(t, x, 10*time.Second, ui.AI("image-chip", filepath.Base(img)))
+	send(t, x, " Describe the image.")
+	waitText(t, x, 15*time.Second, "I will remember the word heron.")
+}
+
+// countOnScreen counts s in the rows.
+func countOnScreen(rows []string, s string) int {
+	n := 0
+	for _, r := range rows {
+		n += strings.Count(r, s)
+	}
+	return n
+}
+
+// The placeholder of kitty graphics, and the upper half block.
+const (
+	kittyPlaceholder = "\U0010EEEE"
+	upperHalfBlock   = "\u2580"
+)
+
+func TestAiOutsideDevtoolsDrawsAnImageWithKittyGraphicsOrInHalfBlocks(t *testing.T) {
+	// The ghostty engine answers the kitty graphics query before DA1, as
+	// Ghostty does: in 24-bit colour the image is kitty placeholders and
+	// its transmit; with 256 colours the ids would not survive, and it is
+	// half blocks.
+	for _, c := range []struct {
+		name  string
+		env   []string
+		kitty bool
+	}{
+		{"truecolor", []string{"TERM=xterm-256color", "COLORTERM=truecolor"}, true},
+		{"256 colours", []string{"TERM=xterm-256color"}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := newMachine(t, "desktop")
+			aiFake(t, m, harness.Claude, "claude-image.ndjson", realDir(t, m.Home))
+			img := placeImage(t, realDir(t, m.Home))
+			o := plain(m, 100, 30)
+			o.Env = append(o.Env, c.env...)
+			x := Attach(t, m, o, "ai")
+			waitText(t, x, 15*time.Second, ui.AI("placeholder"))
+			sendImage(t, x, img)
+			want := upperHalfBlock
+			if c.kitty {
+				want = kittyPlaceholder
+			}
+			waitUntil(t, x, 10*time.Second, "the image", func(rows []string) bool { return countOnScreen(rows, want) > 20 })
+			output := func() string {
+				x.mu.Lock()
+				defer x.mu.Unlock()
+				return x.raw.String()
+			}
+			if c.kitty {
+				// The transmit follows the frame that drew the cells.
+				eventually(t, 5*time.Second, "the transmit of the image", func() bool { return strings.Contains(output(), "a=T") })
+			}
+			raw := output()
+			if !strings.Contains(raw, "\x1b_G") || !strings.Contains(raw, "a=q") {
+				t.Fatal("the view did not ask the terminal about kitty graphics")
+			}
+			alt, tr := strings.Index(raw, "\x1b[?1049h"), strings.Index(raw, "a=T")
+			switch {
+			case c.kitty && (tr < 0 || tr < alt):
+				t.Fatalf("the transmit (at %d) is not after the switch to the alternate screen (at %d)", tr, alt)
+			case !c.kitty && (tr >= 0 || strings.Contains(raw, kittyPlaceholder)):
+				t.Fatal("the view sent kitty graphics to a terminal of 256 colours")
+			}
+			x.Key("ctrl+d")
+			if code, out := x.Exit(); code != 0 {
+				t.Fatalf("devtools ai exited %d:\n%s", code, out)
+			}
+		})
 	}
 }
 
@@ -476,6 +613,23 @@ func TestAiInADevtoolsPaneReflowsOnAResizeWhileStreaming(t *testing.T) {
 	reflowed(t, x, 64)
 }
 
+func TestAiInADevtoolsPaneDrawsAnImageInHalfBlocks(t *testing.T) {
+	m, x, _ := aiPane(t, "claude-image.ndjson", 100, 30)
+	img := placeImage(t, realDir(t, m.Home))
+	x.Type("devtools ai\r")
+	waitText(t, x, 15*time.Second, ui.AI("placeholder"))
+	// The engine of the pane answers the kitty query as kitty does, but
+	// the multiplexer keeps no images: the view does not ask, and draws
+	// half blocks.
+	sendImage(t, x, img)
+	waitUntil(t, x, 10*time.Second, "the image in half blocks", func(rows []string) bool {
+		return countOnScreen(rows, upperHalfBlock) > 20
+	})
+	if rows := x.Screen(); countOnScreen(rows, kittyPlaceholder) != 0 {
+		t.Fatalf("kitty placeholders in a pane:\n%s", strings.Join(rows, "\n"))
+	}
+}
+
 // scenarioPrompt is the first message the user sends in a Claude scenario:
 // the content of its first user frame from the client.
 func scenarioPrompt(t *testing.T, scenario string) string {
@@ -571,6 +725,57 @@ func TestAiTakesABracketedPasteAndAMouseClick(t *testing.T) {
 		_, _, open, ok := cardHeader(rows, cmd)
 		return ok && open && output(rows)
 	})
+}
+
+// dragMouse presses the left button at column col0 and row row0 (from 0),
+// moves to col1, row1 with it held and lets go there, in the SGR encoding
+// with motion (mode 1002) the view asks for.
+func dragMouse(x *Term, col0, row0, col1, row1 int) {
+	at := func(code string, col, row int, end string) {
+		x.Type("\x1b[<" + code + ";" + strconv.Itoa(col+1) + ";" + strconv.Itoa(row+1) + end)
+	}
+	at("0", col0, row0, "M")
+	at("32", (col0+col1)/2, row1, "M")
+	at("32", col1, row1, "M")
+	at("0", col1, row1, "m")
+}
+
+func TestAiCopiesADragInItsTranscriptToTheWindowsClipboard(t *testing.T) {
+	_, x, _ := aiPane(t, "claude-tools.ndjson", 120, 40)
+	x.Type("devtools ai\r")
+	waitText(t, x, 15*time.Second, ui.AI("placeholder"))
+	x.Type(scenarioPrompt(t, "claude-tools.ndjson") + "\r")
+	const said = "Done. All four steps completed"
+	waitText(t, x, 15*time.Second, said)
+	waitText(t, x, 15*time.Second, viewStatus(proto.StatusIdle))
+
+	// The drag over the agent's last words: the pane's terminal engine
+	// takes the view's OSC 52, and the window writes it to its own
+	// terminal (event.clipboard).
+	var row, col int
+	found := false
+	for i, r := range x.Screen() {
+		if j := strings.Index(r, said); j >= 0 {
+			row, col, found = i, len([]rune(r[:j])), true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("%q is not on screen", said)
+	}
+	dragMouse(x, col, row, col+len(said)-1, row)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		clips := x.Clipboard()
+		if len(clips) > 0 && clips[len(clips)-1] == said {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the window's clipboard got %q, want %q; the screen:\n%s", clips, said, strings.Join(x.Screen(), "\n"))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	waitText(t, x, 5*time.Second, ui.AI("copied", "1"))
 }
 
 // savedAI matches the record of a pane of state.json that resumes a

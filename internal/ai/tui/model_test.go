@@ -363,6 +363,16 @@ func command(t *testing.T, m *Model, text string) {
 	press(t, m, keyEnter)
 }
 
+func TestACommandTheSwitchDroppedIsANotice(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Codex))
+	m := newModel(t, c, 80, 24, nil)
+	c.PushHarness(harness.Event{Notice: &harness.Notice{Level: harness.NoticeWarn, Code: harness.NoticeCommandDropped, Text: "/compact"}})
+	feed(m)
+	if want := ui.AI("command-dropped", "/compact"); !toastSays(m, want) {
+		t.Fatalf("the notices %+v do not say %q", m.toasts, want)
+	}
+}
+
 func TestAnMCPFailureTheSnapshotHoldsIsToldOnceWhenTheViewStarts(t *testing.T) {
 	// The harness told the failure before the view subscribed: only the
 	// snapshot holds it.
@@ -541,7 +551,7 @@ func TestASwitchWhileATurnRunsAsksWhetherToWaitOrInterrupt(t *testing.T) {
 
 func TestOtherSlashTextIsSentToTheHarnessUnchanged(t *testing.T) {
 	c, m := switchModel(t)
-	texts := []string{"/compact", "/harnesses", "/review the /harness command", " /harness codex", "/model gpt-6-sol"}
+	texts := []string{"/compacting", "/harnesses", "/review the /harness command", " /harness codex", "/models gpt-6-sol"}
 	for _, text := range texts {
 		command(t, m, text)
 	}
@@ -681,7 +691,7 @@ func TestAnswersAndInterruptsAreNotHeldBehindASwitchThatWaits(t *testing.T) {
 }
 
 func TestADividerGoesBeforeTheFirstItemOfEachSegment(t *testing.T) {
-	tr := newTranscript(newStyles(ui.Theme{}, 0), time.Now)
+	tr := newTranscript(newStyles(ui.Theme{}, 0), time.Now, newImageStore())
 	st := conv.State{
 		Items:   []harness.Item{{ID: "a", Type: harness.ItemUser}, {ID: "b", Type: harness.ItemUser}, {ID: "c", Type: harness.ItemUser}},
 		Omitted: 1,
@@ -720,6 +730,24 @@ func TestTheDividerOfASwitchNamesTheModelTheHarnessReportsLater(t *testing.T) {
 	feed(m)
 	if l := m.tr.dividerLabel(1); l != "Codex takes over with gpt-6-sol" {
 		t.Fatalf("the divider after the session reported its model says %q", l)
+	}
+}
+
+func TestALaterModelDoesNotRenameTheModelThatTookOverAtASwitch(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 100, 30, newClock())
+	userSaid(c, "u1", "Hello.")
+	c.Push(conv.Event{Kind: conv.KindSegment, Segment: &conv.Segment{Harness: harness.Codex, AtItem: 1}})
+	c.PushHarness(harness.Event{Session: &harness.SessionInfo{Harness: harness.Codex, ID: "th-1", Model: "gpt-6-sol", Effort: "medium"}})
+	feed(m)
+	c.PushHarness(harness.Event{Session: &harness.SessionInfo{Harness: harness.Codex, ID: "th-1", Model: "gpt-6-luna", Effort: "medium"}})
+	feed(m)
+	if l := m.tr.dividerLabel(1); l != "Codex takes over with gpt-6-sol" {
+		t.Fatalf("after /model the divider of the switch says %q", l)
+	}
+	rows := strings.Split(screenText(m), "\n")
+	if bar := rows[len(rows)-1]; !strings.Contains(bar, "gpt-6-luna") {
+		t.Fatalf("the status bar does not show the model set later: %q", bar)
 	}
 }
 
@@ -877,5 +905,409 @@ func TestThePickerSaysAHarnessRowTakesTheModelUsedLast(t *testing.T) {
 	}
 	if to, ok := m.picker.choose(m.picker.sel); !ok || to != (conv.SwitchTo{Harness: harness.Codex}) {
 		t.Fatalf("the harness's row switches to %+v", to)
+	}
+}
+
+// keyCtrlS steers.
+var keyCtrlS = tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl}
+
+// queueRows returns the rows of the list above the composer as the screen
+// shows them, trimmed; none when it is not shown.
+func queueRows(m *Model) []string {
+	s := strings.Split(screenText(m), "\n")
+	r, ok := m.p.Rect(keyQueue)
+	if !ok {
+		return nil
+	}
+	var out []string
+	for y := r.Y; y < r.Y+r.H && y < len(s); y++ {
+		out = append(out, strings.TrimSpace(s[y]))
+	}
+	return out
+}
+
+func TestCtrlSSteersWhileATurnRunsAndEnterQueues(t *testing.T) {
+	eachRig(t, func(t *testing.T, r *rig) {
+		r.startTurn(t)
+		typeText(t, r.m, "after this turn")
+		press(t, r.m, keyEnter)
+		typeText(t, r.m, "use the new lexer")
+		press(t, r.m, keyCtrlS)
+		send := r.waitCalls(t, harness.CallSend, 3)
+		if send[1].Input.Text != "after this turn" || send[1].Input.Delivery != harness.Queue {
+			t.Fatalf("enter sent %+v, want it queued", send[1].Input)
+		}
+		if send[2].Input.Text != "use the new lexer" || send[2].Input.Delivery != harness.Steer {
+			t.Fatalf("ctrl+s sent %+v, want it steered", send[2].Input)
+		}
+		if !r.m.comp.Empty() {
+			t.Fatalf("ctrl+s left %q in the composer", r.m.comp.Text())
+		}
+		r.queue(conv.Queued{Ref: "ref-2", Text: "after this turn"})
+		waitUntil(t, r.m, "the list of the queued and the steered message", func() bool {
+			rows := queueRows(r.m)
+			return len(rows) == 2 && strings.Contains(rows[0], "steered") && strings.Contains(rows[0], "use the new lexer") &&
+				strings.Contains(rows[1], "queued") && strings.Contains(rows[1], "after this turn")
+		})
+		// The host queues the steered message nowhere: the count is the
+		// queued one's alone.
+		if n := len(r.m.st.Queue); n != 1 {
+			t.Fatalf("the queue holds %d messages, want the queued one alone: %+v", n, r.m.st.Queue)
+		}
+		rows := strings.Split(screenText(r.m), "\n")
+		if bar := rows[len(rows)-1]; !strings.Contains(bar, "1 queued") {
+			t.Fatalf("the status bar does not count the queued message: %q", bar)
+		}
+	})
+}
+
+func TestCtrlSWithNoTurnRunningSendsNormally(t *testing.T) {
+	eachRig(t, func(t *testing.T, r *rig) {
+		typeText(t, r.m, "hello there")
+		press(t, r.m, keyCtrlS)
+		send := r.waitCalls(t, harness.CallSend, 1)
+		if send[0].Input.Text != "hello there" || send[0].Input.Delivery != harness.Queue {
+			t.Fatalf("ctrl+s with no turn sent %+v", send[0].Input)
+		}
+		if len(r.m.steered) != 0 || queueRows(r.m) != nil {
+			t.Fatalf("a message sent with no turn running is listed as steered: %+v", r.m.steered)
+		}
+		press(t, r.m, keyCtrlS)
+		if n := len(r.calls(harness.CallSend)); n != 1 {
+			t.Fatalf("ctrl+s on an empty composer sent: %d sends", n)
+		}
+	})
+}
+
+func TestTheQueuedMessagesAreListedAboveTheComposerAndASecondEscDropsThem(t *testing.T) {
+	eachRig(t, func(t *testing.T, r *rig) {
+		clk := newClock()
+		r.m.now = clk.now
+		r.startTurn(t)
+		texts := []string{"second", "third\nwith a second line", "fourth", "fifth"}
+		var q []conv.Queued
+		for i, text := range texts {
+			r.m.comp.Insert(text)
+			press(t, r.m, keyEnter)
+			r.waitCalls(t, harness.CallSend, i+2)
+			q = append(q, conv.Queued{Ref: harness.TurnRef("ref-" + itoa(i+2)), Text: text})
+		}
+		r.queue(q...)
+		waitUntil(t, r.m, "the list of the queued messages", func() bool {
+			rows := queueRows(r.m)
+			return len(rows) == maxQueueRows && strings.Contains(rows[0], "second") &&
+				strings.Contains(rows[1], "third with a second line") && strings.Contains(rows[2], "and 2 more")
+		})
+		list, _ := r.m.p.Rect(keyQueue)
+		box, _ := r.m.p.Rect(keyComposer)
+		if list.Y+list.H != box.Y {
+			t.Fatalf("the list at %+v is not right above the composer at %+v", list, box)
+		}
+
+		press(t, r.m, keyEsc)
+		clk.advance(time.Second)
+		press(t, r.m, keyEsc)
+		if calls := r.waitCalls(t, harness.CallInterrupt, 2); !calls[1].CancelQueued {
+			t.Fatalf("the second esc kept the queue")
+		}
+		r.queue()
+		waitUntil(t, r.m, "the list gone", func() bool { return queueRows(r.m) == nil && len(r.m.st.Queue) == 0 })
+	})
+}
+
+func TestASteeredMessageIsListedUntilItsTurnCoversItOrRunsAsItsOwn(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 80, 24, nil)
+	runTurn(t, c, m)
+	steer := func(text string) {
+		t.Helper()
+		typeText(t, m, text)
+		press(t, m, keyCtrlS)
+	}
+	steer("covered")
+	steer("its own")
+	if len(m.steered) != 2 || m.steered[0].ref != "ref-1" || m.steered[1].ref != "ref-2" {
+		t.Fatalf("the steered messages are %+v", m.steered)
+	}
+	// The turn covers the first: claude took it in after a tool result.
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnOK, Covers: []harness.TurnRef{"ref-1"}}})
+	feed(m)
+	if rows := queueRows(m); len(rows) != 1 || !strings.Contains(rows[0], "its own") {
+		t.Fatalf("after the turn that covers the first the list is %q", rows)
+	}
+	// No tool call took the second in: it runs as its own turn, and is no
+	// longer said to be steered.
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t2", Ref: "ref-2", Phase: harness.TurnStarted}})
+	feed(m)
+	if rows := queueRows(m); rows != nil {
+		t.Fatalf("a steer that runs as its own turn is still listed: %q", rows)
+	}
+
+	// The events of the turn may come before the send returns its ref.
+	typeText(t, m, "early")
+	cmd := m.key(keyCtrlS)
+	done := cmd()
+	if len(m.steered) != 1 || m.steered[0].ref != "" {
+		t.Fatalf("a steer on its way is not listed: %+v", m.steered)
+	}
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t2", Ref: "ref-2", Phase: harness.TurnEnded, Status: harness.TurnOK, Covers: []harness.TurnRef{"ref-3"}}})
+	feed(m)
+	m.Update(done)
+	if len(m.steered) != 0 {
+		t.Fatalf("a steer covered before its send returned is still listed: %+v", m.steered)
+	}
+
+	// A failed steer goes at once.
+	c.FailNext(aitest.ConvSend, errors.New("the harness has gone"))
+	steer("failed")
+	if len(m.steered) != 0 || !toastSays(m, "Not sent: the harness has gone") {
+		t.Fatalf("a failed steer is listed (%+v), or not told: %+v", m.steered, m.toasts)
+	}
+
+	// A Codex steer whose turn never covers it goes once the conversation
+	// is idle.
+	cx, mx := codexModel(t)
+	runTurn(t, cx, mx)
+	typeText(t, mx, "lost")
+	press(t, mx, keyCtrlS)
+	cx.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Idle})
+	feed(mx)
+	if len(mx.steered) != 0 {
+		t.Fatalf("a codex steer is listed once the conversation is idle: %+v", mx.steered)
+	}
+}
+
+func TestAClaudeSteerThatRunsAsItsOwnTurnStaysListedThroughIdle(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 80, 24, nil)
+	runTurn(t, c, m)
+	typeText(t, m, "use the new lexer")
+	press(t, m, keyCtrlS)
+	if len(m.steered) != 1 {
+		t.Fatalf("the steer is not listed: %+v", m.steered)
+	}
+	ref := m.steered[0].ref
+	// The result ends the turn without covering the steer, which claude
+	// runs next as a turn of its own; the host is idle in between, and the
+	// start may come in the same batch.
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Idle})
+	feed(m)
+	if rows := queueRows(m); len(rows) != 1 || !strings.Contains(rows[0], "use the new lexer") {
+		t.Fatalf("the steer is not listed while the host is idle before its turn: %q", rows)
+	}
+	c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Working})
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t2", Ref: ref, Phase: harness.TurnStarted}})
+	feed(m)
+	if rows := queueRows(m); rows != nil {
+		t.Fatalf("the steer is still listed once it runs as its own turn: %q", rows)
+	}
+
+	// A steer whose send returns while the host is idle stays listed
+	// too, and one that claude cancels ends as a turn of its ref.
+	typeText(t, m, "and the parser")
+	cmd := m.key(keyCtrlS)
+	done := cmd()
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t2", Ref: ref, Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Idle})
+	feed(m)
+	m.Update(done)
+	if len(m.steered) != 1 || m.steered[0].ref == "" {
+		t.Fatalf("a steer that returned while idle is not listed under its ref: %+v", m.steered)
+	}
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: string(m.steered[0].ref), Ref: m.steered[0].ref, Phase: harness.TurnEnded, Status: harness.TurnInterrupted}})
+	feed(m)
+	if len(m.steered) != 0 {
+		t.Fatalf("a steer claude cancelled is still listed: %+v", m.steered)
+	}
+}
+
+func TestASteerReachesTheHarnessAsSteerAndTheDriverKeepsHoldingTheQueue(t *testing.T) {
+	c, f := hostConv(t)
+	f.SetAdvance(true)
+	m := newModel(t, c, 80, 24, nil)
+	typeText(t, m, "first")
+	press(t, m, keyEnter)
+	waitUntil(t, m, "the first send", func() bool { return len(fakeCalls(f, harness.CallSend)) == 1 })
+	first := fakeCalls(f, harness.CallSend)[0].Ref
+	f.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: first, Phase: harness.TurnStarted}})
+	waitUntil(t, m, "the turn's start", func() bool { return m.st.Turn == "t1" })
+
+	typeText(t, m, "queued")
+	press(t, m, keyEnter)
+	typeText(t, m, "steered")
+	press(t, m, keyCtrlS)
+	waitUntil(t, m, "both sends", func() bool { return len(fakeCalls(f, harness.CallSend)) == 3 })
+	sends := fakeCalls(f, harness.CallSend)
+	if sends[1].Input.Delivery != harness.Queue || sends[2].Input.Delivery != harness.Steer {
+		t.Fatalf("the harness got %+v and %+v", sends[1].Input, sends[2].Input)
+	}
+	// The driver holds the queued message, and only that one; the host
+	// lists only that one in its queue.
+	if held := f.Held(); len(held) != 1 || held[0].Input.Text != "queued" {
+		t.Fatalf("the driver holds %+v", held)
+	}
+	waitUntil(t, m, "the queued message in the host's queue", func() bool {
+		return len(m.st.Queue) == 1 && m.st.Queue[0].Text == "queued" && len(m.steered) == 1 && m.steered[0].ref == sends[2].Ref
+	})
+	if q := c.Snapshot().Queue; len(q) != 1 {
+		t.Fatalf("the host queued %+v", q)
+	}
+
+	// The end of the turn covers the steer, and the driver starts the
+	// queued message: the queue and the list empty.
+	f.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: first, Phase: harness.TurnEnded, Status: harness.TurnOK, Covers: []harness.TurnRef{sends[2].Ref}}})
+	waitUntil(t, m, "the queued message's turn", func() bool {
+		return len(m.st.Queue) == 0 && len(m.steered) == 0 && queueRows(m) == nil && m.st.Turn == "held-"+string(sends[1].Ref)
+	})
+	if held := f.Held(); len(held) != 0 {
+		t.Fatalf("the driver still holds %+v after the turn", held)
+	}
+}
+
+func TestSlashCompactCallsCompactAndShowsCompacting(t *testing.T) {
+	compacting := ui.AI("status-compacting")
+
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 80, 24, nil)
+	command(t, m, "/compact")
+	if n := len(convCalls(c, aitest.ConvCompact)); n != 1 || len(convCalls(c, aitest.ConvSend)) != 0 {
+		t.Fatalf("/compact made %+v", c.Calls())
+	}
+	if !statusBarSays(m, compacting) {
+		t.Fatalf("the status bar does not say compacting:\n%s", screenText(m))
+	}
+	item(c, harness.Item{ID: "k1", Turn: "t1", Type: harness.ItemCompaction, State: harness.ItemRunning})
+	feed(m)
+	if s := screenText(m); !strings.Contains(s, ui.AI("compacting")) || !statusBarSays(m, compacting) {
+		t.Fatalf("the compaction's divider does not show while it runs:\n%s", s)
+	}
+	item(c, harness.Item{ID: "k1", Turn: "t1", Type: harness.ItemCompaction, State: harness.ItemDone, Trigger: harness.CompactManual})
+	feed(m)
+	if statusBarSays(m, compacting) {
+		t.Fatalf("the status bar still says compacting after the compaction:\n%s", screenText(m))
+	}
+	command(t, m, "/compact keep the tests")
+	if !toastSays(m, ui.AI("compact-usage")) || len(convCalls(c, aitest.ConvCompact)) != 1 {
+		t.Fatalf("/compact with words is not refused: %+v", m.toasts)
+	}
+
+	// While a turn runs Claude Code's driver holds it: the turn that ran
+	// does not end it, the next one does.
+	runTurn(t, c, m)
+	command(t, m, "/compact")
+	if n := len(convCalls(c, aitest.ConvCompact)); n != 2 {
+		t.Fatalf("a /compact during a turn of Claude Code was not made: %d calls", n)
+	}
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	feed(m)
+	if !statusBarSays(m, compacting) {
+		t.Fatalf("the end of the turn before ended the compaction")
+	}
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t2", Phase: harness.TurnStarted}})
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t2", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	feed(m)
+	if statusBarSays(m, compacting) {
+		t.Fatalf("the end of the compaction's turn did not end it")
+	}
+
+	// A harness that does not offer it says so.
+	c.FailNext(aitest.ConvCompact, errors.ErrUnsupported)
+	command(t, m, "/compact")
+	if statusBarSays(m, compacting) || !toastSays(m, ui.AI("not-offered", "claude", cmdCompact)) {
+		t.Fatalf("a refused /compact still says compacting, or is not told: %+v", m.toasts)
+	}
+
+	// Codex compacts only between turns.
+	cx, mx := codexModel(t)
+	runTurn(t, cx, mx)
+	command(t, mx, "/compact")
+	if len(convCalls(cx, aitest.ConvCompact)) != 0 || !toastSays(mx, ui.AI("compact-busy", "codex")) || statusBarSays(mx, compacting) {
+		t.Fatalf("a /compact of codex during a turn was made, or not refused: %+v", mx.toasts)
+	}
+	cx.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	cx.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Idle})
+	feed(mx)
+	command(t, mx, "/compact")
+	if len(convCalls(cx, aitest.ConvCompact)) != 1 || !statusBarSays(mx, compacting) {
+		t.Fatalf("a /compact of codex between turns was not made")
+	}
+}
+
+// statusBarSays reports whether the last row of m's screen says word.
+func statusBarSays(m *Model, word string) bool {
+	rows := strings.Split(screenText(m), "\n")
+	return strings.Contains(rows[len(rows)-1], word)
+}
+
+func TestTheTurnOfAMessageQueuedBeforeACompactDoesNotEndIt(t *testing.T) {
+	compacting := ui.AI("status-compacting")
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 80, 24, nil)
+	runTurn(t, c, m)
+	// Messages queued before the /compact: one the host's queue lists, from
+	// this view or another, and one of this view whose send returns its ref
+	// after the /compact was asked for.
+	command(t, m, "first")
+	c.Push(conv.Event{Kind: conv.KindQueue, Queue: []conv.Queued{{Ref: "ref-1", Text: "first"}, {Ref: "other", Text: "from elsewhere"}}})
+	feed(m)
+	typeText(t, m, "second")
+	_, send := m.Update(keyEnter)
+	sent := send()
+	command(t, m, "/compact")
+	m.Update(sent)
+	if !statusBarSays(m, compacting) {
+		t.Fatalf("the status bar does not say compacting:\n%s", screenText(m))
+	}
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	for i, ref := range []harness.TurnRef{"ref-1", "other", "ref-2"} {
+		id := "q" + itoa(i)
+		c.PushHarness(harness.Event{Turn: &harness.Turn{ID: id, Ref: ref, Phase: harness.TurnStarted}})
+		c.Push(conv.Event{Kind: conv.KindQueue, Queue: nil})
+		c.PushHarness(harness.Event{Turn: &harness.Turn{ID: id, Ref: ref, Phase: harness.TurnEnded, Status: harness.TurnOK}})
+		feed(m)
+		if !statusBarSays(m, compacting) {
+			t.Fatalf("the end of the turn of %s, queued before the /compact, ended it:\n%s", ref, screenText(m))
+		}
+	}
+	// The /compact's own turn, whose ref the view never saw, ends it.
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "k", Ref: "compact", Phase: harness.TurnStarted}})
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "k", Ref: "compact", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	feed(m)
+	if statusBarSays(m, compacting) {
+		t.Fatalf("the end of the compaction's turn did not end it")
+	}
+}
+
+func TestAViewAttachedDuringACompactionSaysCompacting(t *testing.T) {
+	st := fakeState(harness.Claude)
+	st.Status = conv.Working
+	st.Turn = "t1"
+	st.Items = []harness.Item{{ID: "k1", Turn: "t1", Type: harness.ItemCompaction, State: harness.ItemRunning}}
+	c := aitest.NewConversation(st)
+	m := newModel(t, c, 80, 24, nil)
+	if !statusBarSays(m, ui.AI("status-compacting")) {
+		t.Fatalf("a view attached while a compaction runs does not say compacting:\n%s", screenText(m))
+	}
+	item(c, harness.Item{ID: "k1", Turn: "t1", Type: harness.ItemCompaction, State: harness.ItemDone, Trigger: harness.CompactAuto})
+	feed(m)
+	if statusBarSays(m, ui.AI("status-compacting")) {
+		t.Fatalf("the status bar still says compacting after the compaction")
+	}
+}
+
+func TestTheDividerOfACompactionSaysHowItEnded(t *testing.T) {
+	for _, c := range []struct {
+		it   harness.Item
+		want string
+	}{
+		{harness.Item{Type: harness.ItemCompaction, State: harness.ItemRunning}, "Compacting the conversation…"},
+		{harness.Item{Type: harness.ItemCompaction, State: harness.ItemDeclined}, "Conversation not compacted"},
+		{harness.Item{Type: harness.ItemCompaction, State: harness.ItemFailed}, "Compacting the conversation failed"},
+		{harness.Item{Type: harness.ItemCompaction, State: harness.ItemDone}, "Conversation compacted"},
+	} {
+		if got := compactionLabel(c.it); got != c.want {
+			t.Errorf("a compaction %s says %q, want %q", c.it.State, got, c.want)
+		}
 	}
 }

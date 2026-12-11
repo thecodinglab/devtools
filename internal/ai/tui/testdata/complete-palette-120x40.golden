@@ -1,0 +1,53 @@
+size 120x40 cursor 0,0 hidden
+|
+ › Why does the parser test fail?|
+|
+ ● The test feeds a tab where the lexer expects spaces.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+                  ╭──────────────────────────────────────────────────────────────────────╮|
+                  │  internal/ai/tui/complete.go                                         │|
+                  │▌ internal/ai/tui/complete_test.go                                    │|
+                  │  internal/ai/harness/claude/testda…ext-interrupt-tools.events.golden │|
+                  │  internal/ai/conv/                                                   │|
+                  │  internal/ai/tui/testdata/my notes/palette and completion.md         │|
+                  │  tab or enter inserts, esc closes                                    │|
+                  ╰──────────────────────────────────────────────────────────────────────╯|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│ › Compare it with @int                                                                                               │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5 · high effort ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+styles
+3 1 1 p4
+29 19 1 p4
+30 19 1 p4
+30 21 32 bold
+31 19 1 p4
+32 19 1 p4
+33 19 1 p4
+37 2 1 p4
+39 10 11 bold
+39 54 2 p4
+39 100 19 p8

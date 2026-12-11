@@ -51,6 +51,20 @@ import (
 // stderr and appends it to the file LogVar names, and exits with
 // FakeFailed. A test reads that file with FakeLog and fails on anything in
 // it, since a driver that sees its harness exit cannot tell why.
+//
+// A real harness answers some requests whenever they come, outside the
+// order of any turn: the requests a view makes as the user types an @
+// mention or picks a model. A transcript cannot know when they come, so a
+// fake answers them by itself, out of band, wherever the line it reads is
+// not the one the transcript expects (or the transcript expects none
+// there): fake-claude the control requests file_suggestions, set_model and
+// set_max_thinking_tokens, fake-codex fuzzyFileSearch (outOfBand). A line
+// the transcript expects is matched first, so a transcript that records
+// such a request still holds the client to it. The files they offer are
+// those of FilesVar; fake-codex fails when a search has any root but its
+// own working directory, as a driver must never search elsewhere. A
+// request that comes while the fake writes or pauses waits until it next
+// reads a line.
 
 // The variables a fake reads.
 const (
@@ -59,6 +73,10 @@ const (
 	LogVar = "DEVTOOLS_AI_FAKE_LOG"
 	// ModeVar holds the misbehaviour modes of a fake, separated by commas.
 	ModeVar = "DEVTOOLS_AI_FAKE_MODE"
+	// FilesVar holds the paths the fakes offer to complete an @ mention,
+	// one per line, relative to the fake's working directory, a directory
+	// ending in /. Unset, they offer none.
+	FilesVar = "DEVTOOLS_AI_FAKE_FILES"
 )
 
 // The misbehaviour modes, for the tests of the stop sequence.
@@ -153,6 +171,8 @@ type fake struct {
 	// (mcpcall.go).
 	servers map[string]*mcpClient
 	bound   map[string]json.RawMessage
+	// files are the paths of FilesVar.
+	files []string
 }
 
 // runFake sets the fake up from its arguments and environment and plays
@@ -169,6 +189,11 @@ func runFake(name harness.Name, args []string) int {
 			signal.Ignore(syscall.SIGTERM)
 		default:
 			return f.fail("%s: no mode %q", ModeVar, m)
+		}
+	}
+	for _, p := range strings.Split(os.Getenv(FilesVar), "\n") {
+		if p = strings.TrimSpace(p); p != "" {
+			f.files = append(f.files, p)
 		}
 	}
 	path := os.Getenv(TranscriptVar(name))
@@ -240,6 +265,11 @@ func (f *fake) play(tr *Transcript, stdin io.Reader) int {
 				return 0, false
 			case in := <-lines:
 				if in.err == nil {
+					if answered, code, failed := f.outOfBand(in.text); failed {
+						return code, true
+					} else if answered {
+						continue
+					}
 					return f.fail("%s: the client wrote a line after %s, the last input the transcript expects:\n  got  %s",
 						tr.Name, after, in.text), true
 				}
@@ -281,22 +311,38 @@ func (f *fake) play(tr *Transcript, stdin io.Reader) int {
 				return code
 			}
 		case Client:
-			in := <-lines
-			if in.err != nil {
-				if errors.Is(in.err, io.EOF) && f.ignoreEOF {
-					f.hang()
+			for {
+				in := <-lines
+				if in.err != nil {
+					if errors.Is(in.err, io.EOF) && f.ignoreEOF {
+						f.hang()
+					}
+					return f.fail("%s:%d: stdin ended (%v) while the transcript expects:\n  want %s",
+						tr.Name, l.N, in.err, bind.SubstituteText(l.Text))
 				}
-				return f.fail("%s:%d: stdin ended (%v) while the transcript expects:\n  want %s",
-					tr.Name, l.N, in.err, bind.SubstituteText(l.Text))
-			}
-			if err := bind.Match([]byte(l.Text), []byte(in.text)); err != nil {
+				err := bind.Match([]byte(l.Text), []byte(in.text))
+				if err == nil {
+					break
+				}
+				if answered, code, failed := f.outOfBand(in.text); failed {
+					return code
+				} else if answered {
+					continue
+				}
 				return f.fail("%s:%d: the client wrote a line the transcript does not expect: %v\n  want %s\n  got  %s",
 					tr.Name, l.N, err, bind.SubstituteText(l.Text), in.text)
 			}
 		case EOF:
 			in := <-lines
-			if in.err == nil {
-				return f.fail("%s:%d: the client wrote a line where its stdin should end:\n  got  %s", tr.Name, l.N, in.text)
+			for in.err == nil {
+				answered, code, failed := f.outOfBand(in.text)
+				if failed {
+					return code
+				}
+				if !answered {
+					return f.fail("%s:%d: the client wrote a line where its stdin should end:\n  got  %s", tr.Name, l.N, in.text)
+				}
+				in = <-lines
 			}
 			if !errors.Is(in.err, io.EOF) {
 				return f.fail("%s:%d: stdin ended with %v", tr.Name, l.N, in.err)
@@ -312,13 +358,154 @@ func (f *fake) play(tr *Transcript, stdin io.Reader) int {
 		select {
 		case in := <-lines:
 			if in.err == nil {
-				return f.fail("%s: the client wrote a line after %s, the last input the transcript expects:\n  got  %s",
-					tr.Name, after, in.text)
+				if answered, code, failed := f.outOfBand(in.text); failed {
+					return code
+				} else if !answered {
+					return f.fail("%s: the client wrote a line after %s, the last input the transcript expects:\n  got  %s",
+						tr.Name, after, in.text)
+				}
 			}
 		default:
 		}
 	}
 	return tr.Code
+}
+
+// outOfBand answers a line that is one of the requests a fake answers
+// whenever it comes (see the top of this file), and reports whether it
+// did. A request it cannot answer as it should, a search of fake-codex
+// outside its working directory, fails the fake: failed is set and code
+// is the exit code. Any other line is left to the caller.
+func (f *fake) outOfBand(text string) (answered bool, code int, failed bool) {
+	var line any
+	var err error
+	switch f.name {
+	case harness.Claude:
+		line, answered = f.claudeAnswer(text)
+	case harness.Codex:
+		line, answered, err = f.codexAnswer(text)
+	}
+	if err != nil {
+		return false, f.fail("%v:\n  got  %s", err, text), true
+	}
+	if !answered {
+		return false, 0, false
+	}
+	b, err := json.Marshal(line)
+	if err == nil {
+		_, err = f.stdout.Write(append(b, '\n'))
+	}
+	if err != nil {
+		return false, f.fail("answering %s: %v", text, err), true
+	}
+	return true, 0, false
+}
+
+// claudeAnswer returns the answer to a control request fake-claude takes
+// out of band: for file_suggestions the paths of FilesVar that contain
+// the query, case folded, in their order and relative to the cwd as claude
+// gives them; for set_model a success with the model, and for
+// set_max_thinking_tokens a success.
+func (f *fake) claudeAnswer(text string) (any, bool) {
+	var req struct {
+		Type      string `json:"type"`
+		RequestID string `json:"request_id"`
+		Request   struct {
+			Subtype string `json:"subtype"`
+			Query   string `json:"query"`
+			Model   string `json:"model"`
+		} `json:"request"`
+	}
+	if json.Unmarshal([]byte(text), &req) != nil || req.Type != "control_request" || req.RequestID == "" {
+		return nil, false
+	}
+	var body any
+	switch req.Request.Subtype {
+	case "file_suggestions":
+		type suggestion struct {
+			Path string `json:"path"`
+		}
+		list := []suggestion{}
+		for _, p := range f.matches(req.Request.Query) {
+			list = append(list, suggestion{Path: p})
+		}
+		body = map[string]any{"suggestions": list}
+	case "set_model":
+		body = map[string]any{"model": req.Request.Model}
+	case "set_max_thinking_tokens":
+		body = map[string]any{}
+	default:
+		return nil, false
+	}
+	return map[string]any{"type": "control_response", "response": map[string]any{
+		"subtype": "success", "request_id": req.RequestID, "response": body,
+	}}, true
+}
+
+// codexAnswer returns the answer to a fuzzyFileSearch, which fake-codex
+// takes out of band: the paths of FilesVar that contain the query, case
+// folded, under the one root of the search, scored so that their order is
+// kept. A search whose roots are not exactly the fake's working directory,
+// as both resolve on disk, is an error.
+func (f *fake) codexAnswer(text string) (any, bool, error) {
+	var req struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params struct {
+			Query string   `json:"query"`
+			Roots []string `json:"roots"`
+		} `json:"params"`
+	}
+	if json.Unmarshal([]byte(text), &req) != nil || req.Method != "fuzzyFileSearch" || len(req.ID) == 0 {
+		return nil, false, nil
+	}
+	if len(req.Params.Roots) != 1 || !sameDir(req.Params.Roots[0]) {
+		return nil, false, fmt.Errorf("fuzzyFileSearch searches %q, not the working directory of the harness", req.Params.Roots)
+	}
+	root := req.Params.Roots[0]
+	type match struct {
+		Root      string `json:"root"`
+		Path      string `json:"path"`
+		FileName  string `json:"file_name"`
+		MatchType string `json:"match_type"`
+		Score     int    `json:"score"`
+		Indices   []int  `json:"indices"`
+	}
+	files := []match{}
+	paths := f.matches(req.Params.Query)
+	for i, p := range paths {
+		m := match{Root: root, Path: strings.TrimSuffix(p, "/"), MatchType: "file", Score: len(paths) - i}
+		if strings.HasSuffix(p, "/") {
+			m.MatchType = "directory"
+		}
+		m.FileName = filepath.Base(m.Path)
+		files = append(files, m)
+	}
+	return map[string]any{"id": req.ID, "result": map[string]any{"files": files}}, true, nil
+}
+
+// matches returns the paths of FilesVar that contain query, case folded,
+// in their order.
+func (f *fake) matches(query string) []string {
+	var out []string
+	for _, p := range f.files {
+		if strings.Contains(strings.ToLower(p), strings.ToLower(query)) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// sameDir reports whether dir is the working directory of the process,
+// both with their symbolic links resolved: a macOS /tmp is /private/tmp.
+func sameDir(dir string) bool {
+	wd, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+	a, err1 := filepath.EvalSymlinks(dir)
+	b, err2 := filepath.EvalSymlinks(wd)
+	return err1 == nil && err2 == nil && a == b
 }
 
 // hang waits until the fake is killed: the behaviour of ModeIgnoreEOF.

@@ -32,6 +32,8 @@ type Fake struct {
 	running  map[string]bool // the turns pushed started and not ended
 	held     []Held
 	advance  bool
+	commands bool // Compact and Command are held as slash commands, as claude's driver holds them
+	noCtx    bool // calls do not look at their context
 }
 
 // Call is one recorded call of a Fake's methods. Method is the method's
@@ -115,6 +117,25 @@ func (f *Fake) SetAdvance(on bool) {
 	f.advance = on
 }
 
+// SetCommandsAsMessages makes Compact and Command behave as claude's
+// driver: while a turn pushed runs, each is held as a message, marked as
+// its command (Held.Command, Compact as "compact"), under the next ref of
+// Send.
+func (f *Fake) SetCommandsAsMessages(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.commands = on
+}
+
+// SetIgnoreContext makes every call go on whatever its context, as a
+// driver's call may that changes only the driver's own state: one made
+// with an ended context is recorded and takes effect.
+func (f *Fake) SetIgnoreContext(on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.noCtx = on
+}
+
 // End closes Events as a harness that exits does. Every method then
 // returns ErrClosed.
 func (f *Fake) End() {
@@ -154,10 +175,10 @@ func (f *Fake) Calls() []Call {
 	return append([]Call(nil), f.calls...)
 }
 
-// record checks the context, the end and a scripted failure, then records
-// c. The lock is held by the caller.
+// record checks the context (unless SetIgnoreContext), the end and a
+// scripted failure, then records c. The lock is held by the caller.
 func (f *Fake) record(ctx context.Context, c Call) error {
-	if err := ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil && !f.noCtx {
 		return err
 	}
 	if f.ended {
@@ -242,13 +263,35 @@ func (f *Fake) SetModel(ctx context.Context, model, effort string) error {
 func (f *Fake) Compact(ctx context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.record(ctx, Call{Method: CallCompact})
+	if err := f.record(ctx, Call{Method: CallCompact}); err != nil {
+		return err
+	}
+	f.holdCommand("compact", "")
+	return nil
 }
 
 func (f *Fake) Command(ctx context.Context, name, args string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.record(ctx, Call{Method: CallCommand, Name: name, Args: args})
+	if err := f.record(ctx, Call{Method: CallCommand, Name: name, Args: args}); err != nil {
+		return err
+	}
+	f.holdCommand(name, args)
+	return nil
+}
+
+// holdCommand holds the slash command name with args while a turn runs,
+// when SetCommandsAsMessages is on. The lock is held by the caller.
+func (f *Fake) holdCommand(name, args string) {
+	if !f.commands || len(f.running) == 0 {
+		return
+	}
+	f.turns++
+	text := "/" + name
+	if args != "" {
+		text += " " + args
+	}
+	f.held = append(f.held, Held{Ref: TurnRef(fmt.Sprintf("turn-%d", f.turns)), Input: Input{Text: text}, Command: name, Args: args})
 }
 
 func (f *Fake) Complete(ctx context.Context, prefix string) ([]string, error) {

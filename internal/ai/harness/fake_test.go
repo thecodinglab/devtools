@@ -214,3 +214,37 @@ func TestTheFakeHoldsQueuedMessagesAsADriverDoes(t *testing.T) {
 		t.Fatalf("Withdraw after the end = %v", err)
 	}
 }
+
+func TestTheFakeHoldsCommandsAsClaudesDriverAndMayIgnoreTheContext(t *testing.T) {
+	ctx := context.Background()
+	f := NewFake(SessionInfo{Harness: Claude})
+	f.SetCommandsAsMessages(true)
+	// Nothing runs: a command is not held.
+	if err := f.Compact(ctx); err != nil || len(f.Held()) != 0 {
+		t.Fatalf("an idle Compact = %v, held %+v", err, f.Held())
+	}
+	f.Push(Event{Turn: &Turn{ID: "t1", Phase: TurnStarted}})
+	if err := f.Compact(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Command(ctx, "review", "main"); err != nil {
+		t.Fatal(err)
+	}
+	want := []Held{
+		{Ref: "turn-1", Input: Input{Text: "/compact"}, Command: "compact"},
+		{Ref: "turn-2", Input: Input{Text: "/review main"}, Command: "review", Args: "main"},
+	}
+	if held, err := f.Withdraw(); err != nil || !reflect.DeepEqual(held, want) {
+		t.Fatalf("Withdraw = %+v, %v, want %+v", held, err, want)
+	}
+
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := f.SetModel(ended, "m", ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SetModel with an ended context = %v", err)
+	}
+	f.SetIgnoreContext(true)
+	if err := f.SetModel(ended, "m", ""); err != nil {
+		t.Fatalf("SetModel with an ended context, ignored = %v", err)
+	}
+}

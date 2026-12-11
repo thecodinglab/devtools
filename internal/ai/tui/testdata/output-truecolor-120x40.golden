@@ -1,0 +1,90 @@
+size 120x40 cursor 0,0 hidden
+|
+ › Run the tests.|
+ ▾ ✗ Run go test ./... | tee /tmp/test.log                                                                       exit 1|
+     go test ./... | tee /tmp/test.log|
+     ok      devtools/internal/pkg4    0.4s                                                                           │|
+     ok      devtools/internal/pkg5    0.5s                                                                           │|
+     ok      devtools/internal/pkg6    0.6s                                                                           │|
+     ok      devtools/internal/pkg7    0.7s                                                                           │|
+     ok      devtools/internal/pkg8    0.8s                                                                           │|
+     ok      devtools/internal/pkg9    0.9s                                                                           │|
+     ok      devtools/internal/pkg10    0.10s                                                                         │|
+     ok      devtools/internal/pkg11    0.11s                                                                         │|
+     ok      devtools/internal/pkg12    0.12s                                                                         │|
+     --- FAIL: TestParseTabs (0.00s)                                                                                  │|
+         parse_test.go:41: got "a\tb", want "a b"                                                                     │|
+     FAIL    devtools/internal/config    0.31s                                                                        │|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message. Enter sends it, shift+enter starts a new line.                                                    │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5 · high effort ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+styles
+0 1 118 on #30323a
+1 1 1 #a6a8b0 on #30323a
+1 2 117 on #30323a
+2 1 1 #a6a8b0
+2 3 1 p1
+2 5 3 bold #e6e7eb
+2 9 33 #a6a8b0
+2 113 6 #a6a8b0
+3 5 2 bold #e6e7eb
+3 21 3 bold #e6e7eb
+4 5 2 p2
+4 118 1 p8
+5 5 2 p2
+5 118 1 p8
+6 5 2 p2
+6 118 1 p8
+7 5 2 p2
+7 118 1 bold p4
+8 5 2 p2
+8 118 1 bold p4
+9 5 2 p2
+9 118 1 bold p4
+10 5 2 p2
+10 118 1 bold p4
+11 5 2 p2
+11 118 1 bold p4
+12 5 2 p2
+12 118 1 bold p4
+13 5 31 p1
+13 118 1 bold p4
+14 31 6 bold
+14 44 5 bold
+14 118 1 bold p4
+15 5 4 bold p1
+15 118 1 bold p4
+36 0 120 #a6a8b0
+37 0 1 #a6a8b0
+37 2 1 p4
+37 4 63 #a6a8b0
+37 119 1 #a6a8b0
+38 0 120 #a6a8b0
+39 1 9 #a6a8b0
+39 10 11 bold #e6e7eb
+39 21 3 #a6a8b0
+39 39 14 #a6a8b0
+39 54 2 p4
+39 56 44 #a6a8b0
+39 100 19 p8

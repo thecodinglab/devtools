@@ -1,0 +1,68 @@
+size 160x48 cursor 0,0 hidden
+|
+ › Why does the parser test fail?|
+|
+ ● The test feeds a tab where the lexer expects spaces.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│  /harness          [claude|codex] [model] Switch to another harness, or choose one and its model │|
+│  /model            [model] [effort] Set the model and the effort of the next turns               │|
+│  /compact          Compact the conversation's context                                            │|
+│▌ /resume           Resume another conversation                                                   │|
+│  /clear            [name] Start a new session with empty context                                 │|
+│  /review           Review a pull request                                                         │|
+│  /deploy           <env> Deploy the app to an environment                                        │|
+│  /rea:trace (MCP)  Trace a call through the binary                                               │|
+│  up and down choose, enter takes, esc closes                                                     │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│ › /                                                                                                                                                          │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5 · high effort                                         ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+styles
+3 1 1 p4
+34 1 1 p4
+34 21 23 p4
+35 1 1 p4
+35 21 17 p4
+36 1 1 p4
+37 1 1 p4
+37 3 7 bold
+38 1 1 p4
+38 21 7 p4
+39 1 1 p4
+40 1 1 p4
+40 21 6 p4
+41 1 1 p4
+45 2 1 p4
+47 10 11 bold
+47 94 2 p4
+47 140 19 p8

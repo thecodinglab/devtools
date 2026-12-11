@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -871,7 +872,9 @@ func TestAQueuedMessageReachesTheNewHarnessWithItsImages(t *testing.T) {
 		t.Fatal(err)
 	}
 	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnStarted}})
-	img := harness.Image{Path: "/tmp/shot.png", MediaType: "image/png", Data: []byte("\x89PNG")}
+	// The host reads the image from its path, once, as the message is
+	// sent; the new harness gets what was read then.
+	img := harness.Image{Path: writeFile(t, filepath.Join(t.TempDir(), "shot.png"), pngBytes)}
 	for _, in := range []harness.Input{{Images: []harness.Image{img}}, {Text: "and this one", Images: []harness.Image{img, img}}} {
 		if _, err := c.Send(ctx, in); err != nil {
 			t.Fatal(err)
@@ -894,9 +897,57 @@ func TestAQueuedMessageReachesTheNewHarnessWithItsImages(t *testing.T) {
 			got = append(got, call.Input)
 		}
 	}
-	if len(got) != 2 || got[0].Text != "" || len(got[0].Images) != 1 || string(got[0].Images[0].Data) != "\x89PNG" ||
-		got[0].Images[0].Path != img.Path || got[1].Text != "and this one" || len(got[1].Images) != 2 {
+	// Codex reads its images by path: it gets the host's copy of what was
+	// read, and no bytes.
+	if len(got) != 2 || got[0].Text != "" || len(got[0].Images) != 1 || got[0].Images[0].Data != nil ||
+		got[0].Images[0].Path == img.Path || got[1].Text != "and this one" || len(got[1].Images) != 2 {
 		t.Fatalf("the new harness got %+v", got)
+	}
+	if data, err := os.ReadFile(got[0].Images[0].Path); err != nil || !bytes.Equal(data, pngBytes) {
+		t.Fatalf("the copy codex got holds %q, %v", data, err)
+	}
+}
+
+func TestAMessageCodexHeldReachesClaudeWithTheBytesOfItsImages(t *testing.T) {
+	f := newFakes()
+	o := options(t, f)
+	o.Harness = harness.Codex
+	h := start(t, o)
+	c := h.Conversation()
+	sub := c.Subscribe()
+	defer sub.Close()
+	ctx := context.Background()
+	codex := lastFake(t, f.codex)
+	ref, err := c.Send(ctx, harness.Input{Text: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	codex.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnStarted}})
+	shot := writeFile(t, filepath.Join(t.TempDir(), "shot.png"), pngBytes)
+	if _, err := c.Send(ctx, harness.Input{Text: "look", Images: []harness.Image{{Path: shot}}}); err != nil {
+		t.Fatal(err)
+	}
+	next(t, sub, "the queue", func(ev conv.Event) bool { return ev.Kind == conv.KindQueue && len(ev.Queue) == 1 })
+
+	done := make(chan error, 1)
+	go func() { done <- c.Switch(ctx, conv.SwitchTo{Harness: harness.Claude, Interrupt: true}) }()
+	waitFor(t, "the interrupt", func() bool {
+		return slices.ContainsFunc(codex.Calls(), func(call harness.Call) bool { return call.Method == harness.CallInterrupt })
+	})
+	codex.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnEnded, Status: harness.TurnInterrupted}})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var got []harness.Input
+	for _, call := range lastFake(t, f.claude).Calls() {
+		if call.Method == harness.CallSend {
+			got = append(got, call.Input)
+		}
+	}
+	// Claude takes the bytes inline: the host reads them again from the
+	// copy it made for codex.
+	if len(got) != 1 || len(got[0].Images) != 1 || !bytes.Equal(got[0].Images[0].Data, pngBytes) || got[0].Images[0].MediaType != "image/png" {
+		t.Fatalf("claude got %+v", got)
 	}
 }
 
@@ -1096,7 +1147,181 @@ func TestTheSegmentOfASwitchLearnsTheModelTheHarnessReportsLater(t *testing.T) {
 	if len(view.Segments) != 2 || view.Segments[1].Model != "gpt-6-resolved" {
 		t.Fatalf("the segments a view folds are %+v", view.Segments)
 	}
-	if rec, err := o.Dir.ReadRecord(h.ID()); err != nil || rec.Segments[1].Model != "gpt-6-resolved" {
+	if rec, err := o.Dir.ReadRecord(h.ID()); err != nil || rec.Segments[1].Model != "gpt-6-resolved" || rec.Segments[1].Took != "gpt-6-resolved" {
 		t.Fatalf("the record's segments are %+v (%v)", rec.Segments, err)
+	}
+
+	// A model set later, with /model, is the one a resume asks for, but
+	// the segment's divider still names the one that took over.
+	codex.Push(harness.Event{Session: &harness.SessionInfo{Harness: harness.Codex, ID: "codex-1", Model: "gpt-6-later"}})
+	next(t, sub, "the later session", func(ev conv.Event) bool {
+		if ev.Kind == conv.KindHarness {
+			view.Apply(*ev.Harness)
+		}
+		return ev.Harness != nil && ev.Harness.Session != nil && ev.Harness.Session.Model == "gpt-6-later"
+	})
+	if s := c.Snapshot(); s.Segments[1].Model != "gpt-6-resolved" || s.Session.Model != "gpt-6-later" {
+		t.Fatalf("after a later model the snapshot's segments are %+v, its session %+v", s.Segments, s.Session)
+	}
+	if view.Segments[1].Model != "gpt-6-resolved" {
+		t.Fatalf("after a later model the segments a view folds are %+v", view.Segments)
+	}
+	waitFor(t, "the later model in the record", func() bool {
+		rec, err := o.Dir.ReadRecord(h.ID())
+		return err == nil && rec.Segments[1].Model == "gpt-6-later" && rec.Segments[1].Took == "gpt-6-resolved"
+	})
+}
+
+func TestASwitchWaitsForTheTurnOfACommandWhoseStartItHasNotSeenYet(t *testing.T) {
+	for name, call := range map[string]func(context.Context, conv.Conversation) error{
+		"Command": func(ctx context.Context, c conv.Conversation) error { return c.Command(ctx, "review", "main") },
+		"Compact": func(ctx context.Context, c conv.Conversation) error { return c.Compact(ctx) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFakes()
+			h := start(t, options(t, f))
+			c := h.Conversation()
+			ctx := context.Background()
+			claude := lastFake(t, f.claude)
+			// The driver has written the command, which starts a turn, but the
+			// start is still on its way to the host.
+			if err := call(ctx, c); err != nil {
+				t.Fatal(err)
+			}
+			if s := c.Snapshot().Status; s != conv.Working {
+				t.Fatalf("after a %s with nothing running the status is %s, want working", name, s)
+			}
+			done := make(chan error, 1)
+			go func() { done <- c.Switch(ctx, conv.SwitchTo{Harness: harness.Codex}) }()
+			select {
+			case err := <-done:
+				t.Fatalf("the switch ended (%v) before the turn of the %s", err, name)
+			case <-time.After(200 * time.Millisecond):
+			}
+			if len(f.codex.Options()) != 0 {
+				t.Fatalf("codex started while the turn of the %s was to come", name)
+			}
+			claude.Push(harness.Event{Turn: &harness.Turn{ID: "c1", Ref: "cmd-1", Phase: harness.TurnStarted}})
+			claude.Push(harness.Event{Turn: &harness.Turn{ID: "c1", Ref: "cmd-1", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the switch did not end after the turn of the %s", name)
+			}
+		})
+	}
+}
+
+func TestACommandThatStartedNoTurnOrFailedLeavesNoTurnToWaitFor(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	c := h.Conversation()
+	ctx := context.Background()
+	claude := lastFake(t, f.claude)
+	// A command refused, and the other control calls, start no turn.
+	claude.FailNext(harness.CallCommand, errors.New("claude: no such command"))
+	if err := c.Command(ctx, "nope", ""); err == nil {
+		t.Fatal("the refused command succeeded")
+	}
+	if err := c.SetModel(ctx, "claude-opus-5-5", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Complete(ctx, "x"); err != nil {
+		t.Fatal(err)
+	}
+	if s := c.Snapshot().Status; s != conv.Idle {
+		t.Fatalf("after calls that start no turn the status is %s, want idle", s)
+	}
+	switchTo(t, h, conv.SwitchTo{Harness: harness.Codex})
+}
+
+func TestACommandQueuedForTheOutgoingHarnessIsDroppedNotSentToTheNewOne(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	c := h.Conversation()
+	sub := c.Subscribe()
+	defer sub.Close()
+	ctx := context.Background()
+	claude := lastFake(t, f.claude)
+	claude.SetCommandsAsMessages(true) // as claude's driver, it holds a command during a turn
+	ref, err := c.Send(ctx, harness.Input{Text: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnStarted}})
+	if err := c.Compact(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Send(ctx, harness.Input{Text: "second", Delivery: harness.Queue}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Command(ctx, "review", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(claude.Held()); n != 3 {
+		t.Fatalf("claude holds %d messages, want 3", n)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- c.Switch(ctx, conv.SwitchTo{Harness: harness.Codex}) }()
+	waitFor(t, "the queue taken back", func() bool { return len(claude.Held()) == 0 })
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the switch did not end after the turn")
+	}
+	codex := lastFake(t, f.codex)
+	if got := sends(codex); !slices.Equal(got, []string{"second"}) {
+		t.Fatalf("codex got the messages %q, want only the queued message", got)
+	}
+	if n := len(calledWith(codex, harness.CallCompact)) + len(calledWith(codex, harness.CallCommand)); n != 0 {
+		t.Fatalf("codex got %d commands of claude's", n)
+	}
+	var told []string
+	for _, what := range []string{"/compact", "/review main"} {
+		ev := next(t, sub, "the notice of "+what, func(ev conv.Event) bool {
+			return ev.Harness != nil && ev.Harness.Notice != nil && ev.Harness.Notice.Code == harness.NoticeCommandDropped
+		})
+		told = append(told, ev.Harness.Notice.Text)
+	}
+	if !slices.Equal(told, []string{"/compact", "/review main"}) {
+		t.Fatalf("the notices of the dropped commands say %q", told)
+	}
+}
+
+func TestACommandTakenBackGoesBackToTheOutgoingHarnessAsACommandWhenTheSwitchGivesUp(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	c := h.Conversation()
+	ctx := context.Background()
+	claude := lastFake(t, f.claude)
+	claude.SetCommandsAsMessages(true)
+	ref, err := c.Send(ctx, harness.Input{Text: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnStarted}})
+	if err := c.Command(ctx, "review", "main"); err != nil {
+		t.Fatal(err)
+	}
+	refused := errors.New("the interrupt was refused")
+	claude.FailNext(harness.CallInterrupt, refused)
+	if err := c.Switch(ctx, conv.SwitchTo{Harness: harness.Codex, Interrupt: true}); !errors.Is(err, refused) {
+		t.Fatalf("the switch whose interrupt was refused = %v", err)
+	}
+	// Held again as the command it is, so that a later switch knows it.
+	held := claude.Held()
+	if len(held) != 1 || held[0].Command != "review" || held[0].Args != "main" || held[0].Input.Text != "/review main" {
+		t.Fatalf("the outgoing driver holds %+v", held)
+	}
+	if got := sends(claude); !slices.Equal(got, []string{"first"}) {
+		t.Fatalf("the command went back as a message: claude got %q", got)
 	}
 }

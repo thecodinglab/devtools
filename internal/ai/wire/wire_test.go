@@ -52,7 +52,7 @@ func examples() []example {
 		Queue:    []conv.Queued{{Ref: "r3", Text: "then commit"}},
 		Segments: []conv.Segment{{Harness: harness.Claude, Model: "claude-haiku-5-5"}},
 	}
-	return []example{
+	return append([]example{
 		{"ai.hello", proto.Request(1, Hello{Version: Version, Role: RoleView}), &Hello{}},
 		{"ai.hello-credential", proto.Request(1, Hello{Version: Version, Role: RoleTool, Credential: "c2VjcmV0"}), &Hello{}},
 		{"ai.hello-reply", proto.OKReply(1, Welcome{Version: Version, Conversation: state.ID, Gen: 3, Harness: harness.Claude}), &Welcome{}},
@@ -93,6 +93,23 @@ func examples() []example {
 			Text string `json:"text"`
 		}{}},
 		{"ai.err", proto.ErrReply(8, CodeSameHarness, "conv: the conversation runs on that harness already"), &struct {
+			Code string `json:"code"`
+			Text string `json:"text"`
+		}{}},
+	}, controlExamples()...)
+}
+
+// controlExamples are the examples of the control calls: ai.model,
+// ai.compact, ai.command and ai.complete, the reply of ai.complete, and
+// the err of a call the harness does not offer.
+func controlExamples() []example {
+	return []example{
+		{"ai.model", proto.Request(15, Model{Model: "claude-opus-5-5", Effort: "high"}), &Model{}},
+		{"ai.compact", proto.Request(16, Compact{}), &Compact{}},
+		{"ai.command", proto.Request(17, Command{Name: "review", Args: "main"}), &Command{}},
+		{"ai.complete", proto.Request(18, Complete{Prefix: "internal/ai/"}), &Complete{}},
+		{"ai.complete-reply", proto.OKReply(18, CompleteReply{Paths: []string{"internal/ai/conv/", "internal/ai/conv/conv.go"}}), &CompleteReply{}},
+		{"ai.err-not-offered", proto.ErrReply(19, CodeNotOffered, "codex: running /review: unsupported operation"), &struct {
 			Code string `json:"code"`
 			Text string `json:"text"`
 		}{}},
@@ -299,6 +316,34 @@ func TestAQueueLargerThanTheWireLimitIsCutToFitInTheEventAndTheSnapshot(t *testi
 	m = EncodeEvent(conv.Event{Seq: 9, Kind: conv.KindTitle, Title: strings.Repeat("t", proto.MaxMessage)})
 	if err := m.Decode(&ev); err != nil || ev.Event.Kind != conv.KindResync || len(m.Body) > proto.MaxMessage {
 		t.Fatalf("a title too long for the wire became %s (%v)", ev.Event.Kind, err)
+	}
+}
+
+func TestTheSnapshotOfASessionWithTheMostCommandsADriverKeepsFits(t *testing.T) {
+	if harness.MaxCommandsJSON > proto.MaxMessage/2 {
+		t.Fatalf("the commands a driver keeps may take %d bytes of JSON, more than half a message", harness.MaxCommandsJSON)
+	}
+	// The worst list a driver keeps: every field at its bound, every byte
+	// one that JSON spells in six; with a queue and items far too large.
+	var cs []harness.Command
+	for i := range 3 * harness.MaxCommands {
+		cs = append(cs, harness.Command{
+			Name:        fmt.Sprintf("c%d", i) + strings.Repeat("\x01", 2*harness.MaxCommandName),
+			Description: strings.Repeat("<", 2*harness.MaxCommandDesc),
+			Args:        strings.Repeat("\x01", 2*harness.MaxCommandArgs),
+		})
+	}
+	s := conv.State{ID: "x", Session: harness.SessionInfo{Harness: harness.Claude, Commands: harness.CutCommands(cs)}}
+	if j, _ := json.Marshal(s.Session.Commands); len(j) > harness.MaxCommandsJSON {
+		t.Fatalf("the commands take %d bytes of JSON, more than the bound of %d", len(j), harness.MaxCommandsJSON)
+	}
+	for i := range 64 {
+		s.Queue = append(s.Queue, conv.Queued{Ref: harness.TurnRef(fmt.Sprintf("q%d", i)), Text: strings.Repeat("q", 256<<10)})
+		s.Items = append(s.Items, harness.Item{ID: fmt.Sprintf("i%d", i), Text: strings.Repeat("t", 256<<10)})
+	}
+	r := decodeState(t, FitState(6, s))
+	if !reflect.DeepEqual(r.State.Session.Commands, s.Session.Commands) || len(r.State.Items) == 0 {
+		t.Fatalf("the snapshot keeps %d commands and %d items", len(r.State.Session.Commands), len(r.State.Items))
 	}
 }
 
@@ -619,12 +664,12 @@ func TestAWriteCutShortInTheMiddleOfAFrameEndsTheConnection(t *testing.T) {
 	}
 }
 
-func TestTheEndOfTheContextOfASendOrASwitchSendsAiCancelForIt(t *testing.T) {
+func TestTheEndOfTheContextOfACallThatMayWaitInTheHostSendsAiCancelForIt(t *testing.T) {
 	conn, host := net.Pipe()
 	defer host.Close()
 	c := NewClient(conn)
 	defer c.Close()
-	msgs := make(chan proto.Msg, 8)
+	msgs := make(chan proto.Msg, 16)
 	go func() {
 		for {
 			m, err := proto.ReadMsg(host)
@@ -647,6 +692,10 @@ func TestTheEndOfTheContextOfASendOrASwitchSendsAiCancelForIt(t *testing.T) {
 	for _, call := range []func(ctx context.Context) error{
 		func(ctx context.Context) error { return c.Switch(ctx, conv.SwitchTo{Harness: harness.Codex}) },
 		func(ctx context.Context) error { _, err := c.Send(ctx, harness.Input{Text: "x"}); return err },
+		func(ctx context.Context) error { return c.SetModel(ctx, "m", "") },
+		func(ctx context.Context) error { return c.Compact(ctx) },
+		func(ctx context.Context) error { return c.Command(ctx, "review", "") },
+		func(ctx context.Context) error { _, err := c.Complete(ctx, "x"); return err },
 	} {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
@@ -673,5 +722,140 @@ func TestTheEndOfTheContextOfASendOrASwitchSendsAiCancelForIt(t *testing.T) {
 	case m := <-msgs:
 		t.Fatalf("after ai.state was given up the host got %s", m.Body)
 	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// TestTheFourNewMessagesRoundTripOverTheWire: what the Client writes for
+// SetModel, Compact, Command and Complete is the golden example of its
+// request (controlExamples), id aside, and the golden replies come back as
+// the calls' results: ok, the paths of ai.complete, and an err of code
+// not-offered as the host's *Error.
+func TestTheFourNewMessagesRoundTripOverTheWire(t *testing.T) {
+	golden := map[string]proto.Msg{}
+	for _, ex := range controlExamples() {
+		b, err := os.ReadFile(filepath.Join("testdata", ex.name+".golden"))
+		if err != nil {
+			t.Fatalf("%v (run go test -update to write it)", err)
+		}
+		if golden[ex.name], err = proto.ReadMsg(framed(t, b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// withID is a golden message with the id of the request it answers.
+	withID := func(m proto.Msg, id uint64) proto.Msg {
+		var fields map[string]json.RawMessage
+		json.Unmarshal(m.Body, &fields)
+		fields["id"], _ = json.Marshal(id)
+		b, _ := json.Marshal(fields)
+		return proto.Msg{T: m.T, ID: id, Body: b}
+	}
+	conn, host := net.Pipe()
+	defer host.Close()
+	c := NewClient(conn)
+	defer c.Close()
+	go func() {
+		for {
+			m, err := proto.ReadMsg(host)
+			if err != nil {
+				return
+			}
+			name := m.T
+			want, ok := golden[name]
+			reply := proto.OKReply(m.ID, nil)
+			switch {
+			case !ok:
+				reply = proto.ErrReply(m.ID, proto.CodeInvalid, "no golden example of "+m.T)
+			case !sameJSON(t, withID(want, m.ID).Body, m.Body):
+				reply = proto.ErrReply(m.ID, proto.CodeInvalid, "the request "+string(m.Body)+" is not its golden example "+string(want.Body))
+			case name == TypeComplete:
+				reply = withID(golden["ai.complete-reply"], m.ID)
+			case name == TypeCommand:
+				reply = withID(golden["ai.err-not-offered"], m.ID)
+			}
+			if proto.WriteMsg(host, reply) != nil {
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.SetModel(ctx, "claude-opus-5-5", "high"); err != nil {
+		t.Fatalf("SetModel = %v", err)
+	}
+	if err := c.Compact(ctx); err != nil {
+		t.Fatalf("Compact = %v", err)
+	}
+	paths, err := c.Complete(ctx, "internal/ai/")
+	if err != nil || !reflect.DeepEqual(paths, []string{"internal/ai/conv/", "internal/ai/conv/conv.go"}) {
+		t.Fatalf("Complete = %q, %v", paths, err)
+	}
+	err = c.Command(ctx, "review", "main")
+	var we *Error
+	if !errors.As(err, &we) || we.Code != CodeNotOffered {
+		t.Fatalf("Command = %v, want an err of code %s", err, CodeNotOffered)
+	}
+}
+
+func TestACompleteReplyAlwaysFitsTheWire(t *testing.T) {
+	// Paths at their bounds of nothing but a character JSON spells in six
+	// bytes take more than a message: the last half goes until the rest
+	// fits.
+	paths := make([]string, 300)
+	for i := range paths {
+		paths[i] = strings.Repeat("<", 5000)
+	}
+	m := CompleteReplyMsg(1, paths)
+	if len(m.Body) > proto.MaxMessage {
+		t.Fatalf("the reply takes %d bytes", len(m.Body))
+	}
+	var r CompleteReply
+	if err := m.Decode(&r); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(r.Paths); n != conv.MaxCompletions/2 || len(r.Paths[0]) != conv.MaxCompletionPath {
+		t.Fatalf("the reply holds %d paths of %d bytes", n, len(r.Paths[0]))
+	}
+	// Paths as a harness returns them fit whole, up to the bound.
+	m = CompleteReplyMsg(2, []string{"a.go", "b\x00.go"})
+	if err := m.Decode(&r); err != nil || !reflect.DeepEqual(r.Paths, []string{"a.go", "b.go"}) {
+		t.Fatalf("the reply holds %q, %v", r.Paths, err)
+	}
+}
+
+func TestAPlanLargerThanTheWireLimitReachesTheViewAsItsFirstSteps(t *testing.T) {
+	var steps []harness.Step
+	for i := range 3000 {
+		steps = append(steps, harness.Step{Text: fmt.Sprint(i, strings.Repeat(" step", 400)), Status: harness.StepPending, Active: strings.Repeat("doing ", 400)})
+	}
+	plan := harness.Item{ID: "t/plan", Turn: "t", Type: harness.ItemPlan, State: harness.ItemRunning, Steps: steps}
+	if b, _ := json.Marshal(plan); len(b) <= proto.MaxMessage {
+		t.Fatalf("the plan takes only %d bytes", len(b))
+	}
+	m := EncodeEvent(conv.Event{Seq: 3, Kind: conv.KindHarness, Harness: &harness.Event{Seq: 1, Kind: harness.KindItem, Item: &plan}})
+	if len(m.Body) > proto.MaxMessage {
+		t.Fatalf("the event takes %d bytes", len(m.Body))
+	}
+	var ev Event
+	if err := m.Decode(&ev); err != nil {
+		t.Fatal(err)
+	}
+	he := ev.Event.Harness
+	if !ev.Event.Truncated || he.Kind != harness.KindItem || he.Item == nil || he.Item.ID != plan.ID || len(he.Item.Steps) == 0 {
+		t.Fatalf("the plan reached the view as %+v", he)
+	}
+	if !strings.HasPrefix(steps[0].Text, he.Item.Steps[0].Text) {
+		t.Fatalf("the first step is %q", he.Item.Steps[0].Text)
+	}
+
+	r := FitState(1, conv.State{ID: "x", Items: []harness.Item{plan}})
+	var sr StateReply
+	if err := r.Decode(&sr); err != nil {
+		t.Fatal(err)
+	}
+	if len(sr.State.Items) != 1 || len(sr.Cut) != 1 || len(sr.State.Items[0].Steps) == 0 {
+		t.Fatalf("the snapshot holds %d items, %d cut", len(sr.State.Items), len(sr.Cut))
+	}
+	if b, _ := json.Marshal(sr.State.Items[0]); len(b) > StateItemMax {
+		t.Fatalf("the plan of the snapshot takes %d bytes", len(b))
 	}
 }

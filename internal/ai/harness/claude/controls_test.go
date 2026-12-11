@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,7 +69,7 @@ func TestImagesGoInAsBase64BlocksBeforeTheText(t *testing.T) {
 		t.Fatalf("the text block: %v", txt)
 	}
 	s.event() // the turn
-	if ev := s.event(); ev.Item == nil || ev.Item.Images != 1 || ev.Item.Text != "what is this?" {
+	if ev := s.event(); ev.Item == nil || ev.Item.Images != 1 || ev.Item.Text != "what is this?" || len(ev.Item.ImagePaths) != 1 || ev.Item.ImagePaths[0] != "/w/a.png" {
 		t.Fatalf("the user item: %+v", ev)
 	}
 }
@@ -76,25 +77,119 @@ func TestImagesGoInAsBase64BlocksBeforeTheText(t *testing.T) {
 func TestSetModelSendsSetModelAndReportsTheModel(t *testing.T) {
 	s := startWire(t, testDriver())
 	done := make(chan error, 1)
-	go func() { done <- s.SetModel(context.Background(), "sonnet", "high") }()
+	go func() { done <- s.SetModel(context.Background(), "sonnet", "") }()
 	req := s.w.next()
 	if req["type"] != "control_request" || sub(req, "request", "subtype") != "set_model" || sub(req, "request", "model") != "sonnet" {
 		t.Fatalf("SetModel wrote %v", req)
+	}
+	s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) + `","response":{"model":"sonnet"}}}`)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if ev := s.event(); ev.Session == nil || ev.Session.Model != "sonnet" || ev.Session.Effort != "" || s.Info().Model != "sonnet" {
+		t.Fatalf("after SetModel: %+v", ev)
+	}
+	s.w.quiet(50*time.Millisecond, "SetModel without an effort")
+
+	// A refusal is SetModel's error, and the effort is not sent after it.
+	go func() { done <- s.SetModel(context.Background(), "nope", "high") }()
+	req = s.w.next()
+	s.w.frame(`{"type":"control_response","response":{"subtype":"error","request_id":"` + req["request_id"].(string) + `","error":"unknown model nope"}}`)
+	if err := <-done; err == nil || s.Info().Model != "sonnet" || s.Info().Effort != "" {
+		t.Fatalf("a refused SetModel = %v, info %+v", err, s.Info())
+	}
+	s.w.quiet(50*time.Millisecond, "a refused set_model")
+}
+
+func TestAnEffortAloneSetsTheThinkingTokensAndAnUnknownOneSendsNothing(t *testing.T) {
+	s := startWire(t, testDriver())
+	if err := s.SetModel(context.Background(), "opus", "extreme"); err == nil {
+		t.Fatal("SetModel took an effort without a budget")
+	}
+	s.w.quiet(50*time.Millisecond, "SetModel with an unknown effort")
+
+	done := make(chan error, 1)
+	go func() { done <- s.SetModel(context.Background(), "", "low") }()
+	req := s.w.next()
+	body, _ := req["request"].(map[string]any)
+	if sub(req, "request", "subtype") != "set_max_thinking_tokens" || body["max_thinking_tokens"] != float64(thinkingTokens["low"]) {
+		t.Fatalf("SetModel of an effort alone wrote %v", req)
 	}
 	s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) + `","response":{}}}`)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if ev := s.event(); ev.Session == nil || ev.Session.Model != "sonnet" || s.Info().Model != "sonnet" {
-		t.Fatalf("after SetModel: %+v", ev)
+	if ev := s.event(); ev.Session == nil || ev.Session.Effort != "low" || ev.Session.Model != "" {
+		t.Fatalf("after the effort: %+v", ev)
+	}
+	// Every level claude 2.1.336 lists has a budget, rising with the
+	// level.
+	last := 0
+	for _, level := range []string{"low", "medium", "high", "xhigh", "max"} {
+		n, ok := thinkingTokens[level]
+		if !ok || n <= last {
+			t.Errorf("the budget of %s is %d, after %d", level, n, last)
+		}
+		last = n
+	}
+}
+
+func TestClaudePassesTheEffortOnItsCommandLine(t *testing.T) {
+	argv := Argv("claude", harness.Options{Model: "opus", Effort: "xhigh"}, Paths{})
+	if i := slices.Index(argv, "--effort"); i < 0 || i+1 >= len(argv) || argv[i+1] != "xhigh" {
+		t.Fatalf("argv with an effort: %q", argv)
+	}
+	for _, o := range []harness.Options{{}, {Model: "opus"}, {Resume: "s"}} {
+		if argv := Argv("claude", o, Paths{}); slices.Contains(argv, "--effort") {
+			t.Fatalf("argv of %+v holds --effort: %q", o, argv)
+		}
+	}
+	// The session starts with the effort it was given.
+	s := startWireWith(t, testDriver(), harness.Options{Cwd: "/w", Effort: "high"})
+	if i := slices.Index(s.argv, "--effort"); i < 0 || s.argv[i+1] != "high" || s.Info().Effort != "high" {
+		t.Fatalf("a session started with the effort high ran %q, info %+v", s.argv, s.Info())
+	}
+}
+
+// TestAFailedSuggestionRequestIsAnErrorNotAHang is the claude half; the
+// codex package has the other. A control error answering file_suggestions
+// is Complete's error, and so is an answer that is not the suggestions.
+func TestAFailedSuggestionRequestIsAnErrorNotAHang(t *testing.T) {
+	s := startWire(t, testDriver())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type result struct {
+		paths []string
+		err   error
+	}
+	done := make(chan result, 1)
+	complete := func(prefix string) {
+		paths, err := s.Complete(ctx, prefix)
+		done <- result{paths, err}
+	}
+	go complete("src/ma")
+	req := s.w.next()
+	if sub(req, "request", "subtype") != "file_suggestions" || sub(req, "request", "query") != "src/ma" {
+		t.Fatalf("Complete wrote %v", req)
+	}
+	s.w.frame(`{"type":"control_response","response":{"subtype":"error","request_id":"` + req["request_id"].(string) + `","error":"file_suggestions is not supported in this context"}}`)
+	if r := <-done; r.err == nil || !strings.Contains(r.err.Error(), "file_suggestions is not supported") || r.paths != nil {
+		t.Fatalf("Complete after a control error = %q, %v", r.paths, r.err)
 	}
 
-	// A refusal is SetModel's error.
-	go func() { done <- s.SetModel(context.Background(), "nope", "") }()
+	go complete("x")
 	req = s.w.next()
-	s.w.frame(`{"type":"control_response","response":{"subtype":"error","request_id":"` + req["request_id"].(string) + `","error":"unknown model nope"}}`)
-	if err := <-done; err == nil || s.Info().Model != "sonnet" {
-		t.Fatalf("a refused SetModel = %v, model %q", err, s.Info().Model)
+	s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) + `","response":{"suggestions":"none"}}}`)
+	if r := <-done; r.err == nil {
+		t.Fatalf("Complete took suggestions that are a string: %q", r.paths)
+	}
+
+	// A claude that ends while a request waits ends the call too.
+	go complete("y")
+	s.w.next()
+	s.w.end(0)
+	if r := <-done; !errors.Is(r.err, harness.ErrClosed) {
+		t.Fatalf("Complete when claude ended = %v", r.err)
 	}
 }
 
@@ -116,11 +211,8 @@ func TestAnElicitationIsShownAndAnsweredWithItsAction(t *testing.T) {
 	}
 }
 
-func TestCompleteIsNotServedAndCommandsGoInAsMessages(t *testing.T) {
+func TestCommandsGoInAsMessages(t *testing.T) {
 	s := startWire(t, testDriver())
-	if _, err := s.Complete(context.Background(), "src/"); !errors.Is(err, errors.ErrUnsupported) {
-		t.Fatalf("Complete = %v", err)
-	}
 	if err := s.Compact(context.Background()); err != nil {
 		t.Fatal(err)
 	}

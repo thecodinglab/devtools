@@ -258,6 +258,12 @@ type Notice struct {
 	// takes the message out of its queue by it, and ends its turn in the
 	// ledger.
 	Ref TurnRef `json:"ref,omitempty"`
+	// Attempt and MaxRetries are set on a NoticeRetry when the harness
+	// numbers its retries: Attempt is the retry about to be made, from 1,
+	// and MaxRetries the most it will make before the turn fails. Either
+	// is 0 when the harness did not say.
+	Attempt    int `json:"attempt,omitempty"`
+	MaxRetries int `json:"max_retries,omitempty"`
 }
 
 // NoticeLevel orders notices; debug notices are shown only when
@@ -289,6 +295,18 @@ const (
 	// emits it under the lock that drops the message, so that it names
 	// exactly the messages that will never run.
 	NoticeDropped = "dropped"
+	// NoticeCommandDropped, at level warn, made by the host rather than a
+	// driver: a slash command the outgoing driver held (Held.Command),
+	// which a switch of harness did not hand to the harness taking over.
+	// Text is the command's line as it would have gone in, "/compact" say.
+	NoticeCommandDropped = "command_dropped"
+	// NoticeRetry, at level warn: a request of the harness to the model's
+	// API failed and the harness retries it by itself after a delay, as
+	// claude's system/api_retry or a codex error notification with
+	// willRetry reports it. The turn goes on; only a failure after the
+	// last retry ends it. Attempt and MaxRetries carry the numbers, Text
+	// the harness's own words for the failure, untrusted.
+	NoticeRetry = "retry"
 )
 
 // Emitter numbers the events of one Session and hands them to the channel

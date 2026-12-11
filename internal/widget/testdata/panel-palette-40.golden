@@ -1,0 +1,23 @@
+size 40x11 cursor 0,0 hidden
+╭─ output ─────────────────────────────╮|
+│that wraps on a narrow screen        ││|
+│$ step 11 of the build writes a line ││|
+│that wraps on a narrow screen        ││|
+│$ step 12 of the build writes a line ││|
+│that wraps on a narrow screen        ││|
+╰──────────────────────────────────────╯|
+ child 1                              │|
+ child 2                              │|
+ child 3                              │|
+a short output|
+styles
+1 38 1 p8
+2 38 1 p8
+3 38 1 p8
+4 1 36 p3
+4 38 1 p8
+5 1 29 p3
+5 38 1 bold p4
+7 38 1 bold p4
+8 38 1 p8
+9 38 1 p8

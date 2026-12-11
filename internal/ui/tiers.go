@@ -48,7 +48,7 @@ func NewTheme(o ThemeOptions) (Theme, error) {
 	if o.Known && o.Colors == trueColour && len(o.Tokens) > 0 {
 		// Only the truecolor tier keeps the tokens: every palette-tier theme
 		// with the same glyph set is the same value, the zero value included.
-		t.truecolor, t.rgb, t.has = true, rgb, has
+		t.truecolor, t.rgb, t.has, t.dark = true, rgb, has, o.Dark
 	}
 	return t, nil
 }
@@ -99,6 +99,32 @@ func (t Theme) fg(r Role) Paint {
 	return paletteFg[r]
 }
 
+// diffGrounds are the RGB values of the grounds of a diff view in the
+// truecolor tier, by ground less GroundRemoved, for a light and for a dark
+// appearance. They are fixed tints of red and green rather than tokens:
+// the tier knows the appearance (Known), and each is light enough (or dark
+// enough) that every role keeps the contrast of the raised ground on it
+// (TestContrastOfEveryPairInUse); the word grounds are the stronger tints.
+var diffGrounds = [4][2]uint32{
+	{0xfbe9eb, 0x3a2226}, // removed
+	{0xe6f4e8, 0x1c2e22}, // added
+	{0xf6d2d6, 0x642830}, // removed word
+	{0xc6ebcd, 0x214029}, // added word
+}
+
+// diffGround is the paint of diff ground g, and whether the theme draws
+// it: only in the truecolor tier.
+func (t Theme) diffGround(g Ground) (Paint, bool) {
+	if !t.truecolor || g < GroundRemoved || g > GroundAddedWord {
+		return Paint{}, false
+	}
+	v := diffGrounds[g-GroundRemoved][0]
+	if t.dark {
+		v = diffGrounds[g-GroundRemoved][1]
+	}
+	return Paint{Kind: PaintRGB, V: v}, true
+}
+
 // Face is the style of a cell of role r on ground g.
 //
 // On the default ground each role has its colour; strong is always bold.
@@ -109,12 +135,24 @@ func (t Theme) fg(r Role) Paint {
 // of the default ground, and the selection ground is reverse video in which
 // every role is the default foreground with its bold kept, so no pair of
 // unknown colours is ever combined.
+//
+// The grounds of a diff follow the raised ground's rules where the theme
+// has them (the truecolor tier). Without them a changed line has the faces
+// of the default ground, its sign telling it apart, and a changed word is
+// reverse video like the selection without its ground, so the 16 colours
+// of the palette tier are never set on a ground they were not made for.
 func (t Theme) Face(r Role, g Ground) Face {
 	f := Face{Fg: t.fg(r), Bold: r == RoleStrong}
 	switch g {
-	case GroundRaised:
+	case GroundRaised, GroundRemoved, GroundAdded, GroundRemovedWord, GroundAddedWord:
 		bg, ok := t.token(tokenRaised)
+		if g != GroundRaised {
+			bg, ok = t.diffGround(g)
+		}
 		if !ok {
+			if g == GroundRemovedWord || g == GroundAddedWord {
+				return Face{Bold: r == RoleStrong, Reverse: true}
+			}
 			return f
 		}
 		f.Bg = bg
@@ -171,7 +209,8 @@ func paintColor(p Paint) ansi.Color {
 
 // HasGround reports whether g is drawn as a colour. The default ground
 // always is; the raised and the selection ground only in the truecolor tier
-// and only when their token is set. Where it is false the caller draws the
+// and only when their token is set; the grounds of a diff in the truecolor
+// tier. Where it is false the caller draws the
 // treatment of 5a.7.1 instead (the selection bar and a bold name for the
 // selected row, reverse video for the banner and the copy selection).
 func (t Theme) HasGround(g Ground) bool {
@@ -183,6 +222,9 @@ func (t Theme) HasGround(g Ground) bool {
 		return ok
 	case GroundSelection:
 		_, ok := t.token(tokenSelection)
+		return ok
+	case GroundRemoved, GroundAdded, GroundRemovedWord, GroundAddedWord:
+		_, ok := t.diffGround(g)
 		return ok
 	}
 	return false

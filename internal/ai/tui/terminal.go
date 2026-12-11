@@ -204,6 +204,12 @@ func profileColors(p colorprofile.Profile) int {
 	return 16
 }
 
+// noColor reports whether a colour profile has no colour at all: images
+// are then drawn as their chips.
+func noColor(p colorprofile.Profile) bool {
+	return p == colorprofile.Ascii || p == colorprofile.NoTTY
+}
+
 // reports2027 reports whether a mode report says that the terminal
 // measures grapheme clusters as the canvas does (mode 2027, set or not:
 // a terminal that knows the mode switches it on when bubbletea asks). It

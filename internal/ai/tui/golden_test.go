@@ -1,16 +1,22 @@
 package tui
 
 import (
+	"strings"
 	"testing"
 	"time"
+
+	tea "charm.land/bubbletea/v2"
 
 	"devtools/internal/ai/aitest"
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
+	"devtools/internal/clipboard"
 )
 
 // The golden screens: the frames of the view, characters and styled runs,
-// at 80x24 and 160x48, in the palette tier with UTF-8 glyphs. Run
+// at 80x24 and 160x48, in the palette tier with UTF-8 glyphs; those of
+// tieredScreens at 80x24, 120x40 and 160x48 in the palette and the
+// truecolor tier. Run
 // go test ./internal/ai/tui -update to write them anew, and read the
 // diff.
 
@@ -26,6 +32,24 @@ func screens(t *testing.T, name string, h harness.Name, scene func(t *testing.T,
 			feed(m)
 			assertScreen(t, name+"-"+sizeName(size), m)
 		})
+	}
+}
+
+// tieredScreens runs scene at each of sizes in both tiers and compares
+// each frame with its golden, named name-<tier>-<size>, such as
+// diff-truecolor-120x40.
+func tieredScreens(t *testing.T, name string, h harness.Name, sizes [][2]int, scene func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock)) {
+	for _, tier := range tiers {
+		for _, size := range sizes {
+			t.Run(tier.name+"-"+sizeName(size), func(t *testing.T) {
+				clk := newClock()
+				c := aitest.NewConversation(fakeState(h))
+				m := newModelIn(t, c, size[0], size[1], clk, tier.look)
+				scene(t, c, m, clk)
+				feed(m)
+				assertScreen(t, name+"-"+tier.name+"-"+sizeName(size), m)
+			})
+		}
 	}
 }
 
@@ -179,5 +203,191 @@ func TestTheScreenOfTheDialogOfASwitchWhileATurnRuns(t *testing.T) {
 		feed(m)
 		typeText(t, m, "/harness codex gpt-6-sol")
 		press(t, m, keyEnter)
+	})
+}
+
+// planSteps are the steps of the plans of the goldens, every one with the
+// status st.
+func planSteps(st ...harness.StepStatus) []harness.Step {
+	steps := []harness.Step{
+		{Text: "Read the lexer", Active: "Reading the lexer"},
+		{Text: "Take a tab as whitespace", Active: "Taking a tab as whitespace"},
+		{Text: "Add a test with tabs and spaces mixed", Active: "Adding a test"},
+		{Text: "Run `go test ./internal/config`", Active: "Running the tests"},
+	}
+	for i := range steps {
+		steps[i].Status = st[i]
+	}
+	return steps
+}
+
+func TestTheScreenOfALivePlanWhileTheTurnRuns(t *testing.T) {
+	screens(t, "plan-live", harness.Claude, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Working})
+		userSaid(c, "u1", "The parser fails on tabs. Fix it.")
+		c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnStarted}})
+		// The TodoWrite that wrote the plan has ended; the plan is live
+		// because its turn runs, and its step in progress spins.
+		item(c, harness.Item{ID: "t1/plan", Turn: "t1", Type: harness.ItemPlan, State: harness.ItemDone,
+			Steps: planSteps(harness.StepCompleted, harness.StepInProgress, harness.StepPending, harness.StepPending)})
+		item(c, harness.Item{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "go test ./internal/config"})
+		feed(m)
+		m.Update(tickMsg{})
+	})
+}
+
+func TestTheScreenOfAPlanWithEveryStepDone(t *testing.T) {
+	screens(t, "plan-done", harness.Codex, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		userSaid(c, "u1", "The parser fails on tabs. Fix it.")
+		c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnStarted}})
+		// Codex gives no active form; the explanation of the last update
+		// shows above the steps.
+		steps := planSteps(harness.StepCompleted, harness.StepCompleted, harness.StepCompleted, harness.StepCompleted)
+		for i := range steps {
+			steps[i].Active = ""
+		}
+		item(c, harness.Item{ID: "t1/plan", Turn: "t1", Type: harness.ItemPlan, State: harness.ItemRunning,
+			Text: "The lexer now takes a **tab** as whitespace; the new test covers it.", Steps: steps})
+		item(c, harness.Item{ID: "a1", Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Done: the tests pass."})
+		item(c, harness.Item{ID: "t1/plan", Turn: "t1", Type: harness.ItemPlan, State: harness.ItemDone,
+			Text: "The lexer now takes a **tab** as whitespace; the new test covers it.", Steps: steps})
+		c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	})
+}
+
+func TestTheScreenOfACompactionDividerWhileItRunsAndAfter(t *testing.T) {
+	before := func(c *aitest.Conversation) {
+		userSaid(c, "u1", "Why does the parser test fail?")
+		item(c, harness.Item{ID: "a1", Type: harness.ItemAgent, State: harness.ItemDone, Text: "The test feeds a tab where the lexer expects spaces."})
+		userSaid(c, "u2", "/compact")
+		c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t2", Phase: harness.TurnStarted}})
+	}
+	screens(t, "compaction-running", harness.Claude, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Working})
+		before(c)
+		item(c, harness.Item{ID: "k1", Turn: "t2", Type: harness.ItemCompaction, State: harness.ItemRunning})
+	})
+	screens(t, "compaction-done", harness.Claude, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		before(c)
+		item(c, harness.Item{ID: "k1", Turn: "t2", Type: harness.ItemCompaction, State: harness.ItemRunning})
+		feed(m)
+		item(c, harness.Item{ID: "k1", Turn: "t2", Type: harness.ItemCompaction, State: harness.ItemDone, Trigger: harness.CompactManual, Before: 52340})
+		c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t2", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+		// A compaction of the harness's own, later, which said nothing of
+		// the tokens.
+		userSaid(c, "u3", "Go on with the lexer.")
+		item(c, harness.Item{ID: "k2", Turn: "t3", Type: harness.ItemCompaction, State: harness.ItemDone, Trigger: harness.CompactAuto})
+	})
+}
+
+func TestAPlanUpdateKeepsTheReaderWhereTheyWere(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 80, 24, nil)
+	c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Working})
+	userSaid(c, "u1", "Fix the parser.")
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnStarted}})
+	plan := harness.Item{ID: "t1/plan", Turn: "t1", Type: harness.ItemPlan, State: harness.ItemDone,
+		Steps: planSteps(harness.StepInProgress, harness.StepPending, harness.StepPending, harness.StepPending)}
+	item(c, plan)
+	for i := range 30 {
+		item(c, harness.Item{ID: "a" + itoa(i), Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone,
+			Text: "Step " + itoa(i) + " of the work, which takes a line or two to tell about."})
+	}
+	feed(m)
+	m.View()
+	press(t, m, tea.KeyPressMsg{Code: tea.KeyPgUp})
+	screen := screenText(m) // the layout takes the page up in
+	key, line := m.scroll.Top()
+	if key == "" || key == plan.ID || !strings.Contains(screen, "Step ") || strings.Contains(screen, "Reading the lexer") {
+		t.Fatalf("after a page up the view shows %q (line %d), not the messages below the plan:\n%s", key, line, screen)
+	}
+
+	// The plan above the view grows by two steps and moves on.
+	plan.Steps = append(planSteps(harness.StepCompleted, harness.StepCompleted, harness.StepInProgress, harness.StepPending),
+		harness.Step{Text: "Update the README", Status: harness.StepPending},
+		harness.Step{Text: "Write the changelog", Status: harness.StepPending})
+	plan.State = harness.ItemRunning
+	item(c, plan)
+	feed(m)
+	got := screenText(m)
+	if k, l := m.scroll.Top(); k != key || l != line {
+		t.Fatalf("the plan's update moved the view from %s line %d to %s line %d", key, line, k, l)
+	}
+	if got != screen {
+		t.Fatalf("the plan's update changed what the reader sees:\nbefore\n%s\nafter\n%s", screen, got)
+	}
+	if m.scroll.Following() {
+		t.Fatal("the view follows the bottom again")
+	}
+	m.scroll.ScrollToTop()
+	m.dirty = true
+	if top := screenText(m); !strings.Contains(top, "Write the changelog") || !strings.Contains(top, "Adding a test") {
+		t.Fatalf("the plan above did not grow:\n%s", top)
+	}
+}
+
+// selectionScene is a short conversation: a question, a command card and
+// an answer with markdown.
+func selectionScene(c *aitest.Conversation) {
+	zero := 0
+	userSaid(c, "u1", "Why does the parser fail on tabs?")
+	item(c, harness.Item{ID: "c1", Type: harness.ItemCommand, State: harness.ItemDone, Command: "go test ./internal/parser",
+		Output: "--- FAIL: TestParser (0.00s)\n    parser_test.go:12: the parser saw a tab\n", ExitCode: &zero, Duration: 800 * time.Millisecond})
+	item(c, harness.Item{ID: "a1", Type: harness.ItemAgent, State: harness.ItemDone,
+		Text: "The **lexer** splits on spaces only, so a tab ends up inside a token.\n\nTaking `\\t` as whitespace fixes it."})
+}
+
+func TestTheScreenOfASelection(t *testing.T) {
+	tieredScreens(t, "select", harness.Claude, threeSizes, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		selectionScene(c)
+		feed(m)
+		x0, y0 := cellOf(t, m, "parser fail")
+		x1, y1 := cellOf(t, m, "inside a token")
+		// The drag ends on the word token; the release copies and keeps
+		// the selection.
+		drag(m, x0, y0, x1+len("inside a tok"), y1)
+	})
+}
+
+func TestTheScreenOfASearchWithItsCurrentMatch(t *testing.T) {
+	tieredScreens(t, "search", harness.Claude, threeSizes, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		selectionScene(c)
+		item(c, harness.Item{ID: "a2", Type: harness.ItemAgent, State: harness.ItemDone, Text: "The parser test passes now."})
+		feed(m)
+		searchFor(t, m, "parser")
+		// From the newest match to the last one in the closed card, which
+		// opens.
+		press(t, m, keyEnter)
+	})
+}
+
+func TestTheScreenOfAQueueAndASteer(t *testing.T) {
+	tieredScreens(t, "queue", harness.Claude, threeSizes, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Working})
+		userSaid(c, "u1", "Write a parser for the config format.")
+		c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnStarted}})
+		item(c, harness.Item{ID: "a1", Type: harness.ItemAgent, State: harness.ItemRunning, Text: "Reading the format first."})
+		feed(m)
+		typeText(t, m, "Keep the old parser as a fallback.")
+		press(t, m, keyCtrlS)
+		c.Push(conv.Event{Kind: conv.KindQueue, Queue: []conv.Queued{
+			{Ref: "ref-2", Text: "Then add tests for every error the parser reports, with the line and the column of each, and a table of the cases\nso that a new case is one line."},
+			{Ref: "ref-3", Text: "Commit it."},
+		}})
+	})
+}
+
+func TestTheScreenOfAComposerWithImageChips(t *testing.T) {
+	tieredScreens(t, "chips", harness.Claude, threeSizes, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		userSaid(c, "u1", "The login page looks wrong on a narrow window.")
+		item(c, harness.Item{ID: "a1", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal,
+			Text: "Send me a screenshot of it, and one of how it should look."})
+		feed(m)
+		paths := imageFiles(t, "Screenshot 2026-12-11 at 09.41.07.png", "mockup.png")
+		typeText(t, m, "Here it is ")
+		paste(t, m, clipboard.Paste(paths[:1]))
+		typeText(t, m, " and the mockup ")
+		paste(t, m, clipboard.Paste(paths[1:]))
+		typeText(t, m, " - the button wraps under the field.")
 	})
 }

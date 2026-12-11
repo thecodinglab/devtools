@@ -20,7 +20,7 @@ size 80x24 cursor 0,0 hidden
 |
 |
 ╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message to send after this turn. Esc interrupts.                   │|
+│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.     │|
 ╰──────────────────────────────────────────────────────────────────────────────╯|
  ● working · Claude Code · claude-opus-5-5         ──────── 21% context · $0.42|
 styles

@@ -383,14 +383,11 @@ func TestAnExitDuringATurnFailsItAndAnExitAfterCloseDoesNot(t *testing.T) {
 	}
 }
 
-func TestCommandAndCompleteAreNotServed(t *testing.T) {
+func TestCommandIsNotServedAndARefusedCompactIsItsRPCError(t *testing.T) {
 	s, _ := startWire(t, testDriver(), harness.Options{})
 	ctx := context.Background()
 	if err := s.Command(ctx, "review", ""); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("Command = %v", err)
-	}
-	if _, err := s.Complete(ctx, "src/"); !errors.Is(err, errors.ErrUnsupported) {
-		t.Fatalf("Complete = %v", err)
 	}
 	done := make(chan error, 1)
 	go func() { done <- s.Compact(ctx) }()
@@ -403,6 +400,26 @@ func TestCommandAndCompleteAreNotServed(t *testing.T) {
 	if err := <-done; !errors.As(err, &rerr) || rerr.Message != "nothing to compact" || rerr.Method != methodCompact {
 		t.Fatalf("Compact = %v, want the RPC error", err)
 	}
+}
+
+func TestAControlCallWithAnEndedContextChangesNothingAndWritesNothing(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	before := s.Info()
+	if err := s.SetModel(ctx, "gpt-6-sol", "high"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("SetModel with an ended context = %v", err)
+	}
+	if after := s.Info(); after.Model != before.Model || after.Effort != before.Effort {
+		t.Fatalf("SetModel with an ended context changed the session from %+v to %+v", before, after)
+	}
+	if err := s.Compact(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Compact with an ended context = %v", err)
+	}
+	if _, err := s.Complete(ctx, "x"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Complete with an ended context = %v", err)
+	}
+	s.w.quiet(50*time.Millisecond, "control calls with an ended context")
 }
 
 func TestDeveloperInstructionsGoOnThreadStartOnly(t *testing.T) {
@@ -594,4 +611,70 @@ func TestWithdrawTakesTheHeldMessagesBackAndTurnCompletedStartsNone(t *testing.T
 	s.w.frame(turnCompletedNote(turnOne, "completed"))
 	s.until("the end of the running turn", endedTurn)
 	s.w.quiet(50*time.Millisecond, "the messages taken back are not started")
+}
+
+// TestAFailedSuggestionRequestIsAnErrorNotAHang is the codex half; the
+// claude package has the other. A JSON-RPC error answering fuzzyFileSearch
+// is Complete's error, and the search went to the thread's cwd, the one
+// root Complete ever passes.
+func TestAFailedSuggestionRequestIsAnErrorNotAHang(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Complete(ctx, "src/ma")
+		done <- err
+	}()
+	m := s.w.expect(methodFuzzySearch)
+	if roots, _ := m.Params["roots"].([]any); m.Params["query"] != "src/ma" || len(roots) != 1 || roots[0] != "/w" || m.Params["cancellationToken"] != nil {
+		t.Fatalf("fuzzyFileSearch = %s", m.raw)
+	}
+	s.w.frame(`{"id":` + string(m.ID) + `,"error":{"code":-32600,"message":"fuzzyFileSearch requires the experimental API"}}`)
+	var rerr *RPCError
+	if err := <-done; !errors.As(err, &rerr) || rerr.Method != methodFuzzySearch || rerr.Message != "fuzzyFileSearch requires the experimental API" {
+		t.Fatalf("Complete = %v, want the RPC error", err)
+	}
+
+	// An answer that is not the response's shape is an error too.
+	go func() {
+		_, err := s.Complete(ctx, "x")
+		done <- err
+	}()
+	m = s.w.expect(methodFuzzySearch)
+	s.w.answer(m, `{"files":"none"}`)
+	if err := <-done; err == nil {
+		t.Fatal("Complete took an answer whose files are a string")
+	}
+}
+
+func TestCompleteNeedsTheSessionsCwd(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{})
+	s.Session.mu.Lock()
+	s.Session.info.Cwd = ""
+	s.Session.mu.Unlock()
+	if _, err := s.Complete(context.Background(), "src"); err == nil {
+		t.Fatal("Complete without a cwd searched somewhere")
+	}
+	s.w.quiet(50*time.Millisecond, "Complete without a cwd")
+}
+
+func TestTheNumbersOfARetryComeFromCodexsReconnectingMessage(t *testing.T) {
+	for _, c := range []struct {
+		msg         string
+		attempt, of int
+	}{
+		{"Reconnecting... 1/5", 1, 5},
+		{"Reconnecting... 12/20 (stream disconnected)", 12, 20},
+		{"Reconnecting...2/5", 2, 5},
+		{"Reconnecting... 0/5", 0, 0},
+		{"Reconnecting... 3/", 0, 0},
+		{"Reconnecting... a/5", 0, 0},
+		{"stream disconnected 1/5", 0, 0},
+		{"", 0, 0},
+	} {
+		if a, of := retryNumbers(c.msg); a != c.attempt || of != c.of {
+			t.Errorf("retryNumbers(%q) = %d, %d, want %d, %d", c.msg, a, of, c.attempt, c.of)
+		}
+	}
 }

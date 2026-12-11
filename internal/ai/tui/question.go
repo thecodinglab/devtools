@@ -344,7 +344,7 @@ func (c *card) field(w int, st *styles) *widget.Element {
 	i := c.fieldIndex()
 	row := c.button(i, ui.GlyphPrompt, ui.AI("other"), "", st)
 	c.other.secret = c.question().Secret
-	text := c.other.element(keyField, max(w-16, 1), 1, ui.AI("other-hint"), st.ink, st.muted, st.mode2027)
+	text := c.other.element(keyField, max(w-16, 1), 1, ui.AI("other-hint"), st.ink, st.muted, st.ink, st.mode2027)
 	text.Pad = widget.Insets{Left: 2}
 	row.Children = append(row.Children, text)
 	return row

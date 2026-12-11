@@ -1,0 +1,50 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Run the tests.|
+ ▾ ✗ Run go test ./... | tee /tmp/test.log                               exit 1|
+     go test ./... | tee /tmp/test.log|
+     ok      devtools/internal/pkg8    0.8s                                   │|
+     ok      devtools/internal/pkg9    0.9s                                   │|
+     ok      devtools/internal/pkg10    0.10s                                 │|
+     ok      devtools/internal/pkg11    0.11s                                 │|
+     ok      devtools/internal/pkg12    0.12s                                 │|
+     --- FAIL: TestParseTabs (0.00s)                                          │|
+         parse_test.go:41: got "a\tb", want "a b"                             │|
+     FAIL    devtools/internal/config    0.31s                                │|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message. Enter sends it, shift+enter starts a new line.            │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5            ──────── 21% context · $0.42|
+styles
+2 3 1 p1
+2 5 3 bold
+3 5 2 bold
+3 21 3 bold
+4 5 2 p2
+4 78 1 p8
+5 5 2 p2
+5 78 1 p8
+6 5 2 p2
+6 78 1 p8
+7 5 2 p2
+7 78 1 p8
+8 5 2 p2
+8 78 1 bold p4
+9 5 31 p1
+9 78 1 bold p4
+10 31 6 bold
+10 44 5 bold
+10 78 1 bold p4
+11 5 4 bold p1
+11 78 1 bold p4
+21 2 1 p4
+23 10 11 bold
+23 51 2 p4

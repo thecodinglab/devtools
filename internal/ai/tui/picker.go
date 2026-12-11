@@ -494,7 +494,7 @@ func (p *convPicker) queryLine(w int, st *styles) *widget.Element {
 		bar.Children = append(bar.Children, l)
 	}
 	bar.Pad = widget.Insets{Left: 2}
-	field := p.query.element(keyResumeQuery, max(w-2-p.barWidth(w), 1), 1, ui.AI("resume-placeholder"), st.ink, st.muted, st.mode2027)
+	field := p.query.element(keyResumeQuery, max(w-2-p.barWidth(w), 1), 1, ui.AI("resume-placeholder"), st.ink, st.muted, st.ink, st.mode2027)
 	return line(widget.RowOf(gutter(st.theme.Glyph(ui.GlyphPrompt), st.accent), field, bar))
 }
 

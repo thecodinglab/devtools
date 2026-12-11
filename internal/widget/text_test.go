@@ -1,6 +1,7 @@
 package widget
 
 import (
+	"cmp"
 	"slices"
 	"strconv"
 	"strings"
@@ -308,5 +309,62 @@ func TestAClusterAcrossTwoSpansStaysWhole(t *testing.T) {
 	s.Append(Span{Text: "\u0301x", Style: bold})
 	if got := lineTexts(s.lines(NewPainter(paletteTheme), 10)); len(got) != 1 || got[0] != accented+"x" {
 		t.Errorf("the stream's lines: %q", got)
+	}
+}
+
+func TestMarksTakeEveryClusterAByteOfWhichTheyCover(t *testing.T) {
+	// clusters of one to many bytes, across two spans and three paragraphs
+	el := &Element{Spans: []Span{{Text: "ab❤️c é\nxy"}, {Text: "z👩‍👩‍👧w\n\nend"}}}
+	text := el.Text()
+	// want is the clusters of a mark the slow way: every cluster of every
+	// paragraph, by its byte range in the text; an empty mark has none
+	want := func(m Mark) []glyphMark {
+		var out []glyphMark
+		if m.End <= m.Start {
+			return nil
+		}
+		base := 0
+		for pi, para := range textParas(el) {
+			g0, g1 := -1, -1
+			at := base
+			for gi, g := range appendGlyphs(nil, para) {
+				if at < m.End && at+int(g.n) > m.Start {
+					if g0 < 0 {
+						g0 = gi
+					}
+					g1 = gi + 1
+				}
+				at += int(g.n)
+			}
+			if g0 >= 0 {
+				out = append(out, glyphMark{para: int32(pi), g0: int32(g0), g1: int32(g1)})
+			}
+			base = at + 1
+		}
+		return out
+	}
+	for start := 0; start <= len(text); start++ {
+		for end := start; end <= len(text)+1; end++ {
+			m := Mark{Start: start, End: end}
+			el.Marks = []Mark{m}
+			got := markGlyphs(el)
+			for i := range got {
+				got[i].idx = 0
+			}
+			if w := want(m); len(got)+len(w) > 0 && !slices.Equal(got, w) {
+				t.Errorf("bytes %d to %d of %q: the clusters are %+v, want %+v", start, end, text, got, w)
+			}
+		}
+	}
+	// a mark on every byte but a newline is one, in order
+	el.Marks = el.Marks[:0]
+	for i := range len(text) {
+		el.Marks = append(el.Marks, Mark{Start: i, End: i + 1})
+	}
+	got := markGlyphs(el)
+	if len(got) != len(text)-strings.Count(text, "\n") || !slices.IsSortedFunc(got, func(a, b glyphMark) int {
+		return cmp.Or(cmp.Compare(a.para, b.para), cmp.Compare(a.g0, b.g0))
+	}) {
+		t.Errorf("a mark per byte gives %d marks: %+v", len(got), got)
 	}
 }

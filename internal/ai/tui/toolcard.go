@@ -20,11 +20,14 @@ import (
 // runs, a tick when done, a cross when it failed or was declined, the idle
 // mark when a turn's end interrupted it), the tool, its argument and how
 // long it ran, and below it, once opened with a click or ctrl+o, its body:
-// the command and its output, the diff of every file, the arguments and
-// the result, at most bodyLines lines of each. A failed card shows its
-// error under the header even when closed.
+// the command highlighted as Bash and its output with its colours in a
+// capped panel (output.go), the diff of every file in a capped panel
+// (diff.go), the arguments and the result, at most bodyLines lines of each
+// of those. A failed card shows its error under the header even when
+// closed.
 
-// bodyLines bounds each part of an open card's body.
+// bodyLines bounds each part of an open card's body that is not in a
+// panel.
 const bodyLines = 40
 
 // spinner is the pulse of a running card's mark, one glyph per tick: the
@@ -45,8 +48,15 @@ func (t *transcript) cardElement(e *entry) *widget.Element {
 	if it.State == harness.ItemFailed && it.Err != "" && !e.expanded {
 		col.Children = append(col.Children, t.cardLine(firstLine(it.Err), st.err))
 	}
+	// The image a codex imageView looked at is drawn under its header,
+	// open or closed, once it has been looked at.
+	if isImageView(it) && it.State == harness.ItemDone && len(e.images) > 0 {
+		img := t.imageElement(e.images[0], screen.Style{})
+		img.Pad = widget.Insets{Left: 4}
+		col.Children = append(col.Children, img)
+	}
 	if e.expanded {
-		if body := t.cardBody(it); body != nil {
+		if body := t.cardBody(e); body != nil {
 			body.Pad = widget.Insets{Left: 4}
 			col.Children = append(col.Children, body)
 		}
@@ -70,7 +80,7 @@ func (t *transcript) cardHeader(e *entry) *widget.Element {
 	argEl := widget.Label(arg, st.muted)
 	argEl.W = widget.Fill(1)
 	name.Pad = widget.Insets{Right: 1}
-	children := []*widget.Element{gutter(st.theme.Glyph(open), st.muted), gutter(glyph, gstyle), name, argEl}
+	children := []*widget.Element{st.markCol(st.theme.Glyph(open), st.muted, screen.Style{}), st.markCol(glyph, gstyle, screen.Style{}), name, argEl}
 	if tail := t.cardTail(e); tail != "" {
 		end := widget.Label(tail, st.muted)
 		end.Pad = widget.Insets{Left: 1}
@@ -207,8 +217,9 @@ func (t *transcript) cardLine(s string, style screen.Style) *widget.Element {
 
 // cardBody is the body of an open card; nil when the item has nothing more
 // to show.
-func (t *transcript) cardBody(it harness.Item) *widget.Element {
+func (t *transcript) cardBody(e *entry) *widget.Element {
 	st := t.st
+	it := e.item
 	var parts []*widget.Element
 	add := func(text string, style screen.Style) {
 		if strings.TrimSpace(text) == "" {
@@ -220,21 +231,17 @@ func (t *transcript) cardBody(it harness.Item) *widget.Element {
 			parts = append(parts, moreLines(more, st))
 		}
 	}
+	output := func() {
+		if out := t.outputElement(e); out != nil {
+			parts = append(parts, out)
+		}
+	}
 	switch it.Type {
 	case harness.ItemCommand:
-		add(it.Command, st.strong)
-		add(ansi.Strip(it.Output), st.ink)
+		parts = append(parts, t.commandElement(it.Command)...)
+		output()
 	case harness.ItemFileChange:
-		for _, f := range it.Files {
-			parts = append(parts, widget.Label(f.Path, st.strong))
-			if f.Diff != "" {
-				shown, more := codeLines(f.Diff, bodyLines)
-				parts = append(parts, widget.Text(diffSpans(f.Path, shown, st)...))
-				if more > 0 {
-					parts = append(parts, moreLines(more, st))
-				}
-			}
-		}
+		parts = append(parts, t.diffElements(e)...)
 	case harness.ItemReasoning:
 		add(it.Text, st.comment)
 	case harness.ItemWebSearch:
@@ -245,7 +252,7 @@ func (t *transcript) cardBody(it harness.Item) *widget.Element {
 	default:
 		add(prettyJSON(it.Input), st.muted)
 		add(ansi.Strip(it.Result), st.ink)
-		add(ansi.Strip(it.Output), st.ink)
+		output()
 	}
 	add(it.Err, st.err)
 	if len(parts) == 0 {

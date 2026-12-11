@@ -38,6 +38,7 @@ import (
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/index"
+	"devtools/internal/clipboard"
 	"devtools/internal/ui"
 	"devtools/internal/widget"
 )
@@ -94,6 +95,23 @@ type Options struct {
 	// when it goes back to the parent or ends. nil makes a choice a
 	// notice that children cannot be opened here.
 	Attach AttachFunc
+	// Clipboard is the clipboard ctrl+v reads (chips.go): the system's
+	// (platform.SystemClipboard), or a fake in a test. nil makes ctrl+v a
+	// notice that no clipboard can be read here.
+	Clipboard clipboard.Source
+	// SaveImage writes an image ctrl+v took from the clipboard to a file
+	// of its own named name and returns its path, which the message then
+	// attaches (store.Dir.SaveImage). nil makes such an image a notice.
+	SaveImage func(name string, data []byte) (string, error)
+	// InPane says that the view runs inside a devtools pane (the cli sets
+	// it from host.InPane): images are then always drawn in half blocks,
+	// and the terminal is not asked about kitty graphics, since the
+	// multiplexer keeps no images (image.go, kitty.go).
+	InPane bool
+
+	// imgs is the image store of the view a child shown in place belongs
+	// to, which it shares; nil for a view of its own.
+	imgs *imageStore
 }
 
 // PickOptions says what the conversation picker of Pick searches, and

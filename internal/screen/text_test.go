@@ -1,6 +1,9 @@
 package screen
 
 import (
+	"fmt"
+	"runtime"
+	"strings"
 	"testing"
 
 	"charm.land/lipgloss/v2"
@@ -151,5 +154,116 @@ func TestStyledDropsEverySequenceThatIsNotSGR(t *testing.T) {
 		if n := c.Styled(0, 0, in, 10); n != 2 || c.Lines()[0] != "ab" {
 			t.Errorf("Styled(%q) drew %q", in, c.Lines()[0])
 		}
+	}
+}
+
+func TestScreenSGRRunsKeepColoursAcrossLinesAndDropOtherEscapes(t *testing.T) {
+	red, green := Color{Kind: 1, V: 1}, Color{Kind: 1, V: 2}
+	in := "\x1b[31mred\nstill red\x1b[0m plain " +
+		"\x1b]8;;https://example.com\x07link\x1b]8;;\x1b\\ " + // a hyperlink: its text stays, the link does not
+		"\x1b[2K\x1b[3Ago\x07ne\x08\r\n" + // erase, cursor up, BEL, backspace, CR LF
+		"\x1b[1;32mbold green\tnow\x1b[22m green\x1b[m"
+	got := StyledRuns(in)
+	want := []Run{
+		{Text: "red\nstill red", Style: Style{Fg: red}},
+		{Text: " plain link gone\n", Style: Style{}},
+		{Text: "bold green\tnow", Style: Style{Fg: green, Attrs: Bold}},
+		{Text: " green", Style: Style{Fg: green}},
+	}
+	if !equalRuns(got, want) {
+		t.Errorf("StyledRuns:\n got %+v\nwant %+v", got, want)
+	}
+
+	// The same text in pieces cut inside every sequence: the reader holds
+	// the start of a sequence until the next piece completes it, and the
+	// runs are the same.
+	for cut := 1; cut < len(in); cut++ {
+		var r SGRReader
+		pieces := append(r.Read(in[:cut]), r.Read(in[cut:])...)
+		pieces = append(pieces, r.Flush()...)
+		if !equalRuns(joinRuns(pieces), want) {
+			t.Fatalf("cut at %d (%q | %q):\n got %+v\nwant %+v", cut, in[:cut], in[cut:], joinRuns(pieces), want)
+		}
+	}
+
+	// A wide character cut between two pieces is held too; at the end of
+	// the text a cut one is U+FFFD and a cut escape is dropped.
+	var r SGRReader
+	if runs := r.Read("ab\xe6\x97"); !equalRuns(runs, []Run{{Text: "ab"}}) {
+		t.Errorf("a cut character is not held: %+v", runs)
+	}
+	if runs := r.Read("\xa5c"); !equalRuns(runs, []Run{{Text: "日c"}}) {
+		t.Errorf("the character completed: %+v", runs)
+	}
+	r.Read("d\xe6")
+	if runs := r.Flush(); !equalRuns(runs, []Run{{Text: "�"}}) {
+		t.Errorf("a cut character at the end: %+v", runs)
+	}
+	r.Read("\x1b[3")
+	if runs := r.Flush(); len(runs) != 0 || r.Style() != (Style{}) {
+		t.Errorf("a cut escape at the end: %+v, style %+v", runs, r.Style())
+	}
+
+	// A string sequence that never ends is held only up to maxHeld.
+	r = SGRReader{}
+	r.Read("\x1b]0;" + strings.Repeat("x", maxHeld))
+	if len(r.held) != 0 {
+		t.Errorf("an endless OSC is held, %d bytes", len(r.held))
+	}
+}
+
+// joinRuns joins adjacent runs of the same style, as one Read would.
+func joinRuns(runs []Run) []Run {
+	var out []Run
+	for _, r := range runs {
+		if n := len(out); n > 0 && out[n-1].Style == r.Style {
+			out[n-1].Text += r.Text
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func equalRuns(a, b []Run) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func TestReadingManySameStyleRunsCopiesTheTextOnlyAFewTimes(t *testing.T) {
+	// Every line starts with a reset that changes nothing, so the reader
+	// sees 4,000 pieces of text in one style: they join into one run
+	// without copying what came before each time.
+	var b strings.Builder
+	for i := range 4000 {
+		fmt.Fprintf(&b, "\x1b[0mstatus line %04d ok\n", i)
+	}
+	src := b.String()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	var r SGRReader
+	runs := r.Read(src)
+	runtime.ReadMemStats(&after)
+	if len(runs) != 1 || strings.Count(runs[0].Text, "\n") != 4000 {
+		t.Fatalf("read %d runs", len(runs))
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 8*uint64(len(src)) {
+		t.Fatalf("reading %d bytes allocated %d", len(src), alloc)
+	}
+	runtime.ReadMemStats(&before)
+	runs = StyledRuns(src)
+	runtime.ReadMemStats(&after)
+	if len(runs) != 1 {
+		t.Fatalf("StyledRuns read %d runs", len(runs))
+	}
+	if alloc := after.TotalAlloc - before.TotalAlloc; alloc > 8*uint64(len(src)) {
+		t.Fatalf("StyledRuns of %d bytes allocated %d", len(src), alloc)
 	}
 }

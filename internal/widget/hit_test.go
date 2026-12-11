@@ -1,6 +1,7 @@
 package widget
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -302,5 +303,86 @@ func TestAClickAboveAModalKeepsTheFocusInIt(t *testing.T) {
 	p.Handle(Mouse{X: d.X, Y: d.Y, Button: ButtonLeft})
 	if p.Focused() != "dismiss" {
 		t.Errorf("without a dialog a click on dismiss focused %q", p.Focused())
+	}
+}
+
+func TestTheWheelScrollsTheInnermostPanelUntilItsEdgeThenTheOuterScroll(t *testing.T) {
+	pn := &Panel{}
+	items := ItemList{}
+	for i := range 30 {
+		items = append(items, &Element{Key: fmt.Sprintf("item %d", i), Version: 1, Spans: []Span{{Text: fmt.Sprintf("item %d", i)}}})
+		if i == 10 {
+			items = append(items, &Element{Key: "card", Version: 1, Border: BorderThin, Children: []*Element{
+				{Key: "out", Version: 1, Panel: pn, MaxH: 5, Spans: []Span{{Text: numbered(1, 20)}}},
+			}})
+		}
+	}
+	s := NewScroll()
+	p := NewPainter(paletteTheme)
+	c := screen.New(30, 12)
+	frame := func() { p.Frame(c, view(s, items)) }
+	frame()
+	s.ScrollTo("item 9")
+	frame()
+	out, ok := p.Rect("out")
+	if !ok || out.H != 5 {
+		t.Fatalf("the panel is at %+v %v", out, ok)
+	}
+	wheel := func(b Button) Result {
+		r := p.Handle(Mouse{X: out.X + 2, Y: out.Y + 2, Button: b})
+		frame()
+		return r
+	}
+	// the panel follows its bottom: up scrolls it, five notches to its top
+	for i := range 5 {
+		if r := wheel(WheelUp); !r.Handled || r.Target != "out" {
+			t.Fatalf("notch %d up went to %+v", i, r)
+		}
+		if key, _ := s.Top(); key != "item 9" {
+			t.Fatalf("notch %d up moved the transcript to %q", i, key)
+		}
+	}
+	if top, _, _ := pn.Position(); top != 0 {
+		t.Fatalf("after five notches the panel is at %d", top)
+	}
+	// at its top the transcript takes the wheel
+	if r := wheel(WheelUp); !r.Handled || r.Target != "" {
+		t.Errorf("a notch up at the panel's top went to %+v", r)
+	}
+	if key, line := s.Top(); key == "item 9" && line == 0 {
+		t.Error("the transcript did not scroll up")
+	}
+	if top, _, _ := pn.Position(); top != 0 {
+		t.Errorf("the panel moved to %d", top)
+	}
+	// down: the panel first, back to its bottom, then the transcript
+	s.ScrollTo("item 9")
+	frame()
+	out, _ = p.Rect("out")
+	for i := range 5 {
+		if r := wheel(WheelDown); r.Target != "out" {
+			t.Fatalf("notch %d down went to %+v", i, r)
+		}
+	}
+	if !pn.Following() {
+		t.Error("the panel at its bottom does not follow")
+	}
+	if r := wheel(WheelDown); r.Target != "" {
+		t.Errorf("a notch down at the panel's bottom went to %+v", r)
+	}
+	if key, _ := s.Top(); key == "item 9" {
+		t.Error("the transcript did not scroll down")
+	}
+
+	// a panel whose content fits hands every notch to the transcript
+	fits := &Panel{}
+	items[11] = &Element{Key: "card", Version: 2, Children: []*Element{
+		{Key: "out", Version: 2, Panel: fits, MaxH: 5, Spans: []Span{{Text: "short"}}},
+	}}
+	s.ScrollTo("item 9")
+	frame()
+	out, _ = p.Rect("out")
+	if r := wheel(WheelUp); r.Target == "out" {
+		t.Errorf("a panel that fits took the wheel: %+v", r)
 	}
 }

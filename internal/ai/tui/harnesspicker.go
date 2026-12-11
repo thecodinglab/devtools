@@ -22,11 +22,12 @@ import (
 // the host takes as the model the conversation last used with it, else its
 // default (host carryFor), so the row says "its default model" only for a
 // harness the conversation has not run on, and "the model it used last"
-// for one it has; a model's row switches to that model. The harness that runs is shown but cannot be
-// chosen: a switch to it is refused (conv.ErrSameHarness), and changing
-// the model within a harness is /model, which is P4. While the models are
-// being listed the picker says so; a probe that failed leaves the
-// harnesses without models.
+// for one it has; a model's row switches to that model. The harness that
+// runs is shown but cannot be chosen: a switch to it is refused
+// (conv.ErrSameHarness), and changing the model within a harness is
+// /model, whose picker (modelpicker.go) lists the same probe's models of
+// the harness that runs. While the models are being listed the picker
+// says so; a probe that failed leaves the harnesses without models.
 //
 // The dialog asks whether a switch waits for the running turn to end or
 // interrupts it first; its two buttons are in a row, and enter takes the
@@ -135,16 +136,9 @@ func (p *harnessPicker) element(w, h int, st *styles) *widget.Element {
 	if p.listing {
 		fixed++
 	}
-	rows := p.rows
-	first, hidden := 0, 0
-	if fit := max(h-fixed, 2); len(rows) > fit {
-		n := max(fit-1, 1)
-		p.top = max(min(p.top, p.sel, len(rows)-n), p.sel-n+1, 0)
-		first, rows, hidden = p.top, rows[p.top:p.top+n], len(rows)-n
-	} else {
-		p.top = 0
-	}
-	for k, r := range rows {
+	var first, n, hidden int
+	first, n, hidden, p.top = rowWindow(len(p.rows), p.sel, p.top, h-fixed)
+	for k, r := range p.rows[first : first+n] {
 		col.Children = append(col.Children, line(p.rowElement(first+k, r, st)))
 	}
 	if hidden > 0 {
@@ -189,6 +183,21 @@ func (p *harnessPicker) rowElement(i int, r pickRow, st *styles) *widget.Element
 	row := widget.RowOf(kids...)
 	row.Key = keyPickerRow + strconv.Itoa(i)
 	return row
+}
+
+// rowWindow is the window of a picker's n rows that fit lines show around
+// the highlighted row sel, at least two: all of them when they fit, else
+// fit-1 rows and a line that counts the rest, the window moved from top
+// only as far as it takes to show sel. It returns the first row shown,
+// how many are, how many are not, and the top to keep for the next frame.
+func rowWindow(n, sel, top, fit int) (first, count, hidden, nextTop int) {
+	fit = max(fit, 2)
+	if n <= fit {
+		return 0, n, 0, 0
+	}
+	count = max(fit-1, 1)
+	top = max(min(top, sel, n-count), sel-count+1, 0)
+	return top, count, n - count, top
 }
 
 // pickerRowOf returns the index of the row a key of the hit map names.

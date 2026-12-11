@@ -1,0 +1,32 @@
+size 80x24 cursor 0,0 hidden
+|
+ › The login page looks wrong on a narrow window.|
+|
+ ● Send me a screenshot of it, and one of how it should look.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────╮|
+│ › Here it is [image Screenshot 2026-12-11 at 09.41.07.png] and the mockup    │|
+│   [image mockup.png] - the button wraps under the field.                     │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5            ──────── 21% context · $0.42|
+styles
+3 1 1 p4
+20 2 1 p4
+20 15 45 p4
+21 4 18 p4
+23 10 11 bold
+23 51 2 p4

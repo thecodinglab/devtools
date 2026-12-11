@@ -267,12 +267,17 @@ func probeInitialize(p harness.Pipe, id string) (initResponse, error) {
 //     environment.
 //   - o.CatchUp, rendered by harness.RenderCatchUp, goes before the text of
 //     the first message the session writes that is not a slash command.
+//   - o.Effort goes on the command line as --effort (Argv). An effort
+//     thinkingTokens does not know fails before claude starts, as it does
+//     in SetModel: claude would warn of it and run its default, while the
+//     session reported the effort it was given.
 //
 // A session that needs a file fails before claude starts when o.Files is
-// nil or cannot write it. o.Effort and o.Fork add nothing yet: P0
-// verified no way to set claude's effort (SetModel), and forking comes
-// later.
+// nil or cannot write it. o.Fork adds nothing yet: forking comes later.
 func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Options) (harness.Session, error) {
+	if _, err := thinkingBudget(o.Effort); err != nil {
+		return nil, err
+	}
 	paths, err := writeFiles(o)
 	if err != nil {
 		return nil, err

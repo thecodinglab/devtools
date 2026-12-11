@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -290,7 +291,7 @@ func TestAResumedConversationStartsTheLastSegmentsHarnessSession(t *testing.T) {
 		ID: o.ID, Cwd: o.Cwd, Origin: store.OriginTUI, Title: "earlier", EndpointGen: 7, Turns: 3,
 		Segments: []store.Segment{
 			{Harness: harness.Claude, HarnessSession: "claude-session", Model: "haiku"},
-			{Harness: harness.Codex, HarnessSession: "codex-thread", Model: "gpt-6-luna", FromTurn: 2},
+			{Harness: harness.Codex, HarnessSession: "codex-thread", Model: "gpt-6-luna", Took: "gpt-6-sol", FromTurn: 2},
 		},
 	}
 	if err := o.Dir.WriteRecord(rec); err != nil {
@@ -326,6 +327,11 @@ func TestAResumedConversationStartsTheLastSegmentsHarnessSession(t *testing.T) {
 	}
 	if h.Gen() != 8 {
 		t.Fatalf("the resumed host took generation %d after 7", h.Gen())
+	}
+	// The divider of a segment names the model that took over, not the one
+	// set later, which the harness resumes with.
+	if len(s.Segments) != 2 || s.Segments[0].Model != "haiku" || s.Segments[1].Model != "gpt-6-sol" || !s.Segments[1].Reported {
+		t.Fatalf("the resumed segments are %+v", s.Segments)
 	}
 	if _, err := Start(context.Background(), Options{Dir: o.Dir, ID: store.NewID(), Resume: true, Signals: o.Signals}); !errors.Is(err, ErrNoRecord) {
 		t.Fatalf("a resume without a record = %v", err)
@@ -627,5 +633,179 @@ func TestAFailedAdoptionLeavesNoRecordClaimingTheSession(t *testing.T) {
 	}
 	if _, err := o.Dir.ReadRecord(h.ID()); err != nil {
 		t.Fatalf("a failed resume lost the record: %v", err)
+	}
+}
+
+// calledWith returns the calls of f of the method.
+func calledWith(f *harness.Fake, method string) []harness.Call {
+	var out []harness.Call
+	for _, c := range f.Calls() {
+		if c.Method == method {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func TestSetModelReachesTheHarnessThatRunsWithModelAndEffort(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	if err := h.Conversation().SetModel(context.Background(), "claude-opus-5-5", "high"); err != nil {
+		t.Fatal(err)
+	}
+	got := calledWith(f.claude.Started()[0], harness.CallSetModel)
+	if len(got) != 1 || got[0].Model != "claude-opus-5-5" || got[0].Effort != "high" {
+		t.Fatalf("claude got the SetModel calls %+v", got)
+	}
+}
+
+func TestCompactAndCommandReachTheHarnessAndFailAfterTheEnd(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	c := h.Conversation()
+	ctx := context.Background()
+	claude := f.claude.Started()[0]
+	if err := c.Compact(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Command(ctx, "review", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(calledWith(claude, harness.CallCompact)); n != 1 {
+		t.Fatalf("claude got %d Compact calls", n)
+	}
+	if got := calledWith(claude, harness.CallCommand); len(got) != 1 || got[0].Name != "review" || got[0].Args != "main" {
+		t.Fatalf("claude got the Command calls %+v", got)
+	}
+	// A harness's own failure is the caller's, as it was.
+	boom := errors.New("claude: the control request failed")
+	claude.FailNext(harness.CallCompact, boom)
+	if err := c.Compact(ctx); !errors.Is(err, boom) {
+		t.Fatalf("a Compact the harness refused = %v", err)
+	}
+
+	sub := c.Subscribe()
+	defer sub.Close()
+	claude.End()
+	next(t, sub, "the ended status", func(ev conv.Event) bool { return ev.Kind == conv.KindStatus && ev.Status == conv.Ended })
+	<-h.Done()
+	for name, call := range map[string]func() error{
+		"SetModel": func() error { return c.SetModel(ctx, "m", "") },
+		"Compact":  func() error { return c.Compact(ctx) },
+		"Command":  func() error { return c.Command(ctx, "review", "") },
+		"Complete": func() error { _, err := c.Complete(ctx, "x"); return err },
+	} {
+		if err := call(); !errors.Is(err, conv.ErrEnded) {
+			t.Errorf("%s after the end = %v, want ErrEnded", name, err)
+		}
+	}
+}
+
+func TestACallMadeDuringASwitchReachesTheNewHarness(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	c := h.Conversation()
+	ctx := context.Background()
+	claude := f.claude.Started()[0]
+	ref, err := c.Send(ctx, harness.Input{Text: "long"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnStarted}})
+
+	switched := make(chan error, 1)
+	go func() { switched <- c.Switch(ctx, conv.SwitchTo{Harness: harness.Codex}) }()
+	waitFor(t, "the switch to wait", func() bool { return aSwitchRuns(t, h) })
+	set, completed := make(chan error, 1), make(chan error, 1)
+	go func() { set <- c.SetModel(ctx, "gpt-6-luna", "low") }()
+	go func() { _, err := c.Complete(ctx, "internal/"); completed <- err }()
+	time.Sleep(100 * time.Millisecond) // both calls reach the host and wait
+	if n := len(calledWith(claude, harness.CallSetModel)) + len(calledWith(claude, harness.CallComplete)); n != 0 {
+		t.Fatalf("the outgoing harness got %d calls made during the switch", n)
+	}
+
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: ref, Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	for what, ch := range map[string]chan error{"the switch": switched, "SetModel": set, "Complete": completed} {
+		select {
+		case err := <-ch:
+			if err != nil {
+				t.Fatalf("%s = %v", what, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s did not end after the turn", what)
+		}
+	}
+	codex := f.codex.Started()[0]
+	if got := calledWith(codex, harness.CallSetModel); len(got) != 1 || got[0].Model != "gpt-6-luna" || got[0].Effort != "low" {
+		t.Fatalf("codex got the SetModel calls %+v", got)
+	}
+	if got := calledWith(codex, harness.CallComplete); len(got) != 1 || got[0].Prefix != "internal/" {
+		t.Fatalf("codex got the Complete calls %+v", got)
+	}
+	if n := len(calledWith(claude, harness.CallSetModel)) + len(calledWith(claude, harness.CallComplete)); n != 0 {
+		t.Fatalf("the outgoing harness got %d calls made during the switch", n)
+	}
+}
+
+func TestCompleteCutsTheHarnessesPathsToTheirBounds(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	long := strings.Repeat("a", conv.MaxCompletionPath-1) + "é" // the cut falls inside the é
+	f.claude.Started()[0].SetComplete(func(prefix string) []string {
+		paths := []string{long, prefix + "\x1b[31mred\x00.go\u202e", "\x07\x7f\u0085"}
+		for i := len(paths); i < 500; i++ {
+			paths = append(paths, fmt.Sprintf("%sf%03d.go", prefix, i))
+		}
+		return paths
+	})
+	got, err := h.Conversation().Complete(context.Background(), "dir/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != conv.MaxCompletions {
+		t.Fatalf("Complete returned %d paths, want %d", len(got), conv.MaxCompletions)
+	}
+	if got[0] != long[:conv.MaxCompletionPath-1] {
+		t.Fatalf("the long path came back with %d bytes, want it cut before its last character", len(got[0]))
+	}
+	// The path of nothing but control characters is left out.
+	if got[1] != "dir/[31mred.go" || got[2] != "dir/f003.go" {
+		t.Fatalf("the paths after the long one are %q", got[1:3])
+	}
+	if last := got[len(got)-1]; last != "dir/f200.go" {
+		t.Fatalf("the last path is %q", last)
+	}
+}
+
+func TestAControlCallWithAnEndedContextNeverReachesTheHarness(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	c := h.Conversation()
+	claude := f.claude.Started()[0]
+	// As codex's SetModel, the harness's calls do not look at the context.
+	claude.SetIgnoreContext(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// The owner may take a call whose context has ended: each is made
+	// many times, so that a gate that let one through would be seen.
+	for range 50 {
+		for name, call := range map[string]func() error{
+			"SetModel": func() error { return c.SetModel(ctx, "m", "high") },
+			"Compact":  func() error { return c.Compact(ctx) },
+			"Command":  func() error { return c.Command(ctx, "review", "") },
+			"Complete": func() error { _, err := c.Complete(ctx, "x"); return err },
+		} {
+			if err := call(); !errors.Is(err, context.Canceled) {
+				t.Fatalf("%s with an ended context = %v", name, err)
+			}
+		}
+	}
+	for _, call := range claude.Calls() {
+		if call.Method != harness.CallSend {
+			t.Fatalf("a call with an ended context reached the harness: %+v", call)
+		}
+	}
+	if s := c.Snapshot().Status; s != conv.Idle {
+		t.Fatalf("after the given-up calls the status is %s, want idle", s)
 	}
 }

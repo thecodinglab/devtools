@@ -575,13 +575,14 @@ var aiKinds = map[string][]string{
 	"placeholder": nil, "placeholder-busy": nil, "placeholder-ended": nil,
 	"harness": {"claude"}, "effort": {"high"}, "context": {"42"}, "queued": {"2"}, "status-ended": nil,
 	"thinking": nil, "compacted": nil, "plan": nil, "omitted": {"500"},
+	"compacting": nil, "compact-failed": nil, "compact-interrupted": nil, "compact-skipped": nil, "compacted-how": {"manual", "52340"},
 	"tool-command": nil, "tool-add": nil, "tool-update": nil, "tool-delete": nil, "tool-move": nil,
 	"tool-search": nil, "tool-agent": nil, "more-files": {"3"},
 	"interrupted": nil, "declined": nil, "failed": nil, "exit": {"1"}, "more-lines": {"12"},
 	"question": nil, "question-of": {"1", "2"}, "other": nil, "other-hint": nil, "answer": nil, "answering": nil,
 	"approval": {"codex"}, "elicitation": {"github"},
 	"hint-single": nil, "hint-multi": nil, "hint-approval": nil, "hint-other": nil,
-	"interrupted-turn": nil, "queue-dropped": nil, "ended": nil,
+	"interrupted-turn": nil, "queue-dropped": nil, "command-dropped": {"/compact"}, "ended": nil,
 	"turn-failed": {"overloaded"}, "not-sent": {"the conversation has ended"},
 	"not-answered": {"timeout"}, "not-interrupted": {"timeout"},
 	"provisional": {"claude"}, "unreadable": {"codex"}, "harness-notice": {"codex", "rate limited"},
@@ -610,6 +611,20 @@ var aiKinds = map[string][]string{
 	"children-failed": {"permission denied"}, "not-attached": {"connection refused"}, "no-attach": nil,
 	"not-attachable": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
 	"child-title":    {"Fix the lexer"}, "child-of": {"Release the parser"}, "hint-child": nil,
+	"copied": {"3"}, "copy-cut": nil, "nothing-selected": nil,
+	"search-label": nil, "search-placeholder": nil, "hint-search": nil, "search-count": {"3", "17"},
+	"search-count-more": {"3", "17"}, "search-none": nil, "transcript-label": nil, "hint-transcript": nil,
+	"palette-harness": nil, "palette-model": nil, "palette-compact": nil, "palette-resume": nil,
+	"palette-harness-args": nil, "palette-model-args": nil, "palette-none": nil, "hint-palette": nil,
+	"no-completion": {"codex"}, "not-completed": {"context deadline exceeded"}, "hint-complete": nil,
+	"model-title": {"codex"}, "model-current": nil, "model-none": nil, "hint-model": nil, "model-usage": nil,
+	"compact-usage": nil, "no-model": {"codex", "gpt-9"}, "no-effort": {"gpt-6-sol", "ultra", "low, medium, high"},
+	"effort-needed": {"gpt-6-luna", "ultra", "low, medium"},
+	"not-set":       {"claude: unknown model"}, "not-compacted": {"timeout"}, "not-offered": {"codex", "/compact"},
+	"compact-busy": {"codex"}, "status-compacting": nil, "queue-queued": nil, "queue-steered": nil, "queue-more": {"4"},
+	"retrying":   {"claude", "2", "10", "overloaded"},
+	"image-chip": {"screenshot.png"}, "image-limit": {"8"}, "image-too-large": {"20"},
+	"no-clipboard": nil, "clipboard-empty": nil, "clipboard-no-image": nil, "clipboard-failed": {"osascript: timed out"},
 }
 
 func TestEveryAIKindHasWords(t *testing.T) {
@@ -633,6 +648,26 @@ func TestEveryAIKindHasWords(t *testing.T) {
 	}
 	if got := AI("switched", "codex", "gpt-6-sol") + ", " + AI("switched", "claude", ""); got != "Codex takes over with gpt-6-sol, Claude Code takes over" {
 		t.Errorf("the divider of a switch says %q", got)
+	}
+	for _, c := range []struct{ trigger, tokens, want string }{
+		{"manual", "52340", "Conversation compacted (manual, 52.3k tokens before)"},
+		{"auto", "", "Conversation compacted (automatic)"},
+		{"", "900", "Conversation compacted (900 tokens before)"},
+		{"", "0", "Conversation compacted"},
+		{"later", "x", "Conversation compacted"},
+	} {
+		if got := AI("compacted-how", c.trigger, c.tokens); got != c.want {
+			t.Errorf("the divider of a compaction %s from %q tokens says %q, want %q", c.trigger, c.tokens, got, c.want)
+		}
+	}
+	for _, c := range []struct{ n, most, text, want string }{
+		{"2", "10", "overloaded", "Claude Code retries a failed request (attempt 2 of 10): overloaded"},
+		{"3", "", "", "Claude Code retries a failed request (attempt 3)"},
+		{"", "", "a\nb", "Claude Code retries a failed request: a b"},
+	} {
+		if got := AI("retrying", "claude", c.n, c.most, c.text); got != c.want {
+			t.Errorf("a retry %s of %s says %q, want %q", c.n, c.most, got, c.want)
+		}
 	}
 	if got := AI("harness-notice", "codex", "a\x1b[2Jb\nc"); strings.ContainsAny(got, "\n\x1b") {
 		t.Errorf("a harness's text keeps its control characters: %q", got)

@@ -124,8 +124,15 @@ func (c *Canvas) Styled(x, y int, s string, maxW int) int {
 // anything else is skipped. A sequence cut short by the end of s or by a
 // byte that cannot be in it ends there; that byte is read as text again.
 func escape(s string, st Style) (int, Style) {
+	n, st, _ := escapeOpen(s, st)
+	return n, st
+}
+
+// escapeOpen is escape that also reports whether the sequence ran into
+// the end of s before its last byte: more text may complete it.
+func escapeOpen(s string, st Style) (int, Style, bool) {
 	if len(s) < 2 {
-		return len(s), st
+		return len(s), st, true
 	}
 	switch s[1] {
 	case '[':
@@ -139,38 +146,208 @@ func escape(s string, st Style) (int, Style) {
 			i++
 		}
 		if i >= len(s) {
-			return len(s), st
+			return len(s), st, true
 		}
 		if s[i] < 0x40 || s[i] > 0x7e {
-			return i, st
+			return i, st, false
 		}
 		if s[i] == 'm' && inter == i && plainParams(params) {
 			st = applySGR(st, params)
 		}
-		return i + 1, st
+		return i + 1, st, false
 	case ']', 'P', 'X', '^', '_':
 		// a string: OSC ends with BEL or ST, the others with ST
 		for i := 2; i < len(s); i++ {
 			if s[i] == 0x07 && s[1] == ']' {
-				return i + 1, st
+				return i + 1, st, false
 			}
 			if s[i] == 0x1b {
-				if i+1 < len(s) && s[i+1] == '\\' {
-					return i + 2, st
+				if i+1 == len(s) {
+					return len(s), st, true // the ESC of an ST, perhaps
 				}
-				return i, st // another sequence starts: this one was cut
+				if s[i+1] == '\\' {
+					return i + 2, st, false
+				}
+				return i, st, false // another sequence starts: this one was cut
 			}
 		}
-		return len(s), st
+		return len(s), st, true
 	}
 	i := 1
 	for i < len(s) && s[i] >= 0x20 && s[i] <= 0x2f {
 		i++
 	}
 	if i < len(s) && s[i] >= 0x30 && s[i] <= 0x7e {
-		return i + 1, st
+		return i + 1, st, false
 	}
-	return i, st
+	return i, st, i >= len(s)
+}
+
+// Run is a piece of text in one style, as SGRReader reads it. Its text
+// holds no control character but the newline and the tab.
+type Run struct {
+	Text  string
+	Style Style
+}
+
+// maxHeld bounds the start of a sequence an SGRReader holds for the next
+// piece: a string sequence that never ends (an OSC without its terminator)
+// is read as cut once it is this long, so what is held stays small.
+const maxHeld = 4096
+
+// SGRReader reads text with SGR, such as the output of a command, into
+// Runs, for a caller that lays the text out itself instead of drawing it
+// onto a canvas row by row (Styled). It reads as Styled does: every SGR is
+// applied, relative ones included; every other sequence (cursor movement,
+// erasing, OSC and its hyperlinks, DCS, a lone ESC) and every control
+// character but the newline and the tab is dropped, so a CR LF is a
+// newline. The style carries across lines and across calls, as a
+// terminal's does.
+//
+// A caller that streams hands it each appended piece once (Read); an
+// escape sequence or a UTF-8 sequence cut short by the end of a piece is
+// held, at most maxHeld bytes of it, until the next piece completes it, so
+// a piece costs its own length whatever came before. Flush reads what is
+// held when no more text comes. The zero SGRReader starts in the default
+// style.
+type SGRReader struct {
+	st   Style
+	held string
+}
+
+// Style is the style the next text is read in: the style after
+// everything read so far.
+func (r *SGRReader) Style() Style { return r.st }
+
+// Read reads the next piece of the text and returns its runs, adjacent
+// runs of the same style joined. A sequence cut short by the end of s is
+// held for the next call.
+func (r *SGRReader) Read(s string) []Run {
+	if r.held != "" {
+		s, r.held = r.held+s, ""
+	}
+	var out runJoiner
+	for len(s) > 0 {
+		i := strings.IndexByte(s, 0x1b)
+		if i < 0 {
+			if k := cutRune(s); k > 0 {
+				s, r.held = s[:len(s)-k], s[len(s)-k:]
+			}
+			out.add(s, r.st)
+			return out.runs()
+		}
+		out.add(s[:i], r.st)
+		n, st, open := escapeOpen(s[i:], r.st)
+		if open && len(s)-i < maxHeld {
+			r.held = s[i:]
+			return out.runs()
+		}
+		r.st = st
+		s = s[i+n:]
+	}
+	return out.runs()
+}
+
+// Flush reads what is held as the end of the text: a cut escape sequence
+// is dropped, a cut UTF-8 sequence is U+FFFD.
+func (r *SGRReader) Flush() []Run {
+	h := r.held
+	r.held = ""
+	if h == "" || h[0] == 0x1b {
+		return nil
+	}
+	return []Run{{Text: replacement, Style: r.st}}
+}
+
+// runJoiner gathers text into runs, adjacent pieces of one style joined.
+// The text of the run being gathered sits in a builder until the style
+// changes or the runs are taken, so joining many small pieces (a reset
+// before every line of output, say) copies the text a bounded number of
+// times instead of once per piece.
+type runJoiner struct {
+	out []Run
+	b   strings.Builder
+	st  Style
+}
+
+// add adds s, its control characters dropped, in the style st.
+func (j *runJoiner) add(s string, st Style) {
+	s = dropControls(s)
+	if s == "" {
+		return
+	}
+	if j.b.Len() > 0 && j.st != st {
+		j.flush()
+	}
+	j.st = st
+	j.b.WriteString(s)
+}
+
+// flush ends the run being gathered.
+func (j *runJoiner) flush() {
+	if j.b.Len() > 0 {
+		j.out = append(j.out, Run{Text: j.b.String(), Style: j.st})
+		j.b.Reset()
+	}
+}
+
+// runs ends the run being gathered and returns all of them.
+func (j *runJoiner) runs() []Run {
+	j.flush()
+	return j.out
+}
+
+// StyledRuns reads the whole of s with an SGRReader that starts in the
+// default style.
+func StyledRuns(s string) []Run {
+	var r SGRReader
+	var out runJoiner
+	for _, run := range r.Read(s) {
+		out.add(run.Text, run.Style)
+	}
+	for _, run := range r.Flush() {
+		out.add(run.Text, run.Style)
+	}
+	return out.runs()
+}
+
+// cutRune is the length of a UTF-8 sequence at the end of s that the end
+// cut short (its lead byte and fewer continuation bytes than it needs),
+// 0 when there is none.
+func cutRune(s string) int {
+	for k := 1; k <= utf8.UTFMax-1 && k <= len(s); k++ {
+		if b := s[len(s)-k]; utf8.RuneStart(b) {
+			if b >= utf8.RuneSelf && !utf8.FullRuneInString(s[len(s)-k:]) {
+				return k
+			}
+			return 0
+		}
+	}
+	return 0
+}
+
+// dropControls is s without its control characters (C0 but the newline
+// and the tab, DEL and C1). Invalid UTF-8 is kept for the canvas, which
+// draws it as U+FFFD.
+func dropControls(s string) string {
+	clean := true
+	for i := 0; i < len(s) && clean; i++ {
+		b := s[i]
+		clean = (b >= 0x20 || b == '\n' || b == '\t') && b != 0x7f && b != 0xc2
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for len(s) > 0 {
+		r, n := utf8.DecodeRuneInString(s)
+		if !isControlRune(r) || r == '\n' || r == '\t' || (r == utf8.RuneError && n == 1) {
+			b.WriteString(s[:n])
+		}
+		s = s[n:]
+	}
+	return b.String()
 }
 
 // plainParams reports whether the parameters of a CSI hold only digits,

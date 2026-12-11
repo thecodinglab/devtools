@@ -133,6 +133,14 @@ func (s *Scroll) ScrollTo(key string) {
 	s.top = anchor{key: key, idx: s.top.idx}
 }
 
+// ScrollToLine shows line n of the item key in the first row, as far as
+// the items reach below it: where a search's match or a selection's end
+// is, from the row of it in the item's box (Box.MarkRect).
+func (s *Scroll) ScrollToLine(key string, n int) {
+	s.follow, s.delta = false, 0
+	s.top = anchor{key: key, idx: s.top.idx, line: max(n, 0)}
+}
+
 // Top returns the anchor after the last layout: the key of the item in the
 // first row and the line of it shown there.
 func (s *Scroll) Top() (key string, line int) { return s.top.key, s.top.line }

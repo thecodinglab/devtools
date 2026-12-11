@@ -1,0 +1,203 @@
+size 120x40 cursor 0,0 hidden
+|
+ › Let Parse take options.|
+ ▾ ✓ Edit internal/config/parse.go|
+     internal/config/parse.go|
+     ── @@ -8,7 +8,11 @@ import ( ────────────────────────────────────────────────────────────────────────────────────|
+      8   // Parse reads a config from src.                  │ 8   // Parse reads a config from src.|
+      9 - func Parse(src string) (*Config, error) {          │ 9 + func Parse(src string, opts Options) (*Config,|
+                                                             │     error) {|
+     10 -     if src == "" {                                 │10 +     if strings.TrimSpace(src) == "" {|
+     11           return nil, errEmpty                       │11           return nil, errEmpty|
+     12       }                                              │12       }|
+     13 -     return parse(src, 0)                           │13 +     cfg, err := parse(src, opts.Depth)|
+                                                             │14 +     if err != nil {|
+                                                             │15 +         return nil, fmt.Errorf("parse: %w", err)|
+                                                             │16 +     }|
+                                                             │17 +     return cfg, nil|
+     14   }                                                  │18   }|
+     ── @@ -40,5 +44,4 @@ func parse(src string, depth int) (*Config, error) { ───────────────────────────────────────|
+     40       for _, line := range lines {                   │44       for _, line := range lines {|
+     41 -         // skip blank lines                        │|
+     42           if line == "" {                            │45           if line == "" {|
+     43               continue                               │46               continue|
+     44           }                                          │47           }|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message. Enter sends it, shift+enter starts a new line.                                                    │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5 · high effort ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+styles
+0 1 118 on #30323a
+1 1 1 #a6a8b0 on #30323a
+1 2 117 on #30323a
+2 1 1 #a6a8b0
+2 3 1 p4
+2 5 4 bold #e6e7eb
+2 10 24 #a6a8b0
+3 5 24 bold #e6e7eb
+4 5 113 p8
+5 5 3 p8
+5 10 33 p8
+5 61 4 p8
+5 67 33 p8
+6 5 3 #a6a8b0 on #3a2226
+6 8 2 bold on #3a2226
+6 10 4 p4 on #3a2226
+6 14 1 on #3a2226
+6 15 5 bold #e6e7eb on #3a2226
+6 20 5 on #3a2226
+6 25 6 italic p4 on #3a2226
+6 31 4 on #3a2226
+6 35 6 italic p4 on #3a2226
+6 41 2 on #3a2226
+6 43 5 italic p4 on #3a2226
+6 48 13 on #3a2226
+6 61 1 p8
+6 62 3 #a6a8b0 on #1c2e22
+6 65 6 p4 on #1c2e22
+6 71 1 on #1c2e22
+6 72 5 bold #e6e7eb on #1c2e22
+6 77 5 on #1c2e22
+6 82 6 italic p4 on #1c2e22
+6 88 7 on #214029
+6 95 7 italic p4 on #214029
+6 102 4 on #1c2e22
+6 106 6 italic p4 on #1c2e22
+6 112 6 on #1c2e22
+7 5 56 on #3a2226
+7 61 1 p8
+7 62 5 on #1c2e22
+7 67 5 italic p4 on #1c2e22
+7 72 46 on #1c2e22
+8 5 3 #a6a8b0 on #3a2226
+8 8 2 bold on #3a2226
+8 10 4 on #3a2226
+8 14 2 p4 on #3a2226
+8 16 8 on #3a2226
+8 24 2 bold #e6e7eb on #3a2226
+8 26 35 on #3a2226
+8 61 1 p8
+8 62 3 #a6a8b0 on #1c2e22
+8 65 2 p4 on #1c2e22
+8 67 4 on #1c2e22
+8 71 2 p4 on #1c2e22
+8 73 1 on #1c2e22
+8 74 8 on #214029
+8 82 9 bold #e6e7eb on #214029
+8 91 1 on #214029
+8 92 3 on #1c2e22
+8 95 1 on #214029
+8 96 4 on #1c2e22
+8 100 2 bold #e6e7eb on #1c2e22
+8 102 16 on #1c2e22
+9 5 3 p8
+9 18 6 p4
+9 25 3 #ec8a3f
+9 61 4 p8
+9 75 6 p4
+9 82 3 #ec8a3f
+10 5 3 p8
+10 61 4 p8
+11 5 3 #a6a8b0 on #3a2226
+11 8 2 bold on #3a2226
+11 10 4 on #3a2226
+11 14 6 p4 on #642830
+11 20 1 on #3a2226
+11 21 5 bold #e6e7eb on #3a2226
+11 26 6 on #3a2226
+11 32 1 bold #ec8a3f on #642830
+11 33 28 on #3a2226
+11 61 1 p8
+11 62 3 #a6a8b0 on #1c2e22
+11 65 2 p4 on #1c2e22
+11 67 4 on #1c2e22
+11 71 12 on #214029
+11 83 5 bold #e6e7eb on #1c2e22
+11 88 6 on #1c2e22
+11 94 10 on #214029
+11 104 14 on #1c2e22
+12 61 1 p8
+12 62 3 #a6a8b0 on #1c2e22
+12 65 2 p4 on #1c2e22
+12 67 4 on #1c2e22
+12 71 2 p4 on #1c2e22
+12 73 8 on #1c2e22
+12 81 3 bold #ec8a3f on #1c2e22
+12 84 34 on #1c2e22
+13 61 1 p8
+13 62 3 #a6a8b0 on #1c2e22
+13 65 2 p4 on #1c2e22
+13 67 8 on #1c2e22
+13 75 6 p4 on #1c2e22
+13 81 1 on #1c2e22
+13 82 3 bold #ec8a3f on #1c2e22
+13 85 6 on #1c2e22
+13 91 6 bold #e6e7eb on #1c2e22
+13 97 1 on #1c2e22
+13 98 11 bold #e6e7eb on #1c2e22
+13 109 9 on #1c2e22
+14 61 1 p8
+14 62 3 #a6a8b0 on #1c2e22
+14 65 2 p4 on #1c2e22
+14 67 51 on #1c2e22
+15 61 1 p8
+15 62 3 #a6a8b0 on #1c2e22
+15 65 2 p4 on #1c2e22
+15 67 4 on #1c2e22
+15 71 6 p4 on #1c2e22
+15 77 6 on #1c2e22
+15 83 3 bold #ec8a3f on #1c2e22
+15 86 32 on #1c2e22
+16 5 3 p8
+16 61 4 p8
+17 5 113 p8
+18 5 3 p8
+18 14 3 p4
+18 29 5 p4
+18 61 4 p8
+18 71 3 p4
+18 86 5 p4
+19 5 3 #a6a8b0 on #3a2226
+19 8 2 bold on #3a2226
+19 10 8 on #3a2226
+19 18 19 #a6a8b0 on #3a2226
+19 37 24 on #3a2226
+19 61 1 p8
+20 5 3 p8
+20 18 2 p4
+20 29 2 bold #e6e7eb
+20 61 4 p8
+20 75 2 p4
+20 86 2 bold #e6e7eb
+21 5 3 p8
+21 22 8 p4
+21 61 4 p8
+21 79 8 p4
+22 5 3 p8
+22 61 4 p8
+36 0 120 #a6a8b0
+37 0 1 #a6a8b0
+37 2 1 p4
+37 4 63 #a6a8b0
+37 119 1 #a6a8b0
+38 0 120 #a6a8b0
+39 1 9 #a6a8b0
+39 10 11 bold #e6e7eb
+39 21 3 #a6a8b0
+39 39 14 #a6a8b0
+39 54 2 p4
+39 56 44 #a6a8b0
+39 100 19 p8

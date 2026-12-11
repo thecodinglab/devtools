@@ -68,12 +68,16 @@ func (l local) Snapshot() conv.State {
 // after the messages the switch hands over; an answer or an interrupt
 // goes to the outgoing harness while the switch waits for its turn to end
 // (the turn may wait for the answer), and waits only once the switch has
-// begun to close that harness.
+// begun to close that harness. A control call (SetModel, Compact, Command,
+// Complete) waits for the end of the switch as a message does: what it
+// sets or asks is for the harness the conversation goes on with, and a
+// claude command goes in as a message.
 type callKind int
 
 const (
 	callSend callKind = iota
 	callOther
+	callControl
 )
 
 // session returns the harness's session for a call into it, or ErrEnded
@@ -93,7 +97,7 @@ func (l local) session(ctx context.Context, kind callKind, pre func()) (harness.
 			if h.ended {
 				return
 			}
-			if sw := h.sw; sw != nil && (kind == callSend || sw.swapping) {
+			if sw := h.sw; sw != nil && (kind != callOther || sw.swapping) {
 				wait = sw.done
 				return
 			}
@@ -122,17 +126,52 @@ func (l local) session(ctx context.Context, kind callKind, pre func()) (harness.
 	}
 }
 
+// Send hands a message to the harness. Its images are read first, from
+// their paths, on the caller's goroutine (readImages, images.go): a
+// message with an image that cannot be read, or that is no image, is
+// refused before anything of it is counted or sent, and so is one whose
+// images the host has no room for beside those it holds already
+// (reserveImages). They then go as the harness of the session takes them
+// (imagesFor): Codex gets the host's copy of each by its path.
 func (l local) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
 	if !in.Delivery.Valid() {
 		return "", fmt.Errorf("host: no delivery %q", in.Delivery)
 	}
-	h := l.h
-	var wasIdle bool
-	s, err := l.session(ctx, callSend, func() { wasIdle = h.beginSend() })
+	in, err := readImages(in)
 	if err != nil {
+		return "", fmt.Errorf("host: %w", err)
+	}
+	h := l.h
+	n := imageBytes(in)
+	var wasIdle, reserved bool
+	var full int64 // the bound of the images, when they are past it
+	var name harness.Name
+	s, err := l.session(ctx, callSend, func() {
+		if !h.reserveImages(n) {
+			full = h.imageMax
+			return
+		}
+		reserved = true
+		name, wasIdle = h.cur.name, h.beginSend()
+	})
+	switch {
+	case full > 0:
+		return "", fmt.Errorf("host: the messages that wait hold %d MiB of images already: send this one once they have gone", full>>20)
+	case err != nil:
+		if reserved {
+			h.do(context.Background(), func() { h.sendingImages -= n })
+		}
 		return "", err
 	}
-	return h.deliver(ctx, s, in, wasIdle, nil)
+	if in, err = h.imagesFor(name, in); err != nil {
+		h.do(context.Background(), func() {
+			h.sendingImages -= n
+			h.inflight--
+			h.updateStatus()
+		})
+		return "", fmt.Errorf("host: %w", err)
+	}
+	return h.deliver(ctx, s, in, wasIdle, nil, n)
 }
 
 // beginSend is the owner's part of a message before it goes to the
@@ -145,7 +184,10 @@ func (h *Host) beginSend() (wasIdle bool) {
 }
 
 // deliver sends in to the session s, on the caller's goroutine, and then
-// gives the owner its part of the outcome; beginSend came before. was is
+// gives the owner its part of the outcome; beginSend came before, and
+// reserveImages counted the reserved bytes of images as on their way: they
+// are counted from now on only as those of a queued message, when in is
+// one (noteQueuedImages). was is
 // the message a switch took back from the outgoing harness, nil for a new
 // message: from now on its refs answer for the turn of the ref s returns,
 // or for a failed turn when s refused it.
@@ -153,11 +195,12 @@ func (h *Host) beginSend() (wasIdle bool) {
 // It returns the ledger's public ref of the message (turns.go), which is
 // the ref s returned unless an earlier session gave that ref too; the
 // ref s returned when the host has ended meanwhile.
-func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input, wasIdle bool, was *takenMsg) (harness.TurnRef, error) {
+func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input, wasIdle bool, was *takenMsg, reserved int64) (harness.TurnRef, error) {
 	ref, err := s.Send(ctx, in)
 	pub := ref
 	h.do(context.Background(), func() {
 		h.inflight--
+		h.sendingImages -= reserved
 		switch {
 		case err == nil && was != nil:
 			h.sent(ref, in, wasIdle)
@@ -240,4 +283,111 @@ func (l local) Item(ctx context.Context, id string) (harness.Item, error) {
 		return harness.Item{}, conv.ErrNoItem
 	}
 	return it, nil
+}
+
+// control returns the session for a control call (callControl) and counts
+// the call in h.controls until the returned done runs with the call's
+// error, so that a switch that comes meanwhile waits for it before it
+// takes the messages back from the outgoing driver: a claude command is a
+// message on its way to the harness, as a Send in progress is
+// (harness.Session.Withdraw). The count changes no status: a control call
+// is not work the conversation does.
+//
+// startsTurn marks a call that may start a turn, Compact and Command: a
+// claude command goes in as a user message, whose turn the driver starts
+// as it writes it, and a codex compaction runs as a turn of its own. Such
+// a call that succeeds with nothing running leaves a turn about to start,
+// as a Send does (beginControl), so that a switch waits for it although
+// its start has not been folded in yet.
+//
+// A ctx that has ended by the time the session is picked calls nothing:
+// a call ai.cancel gave up while it waited is never made.
+func (l local) control(ctx context.Context, startsTurn bool) (harness.Session, func(error), error) {
+	h := l.h
+	var m controlMark
+	s, err := l.session(ctx, callControl, func() { m = h.beginControl(startsTurn) })
+	if err != nil {
+		return nil, nil, err
+	}
+	done := func(err error) { h.do(context.Background(), func() { h.endControl(m, err) }) }
+	if err := ctx.Err(); err != nil {
+		done(err)
+		return nil, nil, err
+	}
+	return s, done, nil
+}
+
+// controlMark is what beginControl saw of the turns as a control call
+// began.
+type controlMark struct {
+	startsTurn bool
+	wasIdle    bool   // no turn ran and none was about to start
+	starts     uint64 // h.started then
+}
+
+// beginControl is the owner's part of a control call before it goes to
+// the harness: it counts the call in flight and notes the turns.
+func (h *Host) beginControl(startsTurn bool) controlMark {
+	h.controls++
+	return controlMark{startsTurn: startsTurn, wasIdle: len(h.running) == 0 && !h.awaitTurn, starts: h.started}
+}
+
+// endControl is the owner's part of a control call that has returned
+// with err. A call that may start a turn and succeeded with nothing
+// running leaves a turn about to start, unless a turn has started since
+// it began, which may be the call's own: a command has no ref to tell
+// (Send's turn is told by its ref, h.recent), so the start of another
+// message's turn meanwhile also counts, and the command then runs behind
+// that turn, which running covers. The wait ends with the next turn that
+// starts.
+func (h *Host) endControl(m controlMark, err error) {
+	h.controls--
+	if err == nil && m.startsTurn && m.wasIdle && h.started == m.starts {
+		h.awaitTurn = true
+	}
+	// Wakes a switch that waits for the calls in flight (waitUntil).
+	h.updateStatus()
+}
+
+func (l local) SetModel(ctx context.Context, model, effort string) (err error) {
+	s, done, err := l.control(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer func() { done(err) }()
+	return s.SetModel(ctx, model, effort)
+}
+
+func (l local) Compact(ctx context.Context) (err error) {
+	s, done, err := l.control(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer func() { done(err) }()
+	return s.Compact(ctx)
+}
+
+func (l local) Command(ctx context.Context, name, args string) (err error) {
+	s, done, err := l.control(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer func() { done(err) }()
+	return s.Command(ctx, name, args)
+}
+
+// Complete returns the harness's completions cut to their bounds
+// (conv.CutCompletions), here in the host, so that a local view and the
+// wire get the same, whatever the harness returned.
+func (l local) Complete(ctx context.Context, prefix string) ([]string, error) {
+	s, done, err := l.control(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	paths, err := s.Complete(ctx, prefix)
+	done(err)
+	if err != nil {
+		return nil, err
+	}
+	return conv.CutCompletions(paths), nil
 }

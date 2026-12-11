@@ -237,7 +237,9 @@ type Session interface {
 	// the same moment never starts one: a switch of harness (section 5)
 	// hands them to the next session. A Send still in progress may hold a
 	// message after Withdraw returns; the caller withdraws with none in
-	// progress. It returns ErrClosed once the session has ended.
+	// progress. A slash command the driver held as a message (Command, and
+	// Compact where it is one) comes back marked as one (Held.Command). It
+	// returns ErrClosed once the session has ended.
 	Withdraw() ([]Held, error)
 	// Answer answers the Request with this id.
 	Answer(ctx context.Context, requestID string, a Answer) error
@@ -245,7 +247,11 @@ type Session interface {
 	Compact(ctx context.Context) error
 	// Command runs one of the harness's own slash commands.
 	Command(ctx context.Context, name, args string) error
-	// Complete lists the files an @ mention may complete prefix to.
+	// Complete lists the files an @ mention may complete prefix to, as
+	// the harness ranks them, best first: paths relative to the session's
+	// cwd with / as the separator, a directory ending in /. Paths outside
+	// the cwd are left out. A harness that cannot complete returns
+	// errors.ErrUnsupported; one that fails to returns its error.
 	Complete(ctx context.Context, prefix string) ([]string, error)
 	Info() SessionInfo
 	// Close ends the session: it half-closes stdin, drains what the
@@ -277,9 +283,18 @@ func (d Delivery) Valid() bool { return d == Queue || d == Steer || d == Now }
 
 // Held is a message a driver held when Withdraw took it back: the ref
 // Send returned for it and the input as it was sent.
+//
+// Command is set on a slash command the driver held as a message, from
+// Command or from a Compact the driver runs as /compact: the command's
+// name without the slash, Args its arguments, and Input.Text the line the
+// harness would have got. A command is its harness's own: it is given
+// back only to a session of the same harness, with Command, never to
+// another harness as a message, where it would be a prompt.
 type Held struct {
-	Ref   TurnRef
-	Input Input
+	Ref     TurnRef
+	Input   Input
+	Command string
+	Args    string
 }
 
 // Input is a user message.
@@ -289,14 +304,56 @@ type Input struct {
 	Delivery Delivery
 }
 
-// Image is one image of a user message. Path is the file it came from, for
-// the harness that reads images by path (codex localImage); Data holds its
-// bytes, read and bounded by the host, for the harness that takes them
-// inline (claude). The host fills both; the drivers read no files.
+// Image is one image of a user message, as the host hands it to a driver,
+// with the MediaType it sniffed. For the harness that takes images inline
+// (claude), Data holds the bytes the host read and bounded, and Path is
+// the file they came from; for the harness that reads images by path
+// (codex localImage), Path is the host's own copy of those bytes and Data
+// is nil. The drivers read no files.
 type Image struct {
 	Path      string
 	MediaType string
 	Data      []byte
+}
+
+// The bounds of the images of one message: at most MaxImages of them,
+// each path at most MaxImagePath bytes and each file at most
+// MaxImageBytes. The host refuses a message past them, the wire never
+// carries more, and an Item's ImagePaths holds no more (BoundImagePaths).
+// MaxImageBytes is above what the harnesses take themselves (a few MiB
+// after their own scaling), so that they, not devtools, refuse a large
+// photo in their own words, and it keeps the images of a message within
+// 160 MiB of the host's memory while the message is on its way.
+const (
+	MaxImages     = 8
+	MaxImagePath  = 4 << 10
+	MaxImageBytes = 20 << 20
+)
+
+// BoundImagePaths returns the first MaxImages of paths that are not
+// empty, each cut to MaxImagePath bytes at a UTF-8 boundary; nil when none
+// is left. paths itself is not changed.
+func BoundImagePaths(paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		if len(out) == MaxImages {
+			break
+		}
+		if p != "" {
+			out = append(out, CutUTF8(p, MaxImagePath))
+		}
+	}
+	return out
+}
+
+// ImagePaths returns the paths of images, bounded as BoundImagePaths
+// bounds them.
+func ImagePaths(images []Image) []string {
+	paths := make([]string, len(images))
+	for i, im := range images {
+		paths[i] = im.Path
+	}
+	return BoundImagePaths(paths)
 }
 
 // TurnRef names the turn a Send started or joined: for claude the uuid the
@@ -339,6 +396,40 @@ type Command struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Args        string `json:"args,omitempty"`
+}
+
+// The bounds of the slash commands a driver keeps of its harness's list
+// (CutCommands). The list is foreign and goes into SessionInfo, which a
+// Session event and every snapshot of the conversation carry whole; the
+// bounds keep it far below a message of the wire, whatever the harness
+// sends.
+const (
+	MaxCommands    = 500
+	MaxCommandName = 64  // bytes of a command's name
+	MaxCommandArgs = 64  // bytes of its argument hint
+	MaxCommandDesc = 256 // bytes of its description
+)
+
+// MaxCommandsJSON bounds the JSON of a list CutCommands returns: each
+// command is at most its three fields, every byte of which JSON may spell
+// in six (\u0001), and the 40 bytes of the keys and punctuation.
+const MaxCommandsJSON = 2 + MaxCommands*(40+6*(MaxCommandName+MaxCommandArgs+MaxCommandDesc))
+
+// CutCommands returns the first MaxCommands of cs, each field cut to its
+// bound at a UTF-8 boundary. cs itself is not changed.
+func CutCommands(cs []Command) []Command {
+	if len(cs) == 0 {
+		return nil
+	}
+	out := make([]Command, 0, min(len(cs), MaxCommands))
+	for _, c := range cs[:min(len(cs), MaxCommands)] {
+		out = append(out, Command{
+			Name:        CutUTF8(c.Name, MaxCommandName),
+			Description: CutUTF8(c.Description, MaxCommandDesc),
+			Args:        CutUTF8(c.Args, MaxCommandArgs),
+		})
+	}
+	return out
 }
 
 // Answer answers a Request. A question takes Answers: for every question

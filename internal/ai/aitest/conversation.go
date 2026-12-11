@@ -15,15 +15,17 @@ import (
 // behind it. A test pushes events, which every subscriber receives and the
 // snapshot folds in the way a host would (numbered from 1 without gaps,
 // harness events applied with conv.State.Apply), and reads back every call
-// the view made. It is safe for concurrent use.
+// the view made. A test scripts what Complete returns with SetComplete,
+// and makes any call fail with FailNext. It is safe for concurrent use.
 type Conversation struct {
-	mu    sync.Mutex
-	st    conv.State
-	subs  map[*conv.Sub]struct{}
-	calls []ConvCall
-	fail  map[string]error
-	ended bool
-	refs  int
+	mu       sync.Mutex
+	st       conv.State
+	subs     map[*conv.Sub]struct{}
+	calls    []ConvCall
+	fail     map[string]error
+	complete func(prefix string) []string
+	ended    bool
+	refs     int
 }
 
 // ConvCall is one recorded call of a Conversation: the method's name and
@@ -36,7 +38,25 @@ type ConvCall struct {
 	CancelQueued bool           // Interrupt
 	Switch       conv.SwitchTo  // Switch
 	ItemID       string         // Item
+	Model        string         // SetModel
+	Effort       string         // SetModel
+	Name, Args   string         // Command
+	Prefix       string         // Complete
 }
+
+// The names of the methods of a Conversation, as ConvCall.Method and
+// FailNext spell them.
+const (
+	ConvSend      = "Send"
+	ConvAnswer    = "Answer"
+	ConvInterrupt = "Interrupt"
+	ConvSwitch    = "Switch"
+	ConvItem      = "Item"
+	ConvSetModel  = "SetModel"
+	ConvCompact   = "Compact"
+	ConvCommand   = "Command"
+	ConvComplete  = "Complete"
+)
 
 var _ conv.Conversation = (*Conversation)(nil)
 
@@ -120,12 +140,22 @@ func (c *Conversation) End() {
 	}
 }
 
-// FailNext makes the next call of method ("Send", "Answer", "Interrupt",
-// "Switch", "Item") return err instead of being recorded.
+// FailNext makes the next call of method (ConvSend, ConvAnswer ...) return
+// err instead of being recorded: errors.ErrUnsupported, say, for a call
+// the harness does not offer.
 func (c *Conversation) FailNext(method string, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.fail[method] = err
+}
+
+// SetComplete sets what Complete answers, before it is cut to the bounds
+// of conv.CutCompletions as a host cuts it; without it Complete answers
+// nothing. fn runs without the lock, so it may look at the Conversation.
+func (c *Conversation) SetComplete(fn func(prefix string) []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.complete = fn
 }
 
 // Calls returns every recorded call, in order.
@@ -179,7 +209,7 @@ func (c *Conversation) Snapshot() conv.State {
 func (c *Conversation) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.record(ctx, ConvCall{Method: "Send", Input: in}); err != nil {
+	if err := c.record(ctx, ConvCall{Method: ConvSend, Input: in}); err != nil {
 		return "", err
 	}
 	c.refs++
@@ -189,13 +219,13 @@ func (c *Conversation) Send(ctx context.Context, in harness.Input) (harness.Turn
 func (c *Conversation) Answer(ctx context.Context, requestID string, a harness.Answer) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.record(ctx, ConvCall{Method: "Answer", RequestID: requestID, Answer: a})
+	return c.record(ctx, ConvCall{Method: ConvAnswer, RequestID: requestID, Answer: a})
 }
 
 func (c *Conversation) Interrupt(ctx context.Context, cancelQueued bool) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.record(ctx, ConvCall{Method: "Interrupt", CancelQueued: cancelQueued})
+	return c.record(ctx, ConvCall{Method: ConvInterrupt, CancelQueued: cancelQueued})
 }
 
 // Switch records what the user chose. It switches nothing: a test pushes
@@ -203,13 +233,13 @@ func (c *Conversation) Interrupt(ctx context.Context, cancelQueued bool) error {
 func (c *Conversation) Switch(ctx context.Context, to conv.SwitchTo) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.record(ctx, ConvCall{Method: "Switch", Switch: to})
+	return c.record(ctx, ConvCall{Method: ConvSwitch, Switch: to})
 }
 
 func (c *Conversation) Item(ctx context.Context, id string) (harness.Item, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.record(ctx, ConvCall{Method: "Item", ItemID: id}); err != nil {
+	if err := c.record(ctx, ConvCall{Method: ConvItem, ItemID: id}); err != nil {
 		return harness.Item{}, err
 	}
 	it, ok := c.st.Find(id)
@@ -217,4 +247,37 @@ func (c *Conversation) Item(ctx context.Context, id string) (harness.Item, error
 		return harness.Item{}, conv.ErrNoItem
 	}
 	return it, nil
+}
+
+// SetModel records the model and the effort. It changes nothing in the
+// snapshot: a test pushes the session event a harness would send.
+func (c *Conversation) SetModel(ctx context.Context, model, effort string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.record(ctx, ConvCall{Method: ConvSetModel, Model: model, Effort: effort})
+}
+
+func (c *Conversation) Compact(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.record(ctx, ConvCall{Method: ConvCompact})
+}
+
+func (c *Conversation) Command(ctx context.Context, name, args string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.record(ctx, ConvCall{Method: ConvCommand, Name: name, Args: args})
+}
+
+// Complete records the prefix and returns what the function of
+// SetComplete gives for it, cut as a host cuts it (conv.CutCompletions).
+func (c *Conversation) Complete(ctx context.Context, prefix string) ([]string, error) {
+	c.mu.Lock()
+	err := c.record(ctx, ConvCall{Method: ConvComplete, Prefix: prefix})
+	complete := c.complete
+	c.mu.Unlock()
+	if err != nil || complete == nil {
+		return nil, err
+	}
+	return conv.CutCompletions(complete(prefix)), nil
 }

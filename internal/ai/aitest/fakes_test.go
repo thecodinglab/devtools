@@ -7,10 +7,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/proc"
 	"devtools/internal/testkit"
@@ -49,6 +52,13 @@ func startFakeArgs(t *testing.T, name harness.Name, transcript string, argv []st
 // fake's environment.
 func startFakeEnv(t *testing.T, name harness.Name, transcript string, argv, env []string, modes ...string) *fakeRun {
 	t.Helper()
+	return startFakeIn(t, name, transcript, argv, env, "", modes...)
+}
+
+// startFakeIn is startFakeEnv with the fake running in dir; "" is the
+// test's own directory.
+func startFakeIn(t *testing.T, name harness.Name, transcript string, argv, env []string, dir string, modes ...string) *fakeRun {
+	t.Helper()
 	bin, files := t.TempDir(), t.TempDir()
 	Link(t, bin)
 	path := filepath.Join(files, "t.ndjson")
@@ -58,7 +68,7 @@ func startFakeEnv(t *testing.T, name harness.Name, transcript string, argv, env 
 	log := filepath.Join(files, "fake.log")
 	env = cleanEnv(t, append([]string{"PATH=" + bin, TranscriptVar(name) + "=" + path, LogVar + "=" + log,
 		ModeVar + "=" + strings.Join(modes, ",")}, env...)...)
-	p, err := proc.Start(context.Background(), argv, env, "")
+	p, err := proc.Start(context.Background(), argv, env, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -303,5 +313,125 @@ func TestTheFakeFailsOnALineAfterTheLastInputItExpects(t *testing.T) {
 				t.Fatalf("the log holds %q, want one line with %q", l, c.want)
 			}
 		})
+	}
+}
+
+func TestTheScriptedConversationRecordsSetModelCompactCommandAndComplete(t *testing.T) {
+	c := NewConversation(conv.State{ID: "c", Status: conv.Idle, Harness: harness.Claude})
+	ctx := context.Background()
+	c.SetComplete(func(prefix string) []string {
+		c.Calls() // the function may look at the Conversation
+		paths := []string{prefix + "a.go", prefix + "\x1bb.go"}
+		for i := range conv.MaxCompletions {
+			paths = append(paths, prefix+strconv.Itoa(i))
+		}
+		return paths
+	})
+	if err := c.SetModel(ctx, "claude-opus-5-5", "high"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Compact(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Command(ctx, "review", "main"); err != nil {
+		t.Fatal(err)
+	}
+	paths, err := c.Complete(ctx, "internal/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != conv.MaxCompletions || paths[0] != "internal/a.go" || paths[1] != "internal/b.go" {
+		t.Fatalf("Complete = %d paths, the first %q", len(paths), paths[:2])
+	}
+	want := []ConvCall{
+		{Method: ConvSetModel, Model: "claude-opus-5-5", Effort: "high"},
+		{Method: ConvCompact},
+		{Method: ConvCommand, Name: "review", Args: "main"},
+		{Method: ConvComplete, Prefix: "internal/"},
+	}
+	if got := c.Calls(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the calls are %+v, want %+v", got, want)
+	}
+
+	// A scripted error comes back once, and is not recorded.
+	c.FailNext(ConvComplete, errors.ErrUnsupported)
+	if _, err := c.Complete(ctx, "x"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("a scripted failure of Complete = %v", err)
+	}
+	if _, err := c.Complete(ctx, "x"); err != nil {
+		t.Fatalf("the Complete after it = %v", err)
+	}
+	c.FailNext(ConvSetModel, errors.ErrUnsupported)
+	if err := c.SetModel(ctx, "m", ""); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("a scripted failure of SetModel = %v", err)
+	}
+	if n := len(c.Calls()); n != len(want)+1 {
+		t.Fatalf("%d calls recorded, want %d", n, len(want)+1)
+	}
+
+	c.End()
+	for name, call := range map[string]func() error{
+		"SetModel": func() error { return c.SetModel(ctx, "m", "") },
+		"Compact":  func() error { return c.Compact(ctx) },
+		"Command":  func() error { return c.Command(ctx, "review", "") },
+		"Complete": func() error { _, err := c.Complete(ctx, "x"); return err },
+	} {
+		if err := call(); !errors.Is(err, conv.ErrEnded) {
+			t.Errorf("%s after the end = %v", name, err)
+		}
+	}
+}
+
+func TestTheFakesAnswerCompletionsAndModelSwitchesWheneverTheyCome(t *testing.T) {
+	files := FilesVar + "=cmd/main.go\nREADME.md\ninternal/main/\n"
+	// fake-claude, before the line the transcript expects and after the
+	// last one: file_suggestions, set_model and set_max_thinking_tokens.
+	f := startFakeEnv(t, harness.Claude, greeting, []string{"claude"}, []string{files})
+	f.write(t, `{"type":"control_request","request_id":"c-1","request":{"subtype":"file_suggestions","query":"MAIN"}}`)
+	if got, want := f.line(t), `{"response":{"request_id":"c-1","response":{"suggestions":[{"path":"cmd/main.go"},{"path":"internal/main/"}]},"subtype":"success"},"type":"control_response"}`; got != want {
+		t.Fatalf("file_suggestions answered\n %s\nwant\n %s", got, want)
+	}
+	f.write(t, `{"type":"hello","request_id":"r-1"}`)
+	if got := f.line(t); got != `{"type":"welcome","request_id":"r-1"}` {
+		t.Fatalf("after an answer out of band the transcript wrote %s", got)
+	}
+	f.write(t, `{"type":"control_request","request_id":"c-2","request":{"subtype":"set_model","model":"sonnet"}}`)
+	if got := f.line(t); !strings.Contains(got, `"request_id":"c-2","response":{"model":"sonnet"},"subtype":"success"`) {
+		t.Fatalf("set_model answered %s", got)
+	}
+	f.write(t, `{"type":"bye"}`)
+	f.write(t, `{"type":"control_request","request_id":"c-3","request":{"subtype":"set_max_thinking_tokens","max_thinking_tokens":4000}}`)
+	if got := f.line(t); !strings.Contains(got, `"request_id":"c-3","response":{},"subtype":"success"`) {
+		t.Fatalf("set_max_thinking_tokens answered %s", got)
+	}
+	f.p.CloseWrite()
+	if code := f.exit(t); code != 7 || FakeLog(t, f.log) != "" {
+		t.Fatalf("fake-claude exited %d, log %q", code, FakeLog(t, f.log))
+	}
+
+	// fake-codex: fuzzyFileSearch under its own working directory, which
+	// it takes as the root however a symbolic link spells it.
+	dir := t.TempDir()
+	f = startFakeIn(t, harness.Codex, greeting, []string{"codex"}, []string{files}, dir)
+	f.write(t, `{"id":9,"method":"fuzzyFileSearch","params":{"query":"main","roots":[`+strconv.Quote(dir)+`],"cancellationToken":"t"}}`)
+	want := `{"id":9,"result":{"files":[` +
+		`{"root":` + strconv.Quote(dir) + `,"path":"cmd/main.go","file_name":"main.go","match_type":"file","score":2,"indices":null},` +
+		`{"root":` + strconv.Quote(dir) + `,"path":"internal/main","file_name":"main","match_type":"directory","score":1,"indices":null}]}}`
+	if got := f.line(t); got != want {
+		t.Fatalf("fuzzyFileSearch answered\n %s\nwant\n %s", got, want)
+	}
+	f.write(t, `{"type":"hello","request_id":"r-1"}`)
+	f.line(t)
+	f.write(t, `{"type":"bye"}`)
+	f.p.CloseWrite()
+	if code := f.exit(t); code != 7 || FakeLog(t, f.log) != "" {
+		t.Fatalf("fake-codex exited %d, log %q", code, FakeLog(t, f.log))
+	}
+
+	// A search of another directory fails fake-codex.
+	f = startFakeIn(t, harness.Codex, greeting, []string{"codex"}, []string{files}, dir)
+	f.write(t, `{"id":9,"method":"fuzzyFileSearch","params":{"query":"main","roots":[`+strconv.Quote(t.TempDir())+`],"cancellationToken":"t"}}`)
+	if code := f.exit(t); code != FakeFailed || !strings.Contains(FakeLog(t, f.log), "not the working directory of the harness") {
+		t.Fatalf("a search elsewhere: exit %d, log %q", code, FakeLog(t, f.log))
 	}
 }

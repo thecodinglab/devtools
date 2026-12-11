@@ -110,8 +110,10 @@ type Result struct {
 //     the focus to the innermost focusable element there (under a modal
 //     overlay, only to one of the overlay's own); a release goes to
 //     the innermost element too; motion sets the hovered element.
-//   - The wheel scrolls the innermost scroll view under the pointer by
-//     WheelLines.
+//   - The wheel scrolls the innermost capped panel or scroll view under
+//     the pointer by WheelLines: a panel while it can move that way (it is
+//     not at that edge and its content does not fit), else the next one
+//     out, so a panel at its edge hands the wheel to the transcript.
 //
 // An overlay hides the layers under it: a mouse event on it goes to its
 // innermost element with a key, or nowhere. Under a modal overlay only the
@@ -158,16 +160,27 @@ func (p *Painter) mouse(ev Mouse, m *layer) Result {
 	// or not it has a key
 	lo = p.layerAt(ev.X, ev.Y, lo)
 	if ev.Button == WheelUp || ev.Button == WheelDown {
-		h := p.hitAt(ev.X, ev.Y, lo, true)
-		if h == nil {
-			return Result{}
-		}
 		n := WheelLines
 		if ev.Button == WheelUp {
 			n = -n
 		}
-		h.scroll.ScrollBy(n)
-		return Result{Target: h.key, X: ev.X - h.r.X, Y: ev.Y - h.r.Y, Handled: true}
+		// innermost first: a parent is in the map before its children
+		for i := len(p.hits) - 1; i >= 0; i-- {
+			h := &p.hits[i]
+			if h.layer < lo || !h.vis.Contains(ev.X, ev.Y) {
+				continue
+			}
+			switch {
+			case h.panel != nil && h.panel.canScroll(n):
+				h.panel.ScrollBy(n)
+			case h.scroll != nil:
+				h.scroll.ScrollBy(n)
+			default:
+				continue
+			}
+			return Result{Target: h.key, X: ev.X - h.r.X, Y: ev.Y - h.r.Y, Handled: true}
+		}
+		return Result{}
 	}
 	h := p.hitAt(ev.X, ev.Y, lo, false)
 	var res Result

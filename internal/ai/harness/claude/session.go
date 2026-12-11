@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -75,6 +77,13 @@ type Session struct {
 	approvals     int
 	ctxUsed       int64    // the context the last message took
 	lastTotal     *float64 // the last result's total_cost_usd
+	// plan is claude's checklist as the plan tools' calls that succeeded
+	// left it, over all the turns of the session, and planSet tells that
+	// one has. A session that resumes starts without the list claude
+	// carried over, so the calls on its tasks show nothing until they
+	// make new ones.
+	plan    []planEntry
+	planSet bool
 	// injected names the MCP servers of Options.MCP, and mcpTold the state
 	// of each that was last told in a NoticeMCPFailed, so that a server
 	// that stays failed is told once, not at every turn's system/init.
@@ -86,6 +95,13 @@ type Session struct {
 	// line is queued for the writer, so a Send that fails before keeps it
 	// for the next message.
 	catchUp string
+
+	// setting holds one token, taken by a SetModel for the whole of its
+	// set_model and set_max_thinking_tokens, so that two switches never
+	// interleave: the effort of one cannot land on the model of another.
+	// It is a channel and not a mutex so that a caller waiting for it
+	// gives up when its ctx ends.
+	setting chan struct{}
 
 	closeOnce  sync.Once
 	killed     atomic.Bool // the driver killed the harness; its exit is no crash
@@ -133,10 +149,13 @@ type waiter struct {
 	apply func(json.RawMessage)
 }
 
-// heldMsg is a queued message the driver has not written yet.
+// heldMsg is a queued message the driver has not written yet. command
+// and args are set on a slash command of Command (harness.Held.Command).
 type heldMsg struct {
-	ref string
-	in  harness.Input
+	ref     string
+	in      harness.Input
+	command string
+	args    string
 }
 
 // openRequest is a request of claude's that waits for Answer.
@@ -160,10 +179,11 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
 		pumpDone:   make(chan struct{}),
 		done:       make(chan struct{}),
 		stderrDone: make(chan struct{}),
-		info:       harness.SessionInfo{Harness: harness.Claude, ID: o.Resume, Cwd: o.Cwd, Model: o.Model, Pid: p.Pid()},
+		info:       harness.SessionInfo{Harness: harness.Claude, ID: o.Resume, Cwd: o.Cwd, Model: o.Model, Effort: o.Effort, Pid: p.Pid()},
 		catchUp:    harness.RenderCatchUp(o.CatchUp, o.From, o.CarryMax),
 		injected:   map[string]bool{},
 		mcpTold:    map[string]string{},
+		setting:    make(chan struct{}, 1),
 	}
 	for _, m := range o.MCP {
 		s.injected[m.Name] = true
@@ -613,6 +633,12 @@ func (s *Session) await(ctx context.Context, id, subtype string, w *waiter, done
 // once the message is written, or at once when it is held. A ctx that has
 // ended already sends nothing.
 func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
+	return s.send(ctx, in, "", "")
+}
+
+// send is Send; command and args name the slash command of a Command, kept
+// with the message while it is held (heldMsg).
+func (s *Session) send(ctx context.Context, in harness.Input, command, args string) (harness.TurnRef, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -634,7 +660,7 @@ func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, 
 	case !s.busy():
 		done, err = s.writeUser(ref, in)
 	case in.Delivery == harness.Queue:
-		s.held = append(s.held, heldMsg{ref: ref, in: in})
+		s.held = append(s.held, heldMsg{ref: ref, in: in, command: command, args: args})
 	default:
 		priority := ""
 		if in.Delivery == harness.Now {
@@ -702,7 +728,7 @@ func (s *Session) messageLine(ref string, in harness.Input, priority string) (li
 func userItem(ref, turnID string, in harness.Input) harness.Item {
 	return harness.Item{
 		ID: ref, Turn: turnID, Type: harness.ItemUser, State: harness.ItemDone,
-		Text: in.Text, Images: len(in.Images),
+		Text: in.Text, Images: len(in.Images), ImagePaths: harness.ImagePaths(in.Images),
 	}
 }
 
@@ -767,7 +793,7 @@ func (s *Session) Withdraw() ([]harness.Held, error) {
 	}
 	out := make([]harness.Held, 0, len(s.held))
 	for _, h := range s.held {
-		out = append(out, harness.Held{Ref: harness.TurnRef(h.ref), Input: h.in})
+		out = append(out, harness.Held{Ref: harness.TurnRef(h.ref), Input: h.in, Command: h.command, Args: h.args})
 	}
 	s.held = nil
 	return out, nil
@@ -850,15 +876,90 @@ func answerBody(req *openRequest, a harness.Answer) (any, error) {
 	return nil, fmt.Errorf("claude: %q is not one of the decisions %q", a.Decision, req.decisions)
 }
 
-// SetModel switches the model with set_model and reports the new model in
-// a Session event. The model is taken in when the reader handles claude's
-// answer, so that switches apply in the order claude made them. Claude
-// 2.1.336's control protocol has no request for the effort that P0
-// verified, so effort is ignored in P1.
+// thinkingTokens is the one table of the efforts the driver sets after
+// the start: the max_thinking_tokens of set_max_thinking_tokens for each
+// effort level claude's initialize lists for a model (low, medium, high,
+// xhigh, max in 2.1.336). Claude's control protocol has no request for the
+// effort itself in a session that runs; a thinking budget is what it takes.
+// The budgets of low, medium and high are those Claude Code has long given
+// its "think", "think hard" and "ultrathink" keywords; xhigh and max go on
+// up to just under 64 Ki output tokens. They are the driver's own choice,
+// not taken from claude, and provisional: no model turn has checked how
+// claude treats them.
+var thinkingTokens = map[string]int{
+	"low":    4_000,
+	"medium": 10_000,
+	"high":   31_999,
+	"xhigh":  48_000,
+	"max":    63_999,
+}
+
+// thinkingBudget returns the budget thinkingTokens gives effort, 0 for
+// "", and an error for an effort the table does not know: claude takes
+// such a level on its command line with only a warning and runs its
+// default, so the driver refuses it before claude sees it, at the start
+// as in SetModel.
+func thinkingBudget(effort string) (int, error) {
+	if effort == "" {
+		return 0, nil
+	}
+	tokens, ok := thinkingTokens[effort]
+	if !ok {
+		return 0, fmt.Errorf("claude: no thinking budget for the effort %q", effort)
+	}
+	return tokens, nil
+}
+
+// SetModel switches the model with set_model, then the effort with
+// set_max_thinking_tokens{max_thinking_tokens} of the budget thinkingTokens
+// gives it, and reports each change in a Session event: one with the new
+// model once set_model is answered, one with the model and the effort once
+// set_max_thinking_tokens is. "" leaves the model or the effort alone and
+// sends nothing for it; an effort the table does not know is an error
+// before anything is sent. The second request goes only after claude has
+// taken the first, so a model claude refuses leaves the effort alone too.
+// Each value is taken in when the reader handles claude's answer, so that
+// switches apply in the order claude made them. set_max_thinking_tokens
+// takes an integer or null and an optional thinking_display (its
+// validation in the 2.1.336 bundle); a recording of 2.1.336 without a
+// model turn answered it with a success without a body. That the budget
+// changes the effort of later turns is not verified.
+//
+// Two SetModel calls at once, from two views of one session, run one
+// after the other (setting): the second writes its set_model only once
+// the first has had both its answers or has given up, so the session
+// ends on the model and the effort of one call, the later, and never on
+// the model of one and the effort of the other. A caller that gives up
+// while it waits for its turn sends nothing.
 func (s *Session) SetModel(ctx context.Context, model, effort string) error {
-	_, err := s.control(ctx, s.ids(), "set_model", map[string]any{"model": model}, func(json.RawMessage) {
-		if s.info.Model != model {
-			s.info.Model = model
+	tokens, err := thinkingBudget(effort)
+	if err != nil {
+		return err
+	}
+	select {
+	case s.setting <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-s.setting }()
+	if model != "" {
+		_, err = s.control(ctx, s.ids(), "set_model", map[string]any{"model": model}, func(json.RawMessage) {
+			if s.info.Model != model {
+				s.info.Model = model
+				info := s.info
+				s.emit(harness.Event{Session: &info})
+			}
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if effort == "" {
+		return nil
+	}
+	_, err = s.control(ctx, s.ids(), "set_max_thinking_tokens", map[string]any{"max_thinking_tokens": tokens}, func(json.RawMessage) {
+		if s.info.Effort != effort {
+			s.info.Effort = effort
 			info := s.info
 			s.emit(harness.Event{Session: &info})
 		}
@@ -870,20 +971,89 @@ func (s *Session) SetModel(ctx context.Context, model, effort string) error {
 func (s *Session) Compact(ctx context.Context) error { return s.Command(ctx, "compact", "") }
 
 // Command runs one of claude's slash commands. Slash commands go in as
-// plain user messages, queued like one.
+// plain user messages, queued like one; a held one is marked as the
+// command it is (harness.Held.Command), so that a switch of harness never
+// hands it to another harness as a prompt.
 func (s *Session) Command(ctx context.Context, name, args string) error {
 	text := "/" + name
 	if args != "" {
 		text += " " + args
 	}
-	_, err := s.Send(ctx, harness.Input{Text: text})
+	_, err := s.send(ctx, harness.Input{Text: text}, name, args)
 	return err
 }
 
-// Complete is not served in P1: claude's file_suggestions request was not
-// recorded in P0, so its shape is unknown.
+// Complete asks claude for the files an @ mention of prefix may complete
+// to, with file_suggestions{query}, and returns them in claude's order,
+// relative to the session's cwd (harness.CompletionPath). Claude gives each
+// path relative to the cwd of its file index, or absolute, a directory
+// ending in a separator. The index is built for claude's own cwd, which is
+// the session's, so a relative path is taken as relative to the session's
+// cwd, however claude spells that directory (a macOS /tmp is /private/tmp
+// to claude). An absolute path is made relative to the session's cwd, or
+// else to the cwd the answer names, claude's spelling of it, but only once
+// that cwd is found to be the session's directory on disk (sameDir): an
+// answer naming another directory gives no path under it, which would
+// name a file of the session's cwd that is not the one claude offered. A
+// path outside the cwd, such as a file under claude's config directory,
+// is left out. A
+// control error, file_suggestions unknown to this claude among them, is
+// Complete's error. While claude still builds its file index, the first
+// answers of a session are empty. The request and its answer were recorded
+// with 2.1.336 after P0, without a model turn; absolute paths come from the
+// bundle's schema only and are provisional.
 func (s *Session) Complete(ctx context.Context, prefix string) ([]string, error) {
-	return nil, fmt.Errorf("claude: completing files: %w", errors.ErrUnsupported)
+	body, err := s.control(ctx, s.ids(), "file_suggestions", map[string]any{"query": prefix}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var r fileSuggestions
+	if err := json.Unmarshal(body, &r); err != nil {
+		return nil, fmt.Errorf("claude: the answer to file_suggestions: %w", err)
+	}
+	s.mu.Lock()
+	cwd := s.info.Cwd
+	s.mu.Unlock()
+	paths := make([]string, 0, len(r.Suggestions))
+	// alias is the answer's cwd once it is known to be the session's
+	// directory; it is checked at most once per answer, at the first
+	// absolute path outside the session's spelling of the cwd.
+	alias, checked := "", false
+	for _, sg := range r.Suggestions {
+		dir := strings.HasSuffix(sg.Path, "/")
+		p, ok := harness.CompletionPath(cwd, "", sg.Path, dir)
+		if !ok && filepath.IsAbs(sg.Path) {
+			if !checked {
+				checked = true
+				if sameDir(cwd, r.Cwd) {
+					alias = r.Cwd
+				}
+			}
+			if alias != "" {
+				p, ok = harness.CompletionPath(alias, "", sg.Path, dir)
+			}
+		}
+		if ok {
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
+}
+
+// sameDir reports whether the absolute paths a and b name one directory on
+// disk, as the macOS /tmp and /private/tmp do. Each is only stat'ed,
+// nothing is read; a path that is empty, relative or cannot be stat'ed
+// names no directory, so the answer is false.
+func sameDir(a, b string) bool {
+	if !filepath.IsAbs(a) || !filepath.IsAbs(b) {
+		return false
+	}
+	fa, err := os.Stat(a)
+	if err != nil || !fa.IsDir() {
+		return false
+	}
+	fb, err := os.Stat(b)
+	return err == nil && os.SameFile(fa, fb)
 }
 
 // Close ends the session: stdin is closed after the lines already queued,

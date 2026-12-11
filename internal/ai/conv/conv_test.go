@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -197,5 +198,92 @@ func TestASessionThatReportsItsModelGivesItToItsSegment(t *testing.T) {
 	s.Apply(harness.Event{Session: &harness.SessionInfo{Harness: harness.Claude, Model: "haiku"}})
 	if s.Segments[0].Model != "opus" || s.Segments[1].Model != "gpt-6-sol" || s.Session.Model != "haiku" {
 		t.Fatalf("the segments are %+v, the session %+v", s.Segments, s.Session)
+	}
+	// A model set later, with /model, is the session's, not the one that
+	// took over at the switch.
+	s.Apply(harness.Event{Session: &harness.SessionInfo{Harness: harness.Codex, ID: "th", Model: "gpt-6-luna"}})
+	if s.Segments[1].Model != "gpt-6-sol" || !s.Segments[1].Reported || s.Session.Model != "gpt-6-luna" {
+		t.Fatalf("after a later model the segments are %+v, the session %+v", s.Segments, s.Session)
+	}
+}
+
+func TestCutCompletionsKeepsTheFirstPathsWithinTheirBoundsAndWithoutControlCharacters(t *testing.T) {
+	long := strings.Repeat("ä", MaxCompletionPath) // two bytes each
+	paths := []string{"a\x1b[2J.go", long, "\x00\u202e", "b\xff.go", "\u0085c.go"}
+	for i := range 2 * MaxCompletions {
+		paths = append(paths, fmt.Sprint(i))
+	}
+	before := strings.Join(paths, "\n")
+	got := CutCompletions(paths)
+	if strings.Join(paths, "\n") != before {
+		t.Fatal("CutCompletions changed its argument")
+	}
+	if len(got) != MaxCompletions {
+		t.Fatalf("%d paths kept", len(got))
+	}
+	if got[0] != "a[2J.go" || got[2] != "b\uFFFD.go" || got[3] != "c.go" || got[4] != "0" {
+		t.Fatalf("the paths are %q", got[:5])
+	}
+	if len(got[1]) != MaxCompletionPath || !utf8.ValidString(got[1]) {
+		t.Fatalf("the long path has %d bytes", len(got[1]))
+	}
+	if got := CutCompletions(nil); got == nil || len(got) != 0 {
+		t.Fatalf("no paths are %#v", got)
+	}
+}
+
+func TestFitCutsTheImagePathsOfAUserItemAsItCutsTexts(t *testing.T) {
+	it := harness.Item{ID: "u", Type: harness.ItemUser, State: harness.ItemDone, Text: "look", Images: 2,
+		ImagePaths: []string{"/w/" + strings.Repeat("ü", 3000) + ".png", "/w/b.png"}}
+	got, cut := Fit(it, 2000)
+	b, _ := json.Marshal(got)
+	if !cut || len(b) > 2000 || !utf8.ValidString(got.ImagePaths[0]) || got.ImagePaths[1] != "/w/b.png" || got.Text != "look" {
+		t.Fatalf("Fit left %d bytes: %+v", len(b), got)
+	}
+	if len(it.ImagePaths[0]) != len("/w/")+6000+len(".png") {
+		t.Fatal("Fit changed the item it was given")
+	}
+}
+
+func TestFitCutsAPlanOfAnySizeToItsFirstStepsThatFit(t *testing.T) {
+	long := strings.Repeat("ü", 4000)
+	var steps []harness.Step
+	for i := range 4000 {
+		steps = append(steps, harness.Step{Text: fmt.Sprint(i, " ", long), Status: harness.StepInProgress, Active: long})
+	}
+	it := harness.Item{ID: "t/plan", Type: harness.ItemPlan, State: harness.ItemRunning, Text: "why", Steps: steps}
+	for _, limit := range []int{64 << 10, 4 << 20} {
+		got, cut := Fit(it, limit)
+		b, _ := json.Marshal(got)
+		if !cut || len(b) > limit {
+			t.Fatalf("Fit to %d left %d bytes, cut %v", limit, len(b), cut)
+		}
+		if len(got.Steps) == 0 || got.Text != "why" {
+			t.Fatalf("Fit to %d kept %d steps and the text %q", limit, len(got.Steps), got.Text)
+		}
+		for i, s := range got.Steps {
+			if !strings.HasPrefix(s.Text, fmt.Sprint(i, " ")) || !utf8.ValidString(s.Text) || !utf8.ValidString(s.Active) || s.Status != harness.StepInProgress {
+				t.Fatalf("Fit to %d made step %d %q, not a prefix of the step", limit, i, s.Text[:min(len(s.Text), 20)])
+			}
+			// One length for all, less what a character boundary takes.
+			if len(s.Text) <= stepFloor-utf8.UTFMax || len(s.Text) > len(got.Steps[0].Text)+utf8.UTFMax {
+				t.Fatalf("Fit to %d cut step %d to %d bytes, the first to %d", limit, i, len(s.Text), len(got.Steps[0].Text))
+			}
+		}
+		if again, _ := Fit(it, limit); !reflect.DeepEqual(again, got) {
+			t.Fatalf("Fit to %d cut the same plan two ways", limit)
+		}
+	}
+	if len(it.Steps) != 4000 || it.Steps[0].Active != long {
+		t.Fatal("Fit changed the steps it was given")
+	}
+
+	// Short steps that fit as they are once the text is cut keep every
+	// step whole.
+	short := harness.Item{ID: "p", Type: harness.ItemPlan, Text: strings.Repeat("x", 10_000),
+		Steps: []harness.Step{{Text: "Read", Status: harness.StepCompleted}, {Text: "Write", Status: harness.StepPending}}}
+	got, _ := Fit(short, 2000)
+	if b, _ := json.Marshal(got); len(b) > 2000 || !reflect.DeepEqual(got.Steps, short.Steps) {
+		t.Fatalf("a plan with a long text kept %+v in %d bytes", got.Steps, len(b))
 	}
 }

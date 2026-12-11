@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -49,6 +51,16 @@ func TestEveryScenarioReplaysToItsEventGolden(t *testing.T) {
 // returns its events.
 func playScenario(t *testing.T, path string) []harness.Event {
 	t.Helper()
+	evs, _ := playScenarioCalls(t, path)
+	return evs
+}
+
+// playScenarioCalls plays a scenario as playScenario does, and returns
+// the paths of every Complete as well, in the order of the transcript's
+// file_suggestions lines. The calls of act return before it goes on.
+func playScenarioCalls(t *testing.T, path string) ([]harness.Event, [][]string) {
+	t.Helper()
+	var completions [][]string
 	tr, err := aitest.Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -94,7 +106,9 @@ func playScenario(t *testing.T, path string) []harness.Event {
 		done[l.N] = true
 		settle(t, s, tr, l.N)
 		if !held[l.N] {
-			act(t, ctx, s, l, block)
+			if paths, ok := act(t, ctx, s, tr, l, block); ok {
+				completions = append(completions, paths)
+			}
 		}
 		for _, n := range notesAfter(tr, l.N) {
 			if n.Text != "act queue" {
@@ -111,7 +125,7 @@ func playScenario(t *testing.T, path string) []harness.Event {
 		}
 	}
 	s.Close()
-	return <-got
+	return <-got, completions
 }
 
 // settle waits until the session has handled every harness line before
@@ -140,7 +154,10 @@ func settle(t *testing.T, s *Session, tr *aitest.Transcript, n int) {
 
 // act makes the Session call that writes the client line l. A user
 // message that starts with the catch-up block is sent as the text after it.
-func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block string) {
+// A set_model whose next client line is a set_max_thinking_tokens is one
+// SetModel with the effort whose budget that line sends, which writes
+// both. The paths of a Complete are returned, with ok set.
+func act(t *testing.T, ctx context.Context, s *Session, tr *aitest.Transcript, l aitest.Line, block string) (paths []string, ok bool) {
 	t.Helper()
 	var f struct {
 		Type     string `json:"type"`
@@ -148,6 +165,7 @@ func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block str
 		Request  struct {
 			Subtype string `json:"subtype"`
 			Model   string `json:"model"`
+			Query   string `json:"query"`
 		} `json:"request"`
 		Response struct {
 			RequestID string `json:"request_id"`
@@ -168,17 +186,26 @@ func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block str
 		if f.Priority == "now" {
 			d = harness.Now
 		}
-		text := userText(t, l.Text)
+		text, images := userInput(t, l.Text)
 		if block != "" {
 			text = strings.TrimPrefix(text, block+"\n\n")
 		}
-		_, err = s.Send(ctx, harness.Input{Text: text, Delivery: d})
+		_, err = s.Send(ctx, harness.Input{Text: text, Images: images, Delivery: d})
 	case f.Type == "control_request" && f.Request.Subtype == "initialize":
 		// Start wrote it.
 	case f.Type == "control_request" && f.Request.Subtype == "interrupt":
 		err = s.Interrupt(ctx, false)
 	case f.Type == "control_request" && f.Request.Subtype == "set_model":
-		err = s.SetModel(ctx, f.Request.Model, "")
+		effort := ""
+		if next := nextClient(tr, l.N); next != nil {
+			effort = effortOf(t, next.Text)
+		}
+		err = s.SetModel(ctx, f.Request.Model, effort)
+	case f.Type == "control_request" && f.Request.Subtype == "set_max_thinking_tokens":
+		err = s.SetModel(ctx, "", effortOf(t, l.Text))
+	case f.Type == "control_request" && f.Request.Subtype == "file_suggestions":
+		paths, err = s.Complete(ctx, f.Request.Query)
+		ok = true
 	case f.Type == "control_response":
 		a := harness.Answer{Answers: map[string][]string{}}
 		for q, label := range f.Response.Response.UpdatedInput.Answers {
@@ -191,20 +218,84 @@ func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block str
 	if err != nil {
 		t.Fatalf("line %d: %v", l.N, err)
 	}
+	return paths, ok
+}
+
+// effortOf returns the effort whose budget a set_max_thinking_tokens line
+// sends, "" for a line that is not one.
+func effortOf(t *testing.T, line string) string {
+	t.Helper()
+	var f struct {
+		Request struct {
+			Subtype string `json:"subtype"`
+			Tokens  int    `json:"max_thinking_tokens"`
+		} `json:"request"`
+	}
+	if json.Unmarshal([]byte(line), &f) != nil || f.Request.Subtype != "set_max_thinking_tokens" {
+		return ""
+	}
+	for effort, n := range thinkingTokens {
+		if n == f.Request.Tokens {
+			return effort
+		}
+	}
+	t.Fatalf("no effort has the budget %d", f.Request.Tokens)
+	return ""
 }
 
 // userText returns the text of a user message line.
 func userText(t *testing.T, line string) string {
 	t.Helper()
+	text, _ := userInput(t, line)
+	return text
+}
+
+// scenarioImageDir is where the images of a scenario's user messages are
+// said to come from: claude gets their bytes and never a path, so the
+// driver's user item has the path the Send gave, image-<n>.<ext> here.
+const scenarioImageDir = "/tmp/p0claude-w1"
+
+// userInput returns the text of a user message line and its images: a
+// string content is the text alone; blocks give the text of their text
+// blocks and an image for each base64 image block, named under
+// scenarioImageDir in the order they come.
+func userInput(t *testing.T, line string) (string, []harness.Image) {
+	t.Helper()
 	var f struct {
 		Message struct {
-			Content string `json:"content"`
+			Content json.RawMessage `json:"content"`
 		} `json:"message"`
 	}
 	if err := json.Unmarshal([]byte(line), &f); err != nil {
 		t.Fatal(err)
 	}
-	return f.Message.Content
+	var text string
+	if json.Unmarshal(f.Message.Content, &text) == nil {
+		return text, nil
+	}
+	var blocks []struct {
+		Type   string `json:"type"`
+		Text   string `json:"text"`
+		Source struct {
+			MediaType string `json:"media_type"`
+			Data      []byte `json:"data"`
+		} `json:"source"`
+	}
+	if err := json.Unmarshal(f.Message.Content, &blocks); err != nil {
+		t.Fatalf("the content of %s: %v", line, err)
+	}
+	var images []harness.Image
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			text += b.Text
+		case "image":
+			_, ext, _ := strings.Cut(b.Source.MediaType, "/")
+			path := fmt.Sprintf("%s/image-%d.%s", scenarioImageDir, len(images)+1, ext)
+			images = append(images, harness.Image{Path: path, MediaType: b.Source.MediaType, Data: b.Source.Data})
+		}
+	}
+	return text, images
 }
 
 // notesAfter returns the notes between line n and the next client line.
@@ -326,5 +417,117 @@ func checkCarried(t *testing.T, o harness.Options, want, got []string) {
 	}
 	if strings.Contains(strings.Join(got, " "), "cred-from-config-env") {
 		t.Error("the credential is on argv")
+	}
+}
+
+func TestClaudeCompletesFilesWithFileSuggestions(t *testing.T) {
+	// The transcript, recorded, expects file_suggestions{query: "ma"} and
+	// nothing else of the line; another request fails the replay. Its
+	// answers name claude's spelling of the cwd, /private/tmp, which is
+	// not the session's, /tmp: the relative paths stay relative to the
+	// session's cwd all the same.
+	_, completions := playScenarioCalls(t, filepath.Join("testdata", "file-suggestions.ndjson"))
+	want := [][]string{{}, {"cmd/main.go", "internal/main/", "internal/main/x.go"}}
+	if !slices.EqualFunc(completions, want, slices.Equal) {
+		t.Fatalf("Complete returned %q, want %q: nothing while the index is built, then the paths relative to the cwd in claude's order, a directory marked", completions, want)
+	}
+
+	// Absolute paths, as claude gives them for files outside its index:
+	// one under the session's cwd is made relative, one under claude's
+	// config directory is left out, and so is one that climbs out. One
+	// under claude's own spelling of the cwd is kept only when that
+	// spelling names the session's directory on disk, which needs real
+	// directories:
+	// TestACompletionTrustsTheCwdOfTheAnswerOnlyWhenItIsTheSessionsDirectory.
+	s := startWireWith(t, testDriver(), harness.Options{Cwd: "/tmp/w"})
+	done := make(chan []string, 1)
+	go func() {
+		paths, err := s.Complete(context.Background(), "")
+		if err != nil {
+			t.Error(err)
+		}
+		done <- paths
+	}()
+	req := s.w.next()
+	s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) + `","response":{"suggestions":[` +
+		`{"path":"README.md"},{"path":"/Users/user/.claude/CLAUDE.md"},{"path":"../other/x.go"},{"path":"/tmp/w/a.go"}],"cwd":"/private/tmp/w"}}}`)
+	if got, want := <-done, []string{"README.md", "a.go"}; !slices.Equal(got, want) {
+		t.Fatalf("Complete = %q, want %q", got, want)
+	}
+}
+
+func TestClaudeSetModelWithAnEffortAlsoSetsTheThinkingTokens(t *testing.T) {
+	// The transcript expects set_model, then set_max_thinking_tokens with
+	// the budget of high, each after the answer to the one before.
+	evs := playScenario(t, filepath.Join("testdata", "set-model-effort.ndjson"))
+	var infos []harness.SessionInfo
+	for _, ev := range evs {
+		if ev.Session != nil {
+			infos = append(infos, *ev.Session)
+		}
+	}
+	if len(infos) != 3 {
+		t.Fatalf("%d Session events, want the start's, the model's and the effort's", len(infos))
+	}
+	if m := infos[1]; m.Model != "sonnet" || m.Effort != "" {
+		t.Errorf("after set_model: %+v", m)
+	}
+	if e := infos[2]; e.Model != "sonnet" || e.Effort != "high" {
+		t.Errorf("after set_max_thinking_tokens: %+v", e)
+	}
+}
+
+// TestARetryOfEitherHarnessBecomesARetryNotice is the claude half; the
+// codex package has the other. Each system/api_retry is a warning notice of
+// code harness.NoticeRetry with its attempt and max_retries, and the turn
+// goes on and ends ok.
+func TestARetryOfEitherHarnessBecomesARetryNotice(t *testing.T) {
+	golden := filepath.Join("testdata", "api-retry.events.golden")
+	aitest.AssertEvents(t, golden, playScenario(t, filepath.Join("testdata", "api-retry.ndjson")))
+	b, err := os.ReadFile(golden)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retries []harness.Notice
+	var end *harness.Turn
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var ev harness.Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("%s: %v", golden, err)
+		}
+		if ev.Notice != nil && ev.Notice.Code == harness.NoticeRetry {
+			retries = append(retries, *ev.Notice)
+		}
+		if ev.Turn != nil && ev.Turn.Phase == harness.TurnEnded {
+			end = ev.Turn
+		}
+	}
+	want := []harness.Notice{
+		{Level: harness.NoticeWarn, Code: harness.NoticeRetry, Text: "overloaded, HTTP 529", Attempt: 1, MaxRetries: 10},
+		{Level: harness.NoticeWarn, Code: harness.NoticeRetry, Text: "unknown", Attempt: 2, MaxRetries: 10},
+	}
+	if !slices.Equal(retries, want) {
+		t.Errorf("the retry notices of the golden:\n got %+v\nwant %+v", retries, want)
+	}
+	if end == nil || end.Status != harness.TurnOK {
+		t.Errorf("the turn ended %+v", end)
+	}
+}
+
+func TestAUserItemKeepsItsImagePaths(t *testing.T) {
+	evs := playScenario(t, filepath.Join("testdata", "image-turn.ndjson"))
+	var users []harness.Item
+	for _, ev := range evs {
+		if ev.Item != nil && ev.Item.Type == harness.ItemUser {
+			users = append(users, *ev.Item)
+		}
+	}
+	if len(users) == 0 {
+		t.Fatal("no user item")
+	}
+	for _, it := range users {
+		if it.Images != 1 || !slices.Equal(it.ImagePaths, []string{scenarioImageDir + "/image-1.png"}) || it.Text != "Reply with exactly the word pong and nothing else." {
+			t.Fatalf("the user item is %+v", it)
+		}
 	}
 }

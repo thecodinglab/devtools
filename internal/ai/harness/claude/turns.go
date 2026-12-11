@@ -27,6 +27,18 @@ type turn struct {
 	// after their last snapshot; a snapshot takes it in (current), so
 	// that it never drops text the consumer already shows.
 	streamed map[string][]byte
+
+	// planCalls holds the calls of plan tools (planTool) of the turn that
+	// have not ended, in the order they started. The plan item shows what
+	// they would make of the session's list (shownPlan); each commits its
+	// own change only with a result that tells of its success, so that a
+	// call that fails takes back nothing but its own.
+	planCalls []*planCall
+	// compaction is the id of the compaction item whose compact_boundary
+	// has not come yet, "" when there is none. Claude sends the status
+	// that ends an automatic compaction before its boundary (the 2.1.336
+	// bundle), so a compaction done may still wait for it.
+	compaction string
 }
 
 // message is one assistant message of the turn.
@@ -50,7 +62,10 @@ func (t *turn) msg(id string) *message {
 
 // startTurn starts a turn and emits its start. mu is held.
 func (s *Session) startTurn(id, ref string) *turn {
-	s.cur = &turn{id: id, ref: ref, msgs: map[string]*message{}, blocks: map[int]string{}, streamed: map[string][]byte{}}
+	s.cur = &turn{
+		id: id, ref: ref, msgs: map[string]*message{}, blocks: map[int]string{},
+		streamed: map[string][]byte{},
+	}
 	s.emit(harness.Event{Turn: &harness.Turn{ID: id, Ref: harness.TurnRef(ref), Phase: harness.TurnStarted}})
 	return s.cur
 }
@@ -190,14 +205,42 @@ func (s *Session) dispatch(h head, line []byte) (bool, error) {
 	defer s.mu.Unlock()
 	switch h.Type {
 	case "system":
-		if h.Subtype != "init" {
+		switch h.Subtype {
+		case "init":
+			var f systemInit
+			if err := decode(&f); err != nil {
+				return true, err
+			}
+			s.onInit(f)
+		case "api_retry":
+			var f apiRetryFrame
+			if err := decode(&f); err != nil {
+				return true, err
+			}
+			s.onRetry(f)
+		case "status":
+			// Only a compaction's statuses mean something to the
+			// driver; the others are counted as before.
+			var f statusFrame
+			if err := decode(&f); err != nil {
+				return true, err
+			}
+			return s.onStatus(f), nil
+		case "compact_boundary":
+			var f compactBoundaryFrame
+			if err := decode(&f); err != nil {
+				return true, err
+			}
+			s.onCompactBoundary(f)
+		case "commands_changed":
+			var f commandsChangedFrame
+			if err := decode(&f); err != nil {
+				return true, err
+			}
+			s.onCommandsChanged(f)
+		default:
 			return false, nil
 		}
-		var f systemInit
-		if err := decode(&f); err != nil {
-			return true, err
-		}
-		s.onInit(f)
 	case "stream_event":
 		var f streamFrame
 		if err := decode(&f); err != nil {
@@ -282,6 +325,21 @@ func (s *Session) onInit(f systemInit) {
 	}
 }
 
+// onRetry tells a retry of claude's as a warning notice of code
+// harness.NoticeRetry with its numbers. The turn goes on: claude retries by
+// itself, and a failure after the last retry ends the turn with its
+// result. mu is held.
+func (s *Session) onRetry(f apiRetryFrame) {
+	text := f.text()
+	if len(text) > noticeText {
+		text = harness.CutUTF8(text, noticeText) + "…"
+	}
+	s.emit(harness.Event{Notice: &harness.Notice{
+		Level: harness.NoticeWarn, Code: harness.NoticeRetry, Text: text,
+		Attempt: f.Attempt, MaxRetries: f.MaxRetries,
+	}})
+}
+
 // onMCP emits a warning notice of code NoticeMCPFailed for every server
 // of Options.MCP that system/init reports in a state other than connected
 // or pending, the state its Text, once per state: system/init comes with
@@ -345,6 +403,20 @@ func (s *Session) onInitialize(r controlResponse) {
 	if provisional {
 		s.notice(harness.NoticeInfo, harness.NoticeProvisional, init.Version)
 	}
+}
+
+// onCommandsChanged takes claude's new list of slash commands into the
+// session's info, and emits the info when the list differs from the one
+// it held, so that a view's palette lists the commands claude offers now.
+// mu is held.
+func (s *Session) onCommandsChanged(f commandsChangedFrame) {
+	cs := toCommands(f.Commands)
+	if slices.Equal(cs, s.info.Commands) {
+		return
+	}
+	s.info.Commands = cs
+	info := s.info
+	s.emit(harness.Event{Session: &info})
 }
 
 // onStream follows the stream of the running message: it creates the
@@ -452,6 +524,10 @@ func (s *Session) ensureReasoning(t *turn, m *message) {
 }
 
 func (s *Session) startTool(t *turn, b contentBlock) {
+	if planTool(b.Name) {
+		s.startPlanCall(t, b)
+		return
+	}
 	if _, ok := t.items.Get(b.ID); ok || b.ID == "" {
 		return
 	}
@@ -515,6 +591,10 @@ func (s *Session) onAssistant(f assistantFrame) {
 			s.ensureReasoning(t, m)
 		case "tool_use":
 			s.startTool(t, b)
+			if planTool(b.Name) {
+				s.readPlanCall(t, b)
+				continue
+			}
 			if it, ok := t.items.Get(b.ID); ok {
 				fillInput(&it, b.Name, b.Input)
 				t.items.Put(it)
@@ -551,20 +631,211 @@ func (s *Session) onUser(f userFrame) {
 	t := s.cur
 	rs := toolResults(f.Message.Content)
 	for _, r := range rs {
-		it, ok := t.items.Get(r.ToolUseID)
-		if !ok {
-			continue
-		}
 		// The structured result at the top level belongs to the frame's
 		// only tool_result; claude sends one per frame.
 		var structured json.RawMessage
 		if len(rs) == 1 {
 			structured = f.ToolUseResult
 		}
+		if c := t.planCall(r.ToolUseID); c != nil {
+			s.endPlanCall(t, c, r, structured)
+			continue
+		}
+		it, ok := t.items.Get(r.ToolUseID)
+		if !ok {
+			continue
+		}
 		it = finishTool(it, r, structured, t.interrupting)
 		t.items.Put(it)
 		s.emitItem(it)
 	}
+}
+
+// planCall returns the call of a plan tool of the turn with the tool_use
+// id, nil when no such call runs.
+func (t *turn) planCall(id string) *planCall {
+	i := slices.IndexFunc(t.planCalls, func(c *planCall) bool { return c.id == id })
+	if i < 0 {
+		return nil
+	}
+	return t.planCalls[i]
+}
+
+// shownPlan returns the session's list with what the running plan calls of
+// the turn would make of it, in the order they started. mu is held.
+func (s *Session) shownPlan(t *turn) []harness.Step {
+	list := s.plan
+	for _, c := range t.planCalls {
+		list = c.apply(list, "")
+	}
+	return planSteps(list)
+}
+
+// startPlanCall takes the start of a plan tool's call: the plan item, when
+// the turn has one, runs again with its steps as they were until the
+// call's input is whole (readPlanCall). A turn's first such call makes the
+// item only then, so that no empty checklist shows. mu is held.
+func (s *Session) startPlanCall(t *turn, b contentBlock) {
+	if b.ID == "" || t.planCall(b.ID) != nil {
+		return
+	}
+	t.planCalls = append(t.planCalls, &planCall{id: b.ID, tool: b.Name})
+	if it, ok := t.items.Get(planID(t.id)); ok && it.State != harness.ItemRunning {
+		it.State = harness.ItemRunning
+		t.items.Put(it)
+		s.emitItem(it)
+	}
+}
+
+// readPlanCall takes the whole input of a plan tool's call: the turn's
+// plan item runs with the list as the running calls would leave it. The
+// item is made by a TodoWrite, even of no todos, and by a task tool once
+// the list holds a task: a TaskUpdate of a task the driver never saw
+// shows nothing. mu is held.
+func (s *Session) readPlanCall(t *turn, b contentBlock) {
+	c := t.planCall(b.ID)
+	if c == nil || c.whole {
+		return
+	}
+	c.read(b.Input)
+	if !c.whole {
+		return
+	}
+	steps := s.shownPlan(t)
+	it, had := t.items.Get(planID(t.id))
+	if !had {
+		if c.tool != todoWrite && len(steps) == 0 {
+			return
+		}
+		it = harness.Item{ID: planID(t.id), Turn: t.id, Type: harness.ItemPlan}
+	}
+	it.State, it.Steps = harness.ItemRunning, steps
+	t.items.Put(it)
+	s.emitItem(it)
+}
+
+// endPlanCall ends a plan tool's call with its result. A call that
+// succeeded commits its change to the session's list; one that did not
+// (an error result, such as an input that fails the tool's schema, or a
+// TaskUpdate claude could not apply) changes nothing, and the plan shows
+// the list without it, whatever the other calls did. The plan item is
+// done with the list once no call of the turn runs, and runs while one
+// does. A call an interrupt cut leaves it interrupted, and one refused
+// while the session has never had a list leaves it failed with the error,
+// showing what the call asked for. mu is held.
+func (s *Session) endPlanCall(t *turn, c *planCall, r toolResult, structured json.RawMessage) {
+	t.planCalls = slices.DeleteFunc(t.planCalls, func(x *planCall) bool { return x == c })
+	ok, task := c.succeeded(r, structured)
+	if ok && c.whole {
+		s.plan = c.apply(s.plan, task)
+		s.planSet = true
+	}
+	steps := s.shownPlan(t)
+	it, had := t.items.Get(planID(t.id))
+	if !had {
+		if len(steps) == 0 {
+			return // the call never showed a list
+		}
+		it = harness.Item{ID: planID(t.id), Turn: t.id, Type: harness.ItemPlan}
+	}
+	switch {
+	case !ok && r.IsError && t.interrupting:
+		it.State, it.Steps = harness.ItemInterrupted, steps
+	case !ok && !s.planSet && len(t.planCalls) == 0:
+		it.State, it.Err = harness.ItemFailed, contentText(r.Content)
+	case len(t.planCalls) > 0:
+		it.State, it.Steps = harness.ItemRunning, steps
+	default:
+		it.State, it.Steps = harness.ItemDone, steps
+	}
+	t.items.Put(it)
+	s.emitItem(it)
+}
+
+// onStatus takes a compaction's system/status frames: "compacting" starts
+// the compaction item of the running turn, once however often claude
+// repeats it; the status after it ends the item as failed when its
+// compact_result says so, and as done otherwise, whether or not the
+// compact_boundary came first. A status null without a compact_result
+// while the item runs is a compaction claude skipped: the 2.1.336 bundle
+// sends it when a PreCompact hook blocks a reactive compaction, and when
+// an attempt started early gives no result. No boundary follows, so the
+// item ends declined, and a later "compacting" of the turn makes an item
+// of its own. It reports whether the frame was about a compaction; the
+// other statuses are left alone. mu is held.
+func (s *Session) onStatus(f statusFrame) bool {
+	switch {
+	case f.Status != nil && *f.Status == "compacting":
+		t := s.running()
+		if it, ok := t.items.Get(t.compaction); !ok || it.State != harness.ItemRunning {
+			id := f.UUID
+			if id == "" {
+				id = s.ids()
+			}
+			t.compaction = id
+			it := harness.Item{ID: id, Turn: t.id, Type: harness.ItemCompaction, State: harness.ItemRunning}
+			t.items.Put(it)
+			s.emitItem(it)
+		}
+		return true
+	case f.CompactResult != "":
+		t := s.cur
+		if t == nil || t.compaction == "" {
+			return true
+		}
+		it, _ := t.items.Get(t.compaction)
+		if f.CompactResult == "failed" {
+			// No boundary follows a compaction that failed.
+			t.compaction = ""
+			it.State, it.Err = harness.ItemFailed, f.CompactError
+		} else if it.State == harness.ItemRunning {
+			it.State = harness.ItemDone
+		} else {
+			return true
+		}
+		t.items.Put(it)
+		s.emitItem(it)
+		return true
+	case f.Status == nil:
+		t := s.cur
+		if t == nil || t.compaction == "" {
+			return false
+		}
+		it, ok := t.items.Get(t.compaction)
+		if !ok || it.State != harness.ItemRunning {
+			return false
+		}
+		t.compaction = ""
+		it.State = harness.ItemDeclined
+		t.items.Put(it)
+		s.emitItem(it)
+		return true
+	}
+	return false
+}
+
+// onCompactBoundary ends the compaction item that waits for it, or makes
+// one when no "compacting" status came before, with the trigger and the
+// tokens of the context before the compaction. mu is held.
+func (s *Session) onCompactBoundary(f compactBoundaryFrame) {
+	t := s.running()
+	id := t.compaction
+	if id == "" {
+		id = f.UUID
+	}
+	if id == "" {
+		id = s.ids()
+	}
+	t.compaction = ""
+	it, ok := t.items.Get(id)
+	if !ok {
+		it = harness.Item{ID: id, Turn: t.id, Type: harness.ItemCompaction}
+	}
+	it.State = harness.ItemDone
+	it.Trigger = compactTrigger(f.CompactMetadata.Trigger)
+	it.Before = max(f.CompactMetadata.PreTokens, 0)
+	t.items.Put(it)
+	s.emitItem(it)
 }
 
 // onProgress updates a running tool's elapsed time from a heartbeat.

@@ -2,6 +2,8 @@ package claude
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -326,6 +328,77 @@ func TestUnknownFramesAreCountedAndNeverFatal(t *testing.T) {
 	}
 }
 
+func TestCommandsChangedReplacesTheCommandsOfTheSessionInfo(t *testing.T) {
+	s := startWire(t, testDriver())
+	// The same list as the answer to initialize: nothing to tell.
+	same := `{"type":"system","subtype":"commands_changed","commands":[{"name":"compact","description":"Clear history but keep a summary","argumentHint":"<instructions>"}]}`
+	// A whole new list, as claude sends it once an MCP server has added
+	// its prompts.
+	grown := `{"type":"system","subtype":"commands_changed","commands":[{"name":"compact","description":"Clear history but keep a summary","argumentHint":"<instructions>","builtin":true},` +
+		`{"name":"review","description":"Review the diff","argumentHint":""},{"name":"rea:trace (MCP)","description":"Trace a call","aliases":["t"]}]}`
+	s.w.frame(same, grown)
+	evs := s.until("the session's new commands", func(ev harness.Event) bool { return ev.Session != nil })
+	if n := len(evs); n != 1 {
+		t.Fatalf("%d events before the session's, want none: %s", n-1, eventsText(evs))
+	}
+	want := []harness.Command{
+		{Name: "compact", Description: "Clear history but keep a summary", Args: "<instructions>"},
+		{Name: "review", Description: "Review the diff"},
+		{Name: "rea:trace (MCP)", Description: "Trace a call"},
+	}
+	if got := evs[0].Session.Commands; !slices.Equal(got, want) {
+		t.Fatalf("the commands are %+v, want %+v", got, want)
+	}
+	if got := s.Info().Commands; !slices.Equal(got, want) {
+		t.Fatalf("Info holds the commands %+v, want %+v", got, want)
+	}
+	if evs[0].Session.Version != TestedVersion || evs[0].Session.Pid != 4243 {
+		t.Fatalf("the session event lost the rest of the info: %+v", evs[0].Session)
+	}
+	if c := s.Frames(); c.Unknown != 0 {
+		t.Fatalf("commands_changed is counted unknown: %+v", c)
+	}
+}
+
+func TestAnOversizedCommandsChangedIsCutToTheBoundsOfTheSessionInfo(t *testing.T) {
+	s := startWire(t, testDriver())
+	// More commands than a driver keeps, each of fields longer than its
+	// bounds and spelled in six bytes by JSON: some 9 MiB of a line,
+	// within claude's line limit but more than a message of the wire.
+	var b strings.Builder
+	b.WriteString(`{"type":"system","subtype":"commands_changed","commands":[`)
+	for i := range 2 * harness.MaxCommands {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `{"name":"c%d%s","description":"%s","argumentHint":"<%s>"}`,
+			i, strings.Repeat(`\u0001`, 200), strings.Repeat("<", 8000), strings.Repeat(`\u0001`, 200))
+	}
+	b.WriteString(`]}`)
+	s.w.frame(b.String())
+	evs := s.until("the session's new commands", func(ev harness.Event) bool { return ev.Session != nil })
+	cs := evs[len(evs)-1].Session.Commands
+	if len(cs) != harness.MaxCommands || cs[0].Name[:2] != "c0" || !strings.HasPrefix(cs[len(cs)-1].Name, fmt.Sprintf("c%d", harness.MaxCommands-1)) {
+		t.Fatalf("the session keeps %d commands, want the first %d", len(cs), harness.MaxCommands)
+	}
+	for _, c := range cs {
+		if len(c.Name) > harness.MaxCommandName || len(c.Args) > harness.MaxCommandArgs || len(c.Description) > harness.MaxCommandDesc {
+			t.Fatalf("a command is not cut to the bounds: %d, %d and %d bytes", len(c.Name), len(c.Args), len(c.Description))
+		}
+	}
+	info := s.Info()
+	j, err := json.Marshal(info.Commands)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(j) > harness.MaxCommandsJSON {
+		t.Fatalf("the commands of the session info take %d bytes of JSON, more than the bound of %d", len(j), harness.MaxCommandsJSON)
+	}
+	if !slices.Equal(info.Commands, cs) {
+		t.Fatal("Info holds other commands than the session event")
+	}
+}
+
 func TestStderrIsKeptInABoundedRingAndShownAsADebugNotice(t *testing.T) {
 	s := startWire(t, testDriver())
 	s.w.stderr("warning: settings.json is not valid JSON\n")
@@ -468,6 +541,36 @@ func TestAnInjectedMCPServerThatDidNotStartIsToldOncePerState(t *testing.T) {
 	}
 	if !slices.Equal(told, []string{"failed", "needs-auth"}) {
 		t.Fatalf("the notices of the devtools server say %q", told)
+	}
+}
+
+func TestACommandHeldDuringATurnIsWithdrawnMarkedAsTheCommandItIs(t *testing.T) {
+	s := startWire(t, testDriver())
+	ctx := context.Background()
+	s.send("one", harness.Queue)
+	if err := s.Compact(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Command(ctx, "review", "main"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Send(ctx, harness.Input{Text: "/typed"}); err != nil {
+		t.Fatal(err)
+	}
+	s.w.quiet(50*time.Millisecond, "three messages are queued during a turn")
+	held, err := s.Withdraw()
+	if err != nil || len(held) != 3 {
+		t.Fatalf("Withdraw = %+v, %v", held, err)
+	}
+	// A slash command the user typed is a message as sent: only Command
+	// and Compact mark theirs.
+	got := [][3]string{}
+	for _, h := range held {
+		got = append(got, [3]string{h.Input.Text, h.Command, h.Args})
+	}
+	want := [][3]string{{"/compact", "compact", ""}, {"/review main", "review", "main"}, {"/typed", "", ""}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("the held messages are %q, want %q", got, want)
 	}
 }
 

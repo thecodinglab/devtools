@@ -106,6 +106,14 @@ Run on 2026-12-10 in a NixOS VM (`darwin.linux-builder` of nixpkgs under qemu wi
   - Upstream queries capture most identifiers as `@variable` (3,668 of 9,844 Go spans) and every operator as `@operator`. Captures overlap (`string` and `escape`); the innermost must win. Only the `#match?` predicate is used, and go-tree-sitter evaluates it.
   - **Streaming code blocks can be highlighted on every frame**: an incremental parse after appending a line takes 35 to 69 µs p50, and highlighting only the appended range about 6 µs.
 
+### Images (P4)
+
+Checked on 2026-12-11 on Darwin, by the tests of `internal/ai/tui` and `internal/e2e`, not in real windows.
+- **The ghostty engine answers the kitty graphics query.** libghostty-vt 1.0.1 answers `a=q` with `\x1b_Gi=31;OK\x1b\\` before its DA1 answer, as kitty does, and takes a transmit with `q=2` without a word. So the plain terminal of the pty e2e tests draws images with kitty graphics in 24-bit colour, and half blocks only with fewer colours (`TestAiOutsideDevtoolsDrawsAnImageWithKittyGraphicsOrInHalfBlocks`). A devtools pane answers the same, but its multiplexer keeps no images: the view takes `InPane` from the cli and does not ask there (`TestAiInADevtoolsPaneDrawsAnImageInHalfBlocks`).
+- **The transmit lands on the alternate screen** when it is sent three frames after a frame drew the image's cells; on a pty the first `a=T` comes after `\x1b[?1049h`.
+- **A replay of placeholders through the ghostty engine matches the canvas**, row for row, but for the `\x1b[0m` the canvas writes after a styled last cell and the engine's rows leave out.
+- **A static image is not written again**: half-block rows hold no wide cells, and with the image on screen a key's frame wrote 18 bytes (`TestAStaticImageIsNotWrittenAgainOnEveryFrame`).
+
 ## 3. Contradictions and what changed in the plan
 
 | Plan said | P0 found | The plan now says |
@@ -232,9 +240,9 @@ The full JSON schema bundle of Codex 0.174.0 (`codex app-server generate-json-sc
 - **Linux, in part.** The lifecycle checks of P1 ran on aarch64 Linux in a VM (section 2). Still unrun there: x86_64, a real terminal emulator's hangup (the tests use a pty), a real `systemd-inhibit` lock, and the pty e2e tests of P3.
 - **The `ai.launch` prototype**: eager start from a pane and from a one-shot caller outside devtools, and the readiness of the new host. It was not built.
 - **Re-attaching a remote view to a headless host**, covered only by reading code. (A cold restart end to end is now covered by the pty e2e tests of P1, on macOS and Linux; section 2.)
-- **Visual correctness in real Ghostty and kitty windows.** The frame times there were measured in P1 (section 4), but unattended: nobody has compared what the windows show with the canvas. The ghostty engine replay covers the vt level only.
-- Whether kitty keeps separate image storage for the main and the alternate screen, and whether kitty answers DECRQM 2027.
-- The cause of ultraviolet writing wide-cell rows again, and whether a newer version fixes it.
+- **Visual correctness in real Ghostty and kitty windows**, of the transcript and now of its images (P4: kitty placeholders and half blocks). The frame times there were measured in P1 (section 4), but unattended: nobody has compared what the windows show with the canvas. The ghostty engine replay covers the vt level only (P4 replays a frame with kitty placeholders through it, `TestAReplayThroughTheGhosttyEngineMatchesTheCanvasWithPlaceholders`, and it matches but for the reset the canvas writes after a styled last cell). P4 could open no windows, so this stays open.
+- Whether kitty keeps separate image storage for the main and the alternate screen, and whether kitty answers DECRQM 2027. Both were meant for P4, which could not run a kitty window: still open. The view sends every image again after a resume as if kitty kept them per screen, and transmits only after a frame, on the alternate screen.
+- The cause of ultraviolet writing wide-cell rows again, and whether a newer version fixes it. Checked in P4 on 2026-12-11 with `go list -m -u github.com/charmbracelet/ultraviolet`: the module is at `v0.0.0-20261008173134-6b8d4baf91b4` and `v0.0.0-20261204153200-39a299002c94` is newer. It was not taken in P4 and not tried against the wide-cell rows; bubbletea v2.1.1 requires the older one. Since P4, `internal/ai/tui` imports ultraviolet itself, for `KittyGraphicsEvent` and `PrimaryDeviceAttributesEvent`, so `go.mod` requires it directly at the same version.
 - Whether re-sending `developerInstructions` on `thread/resume` duplicates them.
 - What a non-blocking Codex `requestUserInput` does when it is left unanswered.
 - Claude AskUserQuestion with multi-select and with a free-text answer.

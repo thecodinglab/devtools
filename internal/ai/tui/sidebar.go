@@ -263,7 +263,7 @@ func (m *Model) listedChildren(msg childrenMsg) tea.Cmd {
 	if msg.err != nil {
 		if !m.childrenFailed {
 			m.childrenFailed = true
-			m.toast(ui.AI("children-failed", msg.err.Error()), m.styles.err)
+			m.toast(ui.AI("children-failed", msg.err.Error()), toastError)
 		}
 		return m.pollChildren(childrenEvery)
 	}
@@ -380,7 +380,7 @@ func (m *Model) openChild(i int) tea.Cmd {
 	m.syncSidebar()
 	m.dirty = true
 	if f == nil {
-		m.toast(ui.AI("not-attached", ui.AI("no-attach")), m.styles.warning)
+		m.toast(ui.AI("not-attached", ui.AI("no-attach")), toastNotice)
 		return nil
 	}
 	m.cancelAttach()
@@ -434,7 +434,7 @@ func (m *Model) attached(msg attachedMsg) tea.Cmd {
 	m.attachCancel()
 	m.attachCancel = nil
 	if msg.err != nil {
-		m.toast(ui.AI("not-attached", msg.err.Error()), m.styles.err)
+		m.toast(ui.AI("not-attached", msg.err.Error()), toastError)
 		return nil
 	}
 	return m.showChild(msg.id, msg.conv)
@@ -450,7 +450,8 @@ func (m *Model) attached(msg attachedMsg) tea.Cmd {
 // paces its child by hand too.
 func (m *Model) showChild(id string, c conv.Conversation) tea.Cmd {
 	o := Options{Conv: c, Env: m.o.Env, Context: m.ctx, Now: m.now, Harnesses: m.o.Harnesses, Place: m.o.Place,
-		Children: m.o.Children, Attach: m.o.Attach}
+		Children: m.o.Children, Attach: m.o.Attach, Clipboard: m.o.Clipboard, SaveImage: m.o.SaveImage,
+		InPane: m.o.InPane, imgs: m.imgs}
 	cm := New(o, m.look, m.theme)
 	cm.nested = true
 	cm.id = id
@@ -495,15 +496,19 @@ func (m *Model) toChild(msg tea.Msg) tea.Cmd {
 // childMessage takes a message of a child's command: dropped when that
 // child is no longer shown, the conversation of an attach it made closed;
 // a quit of the child (a /resume pick, which a child without Search never
-// makes, or ctrl+c in it) goes back to the parent.
+// makes, or ctrl+c in it) goes back to the parent; a copy of the child
+// (clipMsg) goes on to the clipboard.
 func (m *Model) childMessage(msg childMsg) tea.Cmd {
 	if m.child == nil || msg.gen != m.child.gen {
 		m.dropStale(msg.msg)
 		return nil
 	}
-	if _, ok := msg.msg.(tea.QuitMsg); ok {
+	switch c := msg.msg.(type) {
+	case tea.QuitMsg:
 		m.leaveChild()
 		return nil
+	case clipMsg:
+		return m.setClipboard(string(c))
 	}
 	return m.toChild(msg.msg)
 }
@@ -548,12 +553,11 @@ func (m *Model) wrapChild(gen uint64, cmd tea.Cmd) tea.Cmd {
 
 // childKey handles a key while a child is shown: esc, and ctrl+c or
 // ctrl+d with an empty composer, go back to the parent unless the child
-// has something open that takes them first (a picker, a dialog, its
-// sidebar's keys, an attach pending, a child of its own shown), so that
-// each esc goes back one level; every other key is the child's.
+// has something open that takes them first (holdsEsc), so that each esc
+// goes back one level; every other key is the child's.
 func (m *Model) childKey(msg tea.KeyPressMsg) tea.Cmd {
 	c := m.child.m
-	if c.resume == nil && c.picker == nil && c.ask == nil && c.child == nil && !c.side.focused && c.attachCancel == nil {
+	if !c.holdsEsc() {
 		switch bindings[msg.String()] {
 		case actInterrupt:
 			m.leaveChild()
@@ -566,6 +570,16 @@ func (m *Model) childKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 	}
 	return m.toChild(msg)
+}
+
+// holdsEsc reports whether the view has something open that esc closes
+// before it goes back a level: a picker, a dialog, the palette or a
+// completion of the composer (while they have the keys), the search bar, the line cursor of the
+// transcript, its sidebar's keys, an attach pending, or a child of its
+// own shown.
+func (m *Model) holdsEsc() bool {
+	return m.resume != nil || m.picker != nil || m.models != nil || m.ask != nil || m.menuOpen() && m.card == nil && !m.ended ||
+		m.find != nil || m.lines.on || m.child != nil || m.side.focused || m.attachCancel != nil
 }
 
 // sidebarElement builds the sidebar w wide and h high: a row of two lines

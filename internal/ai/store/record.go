@@ -101,10 +101,17 @@ const MaxLastRefs = 16
 // resume): that session has turns of its own, which the record does not
 // count, so it is resumed, never started afresh, even before the first
 // turn of devtools.
+//
+// Model is the model the segment's session runs, which a resume asks for:
+// the one asked for, then each the session reports, a /model's among them.
+// Took is the first model the session reported, the one that took over at
+// the switch, which the divider of the segment names; "" until it
+// reports one, and in a record written before it was kept.
 type Segment struct {
 	Harness        harness.Name `json:"harness"`
 	HarnessSession string       `json:"harness_session,omitempty"`
 	Model          string       `json:"model,omitempty"`
+	Took           string       `json:"took,omitempty"`
 	FromTurn       int          `json:"from_turn"`
 	ToTurn         *int         `json:"to_turn,omitempty"`
 	ContextMax     int64        `json:"context_max,omitempty"`

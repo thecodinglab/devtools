@@ -9,6 +9,7 @@ import (
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
+	"devtools/internal/proto"
 )
 
 // Remote is the conv.Conversation of a host in another process, over its
@@ -285,15 +286,17 @@ func (r *Remote) isEnded() bool {
 	}
 }
 
-// Send sends a user message. Images do not go over the wire (Send, the
-// request); a message with images is refused rather than sent without
-// them.
+// Send sends a user message. Its images go by path only (Send, the
+// request), and the host reads them; an image without a path, or more of
+// them than a Send carries, is refused with ErrImagePaths rather than sent
+// without them, and images to a host whose welcome does not say that it
+// reads them with ErrImagesUnsupported.
 func (r *Remote) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
 	if r.isEnded() {
 		return "", conv.ErrEnded
 	}
-	if len(in.Images) > 0 {
-		return "", errors.New("wire: images do not go over a host's endpoint")
+	if len(in.Images) > 0 && !r.welcome.Images {
+		return "", ErrImagesUnsupported
 	}
 	ref, err := r.c.Send(ctx, in)
 	return ref, convError(err)
@@ -347,9 +350,58 @@ func (r *Remote) Item(ctx context.Context, id string) (harness.Item, error) {
 	return it, convError(err)
 }
 
+// SetModel sets the model and the effort of the next turns.
+func (r *Remote) SetModel(ctx context.Context, model, effort string) error {
+	if r.isEnded() {
+		return conv.ErrEnded
+	}
+	return convError(r.c.SetModel(ctx, model, effort))
+}
+
+// Compact asks the harness to compact its context.
+func (r *Remote) Compact(ctx context.Context) error {
+	if r.isEnded() {
+		return conv.ErrEnded
+	}
+	return convError(r.c.Compact(ctx))
+}
+
+// Command runs one of the harness's slash commands.
+func (r *Remote) Command(ctx context.Context, name, args string) error {
+	if r.isEnded() {
+		return conv.ErrEnded
+	}
+	return convError(r.c.Command(ctx, name, args))
+}
+
+// Complete returns the files an @ mention may complete prefix to. The host
+// cut them to their bounds; they are cut again here, which changes nothing
+// a host of this build sent, so that a view gets them bounded whatever
+// answered.
+func (r *Remote) Complete(ctx context.Context, prefix string) ([]string, error) {
+	if r.isEnded() {
+		return nil, conv.ErrEnded
+	}
+	paths, err := r.c.Complete(ctx, prefix)
+	if err != nil {
+		return nil, convError(err)
+	}
+	return conv.CutCompletions(paths), nil
+}
+
+// unsupported is an err of the host that says the call is not offered,
+// by the harness the conversation runs on (CodeNotOffered) or by a host
+// that does not know the request (proto.CodeUnsupported): it is
+// errors.ErrUnsupported, and still the host's *Error.
+type unsupported struct{ err *Error }
+
+func (u unsupported) Error() string   { return u.err.Error() }
+func (u unsupported) Unwrap() []error { return []error{errors.ErrUnsupported, u.err} }
+
 // convError is err as a conv.Conversation returns it: the end of the
-// connection and an err of code ended are conv.ErrEnded, and the codes of
-// the conversation's own errors their conv errors. Anything else is
+// connection and an err of code ended are conv.ErrEnded, the codes of
+// the conversation's own errors their conv errors, and the codes
+// not-offered and unsupported errors.ErrUnsupported. Anything else is
 // returned as it is.
 func convError(err error) error {
 	if err == nil {
@@ -373,6 +425,8 @@ func convError(err error) error {
 		return conv.ErrNoHarness
 	case CodeSwitching:
 		return conv.ErrSwitching
+	case CodeNotOffered, proto.CodeUnsupported:
+		return unsupported{we}
 	}
 	return err
 }

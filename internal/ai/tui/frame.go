@@ -36,8 +36,15 @@ const (
 	keyButton       = "/b/"
 	keyField        = "card/field"
 	keyHeader       = "/h"
+	keyDiff         = "/diff/" // after the item's id: the panel of a file's diff, then its index and the index of its part
+	keyOutput       = "/out"   // after the item's id: the panel of its output
 	keyOmitted      = "omitted"
 	keyToasts       = "toasts"
+	keyToastRow     = "toasts/" // and the toast's index
+	keyQueue        = "queue"
+	keyModels       = "models"
+	keyModelRow     = "models/row/" // and the row's index, then keyModelEffort and the effort's
+	keyModelEffort  = "/e/"
 	keyDivider      = "segment/" // and the item it goes before, "/", its place among the dividers there
 	keyPicker       = "picker"
 	keyPickerRow    = "picker/row/" // and the row's index
@@ -50,6 +57,14 @@ const (
 	keySidebar      = "sidebar"
 	keySideRow      = "sidebar/row/" // and the child's index
 	keyChildHeader  = "child/header"
+	keySearch       = "search"
+	keySearchField  = "search/field"
+	keyLines        = "lines"
+	keyMatch        = "/match" // after the item's id: the text holding the search's current match
+	keyPalette      = "palette"
+	keyPaletteRow   = "palette/row/" // and the row's index
+	keyComplete     = "complete"
+	keyCompleteRow  = "complete/row/" // and the path's index
 )
 
 // tickEvery is the interval of the animation: the spinner of a running
@@ -144,12 +159,13 @@ func (m *Model) ensureTick() tea.Cmd {
 }
 
 // animating reports whether anything on screen changes with time.
-func (m *Model) animating() bool { return m.tr.running() || len(m.toasts) > 0 }
+func (m *Model) animating() bool { return m.tr.running() || m.toastsLeave() }
 
 // render lays the frame out, paints it and keeps its string. It is the
 // only place that paints.
 func (m *Model) render() {
 	m.dirty = false
+	m.imgs.frame++
 	if m.w <= 0 || m.h <= 0 {
 		m.cached, m.cursor = "", nil
 		return
@@ -161,6 +177,17 @@ func (m *Model) render() {
 	}
 	root, overlays := m.tree()
 	m.p.Frame(m.canvas, root, overlays...)
+	again := m.afterFrame()
+	// A menu over the composer hangs from where the frame before put the
+	// composer; when this frame moved it (the first frame, a composer
+	// that grew), the menu is placed again.
+	if o, ok := m.menuOverlay(); ok && (o.X != m.menuAt[0] || o.Y != m.menuAt[1]) {
+		root, overlays = m.tree()
+		again = true
+	}
+	if again {
+		m.p.Frame(m.canvas, root, overlays...)
+	}
 	m.cached = m.canvas.Render()
 	m.renders++
 	m.cursor = m.cursorCell()
@@ -174,8 +201,10 @@ func (m *Model) cursorCell() *tea.Cursor {
 	switch {
 	case m.resume != nil:
 		return m.resume.cursorIn(m.p)
-	case m.picker != nil || m.ask != nil:
+	case m.picker != nil || m.models != nil || m.ask != nil || m.lines.on:
 		return nil
+	case m.find != nil:
+		key, ed = keySearchField, &m.find.field
 	case m.card != nil && m.card.onField():
 		key, ed = keyField, &m.card.other
 	case m.card != nil || m.ended:

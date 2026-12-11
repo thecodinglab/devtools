@@ -1,0 +1,47 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Hello.|
+|
+ ● Hello. What should we work on?|
+|
+|
+|
+|
+|
+    ╭─ Model of Codex ─────────────────────────────────────────────────────╮|
+    │   ● gpt-6-sol    low  medium  high  in use                           │|
+    │ ▌   gpt-6-astra  high                                                │|
+    │ arrows choose the model and the effort, enter sets, esc closes       │|
+    ╰──────────────────────────────────────────────────────────────────────╯|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message. Enter sends it, shift+enter starts a new line.            │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Codex · gpt-6-sol · medium effort  ──────── 86% context · 9.0k tokens|
+styles
+3 1 1 p4
+9 4 3 p4
+9 7 14 bold
+9 21 55 p4
+10 4 1 p4
+10 6 1 p4
+10 8 1 p4
+10 27 8 p4
+10 35 6 bold
+10 75 1 p4
+11 4 1 p4
+11 6 1 p4
+11 8 1 p4
+11 10 11 bold
+11 75 1 p4
+12 4 1 p4
+12 75 1 p4
+13 4 72 p4
+21 2 1 p4
+23 10 5 bold
+23 45 7 p3

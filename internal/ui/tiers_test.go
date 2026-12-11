@@ -10,10 +10,10 @@ import (
 
 var (
 	roleNames   = [...]string{"ink", "strong", "muted", "comment", "accent", "warning", "error", "elsewhere"}
-	groundNames = [...]string{"none", "raised", "selection"}
+	groundNames = [...]string{"none", "raised", "selection", "removed", "added", "removed word", "added word"}
 )
 
-const lastRole, lastGround = RoleElsewhere, GroundSelection
+const lastRole, lastGround = RoleElsewhere, GroundAddedWord
 
 // systemsTokens are the five color lines the systems config generates from
 // palette.nix (4.6, 5a.7.1): the same values as the truecolor column of
@@ -162,8 +162,10 @@ func TestARoleWithoutATokenStaysPalette(t *testing.T) {
 	if f := only.Face(RoleStrong, GroundNone); f.Fg.Kind != PaintRGB {
 		t.Fatalf("strong with its token is %+v, want RGB", f)
 	}
+	// The grounds of a diff are no token's: the truecolor tier draws them
+	// with any token (TestTheGroundsOfADiffAreTintsInTruecolorAndSafeInThePaletteTier).
 	for _, r := range []Role{RoleInk, RoleMuted, RoleComment, RoleAccent, RoleWarning, RoleError, RoleElsewhere} {
-		for g := GroundNone; g <= lastGround; g++ {
+		for g := GroundNone; g <= GroundSelection; g++ {
 			if got, want := only.Face(r, g), palette.Face(r, g); got != want {
 				t.Errorf("%s on %s with only the strong token is %+v, want the palette tier's %+v", roleNames[r], groundNames[g], got, want)
 			}
@@ -493,5 +495,49 @@ func TestStyleAndFaceAgree(t *testing.T) {
 	extra := Face{Fg: Paint{Kind: PaintPalette, V: 12}, Bg: Paint{Kind: PaintRGB, V: 0x010203}, Italic: true, Underline: true}
 	if got := sgrFace(t, faceStyle(extra).Render("x")); got != extra {
 		t.Errorf("faceStyle(%+v) encodes %+v", extra, got)
+	}
+}
+
+func TestTheGroundsOfADiffAreTintsInTruecolorAndSafeInThePaletteTier(t *testing.T) {
+	lines := []Ground{GroundRemoved, GroundAdded}
+	words := []Ground{GroundRemovedWord, GroundAddedWord}
+	palette := mustTheme(t, ThemeOptions{Tokens: systemsTokens, Dark: true, Known: true, Colors: 256, UTF8: true})
+	for r := RoleInk; r <= lastRole; r++ {
+		for _, g := range lines {
+			if palette.HasGround(g) || palette.Face(r, g) != palette.Face(r, GroundNone) {
+				t.Errorf("palette tier: %s on %s is %+v, want the default ground's face", roleNames[r], groundNames[g], palette.Face(r, g))
+			}
+		}
+		for _, g := range words {
+			if f := palette.Face(r, g); palette.HasGround(g) || f != (Face{Reverse: true, Bold: r == RoleStrong}) {
+				t.Errorf("palette tier: %s on %s is %+v, want reverse video", roleNames[r], groundNames[g], f)
+			}
+		}
+	}
+	for _, dark := range []bool{false, true} {
+		th := mustTheme(t, ThemeOptions{Tokens: systemsTokens, Dark: dark, Known: true, Colors: 1 << 24, UTF8: true})
+		seen := map[Paint]bool{}
+		for _, g := range append(lines, words...) {
+			f := th.Face(RoleInk, g)
+			if !th.HasGround(g) || f.Bg.Kind != PaintRGB || f.Reverse || seen[f.Bg] {
+				t.Errorf("truecolor tier, dark %v: ink on %s is %+v, want a ground of its own", dark, groundNames[g], f)
+			}
+			seen[f.Bg] = true
+			if c := th.Face(RoleComment, g); c.Fg != th.Face(RoleMuted, GroundNone).Fg {
+				t.Errorf("truecolor tier, dark %v: comment on %s is %+v, want muted as on the raised ground", dark, groundNames[g], c)
+			}
+		}
+		// a word ground is the stronger tint: further from the page than
+		// the line ground of its side
+		for i := range lines {
+			lb, wb := th.Face(RoleInk, lines[i]).Bg.V, th.Face(RoleInk, words[i]).Bg.V
+			page := uint32(0xffffff)
+			if dark {
+				page = 0
+			}
+			if contrast(wb, page) <= contrast(lb, page) {
+				t.Errorf("truecolor tier, dark %v: the ground of %s (#%06x) is not stronger than that of %s (#%06x)", dark, groundNames[words[i]], wb, groundNames[lines[i]], lb)
+			}
+		}
 	}
 }

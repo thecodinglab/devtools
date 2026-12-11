@@ -1,0 +1,62 @@
+size 160x48 cursor 0,0 hidden
+|
+ › The parser fails on tabs. Fix it.|
+|
+   Plan|
+   The lexer now takes a tab as whitespace; the new test covers it.|
+|
+   ✓ Read the lexer|
+   ✓ Take a tab as whitespace|
+   ✓ Add a test with tabs and spaces mixed|
+   ✓ Run go test ./internal/config|
+|
+ ● Done: the tests pass.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message. Enter sends it, shift+enter starts a new line.                                                                                            │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Codex · gpt-6-sol · medium effort                                                            ──────── 86% context · 9.0k tokens · devtools/feature-ai|
+styles
+3 3 4 bold
+4 25 3 bold
+6 3 1 p4
+7 3 1 p4
+8 3 1 p4
+9 3 1 p4
+9 9 25 p4
+11 1 1 p4
+45 2 1 p4
+47 10 5 bold
+47 103 7 p3
+47 140 19 p8

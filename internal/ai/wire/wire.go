@@ -19,7 +19,11 @@
 //	ai.switch     -> ok              once the new harness runs (Switch)
 //	ai.tool       -> ok ToolReply    a tool call, on a tool's connection only
 //	ai.turn       -> ok TurnReply    how the turn of a ref stands, never waiting
-//	ai.cancel     -> ok              gives up the ai.send or ai.switch of an id
+//	ai.cancel     -> ok              gives up the ai.send, ai.switch or control call of an id
+//	ai.model      -> ok              sets the model and the effort of the next turns
+//	ai.compact    -> ok              compacts the harness's context
+//	ai.command    -> ok              runs one of the harness's slash commands
+//	ai.complete   -> ok CompleteReply the files an @ mention may complete a prefix to
 //
 // A view's connection takes every request but ai.tool; a tool's takes
 // ai.tool only. A tool's hello is accepted only with the credential of the
@@ -54,6 +58,20 @@
 // still runs, and the request is answered too (an err, unless it was done
 // already). The Client sends it when the context of a Send or a Switch
 // ends before the reply, without waiting for its reply.
+//
+// ai.model, ai.compact, ai.command and ai.complete are the control calls:
+// each passes through to the harness session that runs the conversation
+// (conv.Conversation's methods of the same names). The host serves them
+// as it serves ai.send, off its reader, in the same line as the messages
+// of the connection, one at a time and in the order they came, so that a
+// control call sent after a message reaches the harness after it; during
+// a switch they wait for its end and reach the new harness, and ai.cancel
+// gives up one that waits, as the Client sends it when the context of the
+// call ends. A harness that does not offer one (errors.ErrUnsupported of
+// its driver) is answered with an err of code not-offered, which Remote
+// returns as an error that is errors.ErrUnsupported. The paths of a
+// CompleteReply are cut in the host (conv.CutCompletions,
+// CompleteReplyMsg).
 //
 // ai.turn answers for the turn of a ref that ai.send returned (section 7
 // of the plan, "Turn semantics"): working, needs_you, idle with how it
@@ -113,6 +131,10 @@ const (
 	TypeTool      = "ai.tool"
 	TypeTurn      = "ai.turn"
 	TypeCancel    = "ai.cancel"
+	TypeModel     = "ai.model"
+	TypeCompact   = "ai.compact"
+	TypeCommand   = "ai.command"
+	TypeComplete  = "ai.complete"
 )
 
 // Error codes of the family besides those of internal/proto
@@ -137,6 +159,12 @@ const (
 	// longer keeps, and for the latest turn of a conversation that has
 	// had none.
 	CodeNoTurn = "no-turn"
+	// CodeNotOffered answers a control call (ai.model, ai.compact,
+	// ai.command, ai.complete) that the harness the conversation runs on
+	// does not offer: its driver returned errors.ErrUnsupported. It is not
+	// proto.CodeUnsupported, which says that the host does not know the
+	// request at all; Remote returns both as errors.ErrUnsupported.
+	CodeNotOffered = "not-offered"
 )
 
 // The variables the host gives the devtools MCP process of each harness
@@ -186,6 +214,12 @@ type Welcome struct {
 	Gen          uint64          `json:"gen"`
 	Harness      harness.Name    `json:"harness"`
 	SpawnTurn    harness.TurnRef `json:"spawn_turn,omitempty"`
+	// Images says that the host reads the images of an ai.send
+	// (Send.Images). A host of a build before them speaks the same Version
+	// and decodes a Send without the field it does not know: it would send
+	// the text alone and answer ok. So a view sends images only to a host
+	// that says it reads them (Remote.Send, ErrImagesUnsupported).
+	Images bool `json:"images,omitempty"`
 }
 
 // State asks for the snapshot.
@@ -216,11 +250,59 @@ type Event struct {
 
 func (Event) Type() string { return TypeEvent }
 
-// Send is a user message (conv.Conversation.Send). Images do not go over
-// the wire in P1.
+// Send is a user message (conv.Conversation.Send). Its images go as their
+// paths only, never their bytes: the view and the host run on one machine
+// (the endpoint is a unix socket), and the host reads each file itself,
+// bounded, before it hands the message to the harness. A Send holds at
+// most harness.MaxImages paths of at most harness.MaxImagePath bytes each;
+// the host refuses one with more with an err of code invalid.
 type Send struct {
 	Text     string           `json:"text"`
+	Images   []string         `json:"images,omitempty"`
 	Delivery harness.Delivery `json:"delivery,omitempty"`
+}
+
+// ErrImagePaths is the error of a message whose images cannot go over the
+// wire: an image without a path, more than harness.MaxImages images, or a
+// path longer than harness.MaxImagePath.
+var ErrImagePaths = fmt.Errorf("wire: a message takes at most %d images, each by a path of at most %d bytes", harness.MaxImages, harness.MaxImagePath)
+
+// ErrImagesUnsupported is the error of a message with images to a host
+// whose welcome does not say that it reads them (Welcome.Images): a host
+// of an older build, which would drop them.
+var ErrImagesUnsupported = errors.New("wire: the conversation's host is older than images and would send the text alone; send it again once the host has been restarted")
+
+// ImagePaths returns the paths of images as a Send carries them, or
+// ErrImagePaths when they do not fit it.
+func ImagePaths(images []harness.Image) ([]string, error) {
+	if len(images) > harness.MaxImages {
+		return nil, ErrImagePaths
+	}
+	var paths []string
+	for _, im := range images {
+		if im.Path == "" || len(im.Path) > harness.MaxImagePath {
+			return nil, ErrImagePaths
+		}
+		paths = append(paths, im.Path)
+	}
+	return paths, nil
+}
+
+// Input returns the message of a Send as the host hands it on: its images
+// by path, their bytes still to be read. It returns ErrImagePaths when the
+// paths do not fit the bounds of a Send.
+func (s Send) Input() (harness.Input, error) {
+	in := harness.Input{Text: s.Text, Delivery: s.Delivery}
+	if len(s.Images) > harness.MaxImages {
+		return harness.Input{}, ErrImagePaths
+	}
+	for _, p := range s.Images {
+		if p == "" || len(p) > harness.MaxImagePath {
+			return harness.Input{}, ErrImagePaths
+		}
+		in.Images = append(in.Images, harness.Image{Path: p})
+	}
+	return in, nil
 }
 
 func (Send) Type() string { return TypeSend }
@@ -306,11 +388,63 @@ type Cancel struct {
 
 func (Cancel) Type() string { return TypeCancel }
 
-// MaxQueuedSends bounds the ai.send requests of one connection that the
-// host holds at once, the one it delivers included; one more is refused
-// with the code internal. A view waits for the reply of each message, so
-// it never has more than a few.
+// MaxQueuedSends bounds the ai.send requests and control calls of one
+// connection that the host holds at once, the one it runs included; one
+// more is refused with the code internal. A view waits for the reply of
+// each, so it never has more than a few.
 const MaxQueuedSends = 64
+
+// Model sets the model and the effort of the next turns
+// (conv.Conversation.SetModel); "" keeps either as it is.
+type Model struct {
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
+}
+
+func (Model) Type() string { return TypeModel }
+
+// Compact asks the harness to compact its context.
+type Compact struct{}
+
+func (Compact) Type() string { return TypeCompact }
+
+// Command runs one of the harness's own slash commands: Name without the
+// slash, and its arguments.
+type Command struct {
+	Name string `json:"name"`
+	Args string `json:"args,omitempty"`
+}
+
+func (Command) Type() string { return TypeCommand }
+
+// Complete asks for the files an @ mention may complete Prefix to.
+type Complete struct {
+	Prefix string `json:"prefix"`
+}
+
+func (Complete) Type() string { return TypeComplete }
+
+// CompleteReply is the ok reply to Complete: at most conv.MaxCompletions
+// paths, each at most conv.MaxCompletionPath bytes and without control
+// characters, as the host cut them (CompleteReplyMsg).
+type CompleteReply struct {
+	Paths []string `json:"paths"`
+}
+
+// CompleteReplyMsg returns the reply to Complete for paths: cut by
+// conv.CutCompletions, then, should the JSON still take more than
+// proto.MaxMessage (only paths of nothing but characters that JSON spells
+// in six bytes could), the last half of the paths dropped until it fits.
+func CompleteReplyMsg(id uint64, paths []string) proto.Msg {
+	paths = conv.CutCompletions(paths)
+	for {
+		m := proto.OKReply(id, CompleteReply{Paths: paths})
+		if len(m.Body) <= proto.MaxMessage || len(paths) == 0 {
+			return m
+		}
+		paths = paths[:len(paths)/2]
+	}
+}
 
 // Tool is a call of a devtools tool by the MCP process of the harness:
 // the tool's name, its arguments as the harness sent them (a JSON object;
@@ -796,8 +930,9 @@ func (c *Client) deliver(ev conv.Event) {
 // Call sends req with a new id and waits for its reply, which it decodes
 // into reply when reply is not nil. An err reply is an *Error. ctx bounds
 // the whole call, the wait to write and the write included. When ctx ends
-// after an ai.send or an ai.switch was written, Call sends ai.cancel for
-// it without waiting, so that the host gives it up as well.
+// after a request that may wait in the host was written (mayWait), Call
+// sends ai.cancel for it without waiting, so that the host gives it up as
+// well.
 func (c *Client) Call(ctx context.Context, req proto.Typed, reply any) error {
 	ch := make(chan proto.Msg, 1)
 	c.mu.Lock()
@@ -829,11 +964,22 @@ func (c *Client) Call(ctx context.Context, req proto.Typed, reply any) error {
 		return c.Err()
 	case <-ctx.Done():
 		forget()
-		if t := req.Type(); t == TypeSend || t == TypeSwitch {
+		if mayWait(req.Type()) {
 			go c.cancel(id)
 		}
 		return ctx.Err()
 	}
+}
+
+// mayWait reports whether a request of type t may wait in the host, and so
+// is given up with ai.cancel: ai.send and the control calls wait for a
+// switch to end, and ai.switch for the running turn.
+func mayWait(t string) bool {
+	switch t {
+	case TypeSend, TypeSwitch, TypeModel, TypeCompact, TypeCommand, TypeComplete:
+		return true
+	}
+	return false
 }
 
 // cancelWait bounds the write of an ai.cancel: a host that has not read
@@ -971,8 +1117,12 @@ func (c *Client) Watch(ctx context.Context) error { return c.Call(ctx, Watch{}, 
 
 // Send sends a user message.
 func (c *Client) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
+	paths, err := ImagePaths(in.Images)
+	if err != nil {
+		return "", err
+	}
 	var r SendReply
-	err := c.Call(ctx, Send{Text: in.Text, Delivery: in.Delivery}, &r)
+	err = c.Call(ctx, Send{Text: in.Text, Images: paths, Delivery: in.Delivery}, &r)
 	return r.Ref, err
 }
 
@@ -997,6 +1147,28 @@ func (c *Client) Switch(ctx context.Context, to conv.SwitchTo) error {
 		r.WaitMS = max(1, time.Until(d).Milliseconds())
 	}
 	return c.Call(ctx, r, nil)
+}
+
+// SetModel sets the model and the effort of the next turns. The end of ctx
+// gives the call up in the host too (Call).
+func (c *Client) SetModel(ctx context.Context, model, effort string) error {
+	return c.Call(ctx, Model{Model: model, Effort: effort}, nil)
+}
+
+// Compact asks the harness to compact its context.
+func (c *Client) Compact(ctx context.Context) error { return c.Call(ctx, Compact{}, nil) }
+
+// Command runs one of the harness's slash commands.
+func (c *Client) Command(ctx context.Context, name, args string) error {
+	return c.Call(ctx, Command{Name: name, Args: args}, nil)
+}
+
+// Complete returns the files an @ mention may complete prefix to, as the
+// host cut them.
+func (c *Client) Complete(ctx context.Context, prefix string) ([]string, error) {
+	var r CompleteReply
+	err := c.Call(ctx, Complete{Prefix: prefix}, &r)
+	return r.Paths, err
 }
 
 // MaxItem bounds the whole item Item reads: the item log cuts items to a

@@ -28,12 +28,15 @@ const (
 	methodThreadSearch  = "thread/search"
 	methodThreadRead    = "thread/read"
 	methodThreadTurns   = "thread/turns/list"
+	methodFuzzySearch   = "fuzzyFileSearch"
 
 	noteThreadStarted      = "thread/started"
 	noteThreadStatus       = "thread/status/changed"
 	noteTurnStarted        = "turn/started"
 	noteTurnCompleted      = "turn/completed"
 	noteTurnDiff           = "turn/diff/updated"
+	notePlanUpdated        = "turn/plan/updated"
+	noteCompacted          = "thread/compacted"
 	noteItemStarted        = "item/started"
 	noteItemCompleted      = "item/completed"
 	noteAgentDelta         = "item/agentMessage/delta"
@@ -431,10 +434,12 @@ type threadItem struct {
 	DurationMs   *int64          `json:"durationMs"`   // commandExecution, mcpToolCall, dynamicToolCall
 }
 
-// userInputItem is one part of a userMessage item.
+// userInputItem is one part of a userMessage item: Text for a text, Path
+// for a localImage.
 type userInputItem struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
+	Path string `json:"path"`
 }
 
 // change is one file of a fileChange item. For an add, Diff is the new
@@ -481,6 +486,30 @@ type diffNote struct {
 	Diff   string `json:"diff"`
 }
 
+// planUpdatedNote is turn/plan/updated: the whole checklist of a turn as
+// Codex's update_plan tool last wrote it, with the model's explanation of
+// the change. Status is pending, inProgress or completed. It is in
+// 0.174.0's schema; P0 recorded none, so it is provisional.
+type planUpdatedNote struct {
+	TurnID      string     `json:"turnId"`
+	Explanation *string    `json:"explanation"`
+	Plan        []planStep `json:"plan"`
+}
+
+type planStep struct {
+	Step   string `json:"step"`
+	Status string `json:"status"`
+}
+
+// compactedNote is thread/compacted: Codex has compacted the thread's
+// context during this turn. 0.174.0's schema marks it deprecated in favour
+// of the contextCompaction item, which a compaction brings as well; P0
+// recorded none, so which of the two comes, and in which order, is
+// provisional.
+type compactedNote struct {
+	TurnID string `json:"turnId"`
+}
+
 type tokenUsageNote struct {
 	TurnID     string     `json:"turnId"`
 	TokenUsage tokenUsage `json:"tokenUsage"`
@@ -504,6 +533,38 @@ type resolvedNote struct {
 	RequestID json.RawMessage `json:"requestId"`
 }
 
+// fuzzySearchParams is fuzzyFileSearch, a request of the experimental
+// API: the files under Roots whose paths match Query fuzzily. A search with
+// the CancellationToken of one still running cancels that one, which then
+// answers with no files; the driver sends none, a nil CancellationToken
+// going out as null (Session.Complete). In 0.174.0's schema, and recorded
+// with 0.174.0 after P0, without a thread
+// (testdata/fuzzy-file-search.ndjson): an empty Query finds nothing.
+type fuzzySearchParams struct {
+	Query             string   `json:"query"`
+	Roots             []string `json:"roots"`
+	CancellationToken *string  `json:"cancellationToken"`
+}
+
+// fuzzySearchResponse answers fuzzyFileSearch: each match with the root it
+// was found under, spelled as the request gave it, its path below that
+// root (a directory without a trailing /), whether it is a file or a
+// directory (MatchType "file" or "directory"), and its score, higher being
+// better; 0.174.0 sent them best first. The file_name and indices of a match (the characters the query
+// matched, for highlighting) are not read.
+type fuzzySearchResponse struct {
+	Files []fuzzyMatch `json:"files"`
+}
+
+type fuzzyMatch struct {
+	Root      string `json:"root"`
+	Path      string `json:"path"`
+	MatchType string `json:"match_type"`
+	Score     uint32 `json:"score"`
+}
+
+// errorNote is the error notification: a failure of the turn TurnID, after
+// which the turn fails unless WillRetry says Codex retries by itself.
 type errorNote struct {
 	TurnID    string    `json:"turnId"`
 	Error     turnError `json:"error"`

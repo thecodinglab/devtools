@@ -3,6 +3,8 @@ package claude
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -199,4 +201,325 @@ func TestAnApprovalDespiteBypassIsShownWithTheHarnessesOptionsAndCounted(t *test
 	if err := s.Answer(ctx, "p-3", harness.Answer{Decision: "allow"}); err == nil {
 		t.Fatal("a withdrawn request is answered")
 	}
+}
+
+// planSnapshots returns the snapshots of plan items among the events, in
+// their order.
+func planSnapshots(evs []harness.Event) []harness.Item {
+	var out []harness.Item
+	for _, ev := range evs {
+		if ev.Item != nil && ev.Item.Type == harness.ItemPlan {
+			out = append(out, *ev.Item)
+		}
+	}
+	return out
+}
+
+// statuses returns the status of every step.
+func statuses(steps []harness.Step) []harness.StepStatus {
+	var out []harness.StepStatus
+	for _, s := range steps {
+		out = append(out, s.Status)
+	}
+	return out
+}
+
+func TestTodoWriteBecomesAPlanItemThatUpdatesInPlace(t *testing.T) {
+	evs := playScenario(t, filepath.Join("testdata", "todo-write.ndjson"))
+	for _, id := range []string{"toolu_0021", "toolu_0051"} {
+		if it, ok := lastItem(evs, id); ok {
+			t.Fatalf("the TodoWrite call %s became an item of its own: %+v", id, it)
+		}
+	}
+	plans := planSnapshots(evs)
+	if len(plans) == 0 {
+		t.Fatal("no plan item")
+	}
+	turn := plans[0].Turn
+	for _, p := range plans {
+		if p.ID != planID(turn) || p.Turn != turn {
+			t.Fatalf("a plan snapshot of another id or turn: %+v, want the one plan %s", p, planID(turn))
+		}
+	}
+	first, last := plans[0], plans[len(plans)-1]
+	want := []harness.StepStatus{harness.StepInProgress, harness.StepPending, harness.StepPending}
+	if first.State != harness.ItemRunning || !slices.Equal(statuses(first.Steps), want) {
+		t.Fatalf("the first plan is %+v, want running with %v", first, want)
+	}
+	want = []harness.StepStatus{harness.StepCompleted, harness.StepInProgress, harness.StepPending}
+	if last.State != harness.ItemDone || !slices.Equal(statuses(last.Steps), want) {
+		t.Fatalf("the last plan is %+v, want done with %v", last, want)
+	}
+	if s := last.Steps[1]; s.Text != "Fix the tab handling" || s.Active != "Fixing the tab handling" {
+		t.Fatalf("the step in progress is %+v", s)
+	}
+	// Each call's result ends the item it set running.
+	var states []harness.ItemState
+	for _, p := range plans {
+		if len(states) == 0 || states[len(states)-1] != p.State {
+			states = append(states, p.State)
+		}
+	}
+	if !slices.Equal(states, []harness.ItemState{harness.ItemRunning, harness.ItemDone, harness.ItemRunning, harness.ItemDone}) {
+		t.Fatalf("the plan went through %v", states)
+	}
+
+	t.Run("a call claude refuses leaves the steps before it", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("plan it", harness.Queue)
+		one := `{"todos":[{"content":"Read","status":"in_progress","activeForm":"Reading"}]}`
+		s.w.frame(
+			toolStart("msg_1", "toolu_a", todoWrite), toolUse("msg_1", "toolu_a", todoWrite, one),
+			toolResultText("toolu_a", "Todos have been modified successfully.", false, `{"oldTodos":[],"newTodos":[]}`),
+			toolStart("msg_2", "toolu_b", todoWrite), toolUse("msg_2", "toolu_b", todoWrite, `{"todos":[{"content":"","status":"done"}]}`),
+			toolResultText("toolu_b", "InputValidationError: content cannot be empty", true, `"InputValidationError: content cannot be empty"`),
+			resultOK(string(ref)),
+		)
+		evs := s.until("the end of the turn", endedTurn)
+		ps := planSnapshots(evs)
+		last := ps[len(ps)-1]
+		if last.State != harness.ItemDone || len(last.Steps) != 1 || last.Steps[0] != (harness.Step{Text: "Read", Status: harness.StepInProgress, Active: "Reading"}) {
+			t.Fatalf("after the refused call the plan is %+v", last)
+		}
+	})
+
+	t.Run("a call an interrupt cuts leaves the plan interrupted", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("plan it", harness.Queue)
+		s.w.frame(toolStart("msg_1", "toolu_a", todoWrite),
+			toolUse("msg_1", "toolu_a", todoWrite, `{"todos":[{"content":"Read","status":"pending","activeForm":"Reading"}]}`))
+		s.until("the plan", func(ev harness.Event) bool { return ev.Item != nil && ev.Item.Type == harness.ItemPlan })
+		s.w.frame(resultFrameText("error_during_execution", "aborted_tools", []string{string(ref)}))
+		evs := s.until("the end of the turn", endedTurn)
+		ps := planSnapshots(evs)
+		if len(ps) != 1 || ps[0].State != harness.ItemInterrupted {
+			t.Fatalf("the plan at the turn's end: %+v", ps)
+		}
+	})
+}
+
+func TestTwoTodoWritesAtOnceEachCommitOnlyTheirOwnList(t *testing.T) {
+	s := startWire(t, testDriver())
+	ref, _ := s.send("plan it", harness.Queue)
+	todos := func(texts ...string) string {
+		var parts []string
+		for _, x := range texts {
+			parts = append(parts, `{"content":"`+x+`","status":"pending","activeForm":"`+x+`ing"}`)
+		}
+		return `{"todos":[` + strings.Join(parts, ",") + `]}`
+	}
+	ok := `{"oldTodos":[],"newTodos":[]}`
+	// The checklist P is in place; then claude announces A, which it
+	// will refuse, and B before the result of either.
+	s.w.frame(
+		toolUse("msg_1", "toolu_p", todoWrite, todos("P")),
+		toolResultText("toolu_p", "Todos have been modified successfully.", false, ok),
+		toolUse("msg_2", "toolu_a", todoWrite, todos("A")),
+		toolUse("msg_2", "toolu_b", todoWrite, todos("B1", "B2")),
+		toolResultText("toolu_a", "InputValidationError: a todo is not valid", true, `"InputValidationError: a todo is not valid"`),
+	)
+	evs := s.until("the refusal of A", func(ev harness.Event) bool {
+		return ev.Item != nil && ev.Item.Type == harness.ItemPlan && len(ev.Item.Steps) == 2 && ev.Item.State == harness.ItemRunning
+	})
+	// While B runs, the plan shows B's list, not P.
+	if last := planSnapshots(evs); last[len(last)-1].Steps[0].Text != "B1" {
+		t.Fatalf("after A's refusal the plan shows %+v", last[len(last)-1].Steps)
+	}
+	s.w.frame(toolResultText("toolu_b", "Todos have been modified successfully.", false, ok), resultOK(string(ref)))
+	evs = s.until("the end of the turn", endedTurn)
+	ps := planSnapshots(evs)
+	last := ps[len(ps)-1]
+	if last.State != harness.ItemDone || len(last.Steps) != 2 || last.Steps[0].Text != "B1" || last.Steps[1].Text != "B2" {
+		t.Fatalf("after B's success the plan is %+v, want B's list, done", last)
+	}
+}
+
+func TestTheTaskToolsMakeALivePlanKeyedByTaskID(t *testing.T) {
+	evs := playScenario(t, filepath.Join("testdata", "task-tools.ndjson"))
+	for _, id := range []string{"toolu_0021", "toolu_0051", "toolu_0081", "toolu_0111", "toolu_0141"} {
+		if it, ok := lastItem(evs, id); ok {
+			t.Fatalf("the task call %s became an item of its own: %+v", id, it)
+		}
+	}
+	plans := planSnapshots(evs)
+	if len(plans) == 0 {
+		t.Fatal("no plan item")
+	}
+	last := plans[len(plans)-1]
+	want := []harness.Step{
+		{Text: "Read the parser", Status: harness.StepCompleted, Active: "Reading the parser"},
+		{Text: "Fix the tab handling", Status: harness.StepInProgress, Active: "Fixing the tab handling"},
+	}
+	if last.ID != planID(last.Turn) || last.State != harness.ItemDone || !reflect.DeepEqual(last.Steps, want) {
+		t.Fatalf("the last plan is %+v, want done with %+v", last, want)
+	}
+	// The first task shows as soon as its call's input is whole.
+	if first := plans[0]; first.State != harness.ItemRunning || len(first.Steps) != 1 || first.Steps[0].Status != harness.StepPending {
+		t.Fatalf("the first plan is %+v", first)
+	}
+
+	create := func(id, subject string) []string {
+		return []string{
+			toolUse("msg_c"+id, "toolu_c"+id, taskCreate, `{"subject":"`+subject+`","description":"`+subject+`"}`),
+			toolResultText("toolu_c"+id, "Task #"+id+" created successfully: "+subject, false, `{"task":{"id":"`+id+`","subject":"`+subject+`","description":"`+subject+`"}}`),
+		}
+	}
+	update := func(call, id, status string, success bool) []string {
+		text, res := "Updated task #"+id+" status", fmt.Sprintf(`{"success":true,"taskId":%q,"updatedFields":["status"]}`, id)
+		if !success {
+			text, res = "Task not found", fmt.Sprintf(`{"success":false,"taskId":%q,"updatedFields":[],"error":"Task not found"}`, id)
+		}
+		return []string{
+			toolUse("msg_"+call, "toolu_"+call, taskUpdate, fmt.Sprintf(`{"taskId":%q,"status":%q}`, id, status)),
+			toolResultText("toolu_"+call, text, false, res),
+		}
+	}
+
+	t.Run("the list carries over to the next turn", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("plan it", harness.Queue)
+		s.w.frame(append(create("1", "Read"), resultOK(string(ref)))...)
+		s.until("the end of the first turn", endedTurn)
+		ref2, _ := s.send("go on", harness.Queue)
+		s.w.frame(append(update("u1", "1", "completed", true), resultOK(string(ref2)))...)
+		evs := s.until("the end of the second turn", endedTurn)
+		it, ok := lastItem(evs, planID(string(ref2)))
+		if !ok || it.State != harness.ItemDone || len(it.Steps) != 1 || it.Steps[0].Text != "Read" || it.Steps[0].Status != harness.StepCompleted {
+			t.Fatalf("the second turn's plan: %+v, %v", it, ok)
+		}
+	})
+
+	t.Run("an update claude could not apply and a deleted task", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("plan it", harness.Queue)
+		frames := append(create("1", "Read"), create("2", "Write")...)
+		frames = append(frames, update("u1", "1", "completed", false)...)
+		frames = append(frames, update("u2", "2", "deleted", true)...)
+		frames = append(frames, update("u3", "9", "completed", true)...)
+		s.w.frame(append(frames, resultOK(string(ref)))...)
+		evs := s.until("the end of the turn", endedTurn)
+		ps := planSnapshots(evs)
+		last := ps[len(ps)-1]
+		if last.State != harness.ItemDone || !reflect.DeepEqual(last.Steps, []harness.Step{{Text: "Read", Status: harness.StepPending}}) {
+			t.Fatalf("the plan is %+v, want task 1 pending alone", last)
+		}
+	})
+
+	t.Run("a refused TaskCreate fails the session's first plan", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("plan it", harness.Queue)
+		s.w.frame(
+			toolUse("msg_1", "toolu_c", taskCreate, `{"subject":"Read","description":"Read"}`),
+			toolResultText("toolu_c", "TaskCreated hook blocked it", true, `"TaskCreated hook blocked it"`),
+			resultOK(string(ref)),
+		)
+		evs := s.until("the end of the turn", endedTurn)
+		ps := planSnapshots(evs)
+		if len(ps) != 2 || ps[1].State != harness.ItemFailed || ps[1].Err != "TaskCreated hook blocked it" {
+			t.Fatalf("the plan's snapshots: %+v, want the task asked for, then failed", ps)
+		}
+	})
+
+	t.Run("an update of a task the driver never saw shows nothing", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("go on", harness.Queue)
+		s.w.frame(append(update("u1", "4", "completed", true), resultOK(string(ref)))...)
+		evs := s.until("the end of the turn", endedTurn)
+		if ps := planSnapshots(evs); len(ps) != 0 {
+			t.Fatalf("the plan's snapshots: %+v", ps)
+		}
+		if _, ok := lastItem(evs, "toolu_u1"); ok {
+			t.Fatal("the update became an item of its own")
+		}
+	})
+}
+
+func TestACompactBoundaryBecomesACompactionItem(t *testing.T) {
+	evs := playScenario(t, filepath.Join("testdata", "compact.ndjson"))
+	var snaps []harness.Item
+	for _, ev := range evs {
+		if ev.Item != nil && ev.Item.Type == harness.ItemCompaction {
+			snaps = append(snaps, *ev.Item)
+		}
+	}
+	if len(snaps) != 2 || snaps[0].ID != snaps[1].ID || snaps[0].State != harness.ItemRunning {
+		t.Fatalf("the compaction's snapshots: %+v, want one item running, then done", snaps)
+	}
+	if done := snaps[1]; done.State != harness.ItemDone || done.Trigger != harness.CompactManual || done.Before != 52340 {
+		t.Fatalf("the compaction ended %+v, want done, manual, 52340 tokens before", done)
+	}
+
+	t.Run("a boundary without a status before it, inside a turn", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("go on", harness.Queue)
+		s.w.frame(
+			`{"type":"system","subtype":"compact_boundary","uuid":"00000000-0000-4000-8000-000000000077","compact_metadata":{"trigger":"auto","pre_tokens":180000}}`,
+			resultOK(string(ref)),
+		)
+		evs := s.until("the end of the turn", endedTurn)
+		it, ok := lastItem(evs, "00000000-0000-4000-8000-000000000077")
+		if !ok || it.Type != harness.ItemCompaction || it.State != harness.ItemDone || it.Trigger != harness.CompactAuto || it.Before != 180000 || it.Turn != string(ref) {
+			t.Fatalf("the auto compaction: %+v, %v", it, ok)
+		}
+	})
+
+	t.Run("an automatic compaction whose status ends it before its boundary", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("go on", harness.Queue)
+		s.w.frame(
+			`{"type":"system","subtype":"status","status":"compacting","uuid":"00000000-0000-4000-8000-000000000080"}`,
+			`{"type":"system","subtype":"status","status":null,"compact_result":"success","uuid":"00000000-0000-4000-8000-000000000081"}`,
+			`{"type":"system","subtype":"compact_boundary","uuid":"00000000-0000-4000-8000-000000000082","compact_metadata":{"trigger":"auto","pre_tokens":170000}}`,
+			resultOK(string(ref)),
+		)
+		evs := s.until("the end of the turn", endedTurn)
+		var ids []string
+		for _, ev := range evs {
+			if ev.Item != nil && ev.Item.Type == harness.ItemCompaction && !slices.Contains(ids, ev.Item.ID) {
+				ids = append(ids, ev.Item.ID)
+			}
+		}
+		it, _ := lastItem(evs, "00000000-0000-4000-8000-000000000080")
+		if len(ids) != 1 || it.State != harness.ItemDone || it.Trigger != harness.CompactAuto || it.Before != 170000 {
+			t.Fatalf("the compaction items %v end %+v, want one, done, auto, 170000 tokens before", ids, it)
+		}
+	})
+
+	t.Run("a compaction claude skips, then one that runs", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("go on", harness.Queue)
+		s.w.frame(
+			`{"type":"system","subtype":"status","status":"compacting","uuid":"00000000-0000-4000-8000-000000000090"}`,
+			// A PreCompact hook blocked it: the status ends without a result.
+			`{"type":"system","subtype":"status","status":null,"uuid":"00000000-0000-4000-8000-000000000091"}`,
+			`{"type":"system","subtype":"status","status":"compacting","uuid":"00000000-0000-4000-8000-000000000092"}`,
+			`{"type":"system","subtype":"status","status":null,"compact_result":"success","uuid":"00000000-0000-4000-8000-000000000093"}`,
+			`{"type":"system","subtype":"compact_boundary","uuid":"00000000-0000-4000-8000-000000000094","compact_metadata":{"trigger":"auto","pre_tokens":160000}}`,
+			resultOK(string(ref)),
+		)
+		evs := s.until("the end of the turn", endedTurn)
+		skipped, ok := lastItem(evs, "00000000-0000-4000-8000-000000000090")
+		if !ok || skipped.State != harness.ItemDeclined || skipped.Trigger != "" {
+			t.Fatalf("the skipped compaction: %+v, %v", skipped, ok)
+		}
+		done, ok := lastItem(evs, "00000000-0000-4000-8000-000000000092")
+		if !ok || done.State != harness.ItemDone || done.Trigger != harness.CompactAuto || done.Before != 160000 {
+			t.Fatalf("the compaction after it: %+v, %v", done, ok)
+		}
+	})
+
+	t.Run("a compaction that fails", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("/compact", harness.Queue)
+		s.w.frame(
+			`{"type":"system","subtype":"status","status":"compacting","uuid":"00000000-0000-4000-8000-000000000078"}`,
+			`{"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"Not enough messages to compact.","uuid":"00000000-0000-4000-8000-000000000079"}`,
+			resultOK(string(ref)),
+		)
+		evs := s.until("the end of the turn", endedTurn)
+		it, ok := lastItem(evs, "00000000-0000-4000-8000-000000000078")
+		if !ok || it.State != harness.ItemFailed || it.Err != "Not enough messages to compact." {
+			t.Fatalf("the failed compaction: %+v, %v", it, ok)
+		}
+	})
 }

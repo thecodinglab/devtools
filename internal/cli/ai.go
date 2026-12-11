@@ -67,6 +67,7 @@ import (
 	"devtools/internal/ai/wire"
 	"devtools/internal/config"
 	"devtools/internal/mux"
+	"devtools/internal/platform"
 	"devtools/internal/ui"
 
 	"github.com/spf13/cobra"
@@ -348,6 +349,7 @@ func (a *app) runAIRemote(id, socket string) (picked *index.Result, attached boo
 		view.Home, _ = os.UserHomeDir()
 	}
 	aiSidebar(&view, store.Dir{})
+	aiImages(&view, os.Environ(), store.Dir{})
 	res, runErr := aiView(viewCtx, view)
 	r.Close()
 	if res.Gone || hungUp.Load() {
@@ -420,6 +422,7 @@ func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
 		view.Home, _ = os.UserHomeDir()
 	}
 	aiSidebar(&view, o.Dir)
+	aiImages(&view, os.Environ(), o.Dir)
 	res, runErr := aiView(viewCtx, view)
 	close(viewDone)
 	// The terminal is gone outside a pane: the view may have seen its EIO
@@ -467,6 +470,30 @@ func aiSidebar(view *tui.Options, d store.Dir) {
 	}
 	view.Children = aiChildren(d)
 	view.Attach = aiAttach(d)
+}
+
+// aiImages lets a view attach images from the clipboard (ctrl+v): the
+// clipboard of the desktop env names (platform.SystemClipboard), and the
+// images directory of the state directory d (the resolved one when d is
+// zero) for an image it holds, which becomes a file of its own there
+// (store.Dir.SaveImage). Without a clipboard ctrl+v says that none can be
+// read here, and without a state directory it says so of an image; a
+// pasted path of an image is attached all the same. It also tells the
+// view whether it runs inside a devtools pane (host.InPane), where images
+// are drawn in half blocks.
+func aiImages(view *tui.Options, env []string, d store.Dir) {
+	view.InPane = host.InPane()
+	src, err := platform.SystemClipboard(env)
+	if err != nil {
+		return
+	}
+	view.Clipboard = src
+	if d.Root() == "" {
+		if d, err = store.Resolve(); err != nil {
+			return
+		}
+	}
+	view.SaveImage = d.SaveImage
 }
 
 // aiChildren lists the live children of a conversation for the sidebar

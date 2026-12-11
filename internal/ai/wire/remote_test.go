@@ -27,6 +27,9 @@ type scriptedHost struct {
 	st     conv.State
 	states int // the ai.state requests answered
 	handle func(m proto.Msg) proto.Msg
+	// noImages makes the welcome that of a host from before images,
+	// which does not say that it reads them.
+	noImages bool
 }
 
 // newScripted connects a Client to a scripted host and returns both; the
@@ -55,7 +58,7 @@ func (h *scriptedHost) serve() {
 		}
 		switch m.T {
 		case TypeHello:
-			h.write(proto.OKReply(m.ID, Welcome{Version: Version, Conversation: "c", Gen: 1, Harness: harness.Claude}))
+			h.write(proto.OKReply(m.ID, Welcome{Version: Version, Conversation: "c", Gen: 1, Harness: harness.Claude, Images: !h.noImages}))
 		case TypeWatch:
 			h.write(proto.OKReply(m.ID, nil))
 		case TypeState:
@@ -371,7 +374,161 @@ func TestTheErrorsOfTheHostAreTheConversationsOwn(t *testing.T) {
 		t.Errorf("the end of the connection is %v", got)
 	}
 	var we *Error
-	if got := convError(&Error{Code: proto.CodeInternal, Text: "x"}); !errors.As(got, &we) {
+	if got := convError(&Error{Code: proto.CodeInternal, Text: "x"}); !errors.As(got, &we) || errors.Is(got, errors.ErrUnsupported) {
 		t.Errorf("an internal error is %v", got)
+	}
+	// A call the harness does not offer, or a request the host does not
+	// know, is errors.ErrUnsupported, and still the host's err.
+	for _, code := range []string{CodeNotOffered, proto.CodeUnsupported} {
+		got := convError(&Error{Code: code, Text: "codex: running /review: unsupported operation"})
+		if !errors.Is(got, errors.ErrUnsupported) || !errors.As(got, &we) || we.Code != code {
+			t.Errorf("the code %s is %v, want errors.ErrUnsupported", code, got)
+		}
+	}
+}
+
+func TestARemoteSetsTheModelCompactsRunsCommandsAndCompletesThroughItsHost(t *testing.T) {
+	got := make(chan proto.Msg, 8)
+	_, cl := newScripted(t, func(m proto.Msg) proto.Msg {
+		got <- m
+		switch m.T {
+		case TypeComplete:
+			// More than the bound, from a host that did not cut them.
+			paths := make([]string, conv.MaxCompletions+10)
+			for i := range paths {
+				paths[i] = "f\x1b" + strconv.Itoa(i)
+			}
+			return proto.OKReply(m.ID, CompleteReply{Paths: paths})
+		case TypeCommand:
+			return proto.ErrReply(m.ID, CodeNotOffered, "codex: running /review: unsupported operation")
+		}
+		return proto.OKReply(m.ID, nil)
+	})
+	r := open(t, cl)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := r.SetModel(ctx, "gpt-6-luna", "low"); err != nil {
+		t.Fatal(err)
+	}
+	var md Model
+	if m := <-got; m.T != TypeModel || m.Decode(&md) != nil || md != (Model{Model: "gpt-6-luna", Effort: "low"}) {
+		t.Fatalf("the host got %s", m.Body)
+	}
+	if err := r.Compact(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if m := <-got; m.T != TypeCompact {
+		t.Fatalf("the host got %s", m.Body)
+	}
+	if err := r.Command(ctx, "review", "main"); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("a command the harness does not offer = %v", err)
+	}
+	<-got
+	paths, err := r.Complete(ctx, "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != conv.MaxCompletions || paths[0] != "f0" {
+		t.Fatalf("Complete = %d paths, the first %q", len(paths), paths[0])
+	}
+	r.Close()
+	if err := r.SetModel(ctx, "m", ""); !errors.Is(err, conv.ErrEnded) {
+		t.Fatalf("SetModel after the end = %v", err)
+	}
+	if _, err := r.Complete(ctx, "f"); !errors.Is(err, conv.ErrEnded) {
+		t.Fatalf("Complete after the end = %v", err)
+	}
+}
+
+func TestARemoteViewSendsImagePathsOverTheWire(t *testing.T) {
+	got := make(chan proto.Msg, 4)
+	_, cl := newScripted(t, func(m proto.Msg) proto.Msg {
+		got <- m
+		return proto.OKReply(m.ID, SendReply{Ref: "ref-1"})
+	})
+	r := open(t, cl)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// The paths go, never the bytes: the host reads the files itself.
+	ref, err := r.Send(ctx, harness.Input{Text: "what is this?", Delivery: harness.Steer, Images: []harness.Image{
+		{Path: "/w/shot.png", MediaType: "image/png", Data: []byte("\x89PNG")},
+		{Path: "/w/photo one.jpg"},
+	}})
+	if err != nil || ref != "ref-1" {
+		t.Fatalf("Send = %q, %v", ref, err)
+	}
+	m := <-got
+	if strings.Contains(string(m.Body), "PNG") || strings.Contains(string(m.Body), "image/png") {
+		t.Fatalf("the bytes of an image went over the wire: %s", m.Body)
+	}
+	var s Send
+	if m.T != TypeSend || m.Decode(&s) != nil {
+		t.Fatalf("the host got %s", m.Body)
+	}
+	in, err := s.Input()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in.Text != "what is this?" || in.Delivery != harness.Steer || len(in.Images) != 2 ||
+		in.Images[0].Path != "/w/shot.png" || in.Images[0].Data != nil || in.Images[1].Path != "/w/photo one.jpg" {
+		t.Fatalf("the host takes %+v from %s", in, m.Body)
+	}
+
+	// What a Send cannot carry is refused before it goes, not cut.
+	nine := make([]harness.Image, harness.MaxImages+1)
+	for i := range nine {
+		nine[i].Path = "/w/" + strconv.Itoa(i) + ".png"
+	}
+	for name, images := range map[string][]harness.Image{
+		"an image without a path": {{Data: []byte("\x89PNG")}},
+		"too many images":         nine,
+		"a path too long":         {{Path: "/" + strings.Repeat("a", harness.MaxImagePath)}},
+	} {
+		if _, err := r.Send(ctx, harness.Input{Text: "x", Images: images}); !errors.Is(err, ErrImagePaths) {
+			t.Errorf("%s: Send = %v, want ErrImagePaths", name, err)
+		}
+	}
+	select {
+	case m := <-got:
+		t.Fatalf("a refused message reached the host: %s", m.Body)
+	default:
+	}
+	// The host refuses a Send that holds more than the bounds, from a
+	// client that did not keep them.
+	paths := make([]string, harness.MaxImages+1)
+	for i := range paths {
+		paths[i] = "/w/a.png"
+	}
+	for _, s := range []Send{{Text: "x", Images: paths}, {Text: "x", Images: []string{""}}, {Text: "x", Images: []string{strings.Repeat("a", harness.MaxImagePath+1)}}} {
+		if _, err := s.Input(); !errors.Is(err, ErrImagePaths) {
+			t.Errorf("a Send of %d paths gives %v", len(s.Images), err)
+		}
+	}
+}
+
+func TestARemoteViewRefusesImagesToAHostOlderThanThem(t *testing.T) {
+	got := make(chan proto.Msg, 4)
+	h, cl := newScripted(t, func(m proto.Msg) proto.Msg {
+		got <- m
+		return proto.OKReply(m.ID, SendReply{Ref: "ref-1"})
+	})
+	// The host of a build before images reads a Send without its images,
+	// which it does not know, and would send the text alone.
+	h.noImages = true
+	r := open(t, cl)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := r.Send(ctx, harness.Input{Text: "what is this?", Images: []harness.Image{{Path: "/w/shot.png"}}}); !errors.Is(err, ErrImagesUnsupported) {
+		t.Fatalf("Send with an image = %v, want ErrImagesUnsupported", err)
+	}
+	select {
+	case m := <-got:
+		t.Fatalf("the message reached the older host: %s", m.Body)
+	default:
+	}
+	// Text alone goes as before.
+	if ref, err := r.Send(ctx, harness.Input{Text: "words"}); err != nil || ref != "ref-1" {
+		t.Fatalf("Send of text = %q, %v", ref, err)
 	}
 }

@@ -400,3 +400,38 @@ func TestTheEndOfAProbesContextEndsAReadThatAHeldPipeKeepsWaiting(t *testing.T) 
 		t.Fatal("the probe returned without closing the pipes")
 	}
 }
+
+func TestTwoViewsCompletingAtOnceEachGetTheirMatches(t *testing.T) {
+	// Two views of one session search at once. The wire answers as Codex
+	// 0.174.0 does: a search still running when another with its
+	// cancellation token arrives is cancelled and answers no files, a
+	// success. A token shared by the session's searches would empty the
+	// first view's completion.
+	s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type result struct {
+		paths []string
+		err   error
+	}
+	first, second := make(chan result, 1), make(chan result, 1)
+	go func() { p, err := s.Complete(ctx, "main"); first <- result{p, err} }()
+	a := s.w.expect(methodFuzzySearch)
+	go func() { p, err := s.Complete(ctx, "read"); second <- result{p, err} }()
+	b := s.w.expect(methodFuzzySearch)
+	if a.Params["query"] != "main" || b.Params["query"] != "read" {
+		t.Fatalf("the searches were written %s, %s", a.raw, b.raw)
+	}
+	if tok := a.Params["cancellationToken"]; tok != nil && tok == b.Params["cancellationToken"] {
+		s.w.answer(a, `{"files":[]}`)
+	} else {
+		s.w.answer(a, `{"files":[{"root":"/w","path":"cmd/main.go","match_type":"file","score":9}]}`)
+	}
+	s.w.answer(b, `{"files":[{"root":"/w","path":"README.md","match_type":"file","score":9}]}`)
+	if r := <-first; r.err != nil || !slices.Equal(r.paths, []string{"cmd/main.go"}) {
+		t.Fatalf("the first view's completion = %q, %v; the second view's search cancelled it", r.paths, r.err)
+	}
+	if r := <-second; r.err != nil || !slices.Equal(r.paths, []string{"README.md"}) {
+		t.Fatalf("the second view's completion = %q, %v", r.paths, r.err)
+	}
+}

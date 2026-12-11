@@ -13,6 +13,7 @@ import (
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/proc"
 	"devtools/internal/ai/store"
+	"devtools/internal/ai/wire"
 )
 
 // Switching harness (section 5 of docs/ai-plan.md, "Switching harness";
@@ -23,7 +24,8 @@ import (
 //  1. It refuses the harness that runs, a name that is no harness, and a
 //     second switch while one runs.
 //  2. It takes back the messages the outgoing driver holds
-//     (Session.Withdraw), once no Send is in progress, so that they reach
+//     (Session.Withdraw), once no Send and no control call (SetModel,
+//     Compact, Command, Complete) is in progress, so that they reach
 //     the new harness and not the old one: a driver starts the first of
 //     them as the turn that runs ends, which a switch that waits for that
 //     end must not let it do. The host keeps them whole, images included,
@@ -65,14 +67,17 @@ import (
 //     is started again in a segment of its own, so that the conversation
 //     goes on; when that fails too, the host stops.
 //  8. It hands the messages taken back in step 2 to the new session, in
-//     order: the first starts a turn, the driver holds the others.
+//     order: the first starts a turn, the driver holds the others. A
+//     slash command among them, which only the harness it was sent to
+//     runs, is dropped, and the views are told (redeliver).
 //  9. It emits a conv.KindSegment event and keeps State.Segments, so that
 //     a view draws a divider where the new harness begins, and then the
 //     session it installed as a harness event of kind session, so that a
 //     view, the remote one included, learns the new session from the
 //     events and need not take the snapshot again.
 //
-// Meanwhile a Send waits for the switch to end; an answer or an interrupt
+// Meanwhile a Send and a control call wait for the switch to end, and
+// reach the new harness; an answer or an interrupt
 // reaches the outgoing harness until step 6 begins and waits from then
 // on, and an interrupt that cancels the queue drops the messages taken
 // back in step 2 too. Over the endpoint the switch runs off the
@@ -187,7 +192,7 @@ func (h *Host) runSwitch(ctx context.Context, sw *switching, old *live, to conv.
 		}
 		return err
 	}
-	if err := h.waitUntil(ctx, func() bool { return h.inflight == 0 }); err != nil {
+	if err := h.waitUntil(ctx, func() bool { return h.inflight == 0 && h.controls == 0 }); err != nil {
 		return err
 	}
 	if err := h.withdraw(old); err != nil {
@@ -319,10 +324,11 @@ func (h *Host) waitUntil(ctx context.Context, cond func() bool) error {
 }
 
 // takenMsg is a message a switch took back from the driver of segment
-// seg: its ref is that driver's.
+// seg, a session of the harness from: its ref is that driver's.
 type takenMsg struct {
 	harness.Held
-	seg int
+	seg  int
+	from harness.Name
 }
 
 // withdraw takes back the messages the driver of l holds (step 2) and
@@ -332,7 +338,7 @@ func (h *Host) withdraw(l *live) error {
 	if len(held) > 0 {
 		if derr := h.do(context.Background(), func() {
 			for _, m := range held {
-				h.taken = append(h.taken, takenMsg{m, l.seg})
+				h.taken = append(h.taken, takenMsg{m, l.seg, l.name})
 			}
 		}); derr != nil {
 			return derr
@@ -379,10 +385,11 @@ func (h *Host) begin(l *live, model string) error {
 		}
 		// The model the harness reported at its start, when it did,
 		// rather than the one asked for, which may be "" or an alias.
-		if m := l.session().Info().Model; m != "" {
-			model = m
+		reported := l.session().Info().Model
+		if reported != "" {
+			model = reported
 		}
-		h.rec.Segments = append(h.rec.Segments, store.Segment{Harness: l.name, Model: model, FromTurn: h.rec.Turns})
+		h.rec.Segments = append(h.rec.Segments, store.Segment{Harness: l.name, Model: model, Took: reported, FromTurn: h.rec.Turns})
 		// The turns and refs of the outgoing session are gone with it; the
 		// new session's refs may take the same values (turn ids). So are
 		// the messages of the queue the views see: the outgoing driver held
@@ -399,7 +406,7 @@ func (h *Host) begin(l *live, model string) error {
 			h.st.Queue = nil
 			h.emitQueue()
 		}
-		cs := conv.Segment{Harness: l.name, Model: model, AtItem: h.st.Omitted + len(h.st.Items)}
+		cs := conv.Segment{Harness: l.name, Model: model, Reported: reported != "", AtItem: h.st.Omitted + len(h.st.Items)}
 		h.st.AddSegment(cs)
 		h.emit(conv.Event{Kind: conv.KindSegment, Segment: &cs})
 		h.install(l, len(h.rec.Segments)-1)
@@ -418,6 +425,13 @@ func (h *Host) begin(l *live, model string) error {
 // in order and whole, and logs those it could not hand over. Each leaves
 // the queue the views see under its old ref and comes back under its new
 // one when l's driver holds it.
+//
+// A slash command taken back (harness.Held.Command) is its harness's own:
+// it goes back with Command to a session of the harness it was taken from,
+// the outgoing one when the switch gave up or the harness started again
+// when the new one could not start, and to another harness not at all,
+// since there its line would be a prompt. That one is dropped and the
+// views are told with a notice of code harness.NoticeCommandDropped.
 func (h *Host) redeliver(l *live, to string) {
 	var taken []takenMsg
 	h.do(context.Background(), func() {
@@ -433,18 +447,59 @@ func (h *Host) redeliver(l *live, to string) {
 	})
 	s := l.session()
 	for _, m := range taken {
+		if m.Command != "" {
+			h.recommand(l, m, to)
+			continue
+		}
+		// Its images go as the new harness takes them: a copy of the
+		// bytes for Codex, the bytes read again from the host's copy for
+		// Claude when Codex held the message (imagesFor).
+		in, err := h.imagesFor(l.name, m.Input)
+		if err != nil {
+			h.logf("a queued message of %s did not reach %s: %v", h.id, to, err)
+			h.do(context.Background(), func() {
+				h.turns.drop(m.seg, m.Ref, harness.TurnFailed, conv.CutText("the message did not reach the harness: "+err.Error(), wire.TurnErrMax))
+			})
+			continue
+		}
 		var wasIdle bool
 		if h.do(context.Background(), func() { wasIdle = h.beginSend() }) != nil {
 			return
 		}
-		in := m.Input
 		in.Delivery = harness.Queue
 		ctx, cancel := context.WithTimeout(context.Background(), redeliverWait)
-		_, err := h.deliver(ctx, s, in, wasIdle, &m)
+		_, err = h.deliver(ctx, s, in, wasIdle, &m, 0)
 		cancel()
 		if err != nil {
 			h.logf("a queued message of %s did not reach %s: %v", h.id, to, err)
 		}
+	}
+}
+
+// recommand hands the slash command m, taken back in step 2, to the
+// session of l when it is of the harness m was taken from, as a control
+// call that may start a turn (endControl), and drops it otherwise.
+func (h *Host) recommand(l *live, m takenMsg, to string) {
+	if l.name != m.from {
+		h.logf("a queued /%s of %s was for %s: not handed to %s", m.Command, h.id, m.from, l.name)
+		h.do(context.Background(), func() {
+			n := harness.Event{Kind: harness.KindNotice, Notice: &harness.Notice{
+				Level: harness.NoticeWarn, Code: harness.NoticeCommandDropped, Text: m.Input.Text,
+			}}
+			h.emit(conv.Event{Kind: conv.KindHarness, Harness: &n})
+		})
+		return
+	}
+	var mark controlMark
+	if h.do(context.Background(), func() { mark = h.beginControl(true) }) != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), redeliverWait)
+	err := l.session().Command(ctx, m.Command, m.Args)
+	cancel()
+	h.do(context.Background(), func() { h.endControl(mark, err) })
+	if err != nil {
+		h.logf("a queued /%s of %s did not reach %s: %v", m.Command, h.id, to, err)
 	}
 }
 

@@ -32,6 +32,14 @@ type Box struct {
 	kids     []kid
 	lines    []line
 	volatile bool // the box holds a scroll view and is never cached
+	// content is the rows of a capped panel's whole content (its lines,
+	// or the height of its children), of which the box shows a window.
+	content int
+	// items are the item indices of the kids of a scroll view, in order.
+	items []int
+	// marks are the Marks of the element as clusters of its paragraphs,
+	// sorted by paragraph and first cluster.
+	marks []glyphMark
 }
 
 // kid is a child box at its position inside its parent.
@@ -75,6 +83,9 @@ func (p *Painter) layout(e *Element, w, h int) *Box {
 		if b := p.cache.box(e.Key, e.Version, w, h); b != nil {
 			return b
 		}
+		if b := p.panelAgain(e, w, h); b != nil {
+			return b
+		}
 	}
 	b := p.layoutNew(e, w, h)
 	if e.cacheable() && !b.volatile && !p.measuring {
@@ -99,32 +110,52 @@ func (p *Painter) layoutNew(e *Element, w, h int) *Box {
 			ih = max(e.MinH-in.Top-in.Bottom, 0)
 		}
 		b.kids = e.Scroll.layout(p, e.Items, iw, ih, in.Left, in.Top)
+		b.items = make([]int, len(e.Scroll.shown))
+		for k, v := range e.Scroll.shown {
+			b.items[k] = v.Index
+		}
 		b.volatile = true
 		content = ih
 	case e.Stream != nil || len(e.Spans) > 0:
-		b.lines = p.textLines(e, iw)
+		b.lines = p.textLines(e, panelWidth(e, iw))
 		content = len(b.lines)
+		if len(e.Marks) > 0 {
+			b.marks = markGlyphs(e)
+		}
 	case e.Draw != nil:
 		if e.Measure != nil {
 			content = max(e.Measure(iw), 0)
 		}
+	case len(e.Children) > 0 && e.capped():
+		// the whole content at its own height: the panel shows a window
+		content = p.flex(b, e, panelWidth(e, iw), -1, in)
 	case len(e.Children) > 0:
 		content = p.flex(b, e, iw, ih, in)
 	}
+	if e.capped() {
+		b.content = content
+	}
 	if h < 0 {
-		h = clamp(content+in.Top+in.Bottom, e.MinH, e.MaxH)
-		if e.H.Kind == SizeFixed {
-			h = clamp(e.H.N, e.MinH, e.MaxH)
-		}
+		h = ownHeight(e, content, in)
 		// a container held below its content (by MaxH) lays its
 		// children out again in the height it has, so they shrink as
-		// in a container of that height instead of being cut
-		if e.Scroll == nil && e.Stream == nil && len(e.Spans) == 0 && e.Draw == nil && len(e.Children) > 0 && h < content+in.Top+in.Bottom {
+		// in a container of that height instead of being cut; a panel
+		// scrolls them instead
+		if e.Scroll == nil && e.Stream == nil && len(e.Spans) == 0 && e.Draw == nil && e.Panel == nil && len(e.Children) > 0 && h < content+in.Top+in.Bottom {
 			p.flex(b, e, iw, max(h-in.Top-in.Bottom, 0), in)
 		}
 	}
 	b.h = h
 	return b
+}
+
+// ownHeight is the height of e for content rows of content inside insets
+// in: the content clamped by MinH and MaxH, or its Fixed height.
+func ownHeight(e *Element, content int, in Insets) int {
+	if e.H.Kind == SizeFixed {
+		return clamp(e.H.N, e.MinH, e.MaxH)
+	}
+	return clamp(content+in.Top+in.Bottom, e.MinH, e.MaxH)
 }
 
 // natural is the width e takes when it fits its content: the widest
@@ -160,6 +191,9 @@ func (p *Painter) natural(e *Element) int {
 	if e.Border != BorderNone && e.Title != "" {
 		// "─ title ─" between the corners: the title and three cells
 		content = max(content, textWidth(oneLine(e.Title))+3)
+	}
+	if e.capped() {
+		content += panelGutter // the column of the scroll indicator
 	}
 	in := e.insets()
 	n := clamp(content+in.Left+in.Right, e.MinW, e.MaxW)

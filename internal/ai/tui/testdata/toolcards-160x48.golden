@@ -6,12 +6,11 @@ size 160x48 cursor 0,0 hidden
  ▸ ○ WebFetch https://example.com/spec                                                                                                          interrupted 12s|
  ▾ ✓ Edit internal/config/parse.go|
      internal/config/parse.go|
-     @@ -10,4 +10,3 @@|
-      func parse(src string) error {|
-     -    return nil|
-     -    panic("unreachable")|
-     +    return nil|
-      }|
+     ── @@ -10,4 +10,3 @@ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+     10   func parse(src string) error {                                         │10   func parse(src string) error {|
+     11 -     return nil                                                         │11 +     return nil|
+     12 -     panic("unreachable")                                               │|
+     13   }                                                                      │12   }|
  ▾ ● Run go test ./...                                                                                                                                     4.0s|
      go test ./...|
 |
@@ -43,8 +42,9 @@ size 160x48 cursor 0,0 hidden
 |
 |
 |
+|
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message to send after this turn. Esc interrupts.                                                                                                   │|
+│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.                                                                                     │|
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
  ● working · Claude Code · claude-opus-5-5 · high effort                                      ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
 styles
@@ -57,23 +57,35 @@ styles
 5 3 1 p4
 5 5 4 bold
 6 5 24 bold
-7 5 17 p8
-8 6 4 p4
-8 11 5 bold
-8 21 6 italic p4
-8 29 5 italic p4
-9 5 1 p1
-9 10 6 p4
-9 17 3 p3
-10 5 1 p1
-10 10 5 bold
-10 16 13 bold
-11 5 1 p4
-11 10 6 p4
-11 17 3 p3
-13 3 1 p4
-13 5 3 bold
-14 5 13 bold
+7 5 153 p8
+8 5 3 p8
+8 10 4 p4
+8 15 5 bold
+8 25 6 italic p4
+8 33 5 italic p4
+8 81 4 p8
+8 87 4 p4
+8 92 5 bold
+8 102 6 italic p4
+8 110 5 italic p4
+9 5 3 p8
+9 8 2 p1
+9 14 6 p4
+9 21 3 p3
+9 81 4 p8
+9 85 2 p4
+9 91 6 p4
+9 98 3 p3
+10 5 3 p8
+10 8 2 p1
+10 14 5 bold
+10 20 13 bold
+10 81 1 p8
+11 5 3 p8
+11 81 4 p8
+12 3 1 p4
+12 5 3 bold
+13 5 2 bold
 45 2 1 p4
 47 1 9 p4
 47 13 11 bold

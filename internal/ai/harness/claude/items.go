@@ -3,6 +3,7 @@ package claude
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"devtools/internal/ai/harness"
@@ -19,9 +20,208 @@ import (
 //     mcp item, anything else a tool item. Its tool_result, with the
 //     structured tool_use_result at the top level of the same user frame,
 //     ends it.
+//   - TodoWrite, TaskCreate and TaskUpdate are no tool items: the
+//     checklist they write is the turn's one plan item, "<turn id>/plan",
+//     whose Steps every such call of the turn updates in place. The list
+//     is the session's: a call's tool_result that tells of its success
+//     commits what the call did to it, and a turn's plan starts from what
+//     the turns before committed, as claude's task list carries over. The
+//     item runs while such a call does and shows what the calls running
+//     would make of the list, in the order they started.
+//   - system/status "compacting" starts a compaction item, and
+//     system/compact_boundary ends it with the trigger and the tokens
+//     before; its id is the uuid of the first of those frames. A status
+//     null without a compact_result while it runs ends it declined: claude
+//     skipped the compaction (a PreCompact hook blocked it).
 
 // reasoningID returns the id of the reasoning item of a message.
 func reasoningID(msgID string) string { return msgID + "/thinking" }
+
+// planID returns the id of the plan item of a turn.
+func planID(turnID string) string { return turnID + "/plan" }
+
+// The tools whose calls make the plan item: TodoWrite writes the whole
+// list each time; TaskCreate and TaskUpdate, which claude 2.1.336 offers
+// in its place by default, add and change one task of it.
+const (
+	todoWrite  = "TodoWrite"
+	taskCreate = "TaskCreate"
+	taskUpdate = "TaskUpdate"
+)
+
+// planTool tells whether a tool's calls make the plan item.
+func planTool(name string) bool {
+	return name == todoWrite || name == taskCreate || name == taskUpdate
+}
+
+// planEntry is one entry of claude's checklist: its step, and for the
+// task tools the id of its task, "" for a todo of TodoWrite's or a task
+// whose id its result did not give.
+type planEntry struct {
+	task string
+	step harness.Step
+}
+
+// planCall is a call of a plan tool that has not ended. whole is set once
+// its input has come whole, and only such a call changes the list:
+// todos is a TodoWrite's list, task the input of a task tool.
+type planCall struct {
+	id    string
+	tool  string
+	whole bool
+	todos []harness.Step
+	task  taskInput
+}
+
+// read takes the call's input. An input that is not yet whole (the {} of
+// a stream's tool_use start) or not of the tool's shape leaves the call
+// as it was: a TodoWrite needs its todos, which may be an empty list, a
+// TaskCreate its subject and a TaskUpdate its taskId.
+func (c *planCall) read(input json.RawMessage) {
+	if len(input) == 0 || string(input) == "{}" {
+		return
+	}
+	if c.tool == todoWrite {
+		if steps, ok := todoSteps(input); ok {
+			c.todos, c.whole = steps, true
+		}
+		return
+	}
+	var in taskInput
+	if json.Unmarshal(input, &in) != nil {
+		return
+	}
+	if c.tool == taskCreate && in.Subject != nil || c.tool == taskUpdate && in.TaskID != "" {
+		c.task, c.whole = in, true
+	}
+}
+
+// apply returns list as the call leaves it, a new slice; id is the id of
+// the task a TaskCreate made, "" while it has not ended. A TodoWrite
+// replaces the list, a TaskCreate adds a pending task at its end, and a
+// TaskUpdate changes the task of its taskId, or removes it for the status
+// "deleted"; one of a task the list does not hold (made before this
+// session of the driver began, or by a call still running) changes
+// nothing.
+func (c *planCall) apply(list []planEntry, id string) []planEntry {
+	switch {
+	case !c.whole:
+		return list
+	case c.tool == todoWrite:
+		out := make([]planEntry, 0, len(c.todos))
+		for _, st := range c.todos {
+			out = append(out, planEntry{step: st})
+		}
+		return out
+	case c.tool == taskCreate:
+		st := harness.Step{Text: *c.task.Subject, Status: harness.StepPending}
+		if c.task.ActiveForm != nil {
+			st.Active = *c.task.ActiveForm
+		}
+		return append(slices.Clone(list), planEntry{task: id, step: st})
+	}
+	i := slices.IndexFunc(list, func(e planEntry) bool { return e.task == c.task.TaskID })
+	if i < 0 {
+		return list
+	}
+	if c.task.Status != nil && *c.task.Status == "deleted" {
+		return slices.Delete(slices.Clone(list), i, i+1)
+	}
+	out := slices.Clone(list)
+	e := &out[i].step
+	if c.task.Subject != nil {
+		e.Text = *c.task.Subject
+	}
+	if c.task.ActiveForm != nil {
+		e.Active = *c.task.ActiveForm
+	}
+	if c.task.Status != nil {
+		e.Status = stepStatus(*c.task.Status)
+	}
+	return out
+}
+
+// succeeded tells whether a plan tool's call did what it asked, from its
+// result: not an error, and for a TaskUpdate a success the structured
+// result confirms, or, when the frame gave none (claude sends one
+// tool_result per frame, so it does), a text of the form "Updated task
+// #<id> ...". It also returns the id of the task a TaskCreate made, from
+// the structured result or its text "Task #<id> created successfully:
+// ...", "" when neither gives it.
+func (c *planCall) succeeded(r toolResult, structured json.RawMessage) (bool, string) {
+	if r.IsError {
+		return false, ""
+	}
+	var res taskResult
+	parsed := len(structured) > 0 && json.Unmarshal(structured, &res) == nil
+	text := contentText(r.Content)
+	switch c.tool {
+	case taskCreate:
+		if parsed && res.Task != nil && res.Task.ID != "" {
+			return true, res.Task.ID
+		}
+		if rest, ok := strings.CutPrefix(text, "Task #"); ok {
+			if id, _, ok := strings.Cut(rest, " created successfully"); ok && id != "" {
+				return true, id
+			}
+		}
+		return true, ""
+	case taskUpdate:
+		if parsed && res.Success != nil {
+			return *res.Success, ""
+		}
+		return strings.HasPrefix(text, "Updated task #"), ""
+	}
+	return true, ""
+}
+
+// planSteps returns the steps of a list.
+func planSteps(list []planEntry) []harness.Step {
+	steps := make([]harness.Step, 0, len(list))
+	for _, e := range list {
+		steps = append(steps, e.step)
+	}
+	return steps
+}
+
+// todoSteps reads the steps of a TodoWrite's input. It reports false for
+// an input that is not a todo list; an empty list is a plan with no steps
+// left.
+func todoSteps(input json.RawMessage) ([]harness.Step, bool) {
+	var in todoInput
+	if json.Unmarshal(input, &in) != nil || in.Todos == nil {
+		return nil, false
+	}
+	steps := make([]harness.Step, 0, len(in.Todos))
+	for _, td := range in.Todos {
+		steps = append(steps, harness.Step{Text: td.Content, Active: td.ActiveForm, Status: stepStatus(td.Status)})
+	}
+	return steps, true
+}
+
+// stepStatus maps the status of a todo or a task: in_progress, completed,
+// and pending for any other.
+func stepStatus(s string) harness.StepStatus {
+	switch s {
+	case "in_progress":
+		return harness.StepInProgress
+	case "completed":
+		return harness.StepCompleted
+	}
+	return harness.StepPending
+}
+
+// compactTrigger maps compact_metadata's trigger; another value is left
+// out rather than guessed.
+func compactTrigger(s string) harness.CompactTrigger {
+	switch s {
+	case "manual":
+		return harness.CompactManual
+	case "auto":
+		return harness.CompactAuto
+	}
+	return ""
+}
 
 // textSeparator joins the text blocks of one message into its agent item.
 const textSeparator = "\n\n"

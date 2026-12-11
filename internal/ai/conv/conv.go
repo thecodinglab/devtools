@@ -27,7 +27,9 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"devtools/internal/ai/harness"
@@ -88,6 +90,62 @@ type Conversation interface {
 	// events and the snapshot of a remote view carry items cut to fit the
 	// wire.
 	Item(ctx context.Context, id string) (harness.Item, error)
+
+	// The four calls below pass through to the harness session that runs
+	// the conversation (harness.Session's methods of the same names). While
+	// a switch of harness runs they wait for its end, bounded by ctx, and
+	// reach the harness that runs once it is over, as Send does. A harness
+	// that does not offer one returns an error that is
+	// errors.ErrUnsupported, over the wire too, so that a view can tell
+	// "this harness cannot" from a failure.
+
+	// SetModel sets the model and the effort of the next turns; "" keeps
+	// either as it is.
+	SetModel(ctx context.Context, model, effort string) error
+	// Compact asks the harness to compact its context.
+	Compact(ctx context.Context) error
+	// Command runs one of the harness's own slash commands, name without
+	// the slash.
+	Command(ctx context.Context, name, args string) error
+	// Complete lists the files an @ mention may complete prefix to: at most
+	// MaxCompletions paths, each at most MaxCompletionPath bytes and
+	// without control characters (CutCompletions).
+	Complete(ctx context.Context, prefix string) ([]string, error)
+}
+
+// The bounds of what Complete returns. A view shows the completions in a
+// short list and the user narrows the prefix for more; the paths come from
+// the harness, which may return any number of them, of any length.
+const (
+	MaxCompletions    = 200
+	MaxCompletionPath = 4 << 10
+)
+
+// CutCompletions returns paths made fit for a view and the wire: invalid
+// UTF-8 replaced by U+FFFD, the control characters (C0, C1, DEL) and the
+// bidirectional controls dropped, each path then cut to MaxCompletionPath
+// bytes at a UTF-8 boundary, the paths left empty dropped, and at most the
+// first MaxCompletions kept: 800 KiB at the most, a few KiB in practice.
+// Where JSON spells every byte in six that may still be more than one
+// message of the wire takes, so the wire drops the last paths until the
+// reply fits (wire.CompleteReplyMsg). paths itself is not changed.
+func CutCompletions(paths []string) []string {
+	out := make([]string, 0, min(len(paths), MaxCompletions))
+	for _, p := range paths {
+		if len(out) == MaxCompletions {
+			break
+		}
+		p = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+				return -1
+			}
+			return r
+		}, strings.ToValidUTF8(p, "\uFFFD"))
+		if p = cutUTF8(p, MaxCompletionPath); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // SwitchTo is what the user chose for a switch of harness: the harness,
@@ -146,16 +204,23 @@ type Event struct {
 }
 
 // Segment is where one harness session of the conversation begins, for
-// the divider a view draws at a switch: the harness, its model ("" when
-// the harness's default was not reported yet) and AtItem, the number of
-// items the conversation had before it, counting the items State dropped
-// from the front (Omitted), so that the divider goes before
+// the divider a view draws at a switch: the harness, the model that took
+// over ("" when the harness's default was not reported yet) and AtItem,
+// the number of items the conversation had before it, counting the items
+// State dropped from the front (Omitted), so that the divider goes before
 // Items[AtItem-Omitted]. A segment whose divider would go before the
 // first item held is drawn at the top.
+//
+// Model is the model asked for, "" or an alias, until the session first
+// reports the model it resolved; Reported is set then, and Model stays
+// that model whatever the session reports later: a /model in the middle
+// of the segment changes the session's model (State.Session), not the
+// one the divider says took over at the switch.
 type Segment struct {
-	Harness harness.Name `json:"harness"`
-	Model   string       `json:"model,omitempty"`
-	AtItem  int          `json:"at_item"`
+	Harness  harness.Name `json:"harness"`
+	Model    string       `json:"model,omitempty"`
+	Reported bool         `json:"reported,omitempty"`
+	AtItem   int          `json:"at_item"`
 }
 
 // MaxSegments bounds the segments a State holds; beyond it the oldest are
@@ -283,17 +348,18 @@ func (s *State) AddSegment(seg Segment) {
 }
 
 // Apply folds an event of the harness into s. Status, the title and the
-// queue are the host's and are not changed here. A Session event that
-// names a model gives it to the last segment, the session's own when it is
-// of the same harness: a segment begins with the model asked for, "" or an
-// alias, and the harness reports the model it resolved later, which the
-// divider then names, as the record does.
+// queue are the host's and are not changed here. The first Session event
+// that names a model gives it to the last segment, the session's own when
+// it is of the same harness: a segment begins with the model asked for,
+// "" or an alias, and the harness reports the model it resolved later,
+// which the divider then names. A later model, set with /model, is the
+// session's alone (Segment.Reported).
 func (s *State) Apply(ev harness.Event) {
 	switch {
 	case ev.Session != nil:
 		s.Session = *ev.Session
-		if n := len(s.Segments); n > 0 && ev.Session.Model != "" && s.Segments[n-1].Harness == ev.Session.Harness {
-			s.Segments[n-1].Model = ev.Session.Model
+		if n := len(s.Segments); n > 0 && ev.Session.Model != "" && s.Segments[n-1].Harness == ev.Session.Harness && !s.Segments[n-1].Reported {
+			s.Segments[n-1].Model, s.Segments[n-1].Reported = ev.Session.Model, true
 		}
 	case ev.Turn != nil:
 		if ev.Turn.Phase == harness.TurnStarted {
@@ -456,20 +522,37 @@ func (s *Sub) Len() int {
 // Fit returns it cut so that its JSON encoding takes at most limit bytes,
 // and whether anything was cut. It cuts the longest text field first
 // (the text, the output, the input or result of a tool, an error, a
-// command, a query or a diff), at a UTF-8 boundary, and repeats until the
-// item fits or every such field is empty; an item that still does not fit
-// (a plan of thousands of steps) is returned as far as it was cut, and the
-// caller checks its size. it itself is not changed.
+// command, a query, a diff or the path of an image), at a UTF-8 boundary,
+// and repeats until the item fits or every such field is empty. The steps
+// of a plan are cut before those fields when they take more than both the
+// room the fields leave and half of limit, and after them when the item
+// still does not fit (fitSteps): a plan of any size fits as its first
+// steps. An item that still does not fit (a limit below the size of its
+// id, type and state) is returned as far as it was cut, and the caller
+// checks its size. it itself is not changed.
 func Fit(it harness.Item, limit int) (harness.Item, bool) {
 	n := jsonLen(it)
 	if n <= limit {
 		return it, false
 	}
 	it.Files = slices.Clone(it.Files)
+	it.ImagePaths = slices.Clone(it.ImagePaths)
+	if len(it.Steps) > 0 {
+		other := it
+		other.Steps = nil
+		base := jsonLen(other)
+		if room := base + max(limit-base, limit/2); n > room {
+			it.Steps = fitSteps(it, room)
+			n = jsonLen(it)
+		}
+	}
 	for n > limit {
 		fields := []*string{&it.Text, &it.Output, &it.Input, &it.Result, &it.Err, &it.Command, &it.Query}
 		for i := range it.Files {
 			fields = append(fields, &it.Files[i].Diff)
+		}
+		for i := range it.ImagePaths {
+			fields = append(fields, &it.ImagePaths[i])
 		}
 		longest := fields[0]
 		for _, f := range fields[1:] {
@@ -487,7 +570,98 @@ func Fit(it harness.Item, limit int) (harness.Item, bool) {
 		*longest = cutUTF8(*longest, max(keep, 0))
 		n = jsonLen(it)
 	}
+	if n > limit && len(it.Steps) > 0 {
+		it.Steps = fitSteps(it, limit)
+	}
 	return it, true
+}
+
+// stepFloor is the length, in bytes, below which fitSteps does not cut the
+// text or the active form of a step: a step cut shorter says nothing, so a
+// plan that still does not fit loses its last steps instead.
+const stepFloor = 80
+
+// minStepLen is the fewest bytes a step takes in a plan's JSON, the comma
+// before it included: {"text":"","status":""}.
+const minStepLen = 24
+
+// fitSteps returns the steps of it cut so that it fits limit, its other
+// fields as they are. A plan keeps at most as many first steps as the room
+// its other fields leave holds steps of minStepLen bytes. The text and
+// active form of every step are then cut to the longest common length that
+// fits, at a UTF-8 boundary and not below stepFloor; the bytes a cut takes
+// off the JSON are at least those it takes off the strings, so one round
+// is mostly enough, and each round shortens the longest string. Last,
+// steps are dropped from the end until the item fits or none is left. The
+// steps of it are not changed; the cost is a few encodings of a plan of
+// at most limit/minStepLen steps. The caller has found that it does not
+// fit.
+func fitSteps(it harness.Item, limit int) []harness.Step {
+	other := it
+	other.Steps = nil
+	room := max(limit-jsonLen(other), 0)
+	steps := slices.Clone(it.Steps[:min(len(it.Steps), room/minStepLen)])
+	it.Steps = steps
+	n := jsonLen(it)
+	for n > limit {
+		var total, longest int
+		for _, s := range steps {
+			total += len(s.Text) + len(s.Active)
+			longest = max(longest, len(s.Text), len(s.Active))
+		}
+		if longest <= stepFloor {
+			break
+		}
+		c := commonCut(steps, total-(n-limit)-16)
+		c = min(max(c, stepFloor), longest-1)
+		for i := range steps {
+			steps[i].Text = cutUTF8(steps[i].Text, c)
+			steps[i].Active = cutUTF8(steps[i].Active, c)
+		}
+		n = jsonLen(it)
+	}
+	for n > limit && len(steps) > 0 {
+		last := steps[len(steps)-1]
+		steps = steps[:len(steps)-1]
+		n -= jsonLen(last) + 1 // the step and its comma
+		if len(steps) == 0 {
+			it.Steps = nil
+			n = jsonLen(it)
+		}
+	}
+	if len(steps) == 0 {
+		return nil
+	}
+	return steps
+}
+
+// commonCut returns the greatest length c for which the texts and active
+// forms of steps, each cut to c bytes, take at most target bytes in all,
+// and 0 when none does.
+func commonCut(steps []harness.Step, target int) int {
+	cut := func(c int) int {
+		sum := 0
+		for _, s := range steps {
+			sum += min(len(s.Text), c) + min(len(s.Active), c)
+		}
+		return sum
+	}
+	lo, hi := 0, 0
+	for _, s := range steps {
+		hi = max(hi, len(s.Text), len(s.Active))
+	}
+	if target < 0 {
+		return 0
+	}
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		if cut(mid) <= target {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo
 }
 
 // CutText returns s cut to at most n bytes at a UTF-8 boundary.

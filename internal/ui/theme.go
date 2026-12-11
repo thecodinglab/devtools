@@ -27,6 +27,14 @@ const (
 	GroundNone      Ground = iota // the terminal's default background
 	GroundRaised                  // selected row, chip, banner
 	GroundSelection               // selected text in copy mode
+	// The grounds of a diff view: a line a change removed or added, and,
+	// stronger, the words within such a line that changed. Without the
+	// truecolor tier a changed line keeps the default ground and a changed
+	// word is drawn in reverse video (Face).
+	GroundRemoved
+	GroundAdded
+	GroundRemovedWord
+	GroundAddedWord
 )
 
 // Paint is one colour of a Face.
@@ -94,6 +102,7 @@ type Theme struct {
 	truecolor bool               // the truecolor tier: Known, 24-bit colour and at least one token (5a.16.1)
 	rgb       [tokenCount]uint32 // per token, its value for the terminal's appearance
 	has       [tokenCount]bool   // per token, whether the config set it
+	dark      bool               // the truecolor tier on a dark background: the diff grounds of the dark appearance
 }
 
 // TokenNames returns the five token names a color line may use, in the

@@ -2,7 +2,8 @@
 // of docs/ai-plan.md): an element tree the caller builds every frame, laid
 // out by a subset of flexbox, painted on a screen.Canvas, with text that
 // wraps by the canvas's own grapheme measurement, virtualized scroll views,
-// overlays, a hit map and a focus ring.
+// capped panels that scroll inside, overlays, a hit map, a focus ring, a
+// text selection of its own and marks for a caller's search.
 //
 // The package is generic: text spans, boxes, scroll views and overlays.
 // Markdown, code blocks and the conversation's widgets live in ai/tui,
@@ -15,7 +16,11 @@
 // concurrent use.
 package widget
 
-import "devtools/internal/screen"
+import (
+	"strings"
+
+	"devtools/internal/screen"
+)
 
 // Sizing is how an element's size along one axis is found.
 type Sizing uint8
@@ -144,12 +149,75 @@ type Element struct {
 	Draw    func(c *screen.Canvas)
 	Measure func(w int) int
 
+	// Panel caps a text or container element at MaxH (or its Fixed or
+	// given height) and scrolls its content inside that window, with the
+	// state the caller keeps (panel.go). The content is laid out whole,
+	// one column narrower than the element for the scroll indicator.
+	// Ignored for a scroll view and a Draw element.
+	Panel *Panel
+	// Marks are byte ranges of the element's text (as Element.Text gives
+	// it) painted in the match style, the Current one in a stronger style.
+	// They are part of the content: the caller bumps Version when they
+	// change.
+	Marks []Mark
+
 	// Focusable puts the element (it needs a Key) in the focus ring.
 	Focusable bool
 	// Animating asks for ticks: Painter.Animating reports whether a
 	// painted element has it, so a spinner ticks only while it is shown.
 	Animating bool
 }
+
+// Mark is a byte range of an element's text, as Element.Text gives it:
+// Start inclusive, End exclusive. A cluster with any byte inside the range
+// is marked whole. Current is the mark the reader is at (a search's
+// current match), painted stronger than the rest.
+type Mark struct {
+	Start, End int
+	Current    bool
+}
+
+// Text is the text of a text element as it is drawn and selected: its
+// spans (or its stream) sanitized, the paragraphs joined by newlines. For
+// spans without control characters or tabs it is their texts joined. Marks
+// are byte ranges of it, so a caller searches it. An element without text
+// gives "".
+func (e *Element) Text() string {
+	var b strings.Builder
+	for i, para := range textParas(e) {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		for _, sp := range para {
+			b.WriteString(sp.Text)
+		}
+	}
+	return b.String()
+}
+
+// textParas is the text of e as paragraphs of sanitized spans: those of
+// its stream, or of its spans; nil for an element without text.
+func textParas(e *Element) [][]Span {
+	switch {
+	case e.Scroll != nil:
+		return nil
+	case e.Stream != nil:
+		return e.Stream.paras
+	case len(e.Spans) > 0:
+		return paragraphs(e.Spans)
+	}
+	return nil
+}
+
+// capped reports whether e is a capped panel: it has a Panel and content
+// a panel can scroll, text or children.
+func (e *Element) capped() bool {
+	return e.Panel != nil && e.Scroll == nil && (e.Stream != nil || len(e.Spans) > 0 || e.Draw == nil)
+}
+
+// isText reports whether e draws text: it has spans or a stream and is no
+// scroll view.
+func (e *Element) isText() bool { return e.Scroll == nil && (e.Stream != nil || len(e.Spans) > 0) }
 
 // cacheable reports whether layout results of e are kept between frames.
 func (e *Element) cacheable() bool { return e.Key != "" && e.Version != 0 }

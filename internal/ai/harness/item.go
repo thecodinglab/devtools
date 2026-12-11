@@ -12,14 +12,24 @@ type Item struct {
 	Type  ItemType  `json:"type"`
 	State ItemState `json:"state"`
 
-	// Text is the text of a user, agent, reasoning or plan item, the
-	// summary of a compaction and the task of a subagent.
+	// Text is the text of a user, agent or reasoning item, the summary
+	// of a compaction and the task of a subagent. Of a plan item it is
+	// the plan itself (codex's plan mode), or the explanation above its
+	// Steps.
 	Text string `json:"text,omitempty"`
 	// Phase is set for agent items: the final answer of the turn or
 	// commentary before it.
 	Phase AgentPhase `json:"phase,omitempty"`
 	// Images counts the images of a user item.
 	Images int `json:"images,omitempty"`
+	// ImagePaths are the paths of a user item's images where the driver
+	// knows them: the paths of the Input it sent (claude, which gets the
+	// bytes inline and never sees a path), or the localImage paths of
+	// codex's userMessage. An image without a path (codex's image by URL)
+	// is counted in Images and has none here. Drivers bound them with
+	// BoundImagePaths, and the wire cuts them as it cuts texts, so a view
+	// can name or draw them later.
+	ImagePaths []string `json:"image_paths,omitempty"`
 
 	// Command, Cwd, Output and ExitCode are set for command items. Output
 	// is stdout and stderr as the harness gave them, ANSI colours kept.
@@ -45,6 +55,13 @@ type Item struct {
 
 	// Steps is set for plan items: the checklist as it stands.
 	Steps []Step `json:"steps,omitempty"`
+
+	// Trigger and Before are set for a compaction item a harness made:
+	// what started it, and how many tokens the context held before it, 0
+	// when the harness did not say. A compaction item that carries a
+	// summary of devtools's own (a switch of harness) has neither.
+	Trigger CompactTrigger `json:"trigger,omitempty"`
+	Before  int64          `json:"before,omitempty"`
 
 	// Agent names the subagent of a subagent item.
 	Agent string `json:"agent,omitempty"`
@@ -92,6 +109,17 @@ const (
 	PhaseCommentary AgentPhase = "commentary"
 )
 
+// CompactTrigger tells what started a compaction.
+type CompactTrigger string
+
+const (
+	// CompactManual is a compaction the user asked for (/compact).
+	CompactManual CompactTrigger = "manual"
+	// CompactAuto is one the harness made by itself, as the context ran
+	// full.
+	CompactAuto CompactTrigger = "auto"
+)
+
 // File is one file of a file_change item. Diff is a unified diff of the
 // change; a created file is all additions. MovePath is the new path of a
 // moved file.
@@ -111,10 +139,13 @@ const (
 	FileDelete FileOp = "delete"
 )
 
-// Step is one entry of a plan.
+// Step is one entry of a plan. Active is what the step says while it is
+// in progress ("Running the tests" for "Run the tests"), "" when the
+// harness gives no such form (codex).
 type Step struct {
 	Text   string     `json:"text"`
 	Status StepStatus `json:"status"`
+	Active string     `json:"active,omitempty"`
 }
 
 // StepStatus is the state of a Step.

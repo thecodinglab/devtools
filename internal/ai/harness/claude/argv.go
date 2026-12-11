@@ -26,7 +26,7 @@ type Paths struct {
 //	claude -p --input-format stream-json --output-format stream-json --verbose
 //	  --include-partial-messages --permission-prompt-tool stdio
 //	  --permission-mode bypassPermissions --replay-user-messages
-//	  [--resume <id>] [--model <model>]
+//	  [--resume <id>] [--model <model>] [--effort <level>]
 //	  [--append-system-prompt-file <path>] [--mcp-config <path>] [--strict-mcp-config]
 //
 // The permission mode is always passed, so the user's own default mode
@@ -36,6 +36,12 @@ type Paths struct {
 // makes claude echo each user message, with the driver's uuid, when it
 // takes the message into a request; the P0 recordings of command_lifecycle
 // all ran with it, so it is kept, and the driver ignores the echoes.
+// --effort, set by o.Effort, is the effort of the session's turns, one of
+// the levels claude's initialize lists for a model (low, medium, high,
+// xhigh, max in 2.1.336, whose --help lists the flag); claude warns of a
+// level it does not know and goes on with its default, so Driver.Start
+// refuses such a level before Argv is made. A later effort goes through
+// SetModel.
 //
 // The appended system prompt and the MCP config go by path only, never as
 // inline text or JSON: argv is visible to every process of the user, and
@@ -61,6 +67,9 @@ func Argv(program string, o harness.Options, p Paths) []string {
 	}
 	if o.Model != "" {
 		argv = append(argv, "--model", o.Model)
+	}
+	if o.Effort != "" {
+		argv = append(argv, "--effort", o.Effort)
 	}
 	if p.SystemPrompt != "" && o.Resume == "" {
 		argv = append(argv, "--append-system-prompt-file", p.SystemPrompt)

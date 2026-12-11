@@ -1,0 +1,63 @@
+size 80x24 cursor 0,0 hidden
+                                        ╭──────────────────────────────────────╮|
+ › Fix the failing test.                │ ✗ The turn failed: the API refused   │|
+                                        │   the request                        │|
+ ● Reading the test first.              │ … Claude Code retries a failed       │|
+                                        │   request (attempt 3 of 10):         │|
+                                        │   overloaded                         │|
+                                        │ ▸ Switching to Codex…                │|
+                                        ╰──────────────────────────────────────╯|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message. Enter sends it, shift+enter starts a new line.            │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5            ──────── 21% context · $0.42|
+styles
+0 1 39 on #30323a
+0 40 40 #a6a8b0
+1 1 1 #a6a8b0 on #30323a
+1 2 38 on #30323a
+1 40 1 #a6a8b0
+1 42 1 p1
+1 44 32 p1
+1 79 1 #a6a8b0
+2 40 1 #a6a8b0
+2 44 11 p1
+2 79 1 #a6a8b0
+3 1 1 p4
+3 40 1 #a6a8b0
+3 42 1 #ec8a3f
+3 44 28 #ec8a3f
+3 79 1 #a6a8b0
+4 40 1 #a6a8b0
+4 44 26 #ec8a3f
+4 79 1 #a6a8b0
+5 40 1 #a6a8b0
+5 44 10 #ec8a3f
+5 79 1 #a6a8b0
+6 40 1 #a6a8b0
+6 42 1 p4
+6 79 1 #a6a8b0
+7 40 40 #a6a8b0
+20 0 80 #a6a8b0
+21 0 1 #a6a8b0
+21 2 1 p4
+21 4 63 #a6a8b0
+21 79 1 #a6a8b0
+22 0 80 #a6a8b0
+23 1 9 #a6a8b0
+23 10 11 bold #e6e7eb
+23 21 3 #a6a8b0
+23 51 2 p4
+23 53 26 #a6a8b0

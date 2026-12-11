@@ -42,14 +42,16 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
 - `result`: one per turn, with usage and cumulative cost. One `result` can cover several user messages (`user_message_uuids`).
 - `command_lifecycle`: the state of each user message, from `queued` to `completed` or `cancelled`.
 - `tool_progress`: a heartbeat every 30 s while a tool runs.
+- `system/api_retry`: an API request failed and is retried after a delay (`attempt`, `max_retries`, `retry_delay_ms`, `error_status`, `error`); from the bundle's SDK schema, not seen in P0.
 
 **Control protocol** (`control_request`, `control_response`, `control_cancel_request`)
 - The client can send:
   - `initialize`, which returns commands, models, capabilities, the version and the pid.
   - `interrupt`.
   - `set_model`.
+  - `set_max_thinking_tokens` `{max_thinking_tokens: integer or null, thinking_display?}`, answered with a success without a body (recorded after P0).
   - `get_context_usage`.
-  - `file_suggestions`.
+  - `file_suggestions` `{query}`, answered with `{suggestions: [{path}], cwd?}`: paths relative to `cwd` (claude's spelling, `/private/tmp` for `/tmp`) or absolute, a directory ending in `/`, best first; empty while the file index is built (recorded after P0, without a model turn).
 - The harness can send:
   - `can_use_tool`, which carries AskUserQuestion and any approval.
   - `mcp_message`.
@@ -92,6 +94,10 @@ Use `codex app-server`: JSON-RPC over stdio, NDJSON, without a `"jsonrpc"` field
 - **Instructions:** `thread/start` takes `developerInstructions`.
 - **Exit:** the app-server exits on stdin EOF within about 40 ms, even mid-turn, and takes its MCP children with it.
 - **Questions:** `item/tool/requestUserInput` arrives only in plan mode, or with the feature `default_mode_request_user_input`.
+
+**After P0**
+- `fuzzyFileSearch` `{query, roots, cancellationToken}` (experimental) answers `{files: [{root, path, file_name, match_type: file|directory, score, indices}]}`: the root as given, the path below it, a directory without a trailing `/`, best score first; an empty query finds nothing (recorded without a thread). A search still running when another with its `cancellationToken` arrives answers no files, a success (0.174.0), so the driver sends the token as null: the searches of every view of a session run side by side.
+- An `error` notification with `willRetry: true` is a retry Codex makes by itself; its message reads `Reconnecting... <retry>/<max>` (schema and binary only).
 
 ### devtools
 
@@ -183,7 +189,13 @@ The protocol uses the existing framing (`proto.WriteMsg`) with a message family 
 - `ai.switch`
 - `ai.tool`
 - `ai.turn` (how the turn of a ref stands, for `conversation_status` and `conversation_wait`)
-- `ai.cancel` (gives up an `ai.send` or `ai.switch` that still waits in the host, when the context of the call ends)
+- `ai.cancel` (gives up an `ai.send`, `ai.switch` or control call that still waits in the host, when the context of the call ends)
+- `ai.model` `{model, effort}` (sets the model and the effort of the next turns; `""` keeps either)
+- `ai.compact` (compacts the harness's context)
+- `ai.command` `{name, args}` (runs one of the harness's own slash commands)
+- `ai.complete` `{prefix}`, replying `{paths}` (the files an `@` mention may complete to)
+
+The last four are the control calls, thin pass-throughs to the running harness session (`SetModel`, `Compact`, `Command`, `Complete` of `conv.Conversation` and of the `Session` of section 4). The host runs them like `ai.send`: off its reader, in the same line as the connection's messages, one at a time and in order. During a switch they wait for its end and reach the new harness; after the end they fail as ended. A harness that does not offer one (its driver returns `errors.ErrUnsupported`) is answered with the code `not-offered`, which the remote view returns as `errors.ErrUnsupported`, so that a view tells "this harness cannot" apart from a failure. The paths of `ai.complete` are cut in the host before they go on the wire: at most 200, each at most 4 KiB, control characters stripped.
 
 Events carry item text truncated to fit the 4 MiB wire limit (`proto/limits.go:31`). A full item is read by id, in chunks of one snapshot named by its SHA-256, so an item that changes during the read is never read half old, half new. The texts of queued messages are cut on the wire too; the host keeps them whole.
 
@@ -195,7 +207,7 @@ A socket path may have at most 103 bytes on macOS and 107 on Linux (verified on 
 - A single writer serializes everything sent to the harness.
 - stdout and stderr are drained on goroutines of their own.
 - Tool calls run off the reader and can be cancelled. A waiting `conversation_wait` therefore never blocks an interrupt or an answer.
-- So do `ai.switch` and `ai.send` (the messages of one connection one at a time, in order): a switch waits for the running turn and a message for the switch, and the turn may wait for an answer or an interrupt that comes on the same connection.
+- So do `ai.switch`, `ai.send` and the control calls (the messages and control calls of one connection one at a time, in order): a switch waits for the running turn, a message or a control call for the switch, and the turn may wait for an answer or an interrupt that comes on the same connection. A switch takes the queue back from the outgoing driver only once no message and no control call is on its way to it. A call that `ai.cancel` gave up while it waited is answered with its cancellation and never made. An error reply is cut to a few KiB so that it always fits the wire.
 - Every view and watcher has a bounded queue. One that falls behind is told to resync and reads `ai.state` again.
 - Shutdown half-closes stdin first, then drains what the harness still sends.
 
@@ -436,6 +448,9 @@ Passing it explicitly means a change in the user's own harness defaults changes 
 - **Questions:** AskUserQuestion is answered as `allow` with `updatedInput: {questions, answers}`, where `answers` maps each question's text to the chosen label (verified).
 - **Interrupt:** the turn ends with a synthetic user frame `[Request interrupted by user]` and `result{subtype: error_during_execution}`. The exit code that follows on EOF is then 1, which is not a crash.
 - **Turn end:** `result` gives Turn and Usage, including cost.
+- **Effort:** `--effort <level>` on the command line at the start. Later, `SetModel` sends `set_model` and, once claude has taken it, `set_max_thinking_tokens` with the budget the driver's one table gives the effort (low 4,000, medium 10,000, high 31,999, xhigh 48,000, max 63,999 tokens; provisional). Each answer is a Session event.
+- **`@` completion:** `file_suggestions{query}`. The paths come back relative to the session's cwd; those outside it are dropped.
+- **Retries:** `system/api_retry` becomes a warning Notice of code `retry` with the attempt and `max_retries`.
 - **Delivery** (verified):
   - `steer`: a plain user message, with no `priority`, written while the turn runs. Claude takes it in after the next tool result. When no tool call follows, it becomes the next turn.
   - `priority: "now"` is not steering: it ends the running turn at the next safe point (a running tool finishes; streaming text is cut) and runs the message as a new turn. It backs an "interrupt and send" action.
@@ -445,6 +460,8 @@ Passing it explicitly means a change in the user's own harness defaults changes 
 - **Items:** `item/*` notifications map to items one to one. The final `agentMessage` has `phase: final_answer`.
 - **Diffs:** the diff from `turn/diff/updated` is kept for the turn.
 - **Context:** context % comes from `modelContextWindow`. Codex reports no cost.
+- **`@` completion:** `fuzzyFileSearch` with the session's cwd as its one root, never another directory. The matches come back relative to the cwd, a directory ending in `/`, best score first.
+- **Retries:** an `error` notification with `willRetry` becomes a warning Notice of code `retry`, with the numbers read from its message, and the status `retrying` until Codex streams again (provisional).
 - **Questions:** `item/tool/requestUserInput` arrives only in plan mode, or in default mode with the dotted key `"features.default_mode_request_user_input": true` on `thread/start`. That feature is under development, so the key is sent provisionally (section 11).
   - The answer maps each question `id` to `{answers: [label or free text]}`.
   - A question with `isBlocking: false` is shown the same way and does not stop the turn.
@@ -462,6 +479,7 @@ Passing it explicitly means a change in the user's own harness defaults changes 
   - `fake-claude` and `fake-codex` are testkit helpers in the test-only package `internal/ai/aitest`.
   - Tests link them onto PATH under the real names.
   - A fake replays a transcript and fails on any `>` line it does not expect.
+  - The requests a view makes at any time are answered out of band where the transcript expects another line: `file_suggestions`, `set_model` and `set_max_thinking_tokens` by `fake-claude`, `fuzzyFileSearch` by `fake-codex`, with the paths of `DEVTOOLS_AI_FAKE_FILES`. `fake-codex` fails a search of any root but its working directory.
 - **Codex schema:**
   - The part of the schema we use is committed under `codex/testdata/schema/0.174.0/`.
   - A conformance test checks the Go structs against it.
@@ -496,6 +514,7 @@ The record lives at `<state>/ai/conversations/<id>.json`: mode 0600, written ato
    - Neither harness shows it as turns (`thread/read` does not), so the TUI draws the carried context from the devtools transcript itself.
    - It is bounded to a share of the new model's context window. When it does not fit, the oldest turns are summarized. The summary comes from the outgoing harness, asked for before it is closed.
    - A switch while a turn runs waits for the end of the turn, or interrupts it first, which the user chooses.
+   - The messages queued behind that turn go to the new harness, in order. A slash command queued behind it, such as Claude's `/compact`, belongs to the outgoing harness: the new one would take it as a prompt, so it is dropped and the views get a notice. A command that has started a turn the host has not yet seen start is waited for like a message.
 4. **Switching back** to a harness the conversation has already used resumes that harness's own session (`--resume`, `thread/resume`). Only the turns since that segment ended are carried over. Nothing it already knows is repeated.
    - They cannot go in as instructions. Claude freezes its system prompt on the first request and ignores a different appended text on resume (verified), and whether Codex duplicates `developerInstructions` sent again on resume is unknown.
    - So for both harnesses the turns since go in as a fenced, untrusted block placed before the user's next message, the first message after the resume. It stays in the harness's transcript as user text.
@@ -716,7 +735,7 @@ In real windows (P1, by hand, 5,000 items at 200 deltas per second) the view kee
 **What the output stage needs (verified in P0)**
 - **tea calls `View()` after every message, not once per frame.** Streamed deltas are therefore batched into one message per frame, and `View()` returns its cached string when nothing changed. Batching cut CPU by about 40 %. The frame rate is 60; 120 doubles the writes for nothing.
 - **Widths.** The canvas measures with `ansi.GraphemeWidth`. tea measures the same way only when the terminal reports mode 2027, as the ghostty engine of devtools panes and Ghostty do; otherwise it uses `WcWidth`, and VS16, skin-tone and ZWJ emoji take a different number of cells. When 2027 is not confirmed, `widget` draws a cluster whose two widths differ as `U+FFFD` padded to its canvas width.
-- **Rows with wide cells are written again on every frame** by ultraviolet, even unchanged: 2 to 7 KB per frame instead of 11 bytes. It works; the cause is probably ultraviolet's `cellEqual`, which merits an upstream report, and a newer ultraviolet is checked before P4.
+- **Rows with wide cells are written again on every frame** by ultraviolet, even unchanged: 2 to 7 KB per frame instead of 11 bytes. It works; the cause is probably ultraviolet's `cellEqual`, which merits an upstream report. In P4 a newer ultraviolet was found (`v0.0.0-20261204153200-39a299002c94` against `v0.0.0-20261008173134-6b8d4baf91b4`) and not taken (`docs/ai-p0-results.md`, section 6). Half-block images and kitty placeholders have no wide cells and are not written again.
 - Widgets overwrite their cells in place. Clearing first makes every row dirty in the canvas's row cache.
 
 ### `internal/widget`
@@ -758,10 +777,17 @@ In real windows (P1, by hand, 5,000 items at 200 deltas per second) the view kee
 - Frames are coalesced to at most 60 per second, and streamed deltas are batched per frame.
 
 **Images**
-- Outside devtools, in a terminal that answers the kitty graphics query, images use kitty graphics with Unicode placeholders. The image is sent once through `tea.Raw`, and the placeholder cells go through the normal cell diff (verified, including a replay through the ghostty engine).
-  - A `tea.Raw` from `Init` is written before the alternate screen is entered. The transmit is therefore sent after the first frame, and again after any switch of screens, because kitty may keep images per screen.
-  - Images over 4 KB are sent in chunks (`m=1`).
-- Everywhere else, including inside a devtools pane, images are drawn with half blocks in true colour.
+- The images of a user message (`Item.ImagePaths`) and of a Codex `imageView` (its path) are drawn under the item, at most a third of the screen's height tall and the item's width wide, scaled down and never up, keeping the aspect of a cell (one pixel across and two down per cell).
+- Outside devtools, in a terminal that answers the kitty graphics query and is known to draw Unicode placeholders, images use kitty graphics with Unicode placeholders. The image is sent once through `tea.Raw`, and the placeholder cells go through the normal cell diff (verified, including a replay through the ghostty engine).
+  - The view sends the query (`a=q`, an image of one pixel), XTVERSION and DA1 together as it starts; kitty is used only when the query's answer comes before DA1's and XTVERSION named kitty 0.28 or later (`kitty(0.35.2)`) or Ghostty 1.0 or later (`ghostty 1.1.3`). The query's OK says nothing of virtual placements (`U=1`): older kitty, WezTerm and Konsole take kitty images without drawing placeholders, and `q=2` would hide every error. An embedded engine answering `libghostty` does not count either: a multiplexer built on it may keep no images. The answer reaches `Update` as ultraviolet's `KittyGraphicsEvent` (`tea.Msg` is `uv.Event`), so `ai/tui` imports ultraviolet, and only it (import rule 3).
+  - A placeholder carries its image's id in its foreground colour, so kitty is used only on a terminal that reported 24-bit colour; a smaller profile would round the id.
+  - A `tea.Raw` from `Init` is written before the alternate screen is entered. The transmit (`a=T,U=1,q=2`) is therefore sent three frames after a frame drew the image's cells, and again after the program comes back to the screen (`tea.ResumeMsg`), because kitty may keep images per screen. A new size in cells is a new image (its own id and transmit), at most four sizes per image.
+  - Images over 4 KB are sent in chunks of 4,096 bytes of base64 (`m=1`, the last `m=0`).
+  - An image is freed (`a=d`, `d=I`) when the cache lets it go: when no item shows it any more, or when its pixels or one of its sizes are evicted. Every image kitty has is freed before the view quits: bubbletea leaves the alternate screen before it writes what `tea.Raw` queued, so the quit waits three frames after the frees were taken, and only when there were images to free. A terminal may keep a screen's images past leaving it, and the next view's ids start at the same number.
+  - The PNG of a transmit is made on a goroutine and handed back to `Update`, which writes it only if its image is still kept; one let go meanwhile is never sent and needs no free. Every kitty command goes out through one queue, one `tea.Raw` at a time, the next once `Update` saw the last come back as a `tea.RawMsg` (bubbletea hands the model a Raw after it queued its bytes): Raws of commands that run at once arrive in any order, and a free must not overtake the transmit of its image.
+  - The ghostty engine (libghostty-vt 1.0.1) answers the query with `OK` before DA1, as kitty does (P4). Inside a devtools pane the view therefore never asks: `tui.Options.InPane`, which the cli sets from `host.InPane()`.
+- Everywhere else, including inside every devtools pane, images are drawn with half blocks (U+2580, the upper pixel as foreground and the lower as background): in true colour on a terminal that reported 24-bit colour, else in the nearest of the 16 colours. A terminal without colour, a locale that is not UTF-8, a file that cannot be read or decoded, and WebP (the standard library has no decoder, and the view takes no module for it) show the image's chip, `[image name]`.
+- Item paths are foreign: a file is read as a regular file only, without following a symlink in its last element or waiting on a fifo, at most 20 MiB, and decoded only when its header gives at most 24 Mi pixels and an estimate of what the standard library's decoder allocates for it, from its header, is at most 128 MiB. Pixels alone do not bound that: a PNG of 16 bits a channel takes 8 bytes a pixel, and two buffers of a whole row, so one row of 16 Mi pixels costs 384 MiB; a progressive JPEG keeps 256 bytes of coefficients per block. Reads and decodes run beside the screen, two at a time; the pixels of at most 16 images are kept, at most 768 pixels on their longer side (more only while one frame draws more, until a frame draws fewer), and an image is read again when it is drawn again. A half-block image is as many pixels tall as its scale gives: the lower half of the last row of an odd height is left to the ground. A static image is not written again on later frames (P4: a key's frame was 18 bytes).
 - Inside devtools, real images need the multiplexer to pass graphics through. Today `internal/vt/snapshot.go:37` keeps no images. That is a project of its own, outside this plan.
 
 ### Widgets
@@ -915,7 +941,7 @@ Each result becomes a golden or a "provisional" comment.
 **Done on 2026-12-09, on Darwin.** The results are in `docs/ai-p0-results.md`, and the wire recordings in `internal/ai/harness/{claude,codex}/testdata/p0/`. These checks were not done and move to later phases:
 - The `ai.launch` prototype and re-attaching a remote view to a headless host: at the start of P3.
 - The lifecycle checks on Linux: in the pty e2e tests of P1 and P3, on Linux. P1's ran on 2026-12-10 in an aarch64 NixOS VM and pass (`docs/ai-p0-results.md`, section 2); P3's are still to run there.
-- Frame times directly in Ghostty and kitty windows: measured by hand in P1 and recorded in `docs/ai-p0-results.md` (section 4); whether those windows draw correctly is still to be looked at. kitty's image storage per screen and its answer to mode 2027: in P4.
+- Frame times directly in Ghostty and kitty windows: measured by hand in P1 and recorded in `docs/ai-p0-results.md` (section 4); whether those windows draw correctly is still to be looked at. kitty's image storage per screen and its answer to mode 2027 were meant for P4, which could open no windows: still open (`docs/ai-p0-results.md`, section 6).
 
 **Both harnesses**
 - Handshake, a text turn and interrupt, under bypass.

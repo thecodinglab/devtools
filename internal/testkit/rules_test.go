@@ -113,6 +113,16 @@ var rules = []rule{
 		Only: []pattern{"devtools/internal/client", "devtools/internal/client/chrome", "devtools/internal/hub", "devtools/internal/ai/tui"},
 	},
 	{
+		// The view of devtools ai matches answers of the terminal that
+		// bubbletea passes on as ultraviolet's events (tea.Msg is
+		// uv.Event), such as KittyGraphicsEvent; nothing else reaches
+		// past bubbletea to the terminal layer under it.
+		ID: "3", Text: "ultraviolet, the terminal layer of bubbletea, is imported by internal/ai/tui only",
+		In: all, NotTestOnly: true,
+		Of:   []pattern{"github.com/charmbracelet/ultraviolet/..."},
+		Only: []pattern{"devtools/internal/ai/tui"},
+	},
+	{
 		ID: "4", Text: "internal/fleet imports no bubbletea, os/exec, server, pane, vt or client",
 		In: []pattern{"devtools/internal/fleet/..."}, NotTestOnly: true,
 		Deny: append([]pattern{"os/exec", "devtools/internal/server/...", "devtools/internal/pane/...", "devtools/internal/vt/...", "devtools/internal/client/..."}, bubbletea...),
@@ -540,6 +550,8 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 		{"internal/client/x/x.go", "package x\nimport _ \"devtools/internal/vt\"\n", "2"},
 		{"internal/picker/p.go", "package picker\nimport _ \"charm.land/bubbletea/v2\"\n", "3"},
 		{"internal/ai/host/t.go", "package host\nimport _ \"charm.land/bubbletea/v2\"\n", "3"},
+		{"internal/hub/u.go", "package hub\nimport _ \"github.com/charmbracelet/ultraviolet\"\n", "3"},
+		{"internal/widget/u.go", "package widget\nimport _ \"github.com/charmbracelet/ultraviolet/screen\"\n", "3"},
 		{"internal/fleet/f.go", "package fleet\nimport _ \"os/exec\"\n", "4"},
 		{"internal/pane/c.go", "package pane\n// #include <stdio.h>\nimport \"C\"\n", "5"},
 		{"internal/server/pty.go", "package server\nimport _ \"github.com/creack/pty\"\n", "5"},

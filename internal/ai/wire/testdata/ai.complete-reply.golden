@@ -1,0 +1,8 @@
+{
+  "t": "ok",
+  "id": 18,
+  "paths": [
+    "internal/ai/conv/",
+    "internal/ai/conv/conv.go"
+  ]
+}

@@ -12,15 +12,17 @@ import (
 )
 
 // The status bar, the last line of the screen: on the left the status of
-// the conversation (working, needs you, idle), the harness, the model and
-// its effort, which follow a switch of harness at once (sessionLook); on
-// the right the context gauge, the tokens, the cost where the harness
-// reports one (Claude Code), the messages queued, and the worktree or
-// directory. When the line is too narrow for all of them the
-// least important part goes first (the place, the effort, the tokens, the
-// cost, the model, the gauge, the harness), so the status and the count of
-// queued messages stay as long as anything does; what still does not fit
-// is cut with the ellipsis.
+// the conversation (working, needs you, idle), "compacting" while a
+// compaction was asked for or runs, the harness, the model and its
+// effort, which follow a switch of harness at once (sessionLook) and a
+// /model once the session reports it; on the right the context gauge, the
+// tokens, the cost where the harness reports one (Claude Code), the
+// messages queued (listed above the composer, queue.go), and the worktree
+// or directory. When the line is too narrow for all of them the least
+// important part goes first (the place, the effort, the tokens, the cost,
+// the model, the gauge, the harness, compacting), so the status and the
+// count of queued messages stay as long as anything does; what still does
+// not fit is cut with the ellipsis.
 
 // gaugeCells is the width of the context gauge.
 const gaugeCells = 8
@@ -38,8 +40,9 @@ type barPart struct {
 }
 
 // statusBar builds the status bar of s at width w; place names the
-// worktree or the directory.
-func statusBar(s *conv.State, place string, w int, st *styles) *widget.Element {
+// worktree or the directory, and compacting says that a compaction was
+// asked for or runs (compactState), which the bar says after the status.
+func statusBar(s *conv.State, place string, w int, compacting bool, st *styles) *widget.Element {
 	var parts []barPart
 	add := func(right bool, keep int, spans ...widget.Span) {
 		if len(spans) == 0 || spans[0].Text == "" {
@@ -49,6 +52,9 @@ func statusBar(s *conv.State, place string, w int, st *styles) *widget.Element {
 	}
 	glyph, word, style := statusLook(s.Status, st)
 	add(false, 9, widget.Span{Text: glyph + " " + word, Style: style})
+	if compacting {
+		add(false, 8, widget.Span{Text: ui.AI("status-compacting"), Style: st.accent})
+	}
 	h, model, effort := sessionLook(s)
 	add(false, 7, widget.Span{Text: ui.AI("harness", string(h)), Style: st.strong})
 	add(false, 5, widget.Span{Text: model, Style: st.ink})

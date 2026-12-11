@@ -1,0 +1,54 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Write a hello world.|
+ ▾ ✓ Write cmd/hello/main.go|
+     cmd/hello/main.go|
+     ── @@ -0,0 +1,8 @@ ──────────────────────────────────────────────────────|
+       1 + package main|
+       2 +|
+       3 + import "fmt"|
+       4 +|
+       5 + // main greets.|
+       6 + func main() {|
+       7 +     fmt.Println("hello")|
+       8 + }|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message. Enter sends it, shift+enter starts a new line.            │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5            ──────── 21% context · $0.42|
+styles
+2 3 1 p4
+2 5 5 bold
+3 5 17 bold
+4 5 73 p8
+5 5 4 p8
+5 9 9 p4
+6 5 4 p8
+6 9 2 p4
+7 5 4 p8
+7 9 8 p4
+7 18 5 bold
+8 5 4 p8
+8 9 2 p4
+9 5 4 p8
+9 9 2 p4
+9 11 15 p8
+10 5 4 p8
+10 9 6 p4
+10 16 4 bold
+11 5 4 p8
+11 9 2 p4
+11 19 7 bold
+11 27 7 bold
+12 5 4 p8
+12 9 2 p4
+21 2 1 p4
+23 10 11 bold
+23 51 2 p4

@@ -101,6 +101,21 @@ type entry struct {
 	since    time.Time // when the item was first seen running
 	el       *widget.Element
 	elVer    uint64 // the version el was built at
+	// out is the converted output of a command or a tool, and outPanel
+	// the panel it is shown in; diff is the diff view of a file_change.
+	// Each keeps what the reader scrolled across every build of el.
+	out      *outputView
+	outPanel *widget.Panel
+	diff     *diffView
+	// hits is the number of matches of the search (search.go) in the
+	// item, counted for the query of generation hitGen in the snapshot
+	// hitItem.
+	hits    int
+	hitGen  uint64
+	hitItem harness.Item
+	// images are the paths of the images the item shows (itemImages),
+	// each counted once in the store while the entry lives.
+	images []string
 }
 
 // transcript holds the entries of the items of a conversation and is the
@@ -121,11 +136,27 @@ type transcript struct {
 	entries map[string]*entry
 	omitted int // items dropped from the front of the state
 	segs    []conv.Segment
-	rows    []row // the rows of the scroll view, in order
+	turn    string // the turn that runs, "" when none does; a plan of it is live
+	rows    []row  // the rows of the scroll view, in order
 	vers    uint64
 	st      *styles
 	now     func() time.Time
 	frame   int // the spinner's frame
+
+	// The layout of the open cards' bodies, from the size of the view
+	// (setSize): whether diffs are drawn side by side, and the caps of the
+	// panels of diffs and of output.
+	side                 bool
+	diffRows, outputRows int
+
+	// mq is what the search marks, nil while none is open.
+	mq *markQuery
+
+	// imgs is the store of the images (image.go), shared with every
+	// transcript on the same terminal; imageRows is the most rows an
+	// image takes, a third of the view's height.
+	imgs      *imageStore
+	imageRows int
 }
 
 // row is one row of the transcript's scroll view: the line about the
@@ -144,8 +175,35 @@ const (
 	rowDivider
 )
 
-func newTranscript(st *styles, now func() time.Time) *transcript {
-	return &transcript{entries: map[string]*entry{}, st: st, now: now}
+func newTranscript(st *styles, now func() time.Time, imgs *imageStore) *transcript {
+	return &transcript{entries: map[string]*entry{}, st: st, now: now, diffRows: diffPanelRows, outputRows: outputPanelRows, imgs: imgs, imageRows: 1}
+}
+
+// setSize takes the size of the view: w the width of its main column, h
+// its height. When the layout of the cards' bodies changes with it (diffs
+// go side by side from sideBySideFrom columns; panels take at most a share
+// of the height), every open card is bumped, so it is built again for the
+// new layout; the scroll view lays the visible ones out first and keeps
+// the reader's anchor, a key and a line, as for any resize. A closed card
+// shows no body and keeps its version. The entries with images are bumped
+// when the most rows an image takes changes with the height.
+func (t *transcript) setSize(w, h int) {
+	if rows := max(h/imageRowsShare, 1); rows != t.imageRows {
+		t.imageRows = rows
+		t.bumpImages("")
+	}
+	side := w >= sideBySideFrom
+	diffRows := max(min(diffPanelRows, h/diffPanelShare), 1)
+	outputRows := max(min(outputPanelRows, h/outputPanelShare), 1)
+	if side == t.side && diffRows == t.diffRows && outputRows == t.outputRows {
+		return
+	}
+	t.side, t.diffRows, t.outputRows = side, diffRows, outputRows
+	for _, e := range t.entries {
+		if e.expanded {
+			t.bump(e)
+		}
+	}
 }
 
 // bump gives e a new version.
@@ -159,6 +217,16 @@ func (t *transcript) bump(e *entry) {
 func (t *transcript) sync(s *conv.State) {
 	t.items, t.omitted = s.Items, s.Omitted
 	t.segs = slices.Clone(s.Segments)
+	if s.Turn != t.turn {
+		// A plan of the turn that ended, or of the one that began, is
+		// drawn live or still now.
+		for _, e := range t.entries {
+			if e.item.Type == harness.ItemPlan && (e.item.Turn == t.turn || e.item.Turn == s.Turn) {
+				t.bump(e)
+			}
+		}
+		t.turn = s.Turn
+	}
 	t.layoutRows()
 	seen := make(map[string]bool, len(s.Items))
 	for _, it := range s.Items {
@@ -170,6 +238,7 @@ func (t *transcript) sync(s *conv.State) {
 			if e.md != nil {
 				e.md.close()
 			}
+			t.imgs.release(e.images)
 			delete(t.entries, id)
 		}
 	}
@@ -188,16 +257,22 @@ func (t *transcript) put(it harness.Item) *entry {
 		e.since = t.now()
 	}
 	e.item = it
+	if paths := itemImages(it); !slices.Equal(paths, e.images) {
+		t.imgs.retain(paths)
+		t.imgs.release(e.images)
+		e.images = slices.Clone(paths)
+	}
 	t.bump(e)
 	return e
 }
 
 // sameItem reports whether two snapshots of an item draw the same.
 func sameItem(a, b harness.Item) bool {
-	return a.State == b.State && a.Text == b.Text && a.Output == b.Output && a.Command == b.Command &&
+	return a.State == b.State && a.Text == b.Text && a.Output == b.Output && a.Command == b.Command && slices.Equal(a.ImagePaths, b.ImagePaths) &&
 		a.Input == b.Input && a.Result == b.Result && a.Err == b.Err && a.Duration == b.Duration &&
 		a.Tool == b.Tool && a.Query == b.Query && len(a.Files) == len(b.Files) && len(a.Steps) == len(b.Steps) &&
-		filesEqual(a.Files, b.Files) && stepsEqual(a.Steps, b.Steps) && a.Agent == b.Agent && exitEqual(a.ExitCode, b.ExitCode)
+		filesEqual(a.Files, b.Files) && stepsEqual(a.Steps, b.Steps) && a.Agent == b.Agent && exitEqual(a.ExitCode, b.ExitCode) &&
+		a.Trigger == b.Trigger && a.Before == b.Before
 }
 
 func filesEqual(a, b []harness.File) bool {
@@ -229,13 +304,18 @@ func (t *transcript) restyle(st *styles) {
 }
 
 // tick moves the spinner on and bumps the entries that animate: the cards
-// of running items, whose spinner and elapsed time change. It reports
-// whether any did.
+// of running items, whose spinner and elapsed time change, and the live
+// plans whose step in progress spins (planSpins). It reports whether any
+// did.
 func (t *transcript) tick() bool {
 	t.frame++
 	any := false
 	for _, e := range t.entries {
-		if e.item.State == harness.ItemRunning && isCard(e.item.Type) {
+		animates := e.item.State == harness.ItemRunning && isCard(e.item.Type)
+		if e.item.Type == harness.ItemPlan {
+			animates = t.planSpins(e.item)
+		}
+		if animates {
 			t.bump(e)
 			any = true
 		}
@@ -243,10 +323,25 @@ func (t *transcript) tick() bool {
 	return any
 }
 
-// running reports whether an item is running.
+// planLive reports whether a plan is live: its turn runs, or the plan
+// itself does (a plan whose turn the state does not name). The step in
+// progress of a live plan spins; once the turn has ended it keeps the
+// still working mark.
+func (t *transcript) planLive(it harness.Item) bool {
+	return it.State == harness.ItemRunning || it.Turn != "" && it.Turn == t.turn
+}
+
+// planSpins reports whether a plan has a spinner: it is live and has a
+// step in progress.
+func (t *transcript) planSpins(it harness.Item) bool {
+	return t.planLive(it) && slices.ContainsFunc(it.Steps, func(s harness.Step) bool { return s.Status == harness.StepInProgress })
+}
+
+// running reports whether an item is running, or a plan spins
+// (planSpins) after its item has ended while its turn goes on.
 func (t *transcript) running() bool {
 	for _, it := range t.items {
-		if it.State == harness.ItemRunning {
+		if it.State == harness.ItemRunning || it.Type == harness.ItemPlan && t.planSpins(it) {
 			return true
 		}
 	}
@@ -254,12 +349,14 @@ func (t *transcript) running() bool {
 }
 
 // close frees what the entries hold outside Go memory: the Docs of
-// streaming code blocks.
+// streaming code blocks; and it lets the store go of their images.
 func (t *transcript) close() {
 	for _, e := range t.entries {
 		if e.md != nil {
 			e.md.close()
 		}
+		t.imgs.release(e.images)
+		e.images = nil
 	}
 }
 
@@ -351,6 +448,13 @@ func (t *transcript) Element(i int) *widget.Element {
 	}
 	if e.el == nil || e.elVer != e.ver {
 		e.el = t.build(e)
+		if t.mq != nil {
+			var mirrors map[*widget.Element]bool
+			if e.diff != nil {
+				mirrors = e.diff.mirrors
+			}
+			e.el = t.mq.mark(it.ID, e.el, mirrors)
+		}
 		e.elVer = e.ver
 	}
 	e.el.Key, e.el.Version = it.ID, t.Version(i)
@@ -362,31 +466,69 @@ func (t *transcript) build(e *entry) *widget.Element {
 	it := e.item
 	switch it.Type {
 	case harness.ItemUser:
-		return t.userElement(it)
+		return t.userElement(e)
 	case harness.ItemAgent:
 		return t.agentElement(e)
 	case harness.ItemCompaction:
-		return t.dividerElement(ui.AI("compacted"))
+		return t.dividerElement(compactionLabel(it))
 	case harness.ItemPlan:
-		return t.planElement(it)
+		return t.planElement(e)
 	}
 	return t.cardElement(e)
 }
 
-// gutter is the column of the mark before a message: two cells.
+// gutter is the column of the mark before a row of a picker or a card:
+// two cells.
 func gutter(glyph string, st screen.Style) *widget.Element {
 	g := widget.Label(glyph, st)
 	g.W = widget.Fixed(2)
 	return g
 }
 
+// markCol is the column of the mark before a row of the transcript (a
+// message, a step of a plan, a card's header): two cells, the glyph in
+// style and the rest blanks of ground, the ground of the row. It is drawn,
+// not written as text, so a selection never takes it: a copy of a message
+// is its text alone, and a press on the mark selects from the start of the
+// row's text (widget's selection).
+func (st *styles) markCol(glyph string, style, ground screen.Style) *widget.Element {
+	gs := style
+	if gs.Bg.Kind == 0 {
+		gs.Bg = ground.Bg
+	}
+	if gs.Ul.Kind == 0 {
+		gs.Ul = ground.Ul
+	}
+	ground.Link = ""
+	return &widget.Element{
+		W:       widget.Fixed(2),
+		Measure: func(int) int { return 1 },
+		Draw: func(c *screen.Canvas) {
+			w, h := c.Size()
+			c.Fill(screen.Rect{W: w, H: h}, screen.Cell{S: " ", W: 1, Style: ground})
+			widget.DrawText(c, 0, 0, w, glyph, gs, st.mode2027)
+		},
+	}
+}
+
 // userElement is a message of the user: the prompt mark and the text as
-// it was typed, on the raised ground where the theme has one.
-func (t *transcript) userElement(it harness.Item) *widget.Element {
+// it was typed, then its images below it (image.go), on the raised ground
+// where the theme has one.
+func (t *transcript) userElement(e *entry) *widget.Element {
 	st := t.st
+	it := e.item
 	text := widget.Text(widget.Span{Text: strings.TrimRight(it.Text, "\n"), Style: st.ink})
 	text.W = widget.Fill(1)
-	row := widget.RowOf(gutter(st.theme.Glyph(ui.GlyphPrompt), st.muted), text)
+	if len(e.images) > 0 {
+		images := t.imageElements(e.images, st.userGround)
+		if strings.TrimSpace(it.Text) != "" {
+			images[0].Pad.Top = 1
+			images = append([]*widget.Element{text}, images...)
+		}
+		text = widget.Col(images...)
+		text.W = widget.Fill(1)
+	}
+	row := widget.RowOf(st.markCol(st.theme.Glyph(ui.GlyphPrompt), st.muted, st.userGround), text)
 	row.Style = st.userGround
 	row.Pad = widget.Insets{Top: 1}
 	return row
@@ -407,7 +549,7 @@ func (t *transcript) agentElement(e *entry) *widget.Element {
 	if e.item.State == harness.ItemRunning {
 		mark = st.muted
 	}
-	row := widget.RowOf(gutter(st.theme.Glyph(ui.GlyphWorking), mark), body)
+	row := widget.RowOf(st.markCol(st.theme.Glyph(ui.GlyphWorking), mark, screen.Style{}), body)
 	row.Pad = widget.Insets{Top: 1}
 	return row
 }
@@ -424,22 +566,69 @@ func (t *transcript) dividerElement(label string) *widget.Element {
 	return row
 }
 
-// planElement is a plan as a checklist: a tick for a step done, the
-// working mark for the step in progress, the idle mark for the others.
-func (t *transcript) planElement(it harness.Item) *widget.Element {
+// compactionLabel is the label of a compaction's divider: that it runs,
+// failed, was cut or was skipped (declined: a hook of the harness blocked
+// it), or, once done, that it happened, with what started it
+// and the tokens before when the harness said. The host's summary of a
+// switch of harness is a compaction item done without either, and keeps
+// the plain label.
+func compactionLabel(it harness.Item) string {
+	switch it.State {
+	case harness.ItemRunning:
+		return ui.AI("compacting")
+	case harness.ItemFailed:
+		return ui.AI("compact-failed")
+	case harness.ItemInterrupted:
+		return ui.AI("compact-interrupted")
+	case harness.ItemDeclined:
+		return ui.AI("compact-skipped")
+	}
+	return ui.AI("compacted-how", string(it.Trigger), strconv.FormatInt(it.Before, 10))
+}
+
+// planElement is a plan as a checklist that updates in place: its label,
+// the plan's text (codex's plan mode) or the explanation of the update as
+// markdown, then a row per step: a tick for a step done, the working mark
+// for the step in progress, which spins while the plan is live
+// (planLive), and the idle mark for the others. The step in progress says
+// what it does (its Active form) when the harness gave one. The element
+// keeps its key, the item's, so a plan above the view that grows leaves
+// the reader's anchor where it was.
+func (t *transcript) planElement(e *entry) *widget.Element {
 	st := t.st
+	it := e.item
 	col := widget.Col(widget.Label(ui.AI("plan"), st.strong))
+	if it.Text != "" {
+		if e.md == nil {
+			e.md = &mdDoc{}
+		}
+		e.md.update(it.Text, it.State != harness.ItemRunning)
+		body := widget.Col(e.md.mdElements(it.ID, st)...)
+		body.Gap = 1
+		body.Pad = widget.Insets{Bottom: 1}
+		col.Children = append(col.Children, body)
+	}
+	live := t.planLive(it)
 	for _, s := range it.Steps {
-		glyph, style := ui.GlyphIdle, st.muted
+		glyph, gstyle, tstyle, label := st.theme.Glyph(ui.GlyphIdle), st.muted, st.ink, s.Text
+		animating := false
 		switch s.Status {
 		case harness.StepCompleted:
-			glyph, style = ui.GlyphDone, st.accent
+			glyph, gstyle, tstyle = st.theme.Glyph(ui.GlyphDone), st.accent, st.muted
 		case harness.StepInProgress:
-			glyph, style = ui.GlyphWorking, st.warning
+			glyph, gstyle, tstyle = st.theme.Glyph(ui.GlyphWorking), st.warning, st.strong
+			if live {
+				glyph, gstyle, animating = st.theme.Glyph(spinner[t.frame%len(spinner)]), st.accent, true
+			}
+			if s.Active != "" {
+				label = s.Active
+			}
 		}
-		text := widget.Text(inline(s.Text, st.ink, st)...)
+		text := widget.Text(inline(label, tstyle, st)...)
 		text.W = widget.Fill(1)
-		col.Children = append(col.Children, widget.RowOf(gutter(st.theme.Glyph(glyph), style), text))
+		row := widget.RowOf(st.markCol(glyph, gstyle, screen.Style{}), text)
+		row.Animating = animating
+		col.Children = append(col.Children, row)
 	}
 	col.Pad = widget.Insets{Top: 1, Left: 2}
 	return col

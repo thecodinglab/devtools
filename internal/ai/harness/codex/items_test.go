@@ -1,8 +1,11 @@
 package codex
 
 import (
+	"context"
 	"encoding/json"
+	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -18,7 +21,7 @@ func TestEveryItemTypeMapsOneToOne(t *testing.T) {
 		want      harness.Item
 	}{
 		{"a user message with an image", `{"type":"userMessage","id":"u1","content":[{"type":"text","text":"look","text_elements":[]},{"type":"localImage","path":"/a.png"}]}`, true,
-			harness.Item{Type: harness.ItemUser, State: harness.ItemDone, Text: "look", Images: 1}},
+			harness.Item{Type: harness.ItemUser, State: harness.ItemDone, Text: "look", Images: 1, ImagePaths: []string{"/a.png"}}},
 		{"commentary", `{"type":"agentMessage","id":"m1","text":"working on it","phase":"commentary"}`, false,
 			harness.Item{Type: harness.ItemAgent, State: harness.ItemRunning, Text: "working on it", Phase: harness.PhaseCommentary}},
 		{"an answer of no phase", `{"type":"agentMessage","id":"m2","text":"hi","phase":null}`, true,
@@ -88,4 +91,194 @@ func TestDeltasAppendToTheirField(t *testing.T) {
 			t.Errorf("deltaField(%s) = %s, want %s", method, got, want)
 		}
 	}
+}
+
+// itemsOf returns the snapshots of the items of type tp among the events,
+// in their order.
+func itemsOf(evs []harness.Event, tp harness.ItemType) []harness.Item {
+	var out []harness.Item
+	for _, ev := range evs {
+		if ev.Item != nil && ev.Item.Type == tp {
+			out = append(out, *ev.Item)
+		}
+	}
+	return out
+}
+
+func TestTurnPlanUpdatedBecomesAPlanItemWithSteps(t *testing.T) {
+	evs := playScenario(t, filepath.Join("testdata", "plan-updated.ndjson"))
+	plans := itemsOf(evs, harness.ItemPlan)
+	if len(plans) != 3 {
+		t.Fatalf("the plan's snapshots: %+v, want two updates and the end", plans)
+	}
+	const turn = "00000000-0000-4000-8000-000000000008"
+	for _, p := range plans {
+		if p.ID != planID(turn) || p.Turn != turn {
+			t.Fatalf("a plan snapshot of another id or turn: %+v", p)
+		}
+	}
+	want := []harness.Step{
+		{Text: "Read the lexer", Status: harness.StepInProgress},
+		{Text: "Fix the tab handling", Status: harness.StepPending},
+		{Text: "Run the tests", Status: harness.StepPending},
+	}
+	if p := plans[0]; p.State != harness.ItemRunning || p.Text != "Read the lexer first, then fix how it takes tabs." || !reflect.DeepEqual(p.Steps, want) {
+		t.Fatalf("the first update: %+v", p)
+	}
+	want[0].Status, want[1].Status = harness.StepCompleted, harness.StepInProgress
+	if p := plans[1]; p.State != harness.ItemRunning || p.Text != "" || !reflect.DeepEqual(p.Steps, want) {
+		t.Fatalf("the second update, without an explanation: %+v", p)
+	}
+	// The plan ends with its turn, which ended well.
+	if p := plans[2]; p.State != harness.ItemDone || !reflect.DeepEqual(p.Steps, want) {
+		t.Fatalf("the plan at the turn's end: %+v", p)
+	}
+
+	t.Run("a turn that is interrupted leaves its plan interrupted", func(t *testing.T) {
+		s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+		s.start("plan", turnOne)
+		s.w.frame(turnStarted(turnOne),
+			`{"method":"turn/plan/updated","params":{"threadId":"`+threadID+`","turnId":"`+turnOne+`","explanation":null,"plan":[{"step":"Read","status":"inProgress"},{"step":"Write","status":"later"}]}}`,
+			turnCompletedNote(turnOne, "interrupted"))
+		evs := s.until("the end of the turn", endedTurn)
+		plans := itemsOf(evs, harness.ItemPlan)
+		if len(plans) != 2 || plans[1].State != harness.ItemInterrupted || plans[1].Steps[1].Status != harness.StepPending {
+			t.Fatalf("the plan of the interrupted turn: %+v", plans)
+		}
+		// An update for the turn that has ended joins no turn.
+		s.w.frame(`{"method":"turn/plan/updated","params":{"threadId":"` + threadID + `","turnId":"` + turnOne + `","explanation":null,"plan":[]}}`)
+		s.w.quiet(50*time.Millisecond, "a late plan update")
+		s.Close()
+		if evs := s.rest(); len(itemsOf(evs, harness.ItemPlan)) != 0 || slices.ContainsFunc(evs, func(ev harness.Event) bool { return ev.Turn != nil }) {
+			t.Fatalf("a late plan update made %s", eventsText(evs))
+		}
+	})
+}
+
+func TestAnIdleCompactGivesOneCompactionItem(t *testing.T) {
+	evs := playScenario(t, filepath.Join("testdata", "compact.ndjson"))
+	snaps := itemsOf(evs, harness.ItemCompaction)
+	if len(snaps) != 2 || snaps[0].ID != snaps[1].ID || snaps[0].State != harness.ItemRunning || snaps[1].State != harness.ItemDone {
+		t.Fatalf("the compaction's snapshots: %+v, want one item running, then done", snaps)
+	}
+	// The user asked for it, and the turn before took 26019 tokens.
+	if c := snaps[1]; c.Trigger != harness.CompactManual || c.Before != 26019 {
+		t.Fatalf("the compaction: %+v", c)
+	}
+
+	t.Run("thread/compacted before its item", func(t *testing.T) {
+		s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+		done := make(chan error, 1)
+		go func() { done <- s.Compact(context.Background()) }()
+		s.w.answer(s.w.expect(methodCompact), `{}`)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		item := `{"type":"contextCompaction","id":"cc-1"}`
+		s.w.frame(turnStarted(turnOne),
+			`{"method":"thread/compacted","params":{"threadId":"`+threadID+`","turnId":"`+turnOne+`"}}`,
+			itemNotification(noteItemStarted, turnOne, item),
+			itemNotification(noteItemCompleted, turnOne, item),
+			turnCompletedNote(turnOne, "completed"))
+		evs := s.until("the end of the turn", endedTurn)
+		snaps := itemsOf(evs, harness.ItemCompaction)
+		for _, c := range snaps {
+			if c.ID != compactedID(turnOne, 1) || c.State != harness.ItemDone || c.Trigger != harness.CompactManual {
+				t.Fatalf("the compaction's snapshots: %+v, want one item, done, manual", snaps)
+			}
+		}
+		if len(snaps) == 0 {
+			t.Fatal("no compaction item")
+		}
+	})
+
+	t.Run("two compactions of Codex's own in one turn", func(t *testing.T) {
+		s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+		s.start("a long task", turnOne)
+		compacted := `{"method":"thread/compacted","params":{"threadId":"` + threadID + `","turnId":"` + turnOne + `"}}`
+		s.w.frame(turnStarted(turnOne),
+			itemNotification(noteItemCompleted, turnOne, `{"type":"contextCompaction","id":"cc-1"}`), compacted,
+			compacted, itemNotification(noteItemCompleted, turnOne, `{"type":"contextCompaction","id":"cc-2"}`),
+			turnCompletedNote(turnOne, "completed"))
+		evs := s.until("the end of the turn", endedTurn)
+		ids := map[string]harness.CompactTrigger{}
+		for _, c := range itemsOf(evs, harness.ItemCompaction) {
+			ids[c.ID] = c.Trigger
+		}
+		want := map[string]harness.CompactTrigger{"cc-1": harness.CompactAuto, compactedID(turnOne, 2): harness.CompactAuto}
+		if !reflect.DeepEqual(ids, want) {
+			t.Fatalf("the compaction items: %v, want %v", ids, want)
+		}
+	})
+}
+
+// compactionTriggers returns the last trigger of every compaction item
+// among the events, by id.
+func compactionTriggers(evs []harness.Event) map[string]harness.CompactTrigger {
+	out := map[string]harness.CompactTrigger{}
+	for _, c := range itemsOf(evs, harness.ItemCompaction) {
+		out[c.ID] = c.Trigger
+	}
+	return out
+}
+
+func TestACompactAskedDuringATurnDoesNotClaimThatTurnsOwnCompaction(t *testing.T) {
+	compacted := func(turn, id string) []string {
+		return []string{
+			itemNotification(noteItemCompleted, turn, `{"type":"contextCompaction","id":"`+id+`"}`),
+			`{"method":"thread/compacted","params":{"threadId":"` + threadID + `","turnId":"` + turn + `"}}`,
+		}
+	}
+	// ask calls Compact and returns the request Codex got and the
+	// channel of Compact's error.
+	ask := func(s *session) (message, chan error) {
+		done := make(chan error, 1)
+		go func() { done <- s.Compact(context.Background()) }()
+		return s.w.expect(methodCompact), done
+	}
+
+	t.Run("a Compact Codex refuses", func(t *testing.T) {
+		s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+		s.start("a long task", turnOne)
+		s.w.frame(turnStarted(turnOne))
+		m, done := ask(s)
+		// The running turn compacts by itself before Codex answers.
+		s.w.frame(compacted(turnOne, "cc-1")...)
+		s.w.frame(`{"id":` + string(m.ID) + `,"error":{"code":-32600,"message":"a turn is running"}}`)
+		if err := <-done; err == nil {
+			t.Fatal("Compact did not fail")
+		}
+		s.w.frame(turnCompletedNote(turnOne, "completed"))
+		evs := s.until("the end of the turn", endedTurn)
+		s.start("go on", turnTwo)
+		s.w.frame(append([]string{turnStarted(turnTwo)}, append(compacted(turnTwo, "cc-2"), turnCompletedNote(turnTwo, "completed"))...)...)
+		evs = append(evs, s.until("the end of the second turn", endedTurn)...)
+		// The first was Codex's or the user's, which the driver cannot
+		// tell; the second came after the refusal, so it is Codex's.
+		want := map[string]harness.CompactTrigger{"cc-1": "", "cc-2": harness.CompactAuto}
+		if got := compactionTriggers(evs); !reflect.DeepEqual(got, want) {
+			t.Fatalf("the compactions: %v, want %v", got, want)
+		}
+	})
+
+	t.Run("a Compact Codex accepts and runs after the turn", func(t *testing.T) {
+		s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+		s.start("a long task", turnOne)
+		s.w.frame(turnStarted(turnOne))
+		m, done := ask(s)
+		s.w.frame(compacted(turnOne, "cc-1")...)
+		s.w.answer(m, `{}`)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		s.w.frame(turnCompletedNote(turnOne, "completed"))
+		evs := s.until("the end of the turn", endedTurn)
+		// Codex's own turn for the compaction asked for.
+		s.w.frame(append([]string{turnStarted(turnTwo)}, append(compacted(turnTwo, "cc-2"), turnCompletedNote(turnTwo, "completed"))...)...)
+		evs = append(evs, s.until("the end of the compaction's turn", endedTurn)...)
+		want := map[string]harness.CompactTrigger{"cc-1": "", "cc-2": harness.CompactManual}
+		if got := compactionTriggers(evs); !reflect.DeepEqual(got, want) {
+			t.Fatalf("the compactions: %v, want %v", got, want)
+		}
+	})
 }

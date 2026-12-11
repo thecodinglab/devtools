@@ -13,6 +13,7 @@
 //	<state>/ai/rate/<id>.json                  the times of a conversation's recent spawns, for its rate limit (spawn.go)
 //	<state>/ai/quota.lock                      the flock of the per-machine spawn quota (internal/ai/spawn)
 //	<state>/ai/log/<id>.log                    the output of a headless host (P3)
+//	<state>/ai/images/<16 hex>/<name>          an image a view took from the clipboard (images.go)
 //
 // The state directory is fixed once, by Resolve: DEVTOOLS_AI_STATE when it
 // is set to an absolute path, else proto.StateDir()/ai. The host passes it

@@ -1,0 +1,79 @@
+size 160x48 cursor 0,0 hidden
+|
+ › Write a parser for the config format.|
+|
+ ● Reading the format first.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+  ▸ steered Keep the old parser as a fallback.|
+  ○ queued  Then add tests for every error the parser reports, with the line and the column of each, and a table of the cases so that a new case is one line.|
+  ○ queued  Commit it.|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.                                                                                     │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
+ ● working · Claude Code · claude-opus-5-5 · high effort                           ──────── 21% context · 12.3k tokens · $0.42 · 2 queued · devtools/feature-ai|
+styles
+0 1 158 on #30323a
+1 1 1 #a6a8b0 on #30323a
+1 2 157 on #30323a
+3 1 1 #a6a8b0
+41 2 1 p4
+41 4 7 p4
+41 12 34 #a6a8b0
+42 2 1 #a6a8b0
+42 4 6 #a6a8b0
+42 12 145 #a6a8b0
+43 2 1 #a6a8b0
+43 4 6 #a6a8b0
+43 12 10 #a6a8b0
+44 0 160 #a6a8b0
+45 0 1 #a6a8b0
+45 2 1 p4
+45 4 70 #a6a8b0
+45 159 1 #a6a8b0
+46 0 160 #a6a8b0
+47 1 9 p4
+47 10 3 #a6a8b0
+47 13 11 bold #e6e7eb
+47 24 3 #a6a8b0
+47 42 14 #a6a8b0
+47 83 2 p4
+47 85 44 #a6a8b0
+47 129 8 #ec8a3f
+47 137 3 #a6a8b0
+47 140 19 p8

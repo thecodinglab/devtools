@@ -227,6 +227,124 @@ type progressFrame struct {
 	Elapsed         float64 `json:"elapsed_time_seconds"`
 }
 
+// apiRetryFrame is system/api_retry: a request to the model's API failed
+// with an error claude retries by itself after RetryDelayMS. Attempt is the
+// retry about to be made, from 1, of at most MaxRetries; ErrorStatus is
+// the HTTP status, null for a connection error without a response; Error
+// is claude's category of the failure ("rate_limit" and the like), a
+// string in the bundle's own frames and taken as any JSON here. The shape
+// is the SDK schema of the 2.1.336 bundle; no retry happened in P0, so it
+// is provisional.
+type apiRetryFrame struct {
+	Attempt      int             `json:"attempt"`
+	MaxRetries   int             `json:"max_retries"`
+	RetryDelayMS int64           `json:"retry_delay_ms"`
+	ErrorStatus  *int            `json:"error_status"`
+	Error        json.RawMessage `json:"error"`
+}
+
+// text returns what the notice of a retry says: the error's category and
+// the HTTP status, when claude gave them.
+func (f apiRetryFrame) text() string {
+	var parts []string
+	if e := contentText(f.Error); e != "" {
+		parts = append(parts, e)
+	}
+	if f.ErrorStatus != nil {
+		parts = append(parts, fmt.Sprintf("HTTP %d", *f.ErrorStatus))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// statusFrame is system/status: what claude is doing between messages.
+// Status is "requesting", "compacting" or null; the driver reads only the
+// compaction: "compacting" comes when one starts, and again every 30 s
+// while it runs, and the status after it carries CompactResult, "success"
+// or "failed", with CompactError on a failure. The shape is the SDK schema
+// of the 2.1.336 bundle; no compaction was recorded in P0, so it is
+// provisional.
+type statusFrame struct {
+	UUID          string  `json:"uuid"`
+	Status        *string `json:"status"`
+	CompactResult string  `json:"compact_result"`
+	CompactError  string  `json:"compact_error"`
+}
+
+// compactBoundaryFrame is system/compact_boundary: claude has compacted
+// its context, and the messages before the boundary are now a summary.
+// CompactMetadata.Trigger is "manual" (/compact) or "auto", PreTokens the
+// tokens of the context before it. The bundle's SDK schema of 2.1.336
+// requires both and adds optional fields the driver does not read
+// (post_tokens, duration_ms and others); P0 recorded no compaction, so the
+// shape is provisional.
+type compactBoundaryFrame struct {
+	UUID            string `json:"uuid"`
+	CompactMetadata struct {
+		Trigger   string `json:"trigger"`
+		PreTokens int64  `json:"pre_tokens"`
+	} `json:"compact_metadata"`
+}
+
+// todoInput is the input of TodoWrite: the whole todo list as it stands
+// after the call, each entry with its imperative form (Content), its
+// status (pending, in_progress, completed) and its present continuous
+// form (ActiveForm), which claude shows while the entry is in progress.
+// The shape is the tool's schema in the 2.1.336 bundle; P0 recorded no
+// TodoWrite, so it is provisional.
+type todoInput struct {
+	Todos []struct {
+		Content    string `json:"content"`
+		Status     string `json:"status"`
+		ActiveForm string `json:"activeForm"`
+	} `json:"todos"`
+}
+
+// taskInput is the input of TaskCreate and TaskUpdate, the task tools
+// that claude 2.1.336 offers instead of TodoWrite unless
+// CLAUDE_CODE_ENABLE_TASKS is false. TaskCreate{subject, description,
+// activeForm, metadata} adds one task, pending, whose id only its result
+// gives; TaskUpdate{taskId, subject, description, activeForm, status,
+// owner, addBlocks, addBlockedBy, metadata} changes one, and its status
+// "deleted" removes it. The driver reads the fields a checklist shows. The
+// shapes are the tools' schemas in the 2.1.336 bundle; P0 recorded no
+// task tool, so they are provisional.
+type taskInput struct {
+	Subject    *string `json:"subject"`
+	ActiveForm *string `json:"activeForm"`
+	TaskID     string  `json:"taskId"`
+	Status     *string `json:"status"`
+}
+
+// taskResult is the tool_use_result of TaskCreate, {task:{id, subject,
+// description}}, and of TaskUpdate, {success, taskId, updatedFields,
+// error, statusChange}. A TaskUpdate claude could not apply (no such
+// task, a TaskCompleted hook that blocked it) is no error result: its
+// success is false, and its text is the error. Provisional, as taskInput.
+type taskResult struct {
+	Task *struct {
+		ID string `json:"id"`
+	} `json:"task"`
+	Success *bool `json:"success"`
+}
+
+// fileSuggestions is the answer to file_suggestions{query}: the paths
+// claude's @ typeahead offers for the query, ranked best first, each
+// relative to Cwd or absolute (a file under claude's config directory),
+// a directory ending in a separator. Cwd is the directory the index was
+// built for, as claude spells it (/private/tmp for a /tmp); older versions
+// leave it out. Score is optional in the schema, and claude's print mode
+// leaves it out, so the order of the list is the ranking. While claude
+// still builds its index the list is empty. The shape is the SDK schema
+// of the 2.1.336 bundle, and a recording of 2.1.336 without a model turn
+// (testdata/file-suggestions.ndjson) bore it out for relative paths; an
+// absolute path was not seen.
+type fileSuggestions struct {
+	Suggestions []struct {
+		Path string `json:"path"`
+	} `json:"suggestions"`
+	Cwd string `json:"cwd"`
+}
+
 // controlRequestFrame is a request claude sends the driver.
 type controlRequestFrame struct {
 	RequestID string         `json:"request_id"`
@@ -285,14 +403,10 @@ type cancelFrame struct {
 
 // initResponse is the answer to initialize.
 type initResponse struct {
-	Version  string `json:"claude_code_version"`
-	Pid      int    `json:"pid"`
-	Commands []struct {
-		Name         string `json:"name"`
-		Description  string `json:"description"`
-		ArgumentHint string `json:"argumentHint"`
-	} `json:"commands"`
-	Models []struct {
+	Version  string         `json:"claude_code_version"`
+	Pid      int            `json:"pid"`
+	Commands []commandFrame `json:"commands"`
+	Models   []struct {
 		Value   string   `json:"value"`
 		Efforts []string `json:"supportedEffortLevels"`
 	} `json:"models"`
@@ -335,12 +449,36 @@ func (r initResponse) models() []harness.Model {
 	return ms
 }
 
-func (r initResponse) commands() []harness.Command {
+func (r initResponse) commands() []harness.Command { return toCommands(r.Commands) }
+
+// commandFrame is one of claude's slash commands, as the answer to
+// initialize and system/commands_changed list them. They carry more
+// (aliases, builtin, descriptionEnding) that the driver does not read.
+type commandFrame struct {
+	Name         string `json:"name"`
+	Description  string `json:"description"`
+	ArgumentHint string `json:"argumentHint"`
+}
+
+// commandsChangedFrame is system/commands_changed: claude's whole list of
+// slash commands anew, not a change to the last one. Claude Code 2.1.336
+// sends it with the first message, after the answer to initialize, with
+// the commands the MCP servers added since (P0 recorded 48 commands in the
+// answer and 54 in the frame, the six new ones prompts of an MCP server).
+type commandsChangedFrame struct {
+	Commands []commandFrame `json:"commands"`
+}
+
+// toCommands turns claude's commands into the harness's, cut to the
+// bounds of harness.CutCommands: the list goes into the session's info,
+// which every snapshot carries, and a list of any size claude sends within
+// a line must not make the snapshot too large for the wire.
+func toCommands(fs []commandFrame) []harness.Command {
 	var cs []harness.Command
-	for _, c := range r.Commands {
+	for _, c := range fs[:min(len(fs), harness.MaxCommands)] {
 		cs = append(cs, harness.Command{Name: c.Name, Description: c.Description, Args: c.ArgumentHint})
 	}
-	return cs
+	return harness.CutCommands(cs)
 }
 
 // The frames the driver writes.

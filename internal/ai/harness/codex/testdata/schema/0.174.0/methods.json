@@ -4,6 +4,7 @@
   },
   "ClientRequest.json": {
     "account/read": "GetAccountParams",
+    "fuzzyFileSearch": "FuzzyFileSearchParams",
     "initialize": "InitializeParams",
     "model/list": "ModelListParams",
     "thread/compact/start": "ThreadCompactStartParams",
@@ -33,6 +34,7 @@
     "mcpServer/startupStatus/updated": "McpServerStatusUpdatedNotification",
     "remoteControl/status/changed": "RemoteControlStatusChangedNotification",
     "serverRequest/resolved": "ServerRequestResolvedNotification",
+    "thread/compacted": "ContextCompactedNotification",
     "thread/goal/cleared": "ThreadGoalClearedNotification",
     "thread/readState/changed": "ThreadReadStateChangedNotification",
     "thread/settings/updated": "ThreadSettingsUpdatedNotification",
@@ -42,6 +44,7 @@
     "turn/completed": "TurnCompletedNotification",
     "turn/diff/updated": "TurnDiffUpdatedNotification",
     "turn/moderationMetadata": "TurnModerationMetadataNotification",
+    "turn/plan/updated": "TurnPlanUpdatedNotification",
     "turn/started": "TurnStartedNotification",
     "warning": "WarningNotification"
   },

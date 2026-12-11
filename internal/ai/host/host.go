@@ -387,8 +387,10 @@ type Host struct {
 	seq       uint64
 	subs      map[*conv.Sub]struct{}
 	running   map[string]bool
-	awaitTurn bool       // a message was sent with nothing running; its turn has not started
+	awaitTurn bool       // a message or a command was sent with nothing running; its turn has not started
 	inflight  int        // calls of Send in progress
+	controls  int        // control calls in progress (local.control); a switch waits for them as for inflight
+	started   uint64     // the turn starts folded in, which only grows: a control call tells a start meanwhile (endControl)
 	taken     []takenMsg // the messages a switch took back from the outgoing driver, for the next (switch.go)
 	recent    []harness.TurnRef
 	turns     *ledger // what became of the turn of every ref (turns.go)
@@ -396,6 +398,14 @@ type Host struct {
 	logFull   bool
 	idleWait  chan struct{} // closed and cleared when the status changes, for a switch that waits
 	hidden    bool          // a switch's hidden summary turn runs: the machine is kept awake (keepAwake)
+
+	// The bytes of images the host holds for messages, owned by the owner
+	// goroutine too (images.go, reserveImages): sendingImages those of the calls of Send in
+	// progress, queuedImages those of the queued messages that hold
+	// images, by their ref in st.Queue. imageMax bounds the two together.
+	sendingImages int64
+	queuedImages  map[harness.TurnRef]int64
+	imageMax      int64
 
 	mu    sync.Mutex
 	final *conv.State // the last state, once the owner has ended
@@ -441,6 +451,7 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		subs:        map[*conv.Sub]struct{}{},
 		running:     map[string]bool{},
 		turns:       newLedger(),
+		imageMax:    queuedImageMax,
 		stopping:    make(chan struct{}),
 		done:        make(chan struct{}),
 		summaryWait: o.SummaryWait,
@@ -656,7 +667,11 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		for at < len(entries) && entries[at].Segment < i {
 			at++
 		}
-		h.st.AddSegment(conv.Segment{Harness: sg.Harness, Model: sg.Model, AtItem: at})
+		cs := conv.Segment{Harness: sg.Harness, Model: sg.Model, AtItem: at}
+		if sg.Took != "" {
+			cs.Model, cs.Reported = sg.Took, true
+		}
+		h.st.AddSegment(cs)
 	}
 	if h.items, err = h.dir.OpenItemLog(h.id); err != nil {
 		h.logf("the item log of %s: %v", h.id, err)
@@ -1203,6 +1218,7 @@ func (h *Host) apply(l *live, ev harness.Event) {
 	case ev.Turn != nil && ev.Turn.Phase == harness.TurnStarted:
 		h.running[ev.Turn.ID] = true
 		h.awaitTurn = false
+		h.started++
 		h.seen(ev.Turn.Ref)
 		h.dequeue(ev.Turn.Ref)
 	case ev.Turn != nil:
@@ -1231,15 +1247,20 @@ func (h *Host) apply(l *live, ev harness.Event) {
 	h.updateStatus()
 }
 
-// noteSession writes what a Session event of l says into l's segment.
+// noteSession writes what a Session event of l says into l's segment: the
+// session's id and model, and the first model it reports as the one that
+// took over (store.Segment.Took).
 func (h *Host) noteSession(l *live, info harness.SessionInfo) {
 	seg := &h.rec.Segments[l.seg]
-	if info.ID != "" && info.ID != seg.HarnessSession || info.Model != "" && info.Model != seg.Model {
+	if info.ID != "" && info.ID != seg.HarnessSession || info.Model != "" && (info.Model != seg.Model || seg.Took == "") {
 		if info.ID != "" {
 			seg.HarnessSession = info.ID
 		}
 		if info.Model != "" {
 			seg.Model = info.Model
+			if seg.Took == "" {
+				seg.Took = info.Model
+			}
 		}
 		h.writeRecord()
 	}
@@ -1299,6 +1320,7 @@ func (h *Host) sent(ref harness.TurnRef, in harness.Input, wasIdle bool) {
 		h.awaitTurn = true
 	case in.Delivery == harness.Queue:
 		h.st.Queue = append(h.st.Queue, conv.Queued{Ref: ref, Text: in.Text})
+		h.noteQueuedImages(ref, in)
 		h.emitQueue()
 	}
 }
@@ -1554,7 +1576,9 @@ func (h *Host) install(l *live, seg int) {
 	h.cur = l
 	info := l.session().Info()
 	h.st.Harness = l.name
-	h.st.Session = info
+	// The session's model, when its start reported one, is also the one
+	// that took over in its segment.
+	h.st.Apply(harness.Event{Session: &info})
 	h.mu.Lock()
 	h.harness, h.curLive = l.name, l
 	h.mu.Unlock()

@@ -1,0 +1,38 @@
+size 20x16 cursor 0,0 hidden
+Wrapping follows the|
+width of every|
+grapheme cluster, so|
+a line never spills|
+over its box; see|
+the docs for the|
+details of 日本語|
+text.|
+|
+  An indented|
+  block on a|
+  raised ground|
+  keeps its|
+  padding on every|
+  line it wraps|
+  to.|
+styles
+0 0 2 bold
+0 2 7 bold reverse
+0 9 11 reverse
+1 0 14 reverse
+2 0 20 reverse
+3 0 19 reverse
+4 0 14 reverse
+4 14 3 underline reverse
+5 0 8 underline reverse
+5 8 8 reverse
+6 0 17 reverse
+7 0 5 reverse
+9 2 11 reverse
+10 2 10 reverse
+11 2 13 reverse
+12 2 9 reverse
+13 2 16 reverse
+14 2 9 reverse
+14 11 4 p3
+15 2 3 p3

@@ -1,12 +1,14 @@
 package codex
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,8 +75,19 @@ type Session struct {
 	statusText string
 	started    bool        // the Session event is out; a Status before it waits for it
 	total      tokenCounts // the thread's token total as last reported
-	lastDiff   TurnDiff
-	injected   map[string]bool // the names of the servers of Options.MCP
+	ctxUsed    int64       // the tokens the last request took of the context, 0 before any
+	// compactAsks holds the Compacts whose compaction has no turn yet,
+	// oldest first: sent, and not refused. Codex runs a compaction asked
+	// for as a turn of its own and answers thread/compact/start with no
+	// turn id, so the driver ties an ask to the first turn it did not
+	// start itself that begins after it (beginTurn), whichever of that
+	// turn and the answer comes first. An ask Codex accepted is dropped
+	// once a turn of the driver's begins instead. While one waits, a
+	// compaction in any other turn may be the user's or Codex's own, and
+	// its trigger is left unknown (compactFacts).
+	compactAsks []*compactAsk
+	lastDiff    TurnDiff
+	injected    map[string]bool // the names of the servers of Options.MCP
 	// catchUp is the rendered catch-up block that goes before the text of
 	// the first turn/start, "" once one is written or when there is none.
 	// A turn/start Codex refuses gives it back, so the next message
@@ -106,8 +119,8 @@ const (
 	// unexpectedly: with an exit other than 0, or while a turn ran and the
 	// driver had not closed its stdin.
 	NoticeExited = "exited"
-	// NoticeError carries an error notification of Codex's: a warning
-	// when Codex retries, an error otherwise.
+	// NoticeError carries an error notification of Codex's after which
+	// the turn fails. One with willRetry is a harness.NoticeRetry instead.
 	NoticeError = "error"
 	// NoticeSystemError is a thread whose status became systemError.
 	NoticeSystemError = "system_error"
@@ -134,7 +147,25 @@ type turn struct {
 	// without the block. Another message steered into the turn, or a later
 	// turn, keeps its text whole even when the user pasted the block.
 	carried, carriedItem string
+
+	// A compaction comes as a contextCompaction item and as a
+	// thread/compacted notification, which 0.174.0 still sends; the turn
+	// shows it once. compactItems and compactNotes count the two of them;
+	// a notification that comes before its item makes the item itself, and
+	// orphans holds the ids of such items, which the next new
+	// contextCompaction item takes over: alias maps Codex's id of that
+	// item to the id it took.
+	compactItems, compactNotes int
+	orphans                    []string
+	alias                      map[string]string
+	// manual is set for the turn a Compact of the driver's runs as: its
+	// compactions are the user's.
+	manual bool
 }
+
+// compactAsk is one Compact whose compaction turn has not begun; accepted
+// is set once Codex has answered it without an error. mu guards it.
+type compactAsk struct{ accepted bool }
 
 // starting is a turn/start the driver has written whose turn has not
 // begun: ref is the ref Send returned for its message ("" when Send
@@ -557,17 +588,32 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		} else if s.lastDiff.Turn == n.TurnID {
 			s.lastDiff.Diff = n.Diff
 		}
+	case notePlanUpdated:
+		var n planUpdatedNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		s.resumed()
+		s.onPlan(n)
+	case noteCompacted:
+		var n compactedNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		s.onCompacted(n)
 	case noteItemStarted, noteItemCompleted:
 		var n itemNote
 		if err := decode(&n); err != nil {
 			return true, err
 		}
+		s.resumed()
 		s.onItem(n, m.Method == noteItemCompleted)
 	case noteAgentDelta, notePlanDelta, noteCommandDelta, noteFileChangeDelta, noteReasoningDelta, noteSummaryDelta:
 		var n deltaNote
 		if err := decode(&n); err != nil {
 			return true, err
 		}
+		s.resumed()
 		s.delta(n.ItemID, deltaField(m.Method), n.Delta)
 	case noteTokenUsage:
 		var n tokenUsageNote
@@ -595,7 +641,11 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		}
 		if n.WillRetry {
 			s.setStatus(harness.StatusRetrying, noteError)
-			s.notice(harness.NoticeWarn, NoticeError, text)
+			attempt, of := retryNumbers(n.Error.Message)
+			s.emit(harness.Event{Notice: &harness.Notice{
+				Level: harness.NoticeWarn, Code: harness.NoticeRetry, Text: noticeCut(text),
+				Attempt: attempt, MaxRetries: of,
+			}})
 		} else {
 			s.notice(harness.NoticeError, NoticeError, text)
 		}
@@ -609,6 +659,34 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		return false, nil
 	}
 	return true, nil
+}
+
+// retryNumbers reads the numbers of a retry from the message of an error
+// notification with willRetry: Codex 0.174.0 words it "Reconnecting...
+// <retry>/<max>" (its binary holds "Reconnecting... ", and the notification
+// carries no numbers of its own). The wording is not part of the schema
+// and no retry was recorded in P0, so it is provisional: a message without
+// two positive numbers around a / after "Reconnecting..." gives 0, 0, and
+// the notice goes out without them.
+func retryNumbers(msg string) (attempt, of int) {
+	_, rest, ok := strings.Cut(msg, "Reconnecting...")
+	if !ok {
+		return 0, 0
+	}
+	rest = strings.TrimSpace(rest)
+	if i := strings.IndexFunc(rest, func(r rune) bool { return r != '/' && (r < '0' || r > '9') }); i >= 0 {
+		rest = rest[:i]
+	}
+	a, b, ok := strings.Cut(rest, "/")
+	if !ok {
+		return 0, 0
+	}
+	n, err1 := strconv.Atoi(a)
+	m, err2 := strconv.Atoi(b)
+	if err1 != nil || err2 != nil || n <= 0 || m <= 0 {
+		return 0, 0
+	}
+	return n, m
 }
 
 // onMCPStatus emits a warning notice of code NoticeMCPFailed when a server
@@ -678,6 +756,16 @@ func (s *Session) onStatus(st threadStatus) {
 	}
 }
 
+// resumed takes the status from retrying back to working once Codex
+// streams the turn again after a retry it announced: the thread stays
+// active throughout, so no thread/status/changed is to be expected for it
+// (provisional, as no retry was recorded). mu is held.
+func (s *Session) resumed() {
+	if s.status == harness.StatusRetrying {
+		s.setStatus(harness.StatusWorking, "active")
+	}
+}
+
 // setStatus emits a Status when the state changes. Before the Session
 // event, which a resume's first thread/status/changed precedes, the state
 // is only kept, and emitted after the Session event.
@@ -698,6 +786,7 @@ func (s *Session) setStatus(state harness.StatusState, text string) {
 // one before the Session event only sets the total.
 func (s *Session) onTokenUsage(u tokenUsage) {
 	s.total = u.Total
+	s.ctxUsed = u.Last.Total
 	if !s.started {
 		return
 	}
@@ -727,6 +816,7 @@ func (s *Session) beginTurn(id string) *turn {
 		s.endTurn(t, harness.TurnInterrupted, "", 0)
 	}
 	ref, interrupt, carried := "", false, ""
+	started := s.starting != nil
 	if st := s.starting; st != nil {
 		ref, interrupt, carried = st.ref, st.interrupt, st.carried
 		if ref == "" {
@@ -735,6 +825,7 @@ func (s *Session) beginTurn(id string) *turn {
 		s.starting = nil
 	}
 	t := &turn{id: id, ref: ref, base: s.total, carried: carried}
+	s.claimCompact(t, started)
 	s.cur = t
 	s.emit(harness.Event{Turn: &harness.Turn{ID: id, Ref: harness.TurnRef(ref), Phase: harness.TurnStarted}})
 	if interrupt {
@@ -784,6 +875,13 @@ func (s *Session) onTurnCompleted(e turnEntry) {
 // leaves without item/completed (P0), and the requests of the turn, and
 // emits its end. mu is held.
 func (s *Session) endTurn(t *turn, status harness.TurnStatus, errText string, d time.Duration) {
+	// The plan of turn/plan/updated has no end of its own: it is done
+	// with a turn that ended well, and interrupted with any other.
+	if it, ok := t.items.Get(planID(t.id)); ok && status == harness.TurnOK && it.State == harness.ItemRunning {
+		it.State = harness.ItemDone
+		t.items.Put(it)
+		s.emitItem(it)
+	}
 	for _, it := range t.items.EndTurn() {
 		s.emitItem(it)
 	}
@@ -1140,8 +1238,12 @@ func (s *Session) Answer(ctx context.Context, requestID string, a harness.Answer
 
 // SetModel sets the model and the effort of the next turns: turn/start
 // carries both, and Codex keeps them for the turns after (schema of
-// 0.174.0), so nothing is written now. "" keeps the current value.
+// 0.174.0), so nothing is written now. "" keeps the current value. A ctx
+// that has ended already changes nothing.
 func (s *Session) SetModel(ctx context.Context, model, effort string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ended {
@@ -1164,12 +1266,57 @@ func (s *Session) SetModel(ctx context.Context, model, effort string) error {
 // Compact asks Codex to compact the thread with thread/compact/start
 // (provisional: in 0.174.0's schema, not exercised in P0); the compaction
 // arrives as a contextCompaction item.
+//
+// The compaction of the turn Codex runs for it is the user's: its item
+// has the trigger manual (claimCompact). Codex 0.174.0 runs it as a turn
+// of its own (provisional: no compaction was recorded). Codex's answer,
+// which runs with mu held, refuses or accepts the ask even after a caller
+// that gave up.
 func (s *Session) Compact(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ask := &compactAsk{}
 	s.mu.Lock()
 	thread := s.info.ID
+	s.compactAsks = append(s.compactAsks, ask)
 	s.mu.Unlock()
-	_, err := s.callWait(ctx, methodCompact, compactParams{ThreadID: thread}, nil)
+	_, err := s.callWait(ctx, methodCompact, compactParams{ThreadID: thread}, func(_ json.RawMessage, err error) {
+		if err != nil {
+			s.dropCompact(ask)
+		} else {
+			ask.accepted = true
+		}
+	})
+	// A caller that gave up leaves the ask to Codex's answer; a call that
+	// was never written, or failed to be, has none to wait for.
+	if err != nil && (ctx.Err() == nil || !errors.Is(err, ctx.Err())) {
+		s.mu.Lock()
+		s.dropCompact(ask)
+		s.mu.Unlock()
+	}
 	return err
+}
+
+// dropCompact forgets an ask, if it still waits. mu is held.
+func (s *Session) dropCompact(ask *compactAsk) {
+	s.compactAsks = slices.DeleteFunc(s.compactAsks, func(a *compactAsk) bool { return a == ask })
+}
+
+// claimCompact ties the oldest waiting ask to t when t is a turn the
+// driver did not start (started is false): Codex runs a compaction asked
+// for as such a turn. A turn of the driver's instead drops the asks Codex
+// has accepted, which evidently did not run as a turn before it; those not
+// answered yet wait on. mu is held.
+func (s *Session) claimCompact(t *turn, started bool) {
+	if !started {
+		if len(s.compactAsks) > 0 {
+			t.manual = true
+			s.compactAsks = s.compactAsks[1:]
+		}
+		return
+	}
+	s.compactAsks = slices.DeleteFunc(s.compactAsks, func(a *compactAsk) bool { return a.accepted })
 }
 
 // Command is not served: the app-server has no slash commands; what the
@@ -1179,10 +1326,50 @@ func (s *Session) Command(ctx context.Context, name, args string) error {
 	return fmt.Errorf("codex: running /%s: %w", name, errors.ErrUnsupported)
 }
 
-// Complete is not served in P1: the app-server's fuzzyFileSearch was not
-// exercised in P0.
+// Complete asks Codex for the files an @ mention of prefix may complete to,
+// with fuzzyFileSearch{query, roots: [cwd], cancellationToken: null}, and
+// returns them relative to the cwd (harness.CompletionPath), a directory
+// ending in /, best score first and in Codex's order among equal scores.
+// The one root is always the session's cwd, the thread's as thread/start
+// or thread/resume answered it, else Options.Cwd, and never another
+// directory; a session without a cwd completes nothing and says so. A
+// match outside the cwd is left out. A JSON-RPC error is Complete's error,
+// an *RPCError. fuzzyFileSearch belongs to the experimental API, which
+// initialize opts into; it is in 0.174.0's schema and was recorded with
+// 0.174.0 after P0 (testdata/fuzzy-file-search.ndjson).
+//
+// No search carries a cancellation token. Codex answers a search still
+// running when another with its token arrives with no files at all, a
+// success; every view of a session calls Complete, so a token shared by
+// the session's searches let one view's search empty another's. With
+// 0.174.0, six searches sent at once with one token gave one answer with
+// its matches and five empty ones; with no token, or one token each, all
+// six had their matches. A search whose prefix is stale meanwhile runs to
+// its end, and its caller, which has stopped waiting, drops it. A ctx that
+// has ended already sends nothing (callWait).
 func (s *Session) Complete(ctx context.Context, prefix string) ([]string, error) {
-	return nil, fmt.Errorf("codex: completing files: %w", errors.ErrUnsupported)
+	s.mu.Lock()
+	cwd := s.info.Cwd
+	s.mu.Unlock()
+	if cwd == "" {
+		return nil, errors.New("codex: completing files needs the session's cwd, and it has none")
+	}
+	raw, err := s.callWait(ctx, methodFuzzySearch, fuzzySearchParams{Query: prefix, Roots: []string{cwd}}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var r fuzzySearchResponse
+	if err := json.Unmarshal(raw, &r); err != nil {
+		return nil, fmt.Errorf("codex: the answer to %s: %w", methodFuzzySearch, err)
+	}
+	slices.SortStableFunc(r.Files, func(a, b fuzzyMatch) int { return cmp.Compare(b.Score, a.Score) })
+	paths := make([]string, 0, len(r.Files))
+	for _, f := range r.Files {
+		if p, ok := harness.CompletionPath(cwd, f.Root, f.Path, f.MatchType == "directory"); ok {
+			paths = append(paths, p)
+		}
+	}
+	return paths, nil
 }
 
 // Close ends the session: stdin is closed after the lines already queued,

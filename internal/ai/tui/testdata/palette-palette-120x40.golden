@@ -1,0 +1,60 @@
+size 120x40 cursor 0,0 hidden
+|
+ › Why does the parser test fail?|
+|
+ ● The test feeds a tab where the lexer expects spaces.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│  /harness          [claude|codex] [model] Switch to another harness, or choose one and its model │|
+│  /model            [model] [effort] Set the model and the effort of the next turns               │|
+│  /compact          Compact the conversation's context                                            │|
+│▌ /resume           Resume another conversation                                                   │|
+│  /clear            [name] Start a new session with empty context                                 │|
+│  /review           Review a pull request                                                         │|
+│  /deploy           <env> Deploy the app to an environment                                        │|
+│  /rea:trace (MCP)  Trace a call through the binary                                               │|
+│  up and down choose, enter takes, esc closes                                                     │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯|
+╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
+│ › /                                                                                                                  │|
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5 · high effort ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+styles
+3 1 1 p4
+26 1 1 p4
+26 21 23 p4
+27 1 1 p4
+27 21 17 p4
+28 1 1 p4
+29 1 1 p4
+29 3 7 bold
+30 1 1 p4
+30 21 7 p4
+31 1 1 p4
+32 1 1 p4
+32 21 6 p4
+33 1 1 p4
+37 2 1 p4
+39 10 11 bold
+39 54 2 p4
+39 100 19 p8

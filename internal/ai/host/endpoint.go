@@ -195,16 +195,17 @@ type peer struct {
 	calls   sync.WaitGroup
 	running atomic.Int32
 
-	// sends holds the ai.send requests that wait for the sender, which
-	// delivers them one at a time, in the order they came, off the read
-	// loop: a message waits in the host for a switch to end, and the switch
-	// may wait for an answer or an interrupt that this connection sends
-	// after it. It holds at most wire.MaxQueuedSends - 1 besides the one
-	// delivered; nil until the first ai.send. Only handle sends on it.
-	sends chan queuedSend
+	// sends holds the ai.send requests and the control calls (ai.model,
+	// ai.compact, ai.command, ai.complete) that wait for the sender, which
+	// runs them one at a time, in the order they came, off the read loop:
+	// either waits in the host for a switch to end, and the switch may wait
+	// for an answer or an interrupt that this connection sends after it. It
+	// holds at most wire.MaxQueuedSends - 1 besides the one that runs; nil
+	// until the first of them. Only handle sends on it.
+	sends chan queuedCall
 
-	// cancels holds the cancel of each ai.send and ai.switch that waits
-	// or runs, by its request id, for ai.cancel.
+	// cancels holds the cancel of each ai.send, control call and ai.switch
+	// that waits or runs, by its request id, for ai.cancel.
 	cmu     sync.Mutex
 	cancels map[uint64]context.CancelFunc
 
@@ -222,16 +223,24 @@ func (p *peer) write(m proto.Msg) error {
 	return proto.WriteMsg(p.c, m)
 }
 
+// errTextMax bounds the text of an error reply, cut on a character
+// boundary: an error may echo what the request carried (a command's name,
+// say, up to nearly proto.MaxMessage), and its reply must still fit the
+// wire, or the sender would end the connection over an error the client
+// should simply get. Even with every byte escaped by JSON, six bytes for
+// one, the text stays far below proto.MaxMessage. The code is kept whole.
+const errTextMax = 4 << 10
+
 func (p *peer) fail(id uint64, code, text string) error {
-	return p.write(proto.ErrReply(id, code, text))
+	return p.write(proto.ErrReply(id, code, conv.CutText(text, errTextMax)))
 }
 
 // handle serves one connection: ai.hello first, then requests one at a
-// time, in order, except ai.tool, ai.switch and ai.send, which run off
-// this loop so that the loop sees the connection close while they run and
-// cancels them, and so that an answer or an interrupt that a turn a
-// switch waits for needs gets through, also while a message of this
-// connection waits for that switch.
+// time, in order, except ai.tool, ai.switch, ai.send and the control
+// calls, which run off this loop so that the loop sees the connection
+// close while they run and cancels them, and so that an answer or an
+// interrupt that a turn a switch waits for needs gets through, also while
+// a message or a control call of this connection waits for that switch.
 func (e *endpoint) handle(c *net.UnixConn) {
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &peer{e: e, c: c, ctx: ctx}
@@ -315,7 +324,7 @@ func (p *peer) hello(m proto.Msg) bool {
 	name, spawnTurn := h.harness, h.spawnTurn
 	h.mu.Unlock()
 	err := p.write(proto.OKReply(m.ID, wire.Welcome{
-		Version: wire.Version, Conversation: h.id, Gen: h.gen, Harness: name, SpawnTurn: spawnTurn,
+		Version: wire.Version, Conversation: h.id, Gen: h.gen, Harness: name, SpawnTurn: spawnTurn, Images: true,
 	}))
 	return err == nil
 }
@@ -355,7 +364,54 @@ func (p *peer) request(m proto.Msg) error {
 		if !r.Delivery.Valid() {
 			return p.fail(m.ID, proto.CodeInvalid, "no delivery "+string(r.Delivery))
 		}
-		return p.startSend(m.ID, harness.Input{Text: r.Text, Delivery: r.Delivery})
+		in, err := r.Input()
+		if err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		return p.startCall(m.ID, func(ctx context.Context) (proto.Msg, error) {
+			ref, err := cv.Send(ctx, in)
+			if err != nil {
+				return proto.Msg{}, err
+			}
+			return proto.OKReply(m.ID, wire.SendReply{Ref: ref}), nil
+		})
+	case wire.TypeModel:
+		var r wire.Model
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		return p.startCall(m.ID, func(ctx context.Context) (proto.Msg, error) {
+			return proto.OKReply(m.ID, nil), cv.SetModel(ctx, r.Model, r.Effort)
+		})
+	case wire.TypeCompact:
+		return p.startCall(m.ID, func(ctx context.Context) (proto.Msg, error) {
+			return proto.OKReply(m.ID, nil), cv.Compact(ctx)
+		})
+	case wire.TypeCommand:
+		var r wire.Command
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		if r.Name == "" {
+			return p.fail(m.ID, proto.CodeInvalid, "ai.command names no command")
+		}
+		return p.startCall(m.ID, func(ctx context.Context) (proto.Msg, error) {
+			return proto.OKReply(m.ID, nil), cv.Command(ctx, r.Name, r.Args)
+		})
+	case wire.TypeComplete:
+		var r wire.Complete
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		return p.startCall(m.ID, func(ctx context.Context) (proto.Msg, error) {
+			paths, err := cv.Complete(ctx, r.Prefix)
+			if err != nil {
+				return proto.Msg{}, err
+			}
+			// cv cut the paths already (local.Complete); the reply drops
+			// the last of them should its JSON still not fit the wire.
+			return wire.CompleteReplyMsg(m.ID, paths), nil
+		})
 	case wire.TypeCancel:
 		var r wire.Cancel
 		if err := m.Decode(&r); err != nil {
@@ -508,47 +564,57 @@ func (p *peer) track(id uint64) (context.Context, context.CancelFunc) {
 	}
 }
 
-// queuedSend is an ai.send that waits for the sender.
-type queuedSend struct {
+// queuedCall is an ai.send or a control call that waits for the sender:
+// run makes the call under ctx and returns its ok reply, which is sent
+// when it returns no error.
+type queuedCall struct {
 	id     uint64
-	in     harness.Input
+	run    func(ctx context.Context) (proto.Msg, error)
 	ctx    context.Context
 	cancel context.CancelFunc
 }
 
-// startSend hands the message of the request id to the sender, which it
+// startCall hands the call of the request id to the sender, which it
 // starts with the first, and returns at once; the sender answers it. A
-// message beyond wire.MaxQueuedSends is refused at once.
-func (p *peer) startSend(id uint64, in harness.Input) error {
+// call beyond wire.MaxQueuedSends is refused at once.
+func (p *peer) startCall(id uint64, run func(ctx context.Context) (proto.Msg, error)) error {
 	if p.sends == nil {
-		p.sends = make(chan queuedSend, wire.MaxQueuedSends-1)
+		p.sends = make(chan queuedCall, wire.MaxQueuedSends-1)
 		p.calls.Add(1)
 		go p.sender()
 	}
 	ctx, cancel := p.track(id)
 	select {
-	case p.sends <- queuedSend{id: id, in: in, ctx: ctx, cancel: cancel}:
+	case p.sends <- queuedCall{id: id, run: run, ctx: ctx, cancel: cancel}:
 		return nil
 	default:
 		cancel()
-		return p.fail(id, proto.CodeInternal, "too many messages wait on one connection")
+		return p.fail(id, proto.CodeInternal, "too many messages and calls wait on one connection")
 	}
 }
 
-// sender delivers the messages of the connection one at a time, in the
-// order they came, each under its own context, until the connection ends;
-// the messages that still wait then are dropped, as nobody reads their
-// replies.
+// sender runs the messages and control calls of the connection one at a
+// time, in the order they came, each under its own context, which
+// ai.cancel of its id ends, until the connection ends; the calls that
+// still wait then are dropped, as nobody reads their replies. A call that
+// ai.cancel gave up while it waited is answered with its context's error
+// and not made: Host.do may pick a ready call over an ended context, and
+// a driver's control call, such as codex's SetModel, may change the
+// session without looking at its context.
 func (p *peer) sender() {
 	defer p.calls.Done()
 	for {
-		var q queuedSend
+		var q queuedCall
 		select {
 		case q = <-p.sends:
 		case <-p.ctx.Done():
 			return
 		}
-		ref, err := p.e.conv.Send(q.ctx, q.in)
+		var reply proto.Msg
+		err := q.ctx.Err()
+		if err == nil {
+			reply, err = q.run(q.ctx)
+		}
 		q.cancel()
 		if p.ctx.Err() != nil {
 			return
@@ -556,7 +622,7 @@ func (p *peer) sender() {
 		if err != nil {
 			err = p.failWith(q.id, err)
 		} else {
-			err = p.write(proto.OKReply(q.id, wire.SendReply{Ref: ref}))
+			err = p.write(reply)
 		}
 		if err != nil {
 			p.c.Close() // the read loop ends with it
@@ -620,6 +686,8 @@ func (p *peer) failWith(id uint64, err error) error {
 		return p.fail(id, wire.CodeSwitching, err.Error())
 	case errors.Is(err, ErrNoTurn):
 		return p.fail(id, wire.CodeNoTurn, err.Error())
+	case errors.Is(err, errors.ErrUnsupported):
+		return p.fail(id, wire.CodeNotOffered, err.Error())
 	}
 	return p.fail(id, proto.CodeInternal, err.Error())
 }

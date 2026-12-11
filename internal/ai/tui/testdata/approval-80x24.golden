@@ -20,7 +20,7 @@ size 80x24 cursor 0,0 hidden
 │ left and right choose, enter answers, esc interrupts                         │|
 ╰──────────────────────────────────────────────────────────────────────────────╯|
 ╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message to send after this turn. Esc interrupts.                   │|
+│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.     │|
 ╰──────────────────────────────────────────────────────────────────────────────╯|
  ◆ needs you · Codex · gpt-6-sol             ──────── 86% context · 9.0k tokens|
 styles

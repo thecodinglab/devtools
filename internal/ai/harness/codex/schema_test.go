@@ -92,6 +92,8 @@ var wireTypes = []wireType{
 	{deltaNote{}, "v2/ReasoningTextDeltaNotification.json"},
 	{deltaNote{}, "v2/ReasoningSummaryTextDeltaNotification.json"},
 	{diffNote{}, "v2/TurnDiffUpdatedNotification.json"},
+	{planUpdatedNote{}, "v2/TurnPlanUpdatedNotification.json"},
+	{compactedNote{}, "v2/ContextCompactedNotification.json"},
 	{tokenUsageNote{}, "v2/ThreadTokenUsageUpdatedNotification.json"},
 	{resolvedNote{}, "v2/ServerRequestResolvedNotification.json"},
 	{errorNote{}, "v2/ErrorNotification.json"},
@@ -112,6 +114,8 @@ var wireTypes = []wireType{
 	{elicitationParams{}, "McpServerElicitationRequestParams.json"},
 	{elicitationResponse{}, "McpServerElicitationRequestResponse.json"},
 	{rpcError{}, "JSONRPCErrorError.json"},
+	{fuzzySearchParams{}, "FuzzyFileSearchParams.json"},
+	{fuzzySearchResponse{}, "FuzzyFileSearchResponse.json"},
 }
 
 // The methods the driver uses, by the list of the bundle they are in, with
@@ -122,7 +126,7 @@ var (
 		methodThreadStart: "ThreadStartParams", methodThreadResume: "ThreadResumeParams", methodTurnStart: "TurnStartParams",
 		methodTurnSteer: "TurnSteerParams", methodTurnInterrupt: "TurnInterruptParams", methodCompact: "ThreadCompactStartParams",
 		methodThreadList: "ThreadListParams", methodThreadSearch: "ThreadSearchParams", methodThreadRead: "ThreadReadParams",
-		methodThreadTurns: "ThreadTurnsListParams",
+		methodThreadTurns: "ThreadTurnsListParams", methodFuzzySearch: "FuzzyFileSearchParams",
 	}
 	clientNotifications = map[string]string{methodInitialized: ""}
 	serverRequests      = map[string]string{
@@ -136,6 +140,7 @@ var (
 			noteThreadStarted: "", noteThreadStatus: "ThreadStatusChangedNotification",
 			noteTurnStarted: "TurnStartedNotification", noteTurnCompleted: "TurnCompletedNotification",
 			noteTurnDiff: "TurnDiffUpdatedNotification", noteItemStarted: "ItemStartedNotification",
+			notePlanUpdated: "TurnPlanUpdatedNotification", noteCompacted: "ContextCompactedNotification",
 			noteItemCompleted: "ItemCompletedNotification", noteAgentDelta: "AgentMessageDeltaNotification",
 			notePlanDelta: "PlanDeltaNotification", noteCommandDelta: "CommandExecutionOutputDeltaNotification",
 			noteFileChangeDelta: "FileChangeOutputDeltaNotification", noteReasoningDelta: "ReasoningTextDeltaNotification",
@@ -221,6 +226,48 @@ func TestTheStructsConformToTheCodexSchema(t *testing.T) {
 	}
 }
 
+// TestTheFuzzyFileSearchStructsMatchTheSchemaOf0174 holds the structs of
+// fuzzyFileSearch, the request of Complete, to the files cut from 0.174.0's
+// experimental schema, and the request itself to the method list. The
+// conformance test above covers them along with every other struct; this
+// one says so by name, and checks that a whole answer, with the fields the
+// driver does not read, decodes.
+func TestTheFuzzyFileSearchStructsMatchTheSchemaOf0174(t *testing.T) {
+	dir := filepath.Join("testdata", "schema", "0.174.0")
+	c := newChecker(t, dir)
+	params, response := "FuzzyFileSearchParams.json", "FuzzyFileSearchResponse.json"
+	c.checkType(params, "", c.root(params), reflect.TypeOf(fuzzySearchParams{}), params)
+	c.checkType(response, "", c.root(response), reflect.TypeOf(fuzzySearchResponse{}), response)
+	// The driver sends no token, a null; a token is valid as well.
+	token := "t"
+	c.validate(params, "", c.root(params), fuzzySearchParams{Query: "ma", Roots: []string{"/w"}}, params)
+	c.validate(params, "", c.root(params), fuzzySearchParams{Query: "ma", Roots: []string{"/w"}, CancellationToken: &token}, params)
+	b, err := readBounded(filepath.Join(dir, "methods.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var methods map[string]map[string]string
+	if err := json.Unmarshal(b, &methods); err != nil {
+		t.Fatal(err)
+	}
+	if got := methods["ClientRequest.json"][methodFuzzySearch]; got != "FuzzyFileSearchParams" {
+		t.Errorf("methods.json gives %s the params %q", methodFuzzySearch, got)
+	}
+	if !slices.ContainsFunc(wireTypes, func(w wireType) bool { return w.file == params }) ||
+		!slices.ContainsFunc(wireTypes, func(w wireType) bool { return w.file == response }) {
+		t.Error("the conformance test does not cover fuzzyFileSearch")
+	}
+	for _, e := range c.errs {
+		t.Error(e)
+	}
+	var r fuzzySearchResponse
+	whole := `{"files":[{"root":"/w","path":"cmd/main.go","file_name":"main.go","match_type":"file","score":88,"indices":[4,5,6,7]}]}`
+	if err := json.Unmarshal([]byte(whole), &r); err != nil || len(r.Files) != 1 ||
+		r.Files[0] != (fuzzyMatch{Root: "/w", Path: "cmd/main.go", MatchType: "file", Score: 88}) {
+		t.Fatalf("a whole answer decodes to %+v, %v", r, err)
+	}
+}
+
 // sentValue is a value the driver sends, held against its schema type by
 // value: an enum, a required property and a closed object are checked too.
 type sentValue struct {
@@ -283,6 +330,7 @@ func sentValues(t *testing.T) []sentValue {
 		{elicitationResponse{Action: "accept", Content: json.RawMessage(`{"name":"x"}`)}, "McpServerElicitationRequestResponse.json"},
 		{elicitationResponse{Action: "decline"}, "McpServerElicitationRequestResponse.json"},
 		{rpcError{Code: codeMethodNotFound, Message: "no"}, "JSONRPCErrorError.json"},
+		{fuzzySearchParams{Query: "src", Roots: []string{"/w"}}, "FuzzyFileSearchParams.json"},
 	}
 }
 

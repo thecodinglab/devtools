@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,7 +24,8 @@ import (
 // the transcript expects, and every later > line is produced by the
 // Session call that writes it (turn/start by Send, turn/interrupt by
 // Interrupt, the answer to a question by Answer). A note "# act queue"
-// sends the next user message with Delivery queue at that point. The
+// sends the next user message with Delivery queue at that point, and
+// thread/compact/start is written by Compact. The
 // events go to testdata/<scenario>.events.golden, written by go test
 // -update and reviewed by hand. The probe scenario and the lister's
 // transcripts (thread-*) make no events; their own tests play them.
@@ -52,6 +55,31 @@ func TestEveryScenarioReplaysToItsEventGolden(t *testing.T) {
 // returns its events.
 func playScenario(t *testing.T, path string) []harness.Event {
 	t.Helper()
+	evs, _ := playScenarioCalls(t, path)
+	return evs
+}
+
+// scenarioCalls holds what the Session calls of a played scenario
+// returned that are not events: the paths of every Complete, in the order
+// of the transcript's fuzzyFileSearch lines. wg counts the calls act runs,
+// so that the play waits for every one of them.
+type scenarioCalls struct {
+	wg          sync.WaitGroup
+	mu          sync.Mutex
+	completions [][]string
+}
+
+func (c *scenarioCalls) completed(paths []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.completions = append(c.completions, paths)
+}
+
+// playScenarioCalls plays a scenario as playScenario does, and returns
+// what its calls returned as well.
+func playScenarioCalls(t *testing.T, path string) ([]harness.Event, *scenarioCalls) {
+	t.Helper()
+	calls := &scenarioCalls{}
 	tr, err := aitest.Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -91,7 +119,7 @@ func playScenario(t *testing.T, path string) []harness.Event {
 		done[l.N] = true
 		settle(t, s, tr, l.N)
 		if !held[l.N] {
-			act(t, ctx, s, l, block)
+			act(t, ctx, s, l, block, calls)
 		}
 		for _, n := range notesAfter(tr, l.N) {
 			if n.Text != "act queue" {
@@ -108,7 +136,9 @@ func playScenario(t *testing.T, path string) []harness.Event {
 		}
 	}
 	s.Close()
-	return stderrLast(<-got)
+	evs := stderrLast(<-got)
+	calls.wg.Wait()
+	return evs, calls
 }
 
 // stderrLast moves the stderr notices to the end, in their order, and
@@ -237,11 +267,15 @@ func settle(t *testing.T, s *Session, tr *aitest.Transcript, n int) {
 // waits for Codex's answer runs on its own goroutine, since the replay
 // writes the answer only after the line has been matched. A turn/start
 // whose text starts with the catch-up block is sent as the text after it.
-func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block string) {
+// The paths a fuzzyFileSearch's Complete returns go to calls.
+func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block string, calls *scenarioCalls) {
 	t.Helper()
 	var f struct {
 		ID     json.RawMessage `json:"id"`
 		Method string          `json:"method"`
+		Params struct {
+			Query string `json:"query"`
+		} `json:"params"`
 		Result struct {
 			Answers map[string]struct {
 				Answers []string `json:"answers"`
@@ -260,12 +294,22 @@ func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block str
 		if block != "" {
 			text = strings.TrimPrefix(text, block+"\n\n")
 		}
-		call = func() error { _, err := s.Send(ctx, harness.Input{Text: text}); return err }
+		images := lineImages(t, l.Text)
+		call = func() error { _, err := s.Send(ctx, harness.Input{Text: text, Images: images}); return err }
 	case f.Method == methodTurnSteer:
 		text := lineText(t, l.Text)
 		call = func() error { _, err := s.Send(ctx, harness.Input{Text: text, Delivery: harness.Steer}); return err }
 	case f.Method == methodTurnInterrupt:
 		call = func() error { return s.Interrupt(ctx, false) }
+	case f.Method == methodCompact:
+		call = func() error { return s.Compact(ctx) }
+	case f.Method == methodFuzzySearch:
+		query := f.Params.Query
+		call = func() error {
+			paths, err := s.Complete(ctx, query)
+			calls.completed(paths)
+			return err
+		}
 	case f.Method == "" && len(f.ID) > 0:
 		a := harness.Answer{Answers: map[string][]string{}}
 		for q, ans := range f.Result.Answers {
@@ -280,7 +324,9 @@ func act(t *testing.T, ctx context.Context, s *Session, l aitest.Line, block str
 		return
 	}
 	n := l.N
+	calls.wg.Add(1)
 	go func() {
+		defer calls.wg.Done()
 		if err := call(); err != nil {
 			t.Errorf("line %d: %v", n, err)
 		}
@@ -301,6 +347,30 @@ func lineText(t *testing.T, line string) string {
 		t.Fatalf("no input in %s: %v", line, err)
 	}
 	return f.Params.Input[0].Text
+}
+
+// lineImages returns the images of a turn/start line, by the paths of its
+// localImage inputs; nil when it has none.
+func lineImages(t *testing.T, line string) []harness.Image {
+	t.Helper()
+	var f struct {
+		Params struct {
+			Input []struct {
+				Type string `json:"type"`
+				Path string `json:"path"`
+			} `json:"input"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(line), &f); err != nil {
+		t.Fatalf("no input in %s: %v", line, err)
+	}
+	var images []harness.Image
+	for _, in := range f.Params.Input {
+		if in.Type == inputLocalImage {
+			images = append(images, harness.Image{Path: in.Path})
+		}
+	}
+	return images
 }
 
 // notesAfter returns the notes between line n and the next client line.
@@ -362,4 +432,115 @@ var carriedOptions = map[string]func(o *harness.Options){
 			{ID: "a9", Turn: "t9", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal, Text: "probe_env has its doc comment now."},
 		}
 	},
+}
+
+func TestCodexCompletesFilesWithFuzzyFileSearchInTheCwd(t *testing.T) {
+	// The transcript, recorded, expects roots ["/tmp/p0cx.w1"], the cwd of
+	// its thread/start, and nothing else: a root of another directory
+	// fails the replay.
+	_, calls := playScenarioCalls(t, filepath.Join("testdata", "fuzzy-file-search.ndjson"))
+	want := [][]string{{"cmd/main.go", "internal/main/", "internal/main/x.go"}}
+	if !slices.EqualFunc(calls.completions, want, slices.Equal) {
+		t.Fatalf("Complete returned %q, want %q: relative to the cwd, a directory marked, best score first", calls.completions, want)
+	}
+
+	// An answer out of score order is sorted, a tie keeps Codex's order,
+	// and a match under a root the driver never passed is left out.
+	s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
+	done := make(chan []string, 1)
+	go func() {
+		paths, err := s.Complete(context.Background(), "main")
+		if err != nil {
+			t.Error(err)
+		}
+		done <- paths
+	}()
+	m := s.w.expect(methodFuzzySearch)
+	s.w.answer(m, `{"files":[`+
+		`{"root":"/w","path":"cmd/main.go","file_name":"main.go","match_type":"file","score":88,"indices":[4,5,6,7]},`+
+		`{"root":"/w","path":"internal/main","file_name":"main","match_type":"directory","score":120,"indices":null},`+
+		`{"root":"/w","path":"main_test.go","file_name":"main_test.go","match_type":"file","score":88,"indices":[0,1,2,3]},`+
+		`{"root":"/elsewhere","path":"main.go","file_name":"main.go","match_type":"file","score":200,"indices":null}]}`)
+	if got, want := <-done, []string{"internal/main/", "cmd/main.go", "main_test.go"}; !slices.Equal(got, want) {
+		t.Fatalf("Complete = %q, want %q", got, want)
+	}
+}
+
+// TestARetryOfEitherHarnessBecomesARetryNotice is the codex half; the
+// claude package has the other. Each error notification with willRetry is
+// a warning notice of code harness.NoticeRetry with the numbers of its
+// message, and the status goes from retrying back to working once Codex
+// streams again; the turn ends ok.
+func TestARetryOfEitherHarnessBecomesARetryNotice(t *testing.T) {
+	golden := filepath.Join("testdata", "error-will-retry.events.golden")
+	aitest.AssertEvents(t, golden, playScenario(t, filepath.Join("testdata", "error-will-retry.ndjson")))
+	evs := readGolden(t, golden)
+	var retries []harness.Notice
+	var states []harness.StatusState
+	for _, ev := range evs {
+		if ev.Notice != nil {
+			if ev.Notice.Code == NoticeError {
+				t.Fatalf("a retry became an error notice: %+v", ev.Notice)
+			}
+			if ev.Notice.Code == harness.NoticeRetry {
+				retries = append(retries, *ev.Notice)
+			}
+		}
+		if ev.Status != nil {
+			states = append(states, ev.Status.State)
+		}
+	}
+	if len(retries) != 2 {
+		t.Fatalf("the golden holds %d retry notices, want 2", len(retries))
+	}
+	for i, n := range retries {
+		if n.Level != harness.NoticeWarn || n.Attempt != i+1 || n.MaxRetries != 5 || !strings.Contains(n.Text, "stream disconnected") {
+			t.Errorf("retry %d: %+v", i+1, n)
+		}
+	}
+	want := []harness.StatusState{harness.StatusWorking, harness.StatusRetrying, harness.StatusWorking, harness.StatusIdle}
+	if !slices.Equal(states, want) {
+		t.Errorf("the states went %v, want %v", states, want)
+	}
+	if end := evs[slices.IndexFunc(evs, func(ev harness.Event) bool {
+		return ev.Turn != nil && ev.Turn.Phase == harness.TurnEnded
+	})]; end.Turn.Status != harness.TurnOK {
+		t.Errorf("the turn ended %s", end.Turn.Status)
+	}
+}
+
+// readGolden reads an events golden, one event per line.
+func readGolden(t *testing.T, path string) []harness.Event {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evs []harness.Event
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		var ev harness.Event
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		evs = append(evs, ev)
+	}
+	return evs
+}
+
+func TestAUserItemKeepsItsImagePaths(t *testing.T) {
+	evs := playScenario(t, filepath.Join("testdata", "local-image.ndjson"))
+	var users []harness.Item
+	for _, ev := range evs {
+		if ev.Item != nil && ev.Item.Type == harness.ItemUser {
+			users = append(users, *ev.Item)
+		}
+	}
+	if len(users) == 0 {
+		t.Fatal("no user item")
+	}
+	for _, it := range users {
+		if it.Images != 1 || !slices.Equal(it.ImagePaths, []string{"/tmp/p0cx.w1/shot.png"}) || !strings.HasPrefix(it.Text, "Two short lines") {
+			t.Fatalf("the user item is %+v", it)
+		}
+	}
 }

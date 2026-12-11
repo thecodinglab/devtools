@@ -35,15 +35,27 @@ func (c *clock) advance(d time.Duration) { c.t = c.t.Add(d) }
 
 // newModel returns a model of c at w by h in the palette tier with UTF-8
 // glyphs, as Run would build it, but paced by the test: the test hands it
-// the events with feed, and the tick does not run.
+// the events with feed, the tick does not run, and a completion of paths
+// is asked for without its debounce.
 func newModel(t *testing.T, c conv.Conversation, w, h int, clk *clock) *Model {
+	t.Helper()
+	return newModelIn(t, c, w, h, clk, ui.ThemeOptions{UTF8: true})
+}
+
+// newModelIn is newModel in the theme look gives.
+func newModelIn(t *testing.T, c conv.Conversation, w, h int, clk *clock, look ui.ThemeOptions) *Model {
 	t.Helper()
 	if clk == nil {
 		clk = newClock()
 	}
-	m := New(Options{Conv: c, Now: clk.now, Place: "devtools/feature-ai"}, ui.ThemeOptions{UTF8: true}, ui.Theme{})
+	theme, err := ui.NewTheme(look)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := New(Options{Conv: c, Now: clk.now, Place: "devtools/feature-ai"}, look, theme)
 	m.pace = nil
 	m.ticking = true
+	m.completeDelay = 0
 	t.Cleanup(m.Close)
 	m.Update(tea.WindowSizeMsg{Width: w, Height: h})
 	return m
@@ -72,7 +84,7 @@ func exec(t *testing.T, m *Model, cmd tea.Cmd) {
 		for _, c := range msg {
 			exec(t, m, c)
 		}
-	case doneMsg, infosMsg, attachedMsg, childMsg:
+	case doneMsg, infosMsg, attachedMsg, childMsg, completedMsg, clipboardMsg:
 		_, next := m.Update(msg)
 		exec(t, m, next)
 	}
@@ -153,6 +165,32 @@ func assertScreen(t *testing.T, name string, m *Model) {
 
 // sizes are the two screens of the goldens.
 var sizes = [][2]int{{80, 24}, {160, 48}}
+
+// threeSizes are the screens of the goldens that run in both tiers: the
+// narrow one, and two from 120 columns on, where diffs go side by side.
+var threeSizes = [][2]int{{80, 24}, {120, 40}, {160, 48}}
+
+// goldenTokens are the color lines of the truecolor goldens: those the
+// systems config generates (the values of internal/ui's tests).
+var goldenTokens = []ui.Token{
+	{Name: "muted", Light: 0x55585f, Dark: 0xa6a8b0},
+	{Name: "raised", Light: 0xe3e4e8, Dark: 0x30323a},
+	{Name: "selection", Light: 0xd6dde9, Dark: 0x3a4150},
+	{Name: "strong", Light: 0x111214, Dark: 0xe6e7eb},
+	{Name: "warning", Light: 0xb04a00, Dark: 0xec8a3f},
+}
+
+// tiers are the two colour tiers of the goldens, by the name a golden
+// carries: the palette tier with UTF-8 glyphs, and the truecolor tier of a
+// terminal that answered a dark background and reports 24-bit colour,
+// with goldenTokens.
+var tiers = []struct {
+	name string
+	look ui.ThemeOptions
+}{
+	{"palette", ui.ThemeOptions{UTF8: true}},
+	{"truecolor", ui.ThemeOptions{Tokens: goldenTokens, Dark: true, Known: true, Colors: 1 << 24, UTF8: true}},
+}
 
 // sizeName is the suffix of a golden at a size: "80x24".
 func sizeName(s [2]int) string { return itoa(s[0]) + "x" + itoa(s[1]) }

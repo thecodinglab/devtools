@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"strconv"
 	"strings"
 
 	"devtools/internal/screen"
@@ -72,92 +73,255 @@ func (st *styles) syntaxStyle(s syntax.Style, g screen.Style) screen.Style {
 	return out
 }
 
-// diffLine is one line of a unified diff: its sign (' ', '+', '-' or '@'
-// for a hunk header, 0 for anything else) and its text without the sign.
+// diffFile is the diff of one file: the path its own headers name ("" for
+// a diff of hunks alone, the card's file), and its lines in order, the
+// hunk headers among them.
+type diffFile struct {
+	path  string
+	lines []diffLine
+}
+
+// diffLine is one line of a unified diff: its sign (' ', '+' or '-', '@'
+// for a hunk header, 0 for a note such as "\ No newline at end of file"),
+// its text without the sign, and its numbers in the old and the new file
+// (0 where it has none, or where the hunk header gave none). hl, hlOld and
+// changed are filled in by highlightDiff and pairDiff (diff.go).
 type diffLine struct {
-	sign byte
-	text string
+	sign     byte
+	text     string
+	old, new int
+	// hl is the highlighting of the text, byte ranges of it: from the old
+	// file for a removed line, from the new one for an added or a context
+	// line; hlOld is a context line's from the old file.
+	hl, hlOld []syntax.Span
+	// changed are the byte ranges of a paired line's text that its pair
+	// does not have; nil for a line without a pair.
+	changed [][2]int
 }
 
-// parseDiff splits a unified diff into its lines. The header lines of a
-// file (---, +++) are left out: the card names the file.
-func parseDiff(diff string) []diffLine {
-	var out []diffLine
-	for l := range strings.SplitSeq(strings.TrimSuffix(diff, "\n"), "\n") {
+// diffSyntax are the words of a diff's own headers, matched and never
+// shown.
+var diffSyntax = struct{ git, null, a, b string }{"diff --git ", "/dev/null", "a/", "b/"}
+
+// parseDiff splits a unified diff into its files and their lines. A diff
+// of hunks alone (a Claude Edit, a Codex change) is one file without a
+// path; a diff with git's headers, as git diff writes one, is a file per
+// "diff --git" (or per "---" and "+++" pair), named by its new path, or its
+// old one when it was deleted, a path git quoted decoded.
+//
+// A hunk's lines are read by the counts of its header, so a removed line
+// "-- x" is not taken for a header "--- x"; a hunk header without counts
+// runs while its lines start with a sign. Lines between a file's header
+// and its first hunk (index, mode, rename) are left out: the card says
+// what happened to the file. Any other line is a note.
+func parseDiff(diff string) []diffFile {
+	var files []diffFile
+	last := func() *diffFile {
+		if len(files) == 0 {
+			files = append(files, diffFile{})
+		}
+		return &files[len(files)-1]
+	}
+	lines := strings.Split(strings.TrimSuffix(diff, "\n"), "\n")
+	var old, nw int
+	oldLeft, newLeft := 0, 0 // the lines a hunk still has; -1 when its header gave no counts
+	inHeader := false        // between a file's header and its first hunk
+	for i := 0; i < len(lines); i++ {
+		l := lines[i]
+		counted := oldLeft > 0 || newLeft > 0
+		loose := oldLeft < 0 && !fileHeader(lines, i) && (l == "" || strings.ContainsRune(" +-\\", rune(l[0])))
+		if counted || loose {
+			f := last()
+			sign := byte(' ')
+			if l != "" {
+				sign = l[0]
+			}
+			switch sign {
+			case '\\':
+				f.lines = append(f.lines, diffLine{text: l})
+				continue
+			case ' ', '+', '-':
+			default:
+				// a counted hunk ended early: read the line anew
+				oldLeft, newLeft = 0, 0
+				i--
+				continue
+			}
+			dl := diffLine{sign: sign}
+			if l != "" {
+				dl.text = l[1:]
+			}
+			if sign != '+' {
+				dl.old, old = old, num(old)
+				oldLeft = left(oldLeft)
+			}
+			if sign != '-' {
+				dl.new, nw = nw, num(nw)
+				newLeft = left(newLeft)
+			}
+			f.lines = append(f.lines, dl)
+			continue
+		}
+		oldLeft, newLeft = 0, 0
 		switch {
-		case strings.HasPrefix(l, "+++") || strings.HasPrefix(l, "---"):
+		case strings.HasPrefix(l, diffSyntax.git):
+			files = append(files, diffFile{path: gitPath(l)})
+			inHeader = true
+		case fileHeader(lines, i):
+			path := headerPath(lines[i+1][4:])
+			if path == "" {
+				path = headerPath(l[4:])
+			}
+			if !inHeader {
+				files = append(files, diffFile{})
+			}
+			if path != "" {
+				last().path = path
+			}
+			inHeader = true
+			i++
 		case strings.HasPrefix(l, "@@"):
-			out = append(out, diffLine{sign: '@', text: l})
-		case l != "" && (l[0] == '+' || l[0] == '-' || l[0] == ' '):
-			out = append(out, diffLine{sign: l[0], text: l[1:]})
-		case l == "":
-			out = append(out, diffLine{sign: ' '})
+			inHeader = false
+			o, ol, n, nl, ok := hunkHeader(l)
+			old, nw, oldLeft, newLeft = o, n, ol, nl
+			if !ok {
+				old, nw, oldLeft, newLeft = 0, 0, -1, -1
+			}
+			last().lines = append(last().lines, diffLine{sign: '@', text: l})
+		case inHeader:
+		case len(files) == 0 && (l == "" || strings.ContainsRune(" +-", rune(l[0]))):
+			// lines with signs and no hunk header: numbers unknown
+			old, nw, oldLeft, newLeft = 0, 0, -1, -1
+			i--
 		default:
-			out = append(out, diffLine{text: l})
+			last().lines = append(last().lines, diffLine{text: l})
 		}
 	}
-	return out
+	return files
 }
 
-// diffSpans draws the diff of a file a tool changed: the sign of each line
-// in its colour (accent for an added line, error for a removed one, comment
-// for a hunk header), and the text highlighted by the file's extension.
-// The lines of both sides are highlighted together, as one text: a removed
-// line among added ones may confuse the parser for a few tokens, which the
-// highlighting forgives.
-func diffSpans(path, diff string, st *styles) []widget.Span {
-	lines := parseDiff(diff)
-	var src strings.Builder
-	starts := make([]int, len(lines))
-	for i, l := range lines {
-		starts[i] = src.Len()
-		if l.sign != '@' && l.sign != 0 {
-			src.WriteString(l.text)
-		}
-		src.WriteByte('\n')
+// num is the next line number after n; 0 stays 0, unknown.
+func num(n int) int {
+	if n == 0 {
+		return 0
 	}
-	var hl []syntax.Span
-	if lang, ok := syntax.LangOfPath(path); ok {
-		hl = syntax.Highlight(lang, []byte(src.String()))
+	return n + 1
+}
+
+// left is the count of a hunk's lines after one more; -1 stays -1.
+func left(n int) int {
+	if n < 0 {
+		return n
 	}
-	text := src.String()
-	var out []widget.Span
-	k := 0
-	for i, l := range lines {
-		if i > 0 {
-			out = appendSpan(out, widget.Span{Text: "\n", Style: st.ink})
+	return n - 1
+}
+
+// fileHeader reports whether lines[i] and lines[i+1] are the "---" and
+// "+++" lines of a file's header.
+func fileHeader(lines []string, i int) bool {
+	return strings.HasPrefix(lines[i], "--- ") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "+++ ")
+}
+
+// gitPath is the new path a "diff --git a/x b/y" line names. git quotes
+// a path that holds a quote, a backslash, a control character or a byte
+// past ASCII (diff --git "a/caf\303\251.go" "b/caf\303\251.go"), and
+// a path it did not quote ends without a quote, so a quoted first path
+// is read to its closing quote and an unquoted one up to the last " b/"
+// or " "b/" before the second.
+func gitPath(l string) string {
+	rest := l[len(diffSyntax.git):]
+	var second string
+	switch {
+	case strings.HasPrefix(rest, `"`):
+		q, err := strconv.QuotedPrefix(rest)
+		if err != nil {
+			return ""
 		}
-		switch l.sign {
-		case '@':
-			out = appendSpan(out, widget.Span{Text: l.text, Style: st.comment})
-			continue
-		case 0:
-			out = appendSpan(out, widget.Span{Text: l.text, Style: st.muted})
-			continue
-		case '+':
-			out = appendSpan(out, widget.Span{Text: "+", Style: st.accent})
-		case '-':
-			out = appendSpan(out, widget.Span{Text: "-", Style: st.err})
-		default:
-			out = appendSpan(out, widget.Span{Text: " ", Style: st.ink})
+		second = strings.TrimPrefix(rest[len(q):], " ")
+	case strings.HasSuffix(rest, `"`):
+		i := strings.LastIndex(rest, ` "`+diffSyntax.b)
+		if i < 0 {
+			return ""
 		}
-		start, end := starts[i], starts[i]+len(l.text)
-		for k < len(hl) && hl[k].End <= start {
-			k++
+		second = rest[i+1:]
+	default:
+		i := strings.LastIndex(rest, " "+diffSyntax.b)
+		if i < 0 {
+			return ""
 		}
-		var sub []syntax.Span
-		for j := k; j < len(hl) && hl[j].Start < end; j++ {
-			s := hl[j]
-			s.Start, s.End = max(s.Start, start)-start, min(s.End, end)-start
-			sub = append(sub, s)
+		second = rest[i+1:]
+	}
+	if s, ok := strings.CutPrefix(unquotePath(second), diffSyntax.b); ok {
+		return s
+	}
+	return ""
+}
+
+// headerPath is the path of a "---" or "+++" line without its sign: the
+// git prefix and a timestamp after a tab left out, a path git quoted
+// decoded, "" for /dev/null.
+func headerPath(p string) string {
+	if !strings.HasPrefix(p, `"`) {
+		if i := strings.IndexByte(p, '\t'); i >= 0 {
+			p = p[:i]
 		}
-		if l.text != "" {
-			for _, sp := range codeSpans(text[start:end], sub, st.ink, st) {
-				out = appendSpan(out, sp)
+	} else if q, err := strconv.QuotedPrefix(p); err == nil {
+		p = unquotePath(q)
+	}
+	if p == diffSyntax.null {
+		return ""
+	}
+	if s, ok := strings.CutPrefix(p, diffSyntax.b); ok {
+		return s
+	}
+	if s, ok := strings.CutPrefix(p, diffSyntax.a); ok {
+		return s
+	}
+	return p
+}
+
+// unquotePath decodes a path git quoted: in double quotes, with C's
+// escapes and a byte as three octal digits, which Go's own quoting reads
+// the same way. A path that is not quoted, or not quoted well, is kept
+// as it is.
+func unquotePath(p string) string {
+	if !strings.HasPrefix(p, `"`) {
+		return p
+	}
+	if s, err := strconv.Unquote(p); err == nil {
+		return s
+	}
+	return p
+}
+
+// hunkHeader reads "@@ -a,b +c,d @@": the first old line and the old
+// lines, the first new line and the new lines. A count left out is 1.
+func hunkHeader(l string) (old, oldN, nw, newN int, ok bool) {
+	f := strings.Fields(l)
+	if len(f) < 3 || f[0] != "@@" || f[1] == "" || f[1][0] != '-' || f[2] == "" || f[2][0] != '+' {
+		return 0, 0, 0, 0, false
+	}
+	read := func(s string) (int, int, bool) {
+		a, b, cut := strings.Cut(s[1:], ",")
+		start, err := strconv.Atoi(a)
+		if err != nil || start < 0 {
+			return 0, 0, false
+		}
+		n := 1
+		if cut {
+			if n, err = strconv.Atoi(b); err != nil || n < 0 {
+				return 0, 0, false
 			}
 		}
+		return start, n, true
 	}
-	return out
+	old, oldN, ok1 := read(f[1])
+	nw, newN, ok2 := read(f[2])
+	if !ok1 || !ok2 {
+		return 0, 0, 0, 0, false
+	}
+	// a side of no lines names the line before it, 0 for an empty file
+	return max(old, 1), oldN, max(nw, 1), newN, true
 }
 
 // codeLines is code cut to at most n lines, with the number of lines left

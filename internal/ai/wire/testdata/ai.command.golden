@@ -1,0 +1,6 @@
+{
+  "t": "ai.command",
+  "id": 17,
+  "name": "review",
+  "args": "main"
+}

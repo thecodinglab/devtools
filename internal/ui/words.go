@@ -702,6 +702,9 @@ func Message(kind string, args ...string) string {
 //	queued         the number of messages queued
 //	status-ended   none: the status of an ended conversation
 //	thinking, compacted, plan                           transcript labels
+//	compacting, compact-failed, compact-interrupted     the divider of a compaction that runs, failed or was cut
+//	compact-skipped  none: the divider of a compaction the harness skipped (a hook blocked it)
+//	compacted-how  the trigger (manual, auto or none), the tokens before (a decimal number, "" or 0 when unknown): the divider of a compaction done
 //	omitted        the number of earlier items not shown
 //	tool-command, tool-add, tool-update, tool-delete, tool-move, tool-search, tool-agent
 //	more-files     the number of files a card does not name
@@ -748,6 +751,36 @@ func Message(kind string, args ...string) string {
 //	child-title    the child's title: the header of a child shown in place
 //	child-of       the parent's title: the header of a child shown in place
 //	hint-child     none: the header of a child shown in place
+//	copied         the number of lines: the notice of a copy of the transcript's selection
+//	copy-cut, nothing-selected                          notices of a copy: cut to 1 MiB, nothing to copy
+//	search-label, search-placeholder, hint-search       the search bar of the transcript
+//	search-count   the number of the current match and of all: where the search is
+//	search-count-more the same while the search goes on through the transcript
+//	search-none    none: the search found nothing
+//	transcript-label, hint-transcript                   the bar of the transcript's line cursor
+//	palette-harness, palette-model, palette-compact, palette-resume   the palette: what the view's own commands do
+//	palette-harness-args, palette-model-args            the palette: the arguments those commands take
+//	palette-none, hint-palette                          the palette: no command matches, its hint line
+//	model-title    the harness's name: the model picker of /model
+//	model-current, model-none, hint-model               that picker: the model in use, no model listed, its hint line
+//	model-usage, compact-usage                          notices of /model and /compact with the wrong arguments
+//	no-model       the harness's name, the model asked for: the notice of a model the harness did not list
+//	no-effort      the model, the effort asked for, the efforts it takes (joined): the notice of an effort it does not take
+//	not-set, not-compacted                              notices: the reason a /model or a /compact failed
+//	not-offered    the harness's name, the command: the notice of a command the harness does not offer
+//	compact-busy   the harness's name: the notice of a /compact refused while a turn runs
+//	status-compacting none: the status bar while a compaction is asked for or runs
+//	queue-queued, queue-steered                         the list above the composer: a queued and a steered message
+//	queue-more     the number of messages the list has no room for
+//	retrying       the harness's name, the attempt and the most attempts ("" when not known), its text: the toast of a retry
+//	no-completion  the harness's name: the notice of a harness that does not complete paths
+//	not-completed  the reason: the notice of a completion of paths that failed
+//	hint-complete  none: the hint line of the completion of paths
+//	image-chip     the image's file name: the chip of an attached image in the composer
+//	image-limit    the most images a message takes: the notice of an image past them
+//	image-too-large the most MiB an image may have: the notice of a clipboard image past them
+//	no-clipboard, clipboard-empty, clipboard-no-image   notices of ctrl+v
+//	clipboard-failed the reason: the notice of a clipboard that could not be read
 //	mcp-failed     the harness's name, its reason: the notice of a devtools MCP server that did not start
 //	mcp-local      the reason: the note before a result of devtools ai mcp that ran without its conversation
 //	mcp-no-endpoint none: that reason when the conversation has no endpoint
@@ -759,7 +792,7 @@ func AI(kind string, args ...string) string {
 	case "placeholder":
 		return "Write a message. Enter sends it, shift+enter starts a new line."
 	case "placeholder-busy":
-		return "Write a message to send after this turn. Esc interrupts."
+		return "Enter queues for after this turn, ctrl+s steers it in. Esc interrupts."
 	case "placeholder-ended":
 		return "The conversation has ended."
 	case "harness":
@@ -776,6 +809,29 @@ func AI(kind string, args ...string) string {
 		return "Thinking"
 	case "compacted":
 		return "Conversation compacted"
+	case "compacting":
+		return "Compacting the conversation…"
+	case "compact-failed":
+		return "Compacting the conversation failed"
+	case "compact-interrupted":
+		return "Compacting the conversation was interrupted"
+	case "compact-skipped":
+		return "Conversation not compacted"
+	case "compacted-how":
+		var parts []string
+		switch arg(0) {
+		case "manual":
+			parts = append(parts, "manual")
+		case "auto":
+			parts = append(parts, "automatic")
+		}
+		if n, err := strconv.ParseInt(arg(1), 10, 64); err == nil && n > 0 {
+			parts = append(parts, AITokens(n)+" before")
+		}
+		if len(parts) == 0 {
+			return "Conversation compacted"
+		}
+		return "Conversation compacted (" + strings.Join(parts, ", ") + ")"
 	case "plan":
 		return "Plan"
 	case "omitted":
@@ -837,6 +893,8 @@ func AI(kind string, args ...string) string {
 		return "Interrupted"
 	case "queue-dropped":
 		return "Interrupted, and the queued messages were dropped"
+	case "command-dropped":
+		return "Not run: " + oneLine(arg(0)) + " was queued for the harness before the switch, and only that harness runs it."
 	case "ended":
 		return "The conversation has ended."
 	case "turn-failed":
@@ -971,6 +1029,28 @@ func AI(kind string, args ...string) string {
 		return "spawned by " + oneLine(arg(0))
 	case "hint-child":
 		return "esc returns"
+	case "copied":
+		return "Copied " + plural(arg(0), "line", "lines")
+	case "copy-cut":
+		return "The selection is over 1 MiB: only its first 1 MiB was copied."
+	case "nothing-selected":
+		return "Nothing is selected."
+	case "search-label":
+		return "Find"
+	case "search-placeholder":
+		return "type to search the transcript"
+	case "hint-search":
+		return "enter older, shift+enter newer, esc closes"
+	case "search-count":
+		return count(arg(0)) + " of " + count(arg(1))
+	case "search-count-more":
+		return count(arg(0)) + " of " + count(arg(1)) + " so far"
+	case "search-none":
+		return "no matches"
+	case "transcript-label":
+		return "Transcript"
+	case "hint-transcript":
+		return "up and down move, shift or v selects, y copies, esc returns"
 	// devtools ai list, search and read
 	case "col-title":
 		return "title"
@@ -1049,6 +1129,88 @@ func AI(kind string, args ...string) string {
 		return "devtools could not reach this conversation (" + oneLine(arg(0)) + "), and the tools cannot run on their own either: " + oneLine(arg(1))
 	case "mcp-failed":
 		return "The devtools tools did not start in " + harnessName(arg(0)) + ": " + oneLine(arg(1))
+	case "palette-harness":
+		return "Switch to another harness, or choose one and its model"
+	case "palette-harness-args":
+		return "[claude|codex] [model]"
+	case "palette-model":
+		return "Set the model and the effort of the next turns"
+	case "palette-model-args":
+		return "[model] [effort]"
+	case "palette-compact":
+		return "Compact the conversation's context"
+	case "palette-resume":
+		return "Resume another conversation"
+	case "palette-none":
+		return "No command matches; enter sends the text as typed."
+	case "hint-palette":
+		return "up and down choose, enter takes, esc closes"
+	case "model-title":
+		return "Model of " + harnessName(arg(0))
+	case "model-current":
+		return "in use"
+	case "model-none":
+		return "No models were listed; /model <model> [effort] sets one by name."
+	case "hint-model":
+		return "arrows choose the model and the effort, enter sets, esc closes"
+	case "model-usage":
+		return "Use /model to choose, or /model <model> [effort]."
+	case "compact-usage":
+		return "Use /compact alone."
+	case "no-model":
+		return harnessName(arg(0)) + " has no model " + oneLine(arg(1)) + "."
+	case "no-effort":
+		return oneLine(arg(0)) + " has no effort " + oneLine(arg(1)) + "; it takes " + oneLine(arg(2)) + "."
+	case "effort-needed":
+		return oneLine(arg(0)) + " does not take the effort in use, " + oneLine(arg(1)) + "; choose one of " + oneLine(arg(2)) + "."
+	case "not-set":
+		return "The model was not set: " + oneLine(arg(0))
+	case "not-compacted":
+		return "Not compacted: " + oneLine(arg(0))
+	case "not-offered":
+		return harnessName(arg(0)) + " does not offer " + oneLine(arg(1)) + "."
+	case "compact-busy":
+		return harnessName(arg(0)) + " compacts only between turns; try again once this one has ended."
+	case "status-compacting":
+		return "compacting"
+	case "queue-queued":
+		return "queued"
+	case "queue-steered":
+		return "steered"
+	case "queue-more":
+		return "and " + count(arg(0)) + " more"
+	case "retrying":
+		text := harnessName(arg(0)) + " retries a failed request"
+		switch n, most := arg(1), arg(2); {
+		case n != "" && most != "":
+			text += " (attempt " + n + " of " + most + ")"
+		case n != "":
+			text += " (attempt " + n + ")"
+		}
+		if t := oneLine(arg(3)); t != "" {
+			text += ": " + t
+		}
+		return text
+	case "no-completion":
+		return "Path completion is not offered by " + harnessName(arg(0)) + "."
+	case "not-completed":
+		return "Paths could not be completed: " + oneLine(arg(0))
+	case "hint-complete":
+		return "tab or enter inserts, esc closes"
+	case "image-chip":
+		return "[image " + oneLine(arg(0)) + "]"
+	case "image-limit":
+		return "A message takes at most " + arg(0) + " images."
+	case "image-too-large":
+		return "The image is larger than " + arg(0) + " MiB; it is not attached."
+	case "no-clipboard":
+		return "No clipboard can be read here."
+	case "clipboard-empty":
+		return "The clipboard is empty."
+	case "clipboard-no-image":
+		return "The clipboard holds neither an image nor text."
+	case "clipboard-failed":
+		return "The clipboard could not be read: " + oneLine(arg(0))
 	}
 	panic("ui.AI: unknown kind " + strconv.Quote(kind))
 }

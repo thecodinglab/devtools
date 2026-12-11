@@ -16,8 +16,14 @@ import (
 // the key names of bubbletea, the locale variables and the spellings of
 // UTF-8 in their values, the members of a tool's JSON input, the debug
 // variable, and the slash commands the view takes for itself, which are
-// typed, never shown.
-var wordVars = map[string]bool{"bindings": true, "localeVars": true, "utf8Codesets": true, "argKeys": true, "envDebug": true, "cmdHarness": true, "cmdResume": true}
+// typed, never shown, the words of a diff's headers, the grammar of a
+// command line, the letters the line cursor of the transcript takes and
+// the extensions of the image files a paste attaches and the type of plain
+// text, the reasons an image is drawn as its chip (the chip is shown, they
+// are not), the item type of codex's imageView and the magic bytes of the
+// image types.
+var wordVars = map[string]bool{"lineKeys": true, "bindings": true, "localeVars": true, "utf8Codesets": true, "argKeys": true, "envDebug": true, "cmdHarness": true, "cmdResume": true, "cmdModel": true, "cmdCompact": true, "diffSyntax": true, "commandLang": true, "imageExts": true, "textType": true,
+	"errImageUnreadable": true, "errImageTooLarge": true, "errImageWebP": true, "toolImageView": true, "imageMagic": true}
 
 // TestEveryWordOfTheTuiComesFromUi reads the package's source: a string
 // literal with a letter in it may stand only where it is no word on
@@ -100,11 +106,21 @@ func TestEveryWordOfTheTuiComesFromUi(t *testing.T) {
 }
 
 // TestTheViewBindsNoPaneKey: ctrl+h, ctrl+j, ctrl+k and ctrl+l move the
-// focus between the panes of devtools, and ctrl+s is P4.
+// focus between the panes of devtools and are left unbound; ctrl+s steers
+// a message into the running turn, and the keys of the transcript's
+// selection and search are bound, none of them a prefix chord or a key of
+// the window (client/keys/table.go).
 func TestTheViewBindsNoPaneKey(t *testing.T) {
-	for _, k := range []string{"ctrl+h", "ctrl+j", "ctrl+k", "ctrl+l", "ctrl+s"} {
+	for _, k := range []string{"ctrl+h", "ctrl+j", "ctrl+k", "ctrl+l"} {
 		if _, ok := bindings[k]; ok {
 			t.Errorf("%s is bound", k)
+		}
+	}
+	for k, want := range map[string]action{
+		"alt+up": actTranscript, "ctrl+r": actSearch, "shift+up": actSelectUp, "shift+down": actSelectDown, "ctrl+s": actSteer,
+	} {
+		if got, ok := bindings[k]; !ok || got != want {
+			t.Errorf("%s is bound to %d, want %d", k, got, want)
 		}
 	}
 }

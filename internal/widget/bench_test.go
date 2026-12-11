@@ -1,6 +1,7 @@
 package widget
 
 import (
+	"strings"
 	"testing"
 
 	"devtools/internal/screen"
@@ -28,5 +29,25 @@ func BenchmarkFollowingAStreamOverFiveThousandItems(b *testing.B) {
 		tr.stream.Append(Span{Text: delta})
 		p.Frame(c, view(s, tr))
 		c.Render()
+	}
+}
+
+// BenchmarkLayingOutDenseMarks is a frame at 120x20 of a capped panel
+// holding a line of command output with a mark on every one of its 32768
+// clusters, as a search for a single character gives: placing the marks
+// costs in proportion to the clusters and the marks, not their product
+// (a walk over the line per mark took 1.3 s here).
+func BenchmarkLayingOutDenseMarks(b *testing.B) {
+	const n = 32768
+	el := &Element{Key: "out", Panel: &Panel{}, MaxH: 20, Spans: []Span{{Text: strings.Repeat("a", n)}}, Marks: make([]Mark, n)}
+	for i := range el.Marks {
+		el.Marks[i] = Mark{Start: i, End: i + 1}
+	}
+	p := NewPainter(paletteTheme)
+	c := screen.New(120, 20)
+	b.ReportAllocs()
+	for i := uint64(1); b.Loop(); i++ {
+		el.Version = i
+		p.Frame(c, Col(el))
 	}
 }

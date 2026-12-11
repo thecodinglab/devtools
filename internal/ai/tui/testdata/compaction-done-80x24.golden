@@ -1,0 +1,30 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Why does the parser test fail?|
+|
+ ● The test feeds a tab where the lexer expects spaces.|
+|
+ › /compact|
+|
+ ── Conversation compacted (manual, 52.3k tokens before) ──────────────────────|
+|
+ › Go on with the lexer.|
+|
+ ── Conversation compacted (automatic) ────────────────────────────────────────|
+|
+|
+|
+|
+|
+|
+|
+|
+╭──────────────────────────────────────────────────────────────────────────────╮|
+│ › Write a message. Enter sends it, shift+enter starts a new line.            │|
+╰──────────────────────────────────────────────────────────────────────────────╯|
+ ○ idle · Claude Code · claude-opus-5-5            ──────── 21% context · $0.42|
+styles
+3 1 1 p4
+21 2 1 p4
+23 10 11 bold
+23 51 2 p4

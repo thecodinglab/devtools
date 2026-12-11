@@ -145,8 +145,12 @@ func (s *Session) await(ctx context.Context, c *call) (json.RawMessage, error) {
 	}
 }
 
-// callWait makes a call and waits for its response.
+// callWait makes a call and waits for its response. A ctx that has ended
+// already writes nothing.
 func (s *Session) callWait(ctx context.Context, method string, params any, then func(json.RawMessage, error)) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	c, err := s.startCall(method, params, then)
 	s.mu.Unlock()

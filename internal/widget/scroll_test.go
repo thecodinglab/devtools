@@ -415,3 +415,20 @@ func TestMeasureFindsAnItemChangedBehindIt(t *testing.T) {
 		t.Error("more to measure after all was")
 	}
 }
+
+func TestScrollToLineShowsThatLineOfTheItemAtTheTop(t *testing.T) {
+	tr := newTranscript(100, false)
+	s := NewScroll()
+	p := NewPainter(paletteTheme)
+	c := screen.New(40, 10)
+	p.Frame(c, view(s, tr))
+	ls := wrapped(tr.texts[50], 40)
+	s.ScrollToLine(tr.Key(50), 2)
+	p.Frame(c, view(s, tr))
+	if key, line := s.Top(); key != tr.Key(50) || line != 2 || s.Following() {
+		t.Errorf("the top is %s line %d, following %v", key, line, s.Following())
+	}
+	if got := plainRows(c)[0]; got != strings.TrimRight(ls[2], " ") {
+		t.Errorf("the first row is %q, want %q", got, ls[2])
+	}
+}

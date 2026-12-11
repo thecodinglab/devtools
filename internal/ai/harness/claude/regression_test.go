@@ -2,9 +2,12 @@ package claude
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -381,12 +384,18 @@ func TestModelSwitchesApplyInTheOrderClaudeAnsweredThem(t *testing.T) {
 		t.Fatalf("Info().Model = %q after claude switched to opus", m)
 	}
 
-	// Two switches at once end on the one claude made last, whichever
-	// caller resumes last.
+	// Two switches claude has both been sent end on the one it made last,
+	// whichever caller resumes last: the first caller gave up waiting, so
+	// the second was written while the first was still unanswered.
 	for i := range 50 {
 		s := startWire(t, testDriver())
-		go func() { errs <- s.SetModel(context.Background(), "opus", "") }()
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { errs <- s.SetModel(ctx, "opus", "") }()
 		first := s.w.next()
+		cancel()
+		if err := <-errs; err == nil {
+			t.Fatal("SetModel returned no error after its context ended")
+		}
 		go func() { errs <- s.SetModel(context.Background(), "sonnet", "") }()
 		second := s.w.next()
 		if sub(first, "request", "model") != "opus" || sub(second, "request", "model") != "sonnet" {
@@ -396,10 +405,8 @@ func TestModelSwitchesApplyInTheOrderClaudeAnsweredThem(t *testing.T) {
 			`{"type":"control_response","response":{"subtype":"success","request_id":"`+first["request_id"].(string)+`","response":{}}}`,
 			`{"type":"control_response","response":{"subtype":"success","request_id":"`+second["request_id"].(string)+`","response":{}}}`,
 		)
-		for range 2 {
-			if err := <-errs; err != nil {
-				t.Fatal(err)
-			}
+		if err := <-errs; err != nil {
+			t.Fatal(err)
 		}
 		if m := s.Info().Model; m != "sonnet" {
 			t.Fatalf("iteration %d: Info().Model = %q after claude switched to sonnet last", i, m)
@@ -414,6 +421,129 @@ func TestModelSwitchesApplyInTheOrderClaudeAnsweredThem(t *testing.T) {
 			t.Fatalf("iteration %d: the last Session event has the model %q", i, last)
 		}
 		s.w.end(-1)
+	}
+}
+
+func TestTwoSwitchesAtOnceNeverEndOnTheModelOfOneAndTheEffortOfTheOther(t *testing.T) {
+	// Two views switch at once, one to sonnet at low, the other to opus
+	// at high. Were the four requests to interleave, set_model sonnet,
+	// set_model opus, then the budget of high and last the budget of low,
+	// claude would end on opus at low, which neither view chose. The
+	// second switch is written only once the first has had both answers.
+	s := startWire(t, testDriver())
+	answer := func(req map[string]any) {
+		s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) + `","response":{}}}`)
+	}
+	sonnet, opus := make(chan error, 1), make(chan error, 1)
+	go func() { sonnet <- s.SetModel(context.Background(), "sonnet", "low") }()
+	req := s.w.next()
+	if sub(req, "request", "subtype") != "set_model" || sub(req, "request", "model") != "sonnet" {
+		t.Fatalf("the first switch wrote %v", req)
+	}
+	go func() { opus <- s.SetModel(context.Background(), "opus", "high") }()
+	// A third caller that gives up while it waits for its turn sends
+	// nothing.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := s.SetModel(ctx, "haiku", "max"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a SetModel that gave up waiting for its turn = %v", err)
+	}
+	s.w.quiet(50*time.Millisecond, "the second switch while the first waits for its answers")
+
+	answer(req)
+	req = s.w.next()
+	if body, _ := req["request"].(map[string]any); sub(req, "request", "subtype") != "set_max_thinking_tokens" || body["max_thinking_tokens"] != float64(thinkingTokens["low"]) {
+		t.Fatalf("after set_model sonnet the session wrote %v, not the budget of low", req)
+	}
+	s.w.quiet(50*time.Millisecond, "the second switch before the first's budget is answered")
+	answer(req)
+	if err := <-sonnet; err != nil {
+		t.Fatal(err)
+	}
+
+	req = s.w.next()
+	if sub(req, "request", "subtype") != "set_model" || sub(req, "request", "model") != "opus" {
+		t.Fatalf("the second switch wrote %v", req)
+	}
+	answer(req)
+	req = s.w.next()
+	if body, _ := req["request"].(map[string]any); sub(req, "request", "subtype") != "set_max_thinking_tokens" || body["max_thinking_tokens"] != float64(thinkingTokens["high"]) {
+		t.Fatalf("after set_model opus the session wrote %v, not the budget of high", req)
+	}
+	answer(req)
+	if err := <-opus; err != nil {
+		t.Fatal(err)
+	}
+	if info := s.Info(); info.Model != "opus" || info.Effort != "high" {
+		t.Fatalf("after both switches the session is %s at %s, want opus at high", info.Model, info.Effort)
+	}
+	s.w.quiet(50*time.Millisecond, "after both switches")
+}
+
+func TestAStartWithAnEffortClaudeDoesNotKnowFailsBeforeClaudeRuns(t *testing.T) {
+	// Claude takes --effort extreme with a warning and runs its default
+	// effort; the session would report extreme all the same.
+	started := false
+	sp := spawnFunc(func(ctx context.Context, argv, env []string, dir string) (harness.Pipe, error) {
+		started = true
+		return newWire(t), nil
+	})
+	_, err := testDriver().Start(context.Background(), sp, harness.Options{Cwd: "/w", Effort: "extreme"})
+	if err == nil || !strings.Contains(err.Error(), `"extreme"`) {
+		t.Fatalf("Start with the effort extreme = %v", err)
+	}
+	if started {
+		t.Fatal("Start spawned claude with an effort it does not know")
+	}
+}
+
+func TestACompletionTrustsTheCwdOfTheAnswerOnlyWhenItIsTheSessionsDirectory(t *testing.T) {
+	// The session runs in a link to a directory, as a macOS /tmp is a
+	// link to /private/tmp; claude names the directory itself. A cwd in
+	// the answer that is another directory gives no paths: its README.md
+	// is not the session's.
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	other := filepath.Join(root, "other")
+	for _, d := range []string{real, other} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	s := startWireWith(t, testDriver(), harness.Options{Cwd: link})
+	complete := func(answerCwd string, suggestions ...string) []string {
+		t.Helper()
+		done := make(chan []string, 1)
+		go func() {
+			paths, err := s.Complete(context.Background(), "")
+			if err != nil {
+				t.Error(err)
+			}
+			done <- paths
+		}()
+		req := s.w.next()
+		list := make([]string, 0, len(suggestions))
+		for _, p := range suggestions {
+			b, _ := json.Marshal(map[string]string{"path": p})
+			list = append(list, string(b))
+		}
+		cwd, _ := json.Marshal(answerCwd)
+		s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) +
+			`","response":{"suggestions":[` + strings.Join(list, ",") + `],"cwd":` + string(cwd) + `}}}`)
+		return <-done
+	}
+	if got, want := complete(real, filepath.Join(real, "README.md"), filepath.Join(real, "docs")+"/", "a.go"), []string{"README.md", "docs/", "a.go"}; !slices.Equal(got, want) {
+		t.Fatalf("Complete with the answer in the session's directory = %q, want %q", got, want)
+	}
+	if got, want := complete(other, filepath.Join(other, "README.md"), filepath.Join(link, "b.go"), "a.go"), []string{"b.go", "a.go"}; !slices.Equal(got, want) {
+		t.Fatalf("Complete with the answer in another directory = %q, want %q", got, want)
+	}
+	if got, want := complete(filepath.Join(root, "gone"), filepath.Join(root, "gone", "README.md")), []string{}; !slices.Equal(got, want) {
+		t.Fatalf("Complete with the answer in a directory that does not exist = %q, want %q", got, want)
 	}
 }
 

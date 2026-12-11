@@ -166,20 +166,42 @@ func appendGlyphs(dst []glyph, para []Span) []glyph {
 
 // run is a piece of one line in one span's style. text is a substring of
 // the span; st points at the span's style (nil: the element's ground).
+// mark is set for the ellipsis of a cut line, which is no text of the
+// span: the selection and the marks pass over it.
 type run struct {
 	text string
 	st   *screen.Style
 	w    int
+	mark bool
 }
 
 // line is one line of laid-out text. para and start are where it starts:
 // the paragraph and the index of its first cluster there, the same at
-// every width, so a reader's line can be found again after a resize.
+// every width, so a reader's line can be found again after a resize (and
+// a selection's end, or a mark, at any width).
 type line struct {
 	runs  []run
 	w     int
 	para  int32
 	start int32
+}
+
+// end is the index after the last cluster of the paragraph that l shows
+// (the spaces a wrap drops between two lines are on neither). It counts
+// the clusters: only the selection and the marks ask, so a line does not
+// carry the count.
+func (l line) end() int32 {
+	g := l.start
+	for _, r := range l.runs {
+		if r.mark {
+			break
+		}
+		for s := r.text; len(s) > 0; g++ {
+			cl, _ := screen.FirstCluster(s)
+			s = s[len(cl):]
+		}
+	}
+	return g
 }
 
 // makeLine turns consecutive glyphs of para into a line, one run per span.
@@ -300,7 +322,7 @@ func (p *Painter) truncPara(para []Span, width int) line {
 		case len(para) > 0:
 			st = &para[0].Style
 		}
-		ln.runs = append(ln.runs, run{text: mark, st: st, w: mw})
+		ln.runs = append(ln.runs, run{text: mark, st: st, w: mw, mark: true})
 		ln.w += mw
 	}
 	return ln

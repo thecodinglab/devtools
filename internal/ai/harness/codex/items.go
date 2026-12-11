@@ -19,7 +19,8 @@ import (
 // item is running unless its status says otherwise; a completed one takes
 // the state its status gives, done for the types that have none.
 //
-//   - userMessage: user, its text parts joined, its images counted;
+//   - userMessage: user, its text parts joined, its images counted and
+//     the paths of its localImage parts kept (harness.BoundImagePaths);
 //   - agentMessage: agent, Phase final for the phase final_answer and
 //     commentary for commentary and partial_answer (none: unknown);
 //   - reasoning: reasoning, the summary, or the raw content without one;
@@ -28,6 +29,16 @@ import (
 //     webSearch: web_search; plan: plan; contextCompaction: compaction;
 //   - any other type is a tool item named by the type, so nothing Codex
 //     does is lost from the transcript.
+//
+// Two notifications make items too: turn/plan/updated is the turn's one
+// plan item, "<turn id>/plan", its Steps the plan and its Text the
+// explanation, replaced whole by every update; thread/compacted is a
+// compaction item only when no contextCompaction item stands for it
+// (onCompacted). A compaction item has the trigger manual in the turn
+// the driver's Compact runs as, none while a Compact waits for that turn,
+// and auto otherwise (compactFacts), and the tokens of the context before
+// it are those the last request took (thread/tokenUsage's last), 0 before
+// any; Codex reports neither, so both are the driver's inference.
 
 // itemTypes maps Codex's item types to the harness's.
 var itemTypes = map[string]harness.ItemType{
@@ -59,11 +70,144 @@ func (s *Session) onItem(n itemNote, completed bool) {
 		t = s.beginTurn(n.TurnID)
 	}
 	it := mapItem(n.Item, n.TurnID, completed)
-	if it.Type == harness.ItemUser {
+	switch it.Type {
+	case harness.ItemUser:
 		it.Text = t.userText(it.ID, it.Text)
+	case harness.ItemCompaction:
+		if !s.compaction(t, &it) {
+			return
+		}
 	}
 	t.items.Put(it)
 	s.emitItem(it)
+}
+
+// planID returns the id of the plan item turn/plan/updated makes for a
+// turn.
+func planID(turnID string) string { return turnID + "/plan" }
+
+// compactedID returns the id of the compaction item the nth
+// thread/compacted of a turn makes when no contextCompaction item came
+// before it.
+func compactedID(turnID string, n int) string {
+	return fmt.Sprintf("%s/compaction/%d", turnID, n)
+}
+
+// compaction fills in a contextCompaction item of the turn t: a new one
+// takes the id of an item an earlier thread/compacted made for it, and
+// the trigger and the tokens before (compactFacts); a later snapshot keeps
+// those of the first. It reports whether the snapshot is to be emitted: an
+// item/started is not, once thread/compacted has shown the compaction
+// done. mu is held.
+func (s *Session) compaction(t *turn, it *harness.Item) bool {
+	id := it.ID
+	if a, ok := t.alias[id]; ok {
+		id = a
+	} else if _, seen := t.items.Get(id); !seen {
+		t.compactItems++
+		if len(t.orphans) > 0 {
+			id = t.orphans[0]
+			t.orphans = t.orphans[1:]
+			if t.alias == nil {
+				t.alias = map[string]string{}
+			}
+			t.alias[it.ID] = id
+		}
+	}
+	it.ID = id
+	prev, ok := t.items.Get(id)
+	if !ok {
+		it.Trigger, it.Before = s.compactFacts(t)
+		return true
+	}
+	it.Trigger, it.Before = prev.Trigger, prev.Before
+	return prev.State == harness.ItemRunning || it.State != harness.ItemRunning
+}
+
+// compactFacts returns the trigger and the tokens before of a compaction
+// of the turn t seen now: manual in the turn a Compact of the driver's
+// runs as, none while another Compact waits for its turn (the compaction
+// may be the one it asked for, run where the driver cannot tell), and auto
+// otherwise. mu is held.
+func (s *Session) compactFacts(t *turn) (harness.CompactTrigger, int64) {
+	switch {
+	case t.manual:
+		return harness.CompactManual, s.ctxUsed
+	case len(s.compactAsks) > 0:
+		return "", s.ctxUsed
+	}
+	return harness.CompactAuto, s.ctxUsed
+}
+
+// onCompacted takes thread/compacted. Codex sends it along with the
+// contextCompaction item of the same compaction, so it makes an item only
+// when the turn has had fewer such items than notifications: the item,
+// done, stands for the compaction until its contextCompaction item comes
+// and takes it over (compaction). One for a turn that has ended, which no
+// item can join any more, is dropped. mu is held.
+func (s *Session) onCompacted(n compactedNote) {
+	t := s.turnFor(n.TurnID)
+	if t == nil {
+		return
+	}
+	t.compactNotes++
+	if t.compactNotes <= t.compactItems {
+		return
+	}
+	it := harness.Item{ID: compactedID(t.id, t.compactNotes), Turn: t.id, Type: harness.ItemCompaction, State: harness.ItemDone}
+	it.Trigger, it.Before = s.compactFacts(t)
+	t.orphans = append(t.orphans, it.ID)
+	t.items.Put(it)
+	s.emitItem(it)
+}
+
+// onPlan makes the turn's plan item from turn/plan/updated, which carries
+// the whole plan each time: the item runs until the turn ends (endTurn).
+// An update of a turn that has ended is dropped. mu is held.
+func (s *Session) onPlan(n planUpdatedNote) {
+	t := s.turnFor(n.TurnID)
+	if t == nil {
+		return
+	}
+	it := harness.Item{ID: planID(t.id), Turn: t.id, Type: harness.ItemPlan, State: harness.ItemRunning}
+	if n.Explanation != nil {
+		it.Text = *n.Explanation
+	}
+	it.Steps = make([]harness.Step, 0, len(n.Plan))
+	for _, p := range n.Plan {
+		it.Steps = append(it.Steps, harness.Step{Text: p.Step, Status: stepStatus(p.Status)})
+	}
+	t.items.Put(it)
+	s.emitItem(it)
+}
+
+// stepStatus maps the status of a plan step; one the schema does not
+// list is pending.
+func stepStatus(s string) harness.StepStatus {
+	switch s {
+	case "inProgress":
+		return harness.StepInProgress
+	case "completed":
+		return harness.StepCompleted
+	}
+	return harness.StepPending
+}
+
+// turnFor returns the turn a notification of turnID belongs to: the
+// running one, or one it begins while none runs, as an item does; nil
+// when another turn runs, or for the turn that ended last, whose
+// notifications came late. mu is held.
+func (s *Session) turnFor(turnID string) *turn {
+	if t := s.cur; t != nil {
+		if t.id == turnID {
+			return t
+		}
+		return nil
+	}
+	if turnID == "" || turnID == s.lastDiff.Turn {
+		return nil
+	}
+	return s.beginTurn(turnID)
 }
 
 // mapItem returns the harness item of a Codex item.
@@ -79,16 +223,20 @@ func mapItem(c threadItem, turnID string, completed bool) harness.Item {
 	case "userMessage":
 		var parts []userInputItem
 		json.Unmarshal(c.Content, &parts) // a content of another form shows no text
-		var texts []string
+		var texts, paths []string
 		for _, p := range parts {
 			switch p.Type {
 			case inputText:
 				texts = append(texts, p.Text)
-			case "image", inputLocalImage:
+			case "image":
 				it.Images++
+			case inputLocalImage:
+				it.Images++
+				paths = append(paths, p.Path)
 			}
 		}
 		it.Text = strings.Join(texts, partSeparator)
+		it.ImagePaths = harness.BoundImagePaths(paths)
 	case "agentMessage":
 		it.Text = c.Text
 		if c.Phase != nil {

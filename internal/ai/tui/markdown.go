@@ -660,8 +660,7 @@ func (d *mdDoc) blockElement(b *mdBlock, st *styles) *widget.Element {
 			}
 			spans = append(spans, inline(l, st.quote, st)...)
 		}
-		bar := widget.Label(st.theme.Glyph(ui.GlyphHere), st.quote)
-		bar.W = widget.Fixed(2)
+		bar := st.markCol(st.theme.Glyph(ui.GlyphHere), st.quote, screen.Style{})
 		text := widget.Text(spans...)
 		text.W = widget.Fill(1)
 		return widget.RowOf(bar, text)
@@ -696,8 +695,11 @@ func (d *mdDoc) blockElement(b *mdBlock, st *styles) *widget.Element {
 }
 
 // ruleElement is a thematic break: a line of the horizontal divider.
-func ruleElement(st *styles) *widget.Element {
-	glyph, style := st.theme.Glyph(ui.GlyphDividerH), st.muted
+func ruleElement(st *styles) *widget.Element { return ruleOf(st, st.muted) }
+
+// ruleOf is a horizontal rule in style.
+func ruleOf(st *styles, style screen.Style) *widget.Element {
+	glyph := st.theme.Glyph(ui.GlyphDividerH)
 	return &widget.Element{
 		H: widget.Fixed(1),
 		Draw: func(c *screen.Canvas) {
