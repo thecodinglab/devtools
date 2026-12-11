@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,11 +20,15 @@ import (
 // linkCh, read by one pump goroutine per link. Nothing the loop does waits
 // on anybody: updates leave through a pipe whose queue grows instead of
 // blocking, hub events through a queue that is bounded per machine
-// (hubqueue.go).
+// (hubqueue.go). In the pipe the image updates alone are bounded, being
+// the only ones that a program can make arbitrarily large and frequent:
+// at most imageBacklog of them wait for the client, and past it they are
+// dropped and the images are asked for again (ImagesLost).
 
 // Bounds and timings of 3.5 that the loop applies.
 const (
 	updatesCap   = 256              // capacity of Updates (5.3.8)
+	imageBacklog = 192 << 20        // bytes of the image messages waiting for the client (imageBound)
 	hubEventsCap = 256              // capacity of the channel of HubOpened
 	attemptLimit = 30 * time.Second // a dial that is not online by then is given up (3.5.2)
 	summaryEvery = 50 * time.Millisecond
@@ -126,13 +131,13 @@ func New(o Options) *Fleet {
 	f := &Fleet{
 		o:       o,
 		clock:   o.Clock,
-		updates: newPipe[Update](updatesCap, func(u Update) bool { return u.Kind == Summary }),
 		wake:    make(chan struct{}, 1),
 		linkCh:  make(chan linkMsg, 64),
 		stop:    make(chan struct{}),
 		byName:  map[string]*machine{},
 		focused: true,
 	}
+	f.updates = newBoundPipe(updatesCap, func(u Update) bool { return u.Kind == Summary }, imageBound(f))
 	f.inputAt.Store(o.Clock.Now().UnixNano()) // the user just started the window
 	f.cols, f.rows = proto.ClampSize(o.Cols, o.Rows)
 	f.add(&machine{name: "", local: true})
@@ -286,12 +291,44 @@ func (tm *timer) stop() {
 func (tm *timer) active() bool { return tm != nil && !tm.dead }
 
 // Updates is what the client renders. Capacity 256. Summary updates are
-// coalesced. Frames keep their order; when the channel is full the fleet
-// stops reading the displayed link, so back-pressure reaches the server.
+// coalesced. Everything keeps its order; what the channel cannot take
+// waits in the pipe, where image updates beyond imageBacklog are dropped
+// for an ImagesLost (imageBound).
 func (f *Fleet) Updates() <-chan Update { return f.updates.out }
 
 // update hands u to the client.
 func (f *Fleet) update(u Update) { f.updates.put(u) }
+
+// imageBound bounds the image updates of f that wait for the client to
+// imageBacklog bytes of their messages. A client that does not take them
+// fast enough (its terminal stopped reading, say) would otherwise make
+// the window keep every chunk of every image a program keeps replacing.
+// Past the bound the image updates that wait are dropped, ImagesLost takes
+// their place, and those that come meanwhile are dropped too; once
+// ImagesLost reached the channel the shown server is asked for every image
+// again (image.resend, through Input, so that a switch that runs defers
+// it), and image updates pass again. Updates of other kinds are never
+// dropped.
+//
+// The bound is above the messages of every image a server keeps
+// (graphics.BudgetMax in base64, about 171 MiB), so that the images sent
+// again after an ImagesLost fit once what waited before it was taken: a
+// client that is slow, not stalled, gets them all. The reader of Updates
+// may hold one batch it took besides (client.readUpdates).
+func imageBound(f *Fleet) *pipeBound[Update] {
+	return &pipeBound[Update]{
+		weigh: func(u Update) int {
+			if u.Kind != Image {
+				return 0
+			}
+			return max(len(u.Frame.Body), 1)
+		},
+		limit:   imageBacklog,
+		reset:   Update{Kind: ImagesLost},
+		isReset: func(u Update) bool { return u.Kind == ImagesLost },
+		resumed: func() { f.Input(proto.Encode(proto.ImageResend{})) },
+	}
+}
 
 // notice puts one line in the status row.
 func (f *Fleet) notice(text string) { f.update(Update{Kind: Notice, Notice: text}) }
@@ -389,7 +426,8 @@ func (f *Fleet) Cancel() {
 
 // Input sends an input.* message (or pane.scroll) to what is displayed;
 // keys and paste are held while switching (3.5.4), everything is dropped
-// while the view is stale.
+// while the view is stale. It also takes image.resend, which reaches only
+// a displayed server whose welcome lists graphics (route.go).
 func (f *Fleet) Input(m proto.Msg) {
 	f.post(func() {
 		if s := switcherOf(f); s != nil {
@@ -479,21 +517,66 @@ func (realClock) AfterFunc(d time.Duration, fn func()) Timer {
 // pipe moves values from the loop to a channel without ever blocking the
 // loop: what the channel cannot take waits in a queue. Values for which
 // coalesce is true replace a waiting one of their kind, so only the newest
-// waits.
+// waits. With a bound, the values it weighs are bounded in what waits in
+// the queue and the channel together (pipeBound).
 type pipe[T any] struct {
 	out      chan T
 	coalesce func(T) bool
+	bound    *pipeBound[T] // nil: nothing is bounded
 	mu       sync.Mutex
 	q        []T
 	closed   bool
 	wake     chan struct{}
 	done     chan struct{}
+
+	// The bound's books, under mu. qWeight is the weight of the values
+	// in q, flight the weight of the one run took from q and is putting
+	// into out. handed counts the values run put into out; sent are the
+	// weighed ones among them, oldest first, with their number in that
+	// count, until the reader is known to have taken them; sentWeight is
+	// their weight. held: the bound was exceeded, the reset waits in q,
+	// and every weighed value is dropped until run hands the reset over.
+	qWeight    int
+	flight     int
+	handed     uint64
+	sent       []sentValue
+	sentWeight int
+	held       bool
+}
+
+// pipeBound bounds the values of a pipe that weigh something: at most
+// limit of their weight waits in the queue and the channel together, which
+// limit must exceed the weight of every single value. A value that would
+// exceed it is dropped, and so is every weighed value that waits in the
+// queue; reset takes their place at the end of the queue, and until it
+// was handed to the channel every weighed value is dropped. Then resumed
+// is called, from the pipe's goroutine, and weighed values pass again. The
+// reader thus gets every weighed value up to a point, then reset, then
+// none of those dropped: reset tells it which of them it lacks.
+type pipeBound[T any] struct {
+	weigh   func(T) int // 0: not bounded
+	limit   int
+	reset   T
+	isReset func(T) bool
+	resumed func()
+}
+
+// sentValue is a weighed value in the channel: the number of the hand
+// that put it there, and its weight.
+type sentValue struct {
+	n uint64
+	w int
 }
 
 func newPipe[T any](capacity int, coalesce func(T) bool) *pipe[T] {
+	return newBoundPipe(capacity, coalesce, nil)
+}
+
+func newBoundPipe[T any](capacity int, coalesce func(T) bool, bound *pipeBound[T]) *pipe[T] {
 	p := &pipe[T]{
 		out:      make(chan T, capacity),
 		coalesce: coalesce,
+		bound:    bound,
 		wake:     make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
@@ -506,6 +589,22 @@ func (p *pipe[T]) put(v T) {
 	if p.closed {
 		p.mu.Unlock()
 		return
+	}
+	if b := p.bound; b != nil {
+		if w := b.weigh(v); w > 0 {
+			if p.held {
+				p.mu.Unlock()
+				return
+			}
+			p.taken()
+			if p.qWeight+p.flight+p.sentWeight+w > b.limit {
+				p.q = slices.DeleteFunc(p.q, func(x T) bool { return b.weigh(x) > 0 })
+				p.qWeight, p.held = 0, true
+				v = b.reset
+			} else {
+				p.qWeight += w
+			}
+		}
 	}
 	if p.coalesce != nil && p.coalesce(v) {
 		for i, w := range p.q {
@@ -521,6 +620,24 @@ func (p *pipe[T]) put(v T) {
 	case p.wake <- struct{}{}:
 	default:
 	}
+}
+
+// taken forgets the weighed values in out that the reader took. It counts
+// as taken no more than were: handed values minus those in the channel,
+// where a value run has put into out and not yet counted makes the count
+// smaller, never larger. p.mu is held.
+func (p *pipe[T]) taken() {
+	in := uint64(len(p.out))
+	if in >= p.handed {
+		return
+	}
+	gone := p.handed - in
+	i := 0
+	for i < len(p.sent) && p.sent[i].n <= gone {
+		p.sentWeight -= p.sent[i].w
+		i++
+	}
+	p.sent = p.sent[i:]
 }
 
 // close stops the pipe; what still waits is dropped and out is closed.
@@ -550,11 +667,36 @@ func (p *pipe[T]) run() {
 		var zero T
 		p.q[0] = zero
 		p.q = p.q[1:]
+		w := 0
+		if p.bound != nil {
+			w = p.bound.weigh(v)
+			p.qWeight -= w
+			p.flight = w
+		}
 		p.mu.Unlock()
 		select {
 		case p.out <- v:
 		case <-p.done:
 			return
+		}
+		if p.bound == nil {
+			continue
+		}
+		p.mu.Lock()
+		p.handed++
+		p.flight = 0
+		if w > 0 {
+			p.sent = append(p.sent, sentValue{n: p.handed, w: w})
+			p.sentWeight += w
+		}
+		p.taken()
+		reset := p.bound.isReset(v)
+		if reset {
+			p.held = false
+		}
+		p.mu.Unlock()
+		if reset {
+			p.bound.resumed()
 		}
 	}
 }

@@ -372,7 +372,7 @@ func (r *Rig) describe() string {
 
 // KindName is the name of an update kind, for messages.
 func KindName(k fleet.UpdateKind) string {
-	names := []string{"Shown", "Frame", "Summary", "Stale", "Notice", "Bell", "OpenHub", "Clipboard"}
+	names := []string{"Shown", "Frame", "Summary", "Stale", "Notice", "Bell", "OpenHub", "Clipboard", "Image", "ImagesLost"}
 	if int(k) >= 0 && int(k) < len(names) {
 		return names[k]
 	}

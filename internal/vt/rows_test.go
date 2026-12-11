@@ -509,3 +509,48 @@ type termWriter struct{ t *term }
 func (w termWriter) Write(p []byte) (int, error) { w.t.Write(p); return len(p), nil }
 
 func writerOf(t *term) termWriter { return termWriter{t} }
+
+// TestPlaceholderCellsKeepTheirDiacriticsAndForegroundInRows: the Unicode
+// placeholders of kitty graphics (U+10EEEE, then diacritics for the row,
+// the column and optionally the most significant byte of the image id,
+// with the rest of the id in the foreground) are ordinary text to the
+// engine. Each is one cell of width 1 that fits (the encoder does not
+// replace it, nor let it join the placeholder before it), and normal keeps
+// its foreground, in 24 bits and in 256 colours.
+//
+// Known limit: a placement id carried in the underline colour (SGR 58)
+// without an underline is dropped by normal, because the grammar of 4.2.5
+// has no underline colour without an underline; it does not reach clients.
+func TestPlaceholderCellsKeepTheirDiacriticsAndForegroundInRows(t *testing.T) {
+	const (
+		p00  = "\U0010EEEE\u0305\u0305"       // row 0, column 0
+		p01  = "\U0010EEEE\u0305\u030D"       // row 0, column 1
+		p10  = "\U0010EEEE\u030D\u0305"       // row 1, column 0
+		p00h = "\U0010EEEE\u0305\u0305\u030E" // row 0, column 0, id byte 2
+	)
+	tm := termAt(t, 20, 2)
+	tm.Write([]byte("\x1b[38;2;0;0;42m" + p00 + p01 + "\x1b[38;5;42m" + p10 + "\x1b[38;2;1;2;3;58;2;0;0;7m" + p00h + "\x1b[0m end"))
+	want := "\x1b[0;38;2;0;0;42m" + p00 + p01 + "\x1b[0;38;5;42m" + p10 + "\x1b[0;38;2;1;2;3m" + p00h + "\x1b[0m end"
+	row := tm.Row(0)
+	if row != want {
+		t.Fatalf("row\n got %q\nwant %q", row, want)
+	}
+	if err := checkRow(row); err != nil {
+		t.Fatalf("row %q: %v", row, err)
+	}
+	cells := parseRow(row)
+	for i, p := range []string{p00, p01, p10, p00h} {
+		if cells[i].text != p || cells[i].width != 1 {
+			t.Errorf("cell %d parses as %q width %d, want %q width 1", i, cells[i].text, cells[i].width, p)
+		}
+	}
+	if c := tm.Cursor(); c.X != 8 {
+		t.Errorf("cursor at column %d after four placeholders and \" end\", want 8", c.X)
+	}
+	// The same row read again from history.
+	tm.Write([]byte("\r\n\r\n"))
+	first, _ := tm.Range()
+	if got, ok := tm.Line(first); !ok || got != want {
+		t.Errorf("the row in history = %q (%v), want %q", got, ok, want)
+	}
+}

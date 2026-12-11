@@ -266,6 +266,7 @@ func (c *core) spawn(e model.Effect) {
 	h.setCols(e.Cols)
 	o := c.s.o
 	po, gen := c.paneOptions(h, e.Pane, e.Dir, e.Session, e.Cols, e.Rows)
+	po.GraphicsViewers = c.expectGraphics(h, e.Session)
 	po.Env = withAIState(paneEnv(o.Env, c.helloEnvCopy(), e.Pane, c.s.socketPath()), stateOf(c).aiState)
 	po.Argv, po.Arg0 = c.shell()
 	switch {
@@ -292,6 +293,7 @@ func (c *core) paneOptions(h *handle, id, dir, session string, cols, rows int) (
 		OnReflow:  h.onReflow,
 		KillGrace: o.KillGrace,
 		SyncHold:  o.SyncHold,
+		Graphics:  c.s.graphics,
 	}
 	c.gen++
 	s, gen := c.s, c.gen

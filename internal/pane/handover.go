@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"devtools/internal/graphics"
 	"devtools/internal/platform"
 	"devtools/internal/vt"
 )
@@ -37,6 +38,8 @@ type Frozen struct {
 	First, Base int64
 	Screen      []byte // the terminal's snapshot (vt.Encode)
 	Pending     []byte // the bytes the program has not got yet, in order
+	// The pane's kitty images are not part of it: they are taken once
+	// every pane is frozen (FrozenImages).
 	// Master is the PTY master of a running or reaped pane, nil for an
 	// exited one. It stays the pane's: the caller duplicates it.
 	Master *os.File
@@ -66,6 +69,10 @@ func (p *Pane) freezing() *freezeState {
 	defer p.fzMu.Unlock()
 	return p.fz
 }
+
+// ImagesFormat is the format of FrozenImages, Adoption.Images and
+// Restored.Images (graphics.Format): a build reads exactly that one.
+const ImagesFormat = graphics.Format
 
 // ErrFrozen is the error of a second Freeze.
 var ErrFrozen = errors.New("pane: frozen already")
@@ -153,6 +160,25 @@ func (p *Pane) Freeze(ctx context.Context) (Frozen, error) {
 		f.Kind, f.Master = FrozenRunning, p.master
 	}
 	return f, nil
+}
+
+// FrozenImages is the pane's kitty images in ImagesFormat, nil for a pane
+// without a store. The caller takes them only once every pane under the
+// same budget is frozen: until then the transmit of a pane still running
+// may evict an image of a frozen one (the budget evicts across stores
+// without their actors), and images taken at each pane's own cut could
+// carry an image evicted after it next to the one that evicted it, more
+// than the budget holds, which the new image would then make room for by
+// evicting another pane's. Once all are frozen no command is applied
+// anywhere, so the images of every pane are one state of the budget, and
+// with the screen of each still that of its cut. A transmit still in
+// chunks is not in them: the new image drops it, and its further chunks
+// keep nothing. Safe from any goroutine.
+func (p *Pane) FrozenImages() []byte {
+	if p.store == nil {
+		return nil
+	}
+	return p.store.Marshal()
 }
 
 func waitFor(ctx context.Context, a, b <-chan struct{}) error {
@@ -249,6 +275,7 @@ type Adoption struct {
 	Screen      []byte
 	First, Base int64
 	Pending     []byte
+	Images      []byte // FrozenImages; nil: none
 }
 
 // Staged is an adopted pane that does not run yet.
@@ -288,7 +315,7 @@ func StageAdopt(o Options, a Adoption) (*Staged, error) {
 	p.info = a.Info
 	p.info.State = "running"
 	p.info.Exit = nil
-	if err := p.restoreActor(a.Screen, a.First, a.Base); err != nil {
+	if err := p.restoreActor(a.Screen, a.First, a.Base, a.Images); err != nil {
 		return nil, err
 	}
 	p.a.notifiedFg = p.info.Fg
@@ -305,10 +332,30 @@ func StageAdopt(o Options, a Adoption) (*Staged, error) {
 	return s, nil
 }
 
-func (p *Pane) restoreActor(screen []byte, first, base int64) error {
+// restoreActor restores the terminal and the images of an adopted or a
+// restored pane. The images go into a store under the budget of this
+// image (Options.Graphics), reserved in the order they were transmitted,
+// with their ids and gens; without a budget they are dropped, and nil
+// images are an empty store. Images that do not read fail the adoption,
+// as a screen that does not read does.
+func (p *Pane) restoreActor(screen []byte, first, base int64, images []byte) error {
+	switch {
+	case p.o.Graphics == nil:
+	case images == nil:
+		p.setStore(graphics.NewStore(p.o.Graphics))
+	default:
+		st, err := graphics.Unmarshal(images, p.o.Graphics)
+		if err != nil {
+			return fmt.Errorf("pane %s: the images: %w", p.id, err)
+		}
+		p.setStore(st)
+	}
 	a := &actor{p: p}
 	t, err := vt.Restore(a.options(), screen, first, base)
 	if err != nil {
+		if p.store != nil {
+			p.store.Close()
+		}
 		return fmt.Errorf("pane %s: %w", p.id, err)
 	}
 	a.term = t
@@ -353,6 +400,7 @@ type Restored struct {
 	Info        Info // State "exited" and its Exit
 	Screen      []byte
 	First, Base int64
+	Images      []byte // FrozenImages; nil: none
 }
 
 // StageRestore builds an exited pane with the old image's last screen and
@@ -367,17 +415,21 @@ func StageRestore(o Options, r Restored) (*Staged, error) {
 	p.info.State = "exited"
 	ex := *r.Info.Exit
 	p.info.Exit = &ex
-	if err := p.restoreActor(r.Screen, r.First, r.Base); err != nil {
+	if err := p.restoreActor(r.Screen, r.First, r.Base, r.Images); err != nil {
 		return nil, err
 	}
 	return &Staged{p: p, notify: true}, nil
 }
 
-// Discard frees a staged pane that will not start: its terminal, and
-// neither the master nor the child are touched.
+// Discard frees a staged pane that will not start: its terminal and its
+// images (their bytes go back to the budget); neither the master nor the
+// child are touched.
 func (s *Staged) Discard() {
 	if s.p.a != nil && s.p.a.term != nil {
 		s.p.a.term.Close()
+	}
+	if s.p.store != nil {
+		s.p.store.Close()
 	}
 }
 

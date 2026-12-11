@@ -404,3 +404,32 @@ func BenchmarkRender200x50(b *testing.B) {
 		_ = c.Render()
 	}
 }
+
+// TestKittyPlaceholderCellsRenderWhole: placeholder cells of kitty graphics
+// set on a canvas, as the view of devtools ai draws them, come out as the
+// row the engine encodes for the same output (internal/vt), and read back
+// into the same cells: each cluster whole, width 1, its id in the colour.
+func TestKittyPlaceholderCellsRenderWhole(t *testing.T) {
+	const (
+		p00  = "\U0010EEEE\u0305\u0305"
+		p01  = "\U0010EEEE\u0305\u030D"
+		p00h = "\U0010EEEE\u0305\u0305\u030E"
+	)
+	c := New(4, 1)
+	rgb := Style{Fg: Color{Kind: 3, V: 42}}
+	c.Set(0, 0, Cell{S: p00, W: 1, Style: rgb})
+	c.Set(1, 0, Cell{S: p01, W: 1, Style: rgb})
+	c.Set(2, 0, Cell{S: p00h, W: 1, Style: Style{Fg: Color{Kind: 2, V: 42}}})
+	want := "\x1b[0;38;2;0;0;42m" + p00 + p01 + "\x1b[0;38;5;42m" + p00h + "\x1b[0m"
+	if got := c.Lines()[0]; got != want {
+		t.Fatalf("row = %q, want %q", got, want)
+	}
+	if e := grammarError(want, 4); e != "" {
+		t.Fatalf("%s", e)
+	}
+	d := New(4, 1)
+	d.Styled(0, 0, want, 4)
+	if a, b := cellsOf(c, 0), cellsOf(d, 0); fmt.Sprint(a) != fmt.Sprint(b) {
+		t.Fatalf("read back %v, want %v", b, a)
+	}
+}

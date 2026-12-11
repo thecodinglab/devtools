@@ -43,6 +43,7 @@ import (
 
 	"devtools/internal/ai/aitest"
 	"devtools/internal/ai/harness"
+	"devtools/internal/graphics"
 	"devtools/internal/platform"
 	"devtools/internal/proto"
 	"devtools/internal/ui"
@@ -645,9 +646,12 @@ func TestAiInADevtoolsPaneDrawsAnImageInHalfBlocks(t *testing.T) {
 	img := placeImage(t, realDir(t, m.Home))
 	x.Type("devtools ai\r")
 	waitText(t, x, 15*time.Second, ui.AI("placeholder"))
-	// The engine of the pane answers the kitty query as kitty does, but
-	// the multiplexer keeps no images: the view does not ask, and draws
-	// half blocks.
+	// The pane's server passes images on (graphics), so the view asks,
+	// but the server answers the query only while a window that draws
+	// images shows the pane. The window's terminal here names Ghostty and
+	// answers the kitty query, but reports 256 colours, too few to carry
+	// an image's id: the window does not claim graphics, the query goes
+	// unanswered, and the view draws half blocks.
 	sendImage(t, x, img)
 	waitUntil(t, x, 10*time.Second, "the image in half blocks", func(rows []string) bool {
 		return countOnScreen(rows, upperHalfBlock) > 20
@@ -655,6 +659,113 @@ func TestAiInADevtoolsPaneDrawsAnImageInHalfBlocks(t *testing.T) {
 	if rows := x.Screen(); countOnScreen(rows, kittyPlaceholder) != 0 {
 		t.Fatalf("kitty placeholders in a pane:\n%s", strings.Join(rows, "\n"))
 	}
+}
+
+func TestAiInADevtoolsPaneOfAGraphicsWindowDrawsKittyPlaceholders(t *testing.T) {
+	// The window's terminal names Ghostty, answers the kitty query and
+	// reports 24-bit colour: the window claims graphics, the server
+	// answers the pane's query, and the view draws placeholders, which the
+	// window passes on with ids of its own.
+	m := newMachine(t, "desktop")
+	dir := project(t, m, "alpha")
+	aiFake(t, m, harness.Claude, "claude-image.ndjson", dir)
+	m.Start()
+	x := openSession(t, m, graphicsWindow(m, 100, 30), "alpha")
+	img := placeImage(t, realDir(t, m.Home))
+	x.Type("devtools ai\r")
+	waitText(t, x, 15*time.Second, ui.AI("placeholder"))
+	sendImage(t, x, img)
+	waitUntil(t, x, 10*time.Second, "the image in kitty placeholders", func(rows []string) bool {
+		return countOnScreen(rows, kittyPlaceholder) > 20
+	})
+	if rows := x.Screen(); countOnScreen(rows, upperHalfBlock) != 0 {
+		t.Fatalf("half blocks in a pane shown in a window that draws images:\n%s", strings.Join(rows, "\n"))
+	}
+	// The window sends the image on as a transmit (a=t) and a virtual
+	// placement (a=p, U=1) under an id of its own, never as the view's
+	// a=T, and every placeholder cell on its screen names that id.
+	var outer uint32
+	eventually(t, 10*time.Second, "the transmit and the placement of the image in the window's terminal", func() bool {
+		ids := map[uint32]bool{}
+		placed := map[uint32]bool{}
+		for _, c := range x.Graphics() {
+			switch {
+			case c.Action == graphics.ActionTransmit && c.Size > 0:
+				ids[c.ID] = true
+			case c.Action == graphics.ActionPlace && c.Virtual:
+				placed[c.ID] = true
+			}
+		}
+		cells := x.Placeholders()
+		if len(cells) == 0 {
+			return false
+		}
+		outer = cells[0].ID
+		for _, c := range cells {
+			if c.ID != outer {
+				return false
+			}
+		}
+		return ids[outer] && placed[outer] && outer >= 0x100
+	})
+	for _, c := range x.Graphics() {
+		if c.Action == graphics.ActionTransmitPlace {
+			t.Errorf("the window passed on the view's a=T: %+v", c)
+		}
+	}
+}
+
+// imageIn reports whether the image of devtools ai is on the screen of x
+// in kitty placeholders (kitty) or in half blocks, and nowhere in the
+// other.
+func imageIn(rows []string, kitty bool) bool {
+	ph, hb := countOnScreen(rows, kittyPlaceholder), countOnScreen(rows, upperHalfBlock)
+	if kitty {
+		return ph > 20 && hb == 0
+	}
+	return hb > 20 && ph == 0
+}
+
+func TestAiInADevtoolsPaneFollowsTheWindowsThatShowIt(t *testing.T) {
+	// The view decides kitty or half blocks as it starts and asks again
+	// every few seconds: a window that draws no images, beside a graphics
+	// one or instead of it after a detach, gets half blocks rather than
+	// blank placeholders, and a graphics window alone gets placeholders
+	// back.
+	m := newMachine(t, "desktop")
+	dir := project(t, m, "alpha")
+	aiFake(t, m, harness.Claude, "claude-image.ndjson", dir)
+	m.Start()
+	x := openSession(t, m, graphicsWindow(m, 100, 30), "alpha")
+	img := placeImage(t, realDir(t, m.Home))
+	x.Type("devtools ai\r")
+	waitText(t, x, 15*time.Second, ui.AI("placeholder"))
+	sendImage(t, x, img)
+	waitUntil(t, x, 10*time.Second, "the image in kitty placeholders", func(rows []string) bool { return imageIn(rows, true) })
+
+	// A plain window opens the same session beside it: both draw half
+	// blocks.
+	y := Attach(t, m, plain(m, 100, 30), "switch", "alpha")
+	waitShows(t, y, 15*time.Second, "", "alpha")
+	waitUntil(t, y, 15*time.Second, "the image in half blocks in the plain window", func(rows []string) bool { return imageIn(rows, false) })
+	waitUntil(t, x, 15*time.Second, "the image in half blocks in the graphics window", func(rows []string) bool { return imageIn(rows, false) })
+
+	// The plain window detaches: placeholders again.
+	y.Key("prefix+d")
+	if code, out := y.Exit(); code != 0 {
+		t.Fatalf("the plain window's detach: exit %d\n%s", code, out)
+	}
+	waitUntil(t, x, 15*time.Second, "the image in kitty placeholders again", func(rows []string) bool { return imageIn(rows, true) })
+
+	// The graphics window detaches and the same running pane is opened
+	// from a terminal that draws no images: half blocks.
+	x.Key("prefix+d")
+	if code, out := x.Exit(); code != 0 {
+		t.Fatalf("the graphics window's detach: exit %d\n%s", code, out)
+	}
+	z := Attach(t, m, plain(m, 100, 30))
+	waitShows(t, z, 15*time.Second, "", "alpha")
+	waitUntil(t, z, 15*time.Second, "the image in half blocks after a reattach from a plain terminal", func(rows []string) bool { return imageIn(rows, false) })
 }
 
 // scenarioPrompt is the first message the user sends in a Claude scenario:

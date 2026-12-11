@@ -11,7 +11,7 @@ import (
 )
 
 // conn is one connection after its handshake. id, kind, remote, pane, hello,
-// nc and lane never change; viewp is replaced by the loop and read by the
+// graphics, nc and lane never change; viewp is replaced by the loop and read by the
 // reader; pasting belongs to the reader; the other fields belong to the
 // loop. The reader goroutine reads and decodes; lane.Run is the only writer
 // of nc.
@@ -21,8 +21,14 @@ type conn struct {
 	remote bool
 	pane   string // hello.pane of a one-shot, accepted
 	hello  proto.Hello
-	nc     net.Conn
-	lane   *lane.Lane
+	// graphics: an interactive connection whose hello claims
+	// proto.CapGraphics. Its lane sends the images of the panes it
+	// displays, and each of those panes answers its program's kitty
+	// graphics query while it is shown there and in no connection without
+	// graphics (handle.setViewer).
+	graphics bool
+	nc       net.Conn
+	lane     *lane.Lane
 
 	view      string    // the displayed session, "" without a view
 	lastInput time.Time // the last interaction (3.2.3)

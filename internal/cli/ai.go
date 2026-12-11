@@ -51,6 +51,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,6 +69,7 @@ import (
 	"devtools/internal/ai/tools"
 	"devtools/internal/ai/tui"
 	"devtools/internal/ai/wire"
+	"devtools/internal/backend"
 	"devtools/internal/config"
 	"devtools/internal/devgit"
 	"devtools/internal/mux"
@@ -576,9 +578,11 @@ func aiSidebar(view *tui.Options, d store.Dir) {
 // read here, and without a state directory it says so of an image; a
 // pasted path of an image is attached all the same. It also tells the
 // view whether it runs inside a devtools pane (host.InPane), where images
-// are drawn in half blocks.
+// are drawn in half blocks unless the pane's server passes them on
+// (aiPaneGraphics).
 func aiImages(view *tui.Options, env []string, d store.Dir) {
 	view.InPane = host.InPane()
+	view.PaneGraphics = view.InPane && aiPaneGraphics(env)
 	src, err := platform.SystemClipboard(env)
 	if err != nil {
 		return
@@ -590,6 +594,26 @@ func aiImages(view *tui.Options, env []string, d store.Dir) {
 		}
 	}
 	view.SaveImage = d.SaveImage
+}
+
+// aiPaneGraphicsWait bounds the hello of aiPaneGraphics: the view waits
+// for it before it starts.
+var aiPaneGraphicsWait = time.Second
+
+// aiPaneGraphics reports whether the devtools server of env (the pane's,
+// by its DEVTOOLS_SOCKET) passes the images of its panes on to its
+// windows: its welcome lists proto.CapGraphics. It is one one-shot hello
+// (backend.ServerCaps, as CanLaunch says it for ai-launch), bounded by
+// aiPaneGraphicsWait; a server that does not answer within it, refuses,
+// is not there or is older than the capability leaves it false, and the
+// view then draws its images in half blocks as before. An older server
+// answers the kitty graphics query from its engine all the same, which is
+// why the welcome, not the query, decides.
+func aiPaneGraphics(env []string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), aiPaneGraphicsWait)
+	defer cancel()
+	caps, err := backend.ServerCaps(ctx, env, version)
+	return err == nil && slices.Contains(caps, proto.CapGraphics)
 }
 
 // aiChildren lists the live children of a conversation for the sidebar

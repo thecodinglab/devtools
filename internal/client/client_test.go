@@ -346,11 +346,17 @@ func (p *pipeTerminal) waitFor(t *testing.T, text string) {
 // is closed.
 func runClient(t *testing.T, f *clienttest.Fleet, term *pipeTerminal) (wait func() error) {
 	t.Helper()
-	pass := realPass(t)
+	return runClientWith(t, f, term, client.Options{})
+}
+
+// runClientWith is runClient with the options o (their pass, fleet,
+// terminal and environment are runClient's) and extra program options.
+func runClientWith(t *testing.T, f *clienttest.Fleet, term *pipeTerminal, o client.Options, extra ...tea.ProgramOption) (wait func() error) {
+	t.Helper()
+	o.Pass, o.Fleet, o.In, o.Out, o.Env = realPass(t), f, term.inR, term.outW, []string{"LANG=C.UTF-8"}
 	done := make(chan error, 1)
 	go func() {
-		done <- client.RunForTest(client.Options{Pass: pass, Fleet: f, In: term.inR, Out: term.outW, Env: []string{"LANG=C.UTF-8"}},
-			everythingIsATerminal, tea.WithWindowSize(80, 24))
+		done <- client.RunForTest(o, everythingIsATerminal, append([]tea.ProgramOption{tea.WithWindowSize(80, 24)}, extra...)...)
 	}()
 	var once sync.Once
 	var result error

@@ -104,10 +104,20 @@ type Options struct {
 	// attaches (store.Dir.SaveImage). nil makes such an image a notice.
 	SaveImage func(name string, data []byte) (string, error)
 	// InPane says that the view runs inside a devtools pane (the cli sets
-	// it from host.InPane): images are then always drawn in half blocks,
-	// and the terminal is not asked about kitty graphics, since the
-	// multiplexer keeps no images (image.go, kitty.go).
+	// it from host.InPane). Without PaneGraphics images are then always
+	// drawn in half blocks, and the terminal is not asked about kitty
+	// graphics, since the pane's server may keep no images (image.go,
+	// kitty.go).
 	InPane bool
+	// PaneGraphics says, with InPane, that the pane's server keeps the
+	// pane's images and passes them on to its windows: the cli sets it
+	// when the server's welcome lists proto.CapGraphics. The view then
+	// asks as it does outside devtools, and the pane's own XTVERSION
+	// answer ("devtools <version> <host>") counts as drawing
+	// placeholders; the server answers the query only while a window
+	// that draws images shows the pane, so elsewhere images are still
+	// half blocks. Without InPane it changes nothing.
+	PaneGraphics bool
 
 	// imgs is the image store of the view a child shown in place belongs
 	// to, which it shares; nil for a view of its own.

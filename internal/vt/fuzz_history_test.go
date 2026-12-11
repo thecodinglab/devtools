@@ -37,7 +37,7 @@ func FuzzHistory(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		const history = 300
 		var rec reflowLog
-		tm := termAt(t, 20, 6, func(o *Options) { o.History = history }, rec.options)
+		tm := termAt(t, 20, 6, func(o *Options) { o.History = history }, rec.options, fuzzGraphics)
 		w := rangeWatch{history: history}
 		var long strings.Builder
 		for i := range 400 {
@@ -66,6 +66,7 @@ func FuzzHistory(f *testing.F) {
 				tm.Write(op)
 			}
 			tm.Replies()
+			checkGraphicsBuf(t, tm)
 			w.check(t, tm, "operation "+string(rune('0'+i%10)))
 			if rec.n != calls {
 				// Every followed line answers either not ok or a number

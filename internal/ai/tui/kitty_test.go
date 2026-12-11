@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -673,5 +674,241 @@ func TestAViewWithoutKittyImagesQuitsAtOnce(t *testing.T) {
 	}
 	if _, ok := msgs[0].(tea.QuitMsg); !ok {
 		t.Fatalf("ctrl+d returned %T, want the quit", msgs[0])
+	}
+}
+
+// paneVersion is what a devtools pane answers XTVERSION with
+// (vt.SetIdentity).
+const paneVersion = "devtools 0.9.0+dirty build-host"
+
+// paneAnswers are a pane's answers to the query while a window that draws
+// images shows it: the server's OK, the pane's version, then DA1.
+var paneAnswers = []tea.Msg{kittyOK, tea.TerminalVersionMsg{Name: paneVersion}, uv.PrimaryDeviceAttributesEvent{62, 22}}
+
+func TestInAPaneWithGraphicsTheViewAsksAndUsesPlaceholders(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModelWith(t, Options{Conv: c, In: strings.NewReader(""), InPane: true, PaneGraphics: true}, 120, 40, nil, truecolorLook)
+	if raws := initRaws(t, m); len(raws) != 1 || raws[0] != kittyQuery() {
+		t.Fatalf("Init wrote %q in a pane with graphics, want the query alone", raws)
+	}
+	for _, msg := range paneAnswers {
+		m.Update(msg)
+	}
+	if !m.imgs.kitty.on {
+		t.Fatalf("a pane with graphics that answered the query and named devtools is not taken for kitty: %+v", m.imgs.kitty)
+	}
+	path := sunset(t)
+	userImages(c, "u1", "Where is the sun?", path)
+	feed(m)
+	var sent []string
+	for p := range m.imgs.loading {
+		_, cmd := m.Update(loadImage(p))
+		sent = append(sent, runCmds(t, m, cmd, true).transmits()...)
+	}
+	if m.imgs.mode != imageKitty {
+		t.Fatalf("mode %d in a pane with graphics, want kitty", m.imgs.mode)
+	}
+	if len(sent) != 1 {
+		t.Fatalf("%d transmits in a pane with graphics, want 1", len(sent))
+	}
+	if countCells(m, upperHalf) != 0 || !strings.Contains(screenText(m), string(kitty.Placeholder)) {
+		t.Fatalf("the image is not drawn with placeholders:\n%s", screenText(m))
+	}
+
+	// Inside such a pane the terminals that count outside still count,
+	// and the engine's default answer still does not.
+	for version, want := range map[string]bool{kittyVersion: true, "libghostty": false, "tmux 3.4": false} {
+		m := newModelWith(t, Options{Conv: c, In: strings.NewReader(""), InPane: true, PaneGraphics: true}, 80, 24, nil, truecolorLook)
+		m.Init()
+		m.Update(kittyOK)
+		m.Update(tea.TerminalVersionMsg{Name: version})
+		m.Update(uv.PrimaryDeviceAttributesEvent{62})
+		if m.imgs.kitty.on != want {
+			t.Errorf("a pane with graphics that names itself %q: kitty %v, want %v", version, m.imgs.kitty.on, want)
+		}
+	}
+	// Outside a pane a devtools answer counts no more than any other, and
+	// PaneGraphics without InPane changes nothing.
+	for _, o := range []Options{{Conv: c, In: strings.NewReader("")}, {Conv: c, In: strings.NewReader(""), PaneGraphics: true}} {
+		m := newModelWith(t, o, 80, 24, nil, truecolorLook)
+		m.Init()
+		for _, msg := range paneAnswers {
+			m.Update(msg)
+		}
+		if m.imgs.kitty.on {
+			t.Errorf("a view outside a pane (PaneGraphics %v) took a devtools answer for kitty", o.PaneGraphics)
+		}
+	}
+}
+
+func TestInAPaneWithoutTheCapabilityTheViewNeverAsksAndDrawsHalfBlocks(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModelWith(t, Options{Conv: c, In: strings.NewReader(""), InPane: true}, 80, 24, nil, truecolorLook)
+	if raws := initRaws(t, m); len(raws) != 0 {
+		t.Fatalf("a view in a pane without graphics wrote %q as it started", raws)
+	}
+	// An older server answers the query from its engine and names itself
+	// as a newer one would: without the capability neither counts.
+	for _, msg := range paneAnswers {
+		m.Update(msg)
+	}
+	if m.imgs.kitty.on || m.imgs.kitty.probe != kittyUnasked {
+		t.Fatalf("a pane without graphics took the answers: %+v", m.imgs.kitty)
+	}
+	userImages(c, "u1", "Look.", sunset(t))
+	feed(m)
+	settleImages(t, m)
+	if m.imgs.mode != imageHalfRGB {
+		t.Fatalf("mode %d in a pane without graphics", m.imgs.mode)
+	}
+	_, cmd := m.Update(kittyTickMsg{gen: m.imgs.tickGen})
+	if r := runCmds(t, m, cmd, true); len(r.raws) != 0 {
+		t.Fatalf("a view in a pane without graphics wrote %q", r.raws)
+	}
+	if countCells(m, upperHalf) == 0 {
+		t.Fatalf("no half blocks:\n%s", screenText(m))
+	}
+}
+
+func TestInAPaneWhoseQueryGoesUnansweredImagesAreHalfBlocks(t *testing.T) {
+	// The server answers the query only while a window that draws images
+	// shows the pane: in a plain terminal the pane names itself and
+	// answers DA1, and nothing else.
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModelWith(t, Options{Conv: c, In: strings.NewReader(""), InPane: true, PaneGraphics: true}, 80, 24, nil, truecolorLook)
+	if raws := initRaws(t, m); len(raws) != 1 || raws[0] != kittyQuery() {
+		t.Fatalf("Init wrote %q in a pane with graphics, want the query alone", raws)
+	}
+	m.Update(tea.TerminalVersionMsg{Name: paneVersion})
+	m.Update(uv.PrimaryDeviceAttributesEvent{62, 22})
+	// An OK that comes after DA1 is too late.
+	m.Update(kittyOK)
+	if m.imgs.kitty.on || m.imgs.kitty.probe != kittyDecided {
+		t.Fatalf("a pane whose query went unanswered: %+v", m.imgs.kitty)
+	}
+	userImages(c, "u1", "Look.", sunset(t))
+	feed(m)
+	settleImages(t, m)
+	if m.imgs.mode != imageHalfRGB {
+		t.Fatalf("mode %d in a pane whose query went unanswered", m.imgs.mode)
+	}
+	_, cmd := m.Update(kittyTickMsg{gen: m.imgs.tickGen})
+	if r := runCmds(t, m, cmd, true); len(r.transmits()) != 0 {
+		t.Fatalf("a view in a pane whose query went unanswered transmitted %d images", len(r.transmits()))
+	}
+	if countCells(m, upperHalf) == 0 {
+		t.Fatalf("no half blocks:\n%s", screenText(m))
+	}
+}
+
+// reprobes reports whether cmd, what deviceAttributes returned, is the
+// tick of the next probe (kittyReprobeMsg).
+func reprobes(cmd tea.Cmd) bool {
+	if cmd == nil {
+		return false
+	}
+	_, ok := cmd().(kittyReprobeMsg)
+	return ok
+}
+
+func TestInAPaneWithGraphicsTheViewAsksAgainAndFollowsTheWindowsThatShowIt(t *testing.T) {
+	old := kittyReprobe
+	kittyReprobe = time.Millisecond
+	t.Cleanup(func() { kittyReprobe = old })
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModelWith(t, Options{Conv: c, In: strings.NewReader(""), InPane: true, PaneGraphics: true}, 120, 40, nil, truecolorLook)
+	initRaws(t, m)
+	// A graphics window shows the pane as the view starts: placeholders,
+	// and DA1's answer brings the tick of the next probe.
+	m.Update(paneAnswers[0])
+	m.Update(paneAnswers[1])
+	asked := reprobes(m.deviceAttributes())
+	if !m.imgs.kitty.on || !asked {
+		t.Fatalf("kitty %v, asks again %v; want both", m.imgs.kitty.on, asked)
+	}
+	userImages(c, "u1", "Where is the sun?", sunset(t))
+	feed(m)
+	var sent []string
+	for p := range m.imgs.loading {
+		_, cmd := m.Update(loadImage(p))
+		sent = append(sent, runCmds(t, m, cmd, true).transmits()...)
+	}
+	if len(sent) != 1 || countCells(m, upperHalf) != 0 {
+		t.Fatalf("%d transmits, %d half blocks; want one transmit and placeholders", len(sent), countCells(m, upperHalf))
+	}
+	first := m.imgs.kitty.nextID - 1
+
+	// The window detaches and a plain one opens the pane: the server
+	// answers the next query no more, and the view, which keeps its
+	// placeholders until DA1 answers, then draws half blocks and frees
+	// the image it sent.
+	_, cmd := m.Update(kittyReprobeMsg{})
+	if r := runCmds(t, m, cmd, true); len(r.raws) != 1 || r.raws[0] != kittyQuery() {
+		t.Fatalf("the tick of the next probe wrote %q, want the query", r.raws)
+	}
+	m.Update(tea.TerminalVersionMsg{Name: paneVersion})
+	if m.imgs.mode != imageKitty {
+		t.Fatalf("mode %d before DA1 answered, want kitty still", m.imgs.mode)
+	}
+	_, cmd = m.Update(paneAnswers[2])
+	r := runCmds(t, m, cmd, true)
+	settleImages(t, m)
+	if m.imgs.kitty.on || m.imgs.mode != imageHalfRGB {
+		t.Fatalf("kitty %v, mode %d once a plain window shows the pane; want half blocks", m.imgs.kitty.on, m.imgs.mode)
+	}
+	if countCells(m, upperHalf) == 0 || strings.Contains(screenText(m), string(kitty.Placeholder)) {
+		t.Fatalf("the image is not drawn in half blocks:\n%s", screenText(m))
+	}
+	if len(r.transmits()) != 0 || !slices.Contains(r.raws, kittyFree(first)) {
+		t.Fatalf("the change to half blocks wrote %q, want the free of image %d", r.raws, first)
+	}
+	// The next probe is asked for again: kittyReprobe (shortened here)
+	// after the unanswered one.
+	m.imgs.kitty.probe = kittyAsked
+	if !reprobes(m.deviceAttributes()) {
+		t.Fatal("the view stopped asking after an unanswered query")
+	}
+
+	// A graphics window shows the pane alone again: placeholders, under a
+	// new id, transmitted again.
+	_, cmd = m.Update(kittyReprobeMsg{})
+	runCmds(t, m, cmd, true)
+	sent = nil
+	for _, msg := range paneAnswers {
+		_, cmd := m.Update(msg)
+		sent = append(sent, runCmds(t, m, cmd, true).transmits()...)
+	}
+	if m.imgs.mode != imageKitty || len(sent) != 1 || !strings.Contains(sent[0], fmt.Sprintf("i=%d,", m.imgs.kitty.nextID-1)) || m.imgs.kitty.nextID-1 == first {
+		t.Fatalf("mode %d, transmits %d (next id %d) with a graphics window back; want kitty and one transmit under a new id", m.imgs.mode, len(sent), m.imgs.kitty.nextID)
+	}
+	if countCells(m, upperHalf) != 0 || !strings.Contains(screenText(m), string(kitty.Placeholder)) {
+		t.Fatalf("the image is not drawn with placeholders again:\n%s", screenText(m))
+	}
+
+	// Once the view quits it asks no more.
+	m.imgs.quit()
+	if cmd := m.kittyReprobeTick(); cmd != nil {
+		t.Fatal("a view that quits asked again")
+	}
+}
+
+func TestOutsideAPaneTheViewAsksOnce(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	for _, o := range []Options{
+		{Conv: c, In: strings.NewReader("")},
+		{Conv: c, In: strings.NewReader(""), PaneGraphics: true},
+	} {
+		m := newModelWith(t, o, 80, 24, nil, truecolorLook)
+		initRaws(t, m)
+		m.Update(kittyOK)
+		m.Update(tea.TerminalVersionMsg{Name: kittyVersion})
+		asked := reprobes(m.deviceAttributes())
+		if !m.imgs.kitty.on {
+			t.Fatalf("PaneGraphics %v: kitty off", o.PaneGraphics)
+		}
+		_, cmd := m.Update(kittyReprobeMsg{})
+		if asked || len(runCmds(t, m, cmd, true).raws) != 0 {
+			t.Fatalf("a view outside a pane (PaneGraphics %v) asked again", o.PaneGraphics)
+		}
 	}
 }

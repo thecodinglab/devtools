@@ -328,7 +328,7 @@ func New(o Options, look ui.ThemeOptions, t ui.Theme) *Model {
 	m.imgs = o.imgs
 	if m.imgs == nil {
 		m.imgs = newImageStore()
-		m.imgs.probe = !o.InPane && o.In != nil
+		m.imgs.startKitty(o)
 	}
 	m.tr = newTranscript(m.styles, now, m.imgs)
 	for _, kv := range o.Env {
@@ -477,7 +477,9 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 	case tea.TerminalVersionMsg:
 		m.terminalVersion(msg.Name)
 	case uv.PrimaryDeviceAttributesEvent:
-		m.deviceAttributes()
+		return m.deviceAttributes()
+	case kittyReprobeMsg:
+		return m.kittyReprobeTick()
 	case tea.ResumeMsg:
 		m.resumed()
 	case pickDueMsg:

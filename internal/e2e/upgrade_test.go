@@ -381,6 +381,48 @@ func TestLiveUpgradeColdRecovery(t *testing.T) {
 	}
 }
 
+func TestALiveUpgradeKeepsAPanesImages(t *testing.T) {
+	// On the harness of TestLiveUpgradeSameBuildForced: the running build
+	// upgrades to itself in the same process.
+	m := newMachine(t, "desktop")
+	guardServices(t, m)
+	m.AddEnv("DEVTOOLS_UPGRADE_FORCE=1")
+	project(t, m, "alpha")
+	m.link(fakeImageName, self())
+	m.Start()
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("server log:\n%s", m.ServerLog())
+		}
+	})
+	x := openSession(t, m, graphicsWindow(m, 100, 30), "alpha")
+	showImage(t, x, 7, 6000, 4, 2)
+	sum := imageSum(7, 6000)
+	before := waitTransmits(t, x, 10*time.Second, sum, 1)
+	mark := len(x.Graphics())
+	pid := m.ServerPid()
+	r := m.RunWith(RunOptions{}, "server", "restart", "--force")
+	if r.Exit != 0 {
+		t.Fatalf("server restart --force: exit %d\n%s%s", r.Exit, r.Stdout, r.Stderr)
+	}
+	if w := m.Welcome(); m.ServerPid() != pid || w.Upgraded == nil || w.Upgraded.Kept != 1 {
+		t.Fatalf("the server is pid %d, was %d, and welcome.upgraded is %+v: not a live upgrade that kept the pane", m.ServerPid(), pid, w.Upgraded)
+	}
+	// The window reconnects by itself, and the upgraded server sends the
+	// image it carried across: the program, waiting for a key, sends
+	// nothing.
+	eventually(t, 20*time.Second, "the window reconnected", func() bool { return m.Welcome().Clients >= 1 })
+	after := waitTransmits(t, x, 20*time.Second, sum, len(before)+1)
+	tr := after[len(after)-1]
+	waitCells(t, x, 10*time.Second, tr.ID, 4, 2)
+	// And places it again: a placement from before the upgrade does not
+	// count.
+	waitPlaced(t, x, 10*time.Second, mark, tr.ID, 4, 2)
+	// The program is the one of before the upgrade: it still answers.
+	x.Type("d")
+	waitText(t, x, 10*time.Second, imageDeleted(7))
+}
+
 // alive reports whether pid is a process (kill 0).
 func alive(pid int) bool {
 	p, err := os.FindProcess(pid)

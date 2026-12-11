@@ -100,11 +100,12 @@ func isOkField(e ast.Expr) bool {
 	return ok && s.Sel.Name == "ok"
 }
 
-// TestTheGuardImportsTheStandardLibraryOnly: the package (its non-test
-// files) imports nothing of this module and nothing from outside the
-// standard library, and nothing that could forge a Pass behind the
+// TestTheGuardImportsTheStandardLibraryAndGraphicsOnly: the package (its
+// non-test files) imports nothing of this module but internal/graphics,
+// which imports no devtools package (import rule 18), nothing from outside
+// the standard library, and nothing that could forge a Pass behind the
 // compiler's back (unsafe, reflect).
-func TestTheGuardImportsTheStandardLibraryOnly(t *testing.T) {
+func TestTheGuardImportsTheStandardLibraryAndGraphicsOnly(t *testing.T) {
 	_, files := parsePackage(t)
 	for name, f := range files {
 		if strings.HasSuffix(name, "_test.go") {
@@ -113,6 +114,9 @@ func TestTheGuardImportsTheStandardLibraryOnly(t *testing.T) {
 		for _, imp := range f.Imports {
 			path, _ := strconv.Unquote(imp.Path.Value)
 			first, _, _ := strings.Cut(path, "/")
+			if path == "devtools/internal/graphics" {
+				continue
+			}
 			if strings.Contains(first, ".") || first == "devtools" || path == "C" {
 				t.Errorf("%s imports %s, which is not the standard library", name, path)
 			}

@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/ansi/kitty"
 
+	"devtools/internal/graphics"
 	"devtools/internal/screen"
 )
 
@@ -27,11 +28,29 @@ import (
 // the placeholders as unknown characters while q=2 hides every error. So
 // kitty graphics are used only when the query's OK came before DA1's
 // answer and XTVERSION named a terminal that draws placeholders
-// (drawsPlaceholders: kitty from 0.28, Ghostty from 1.0); never inside a
-// devtools pane (Options.InPane: the multiplexer keeps no images); and
+// (graphics.DrawsPlaceholders: kitty from 0.28, Ghostty from 1.0); and
 // only on a terminal that reported 24-bit colour, since a placeholder
 // carries its image's id in its foreground colour, which a smaller
-// profile would round.
+// profile would round (a pane's COLORTERM=truecolor gives it).
+//
+// Inside a devtools pane (Options.InPane) the view asks only when the
+// pane's server announced that it passes images on (Options.PaneGraphics,
+// which the cli takes from the server's welcome): a server without the
+// capability answers the query from its engine all the same, but keeps no
+// images. With it, the pane's own XTVERSION answer, "devtools <version>
+// <host>", counts as drawing placeholders (graphics.DrawsPlaceholdersIn),
+// and the server answers the query only while a window that draws images
+// shows the pane and no window that draws none does, so a pane shown in a
+// plain terminal answers DA1 alone and draws half blocks. The windows of
+// a pane come and go while the view runs (a detach, a reattach from
+// another terminal, a second window on the session), so in such a pane
+// the view asks again kittyReprobe after each answer and follows the
+// latest: a change of mode draws every image anew (Model.images), and a
+// change from kitty frees the images kitty has. A window that draws no
+// images shows placeholders as blanks for at most about kittyReprobe
+// before they turn into half blocks. The whole decision is kittyState's
+// (startKitty, terminalVersion, deviceAttributes, kittyReprobeTick); the
+// rest of this file runs the same in a pane as outside.
 //
 // Each image is transmitted once (a=T, U=1: a virtual placement of the
 // image's cells, q=2: no answers), in chunks of at most kittyChunk bytes
@@ -98,11 +117,22 @@ const (
 type kittyProbe uint8
 
 const (
-	kittyUnasked  kittyProbe = iota // no query was sent (inside a pane, no input)
+	kittyUnasked  kittyProbe = iota // no query was sent (a pane without graphics, no input)
 	kittyAsked                      // the query and DA1 were sent; neither answer came
 	kittyAnswered                   // kitty answered the query; DA1's answer did not come yet
-	kittyDecided                    // DA1 was answered: kitty is on or off for good
+	kittyDecided                    // DA1 was answered: kitty is on or off, for good outside a pane
 )
+
+// kittyReprobe is how long after DA1 answered the view asks again in a
+// devtools pane whose server passes images on (kittyState.pane): about the
+// longest a window that came to show the pane draws the view's images
+// wrongly (blanks, or half blocks where it could draw them). A probe is
+// some 50 bytes each way through the pane's own server, and changes
+// nothing while the answer stays the same. A variable for the tests.
+var kittyReprobe = 2 * time.Second
+
+// kittyReprobeMsg is the tick of kittyReprobe: the view asks again.
+type kittyReprobeMsg struct{}
 
 // kittyState is what the view knows of kitty graphics: where the query
 // stands, whether kitty is on, and whether a tick of kittyDelay is on its
@@ -113,8 +143,12 @@ type kittyState struct {
 	// placeholders: XTVERSION named a terminal that draws Unicode
 	// placeholders, while the query was still undecided.
 	placeholders bool
-	ticking      bool
-	nextID       uint32
+	// pane: the view runs in a devtools pane whose server passes images
+	// on (Options.PaneGraphics), so the pane's XTVERSION answer counts,
+	// and it asks again kittyReprobe after each answer.
+	pane    bool
+	ticking bool
+	nextID  uint32
 }
 
 // kittyTickMsg is the tick of kittyDelay: the images drawn in the last
@@ -128,53 +162,6 @@ func kittyQuery() string {
 	o := kitty.Options{ID: kittyQueryID, Action: kitty.Query, Format: kitty.RGB, ImageWidth: 1, ImageHeight: 1}
 	return ansi.KittyGraphics([]byte(base64.StdEncoding.EncodeToString([]byte{0, 0, 0})), o.Options()...) +
 		ansi.RequestNameVersion + ansi.RequestPrimaryDeviceAttributes
-}
-
-// drawsPlaceholders reports whether the terminal that answered XTVERSION
-// with version draws kitty's Unicode placeholders: kitty from 0.28.0,
-// which answers "kitty(0.35.2)", and Ghostty from 1.0, which answers
-// "ghostty 1.1.3" (a build of its tip adds "-main+<commit>"). Any other
-// answer, none, and an embedding of Ghostty's engine ("libghostty", which
-// a multiplexer that keeps no images may answer with) do not count.
-func drawsPlaceholders(version string) bool {
-	if v, ok := strings.CutPrefix(version, keyKittyVersion); ok && strings.HasSuffix(v, ")") {
-		return versionAtLeast(strings.TrimSuffix(v, ")"), 0, 28)
-	}
-	if v, ok := strings.CutPrefix(version, keyGhosttyVersion); ok {
-		return versionAtLeast(v, 1, 0)
-	}
-	return false
-}
-
-// The starts of the XTVERSION answers of kitty and Ghostty; names, never
-// shown.
-const (
-	keyKittyVersion   = "kitty("
-	keyGhosttyVersion = "ghostty "
-)
-
-// versionAtLeast reports whether v, a version that starts with
-// major.minor in decimal digits, is at least major.minor; false when it
-// does not start so.
-func versionAtLeast(v string, major, minor int) bool {
-	num := func() (int, bool) {
-		n, i := 0, 0
-		for ; i < len(v) && i < 9 && v[i] >= '0' && v[i] <= '9'; i++ {
-			n = n*10 + int(v[i]-'0')
-		}
-		v = v[i:]
-		return n, i > 0
-	}
-	ma, ok := num()
-	if !ok || !strings.HasPrefix(v, ".") {
-		return false
-	}
-	v = v[1:]
-	mi, ok := num()
-	if !ok {
-		return false
-	}
-	return ma > major || ma == major && mi >= minor
 }
 
 // kittyTransmit is the transmit of the image data (a PNG) under id with a
@@ -257,9 +244,18 @@ func pngOf(img image.Image) []byte {
 	return b.Bytes()
 }
 
+// startKitty sets where a store of a view of its own starts with kitty
+// graphics for o: it asks when it has input to read the answers from (else
+// they would reach the shell) and runs outside a devtools pane, or inside
+// one whose server passes images on, whose XTVERSION answer then counts.
+// Inside any other pane it never asks, and images are half blocks.
+func (s *imageStore) startKitty(o Options) {
+	s.probe = o.In != nil && (!o.InPane || o.PaneGraphics)
+	s.kitty.pane = o.InPane && o.PaneGraphics
+}
+
 // probeKitty is the command of the query, sent as the view starts; nil
-// when the view does not probe (inside a pane, or with no input to read
-// the answers from, which would then reach the shell).
+// when the view does not probe (startKitty).
 func (m *Model) probeKitty() tea.Cmd {
 	k := &m.imgs.kitty
 	if !m.imgs.probe || k.probe != kittyUnasked {
@@ -287,24 +283,46 @@ func (m *Model) kittyAnswer(ev uv.KittyGraphicsEvent) {
 const keyKittyOK = "OK"
 
 // terminalVersion takes the answer to XTVERSION while the query is
-// undecided: whether the terminal draws placeholders.
+// undecided: whether the terminal draws placeholders, a devtools pane
+// counting only in a pane whose server passes images on.
 func (m *Model) terminalVersion(version string) {
 	k := &m.imgs.kitty
 	if k.probe == kittyAsked || k.probe == kittyAnswered {
-		k.placeholders = drawsPlaceholders(version)
+		k.placeholders = graphics.DrawsPlaceholdersIn(version, k.pane)
 	}
 }
 
 // deviceAttributes takes the answer to DA1: the query is decided, with
-// kitty on when it answered first and the terminal draws placeholders.
-func (m *Model) deviceAttributes() {
+// kitty on when it answered first and the terminal draws placeholders,
+// off otherwise (a DA1 of no probe of the view's changes nothing). In a
+// pane whose server passes images on it returns the tick of the next
+// probe (kittyReprobe), one per probe; elsewhere nil.
+func (m *Model) deviceAttributes() tea.Cmd {
 	k := &m.imgs.kitty
 	switch k.probe {
 	case kittyAsked:
-		k.probe = kittyDecided
+		k.probe, k.on = kittyDecided, false
 	case kittyAnswered:
 		k.probe, k.on = kittyDecided, k.placeholders
+	default:
+		return nil
 	}
+	if !k.pane {
+		return nil
+	}
+	return tea.Tick(kittyReprobe, func(time.Time) tea.Msg { return kittyReprobeMsg{} })
+}
+
+// kittyReprobeTick asks the pane again whether it draws kitty images,
+// while the view runs and the last probe was decided: until DA1 answers,
+// the images stay as they are drawn. nil once the view quits.
+func (m *Model) kittyReprobeTick() tea.Cmd {
+	k := &m.imgs.kitty
+	if !k.pane || k.probe != kittyDecided || m.imgs.closing {
+		return nil
+	}
+	k.probe, k.placeholders = kittyAsked, false
+	return tea.Raw(kittyQuery())
 }
 
 // resumed is the program back on the screen after a suspend: the

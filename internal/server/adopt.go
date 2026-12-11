@@ -96,6 +96,14 @@ func Stage(o Options, r *handover.Reader, masters map[int]*os.File) (st *Staged,
 		if err != nil {
 			return nil, err
 		}
+		// The images of a payload of version 2 (the reader checked their
+		// format); nil for one of version 1 or a pane without a store.
+		var images []byte
+		if hp.Images != nil {
+			if images, err = r.Section(*hp.Images); err != nil {
+				return nil, err
+			}
+		}
 		hd := newHandle(hp.ID)
 		hd.setCols(hp.Cols)
 		po, gen := c.paneOptions(hd, hp.ID, mp.Cwd, mp.Session, hp.Cols, hp.Rows)
@@ -107,7 +115,7 @@ func Stage(o Options, r *handover.Reader, masters map[int]*os.File) (st *Staged,
 		switch hp.Kind {
 		case handover.PaneExited:
 			info.State = "exited"
-			sp, err = pane.StageRestore(po, pane.Restored{Info: info, Screen: screen, First: hp.First, Base: hp.Base})
+			sp, err = pane.StageRestore(po, pane.Restored{Info: info, Screen: screen, First: hp.First, Base: hp.Base, Images: images})
 		default:
 			f := masters[hp.Master]
 			if f == nil {
@@ -117,7 +125,7 @@ func Stage(o Options, r *handover.Reader, masters map[int]*os.File) (st *Staged,
 			if hp.Kind == handover.PaneReaped {
 				kind = pane.FrozenReaped
 			}
-			sp, err = pane.StageAdopt(po, pane.Adoption{Kind: kind, Master: f, Pid: hp.Pid, Info: info, Screen: screen, First: hp.First, Base: hp.Base, Pending: pending})
+			sp, err = pane.StageAdopt(po, pane.Adoption{Kind: kind, Master: f, Pid: hp.Pid, Info: info, Screen: screen, First: hp.First, Base: hp.Base, Pending: pending, Images: images})
 		}
 		if err != nil {
 			return nil, err

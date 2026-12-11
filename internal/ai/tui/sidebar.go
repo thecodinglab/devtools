@@ -451,7 +451,7 @@ func (m *Model) attached(msg attachedMsg) tea.Cmd {
 func (m *Model) showChild(id string, c conv.Conversation) tea.Cmd {
 	o := Options{Conv: c, Env: m.o.Env, Context: m.ctx, Now: m.now, Harnesses: m.o.Harnesses, Place: m.o.Place,
 		Children: m.o.Children, Attach: m.o.Attach, Clipboard: m.o.Clipboard, SaveImage: m.o.SaveImage,
-		InPane: m.o.InPane, imgs: m.imgs}
+		InPane: m.o.InPane, PaneGraphics: m.o.PaneGraphics, imgs: m.imgs}
 	cm := New(o, m.look, m.theme)
 	cm.nested = true
 	cm.id = id

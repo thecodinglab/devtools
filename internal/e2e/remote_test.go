@@ -2,11 +2,13 @@ package e2e
 
 // The scenarios of two or three machines (R in the table of P3-05b):
 // discovery, switching, a cut link, a restarted remote server, the failure
-// reasons, an old remote build, commands typed in a remote pane, and an
-// agent's bell from another machine.
+// reasons, an old remote build, commands typed in a remote pane, an
+// agent's bell from another machine, and a pane's images through the
+// bridge.
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"devtools/internal/graphics"
 	"devtools/internal/proto"
 	"devtools/internal/remote"
 	"devtools/internal/ui"
@@ -867,4 +870,63 @@ func TestAgentBlockedRingsBellOffScreen(t *testing.T) {
 	if !showsFull(f.x.Screen(), "", "alpha") {
 		t.Errorf("the view changed; screen:\n%s", f.x.Golden().Plain())
 	}
+}
+
+// imageFleet is the desktop with alpha and the macmini, a `connect`
+// machine with beta and e2e-image, and a graphics window of 120 x 30 on
+// the desktop that shows beta of the macmini.
+func imageFleet(t *testing.T) (a, b *Machine, l *Link, x *Term) {
+	t.Helper()
+	a, b = StartMachine(t, "desktop"), StartMachine(t, "macmini")
+	project(t, a, "alpha")
+	project(t, b, "beta")
+	b.link(fakeImageName, self())
+	l = Connect(t, a, b, "macmini", true)
+	x = openSession(t, a, graphicsWindow(a, 120, 30), "alpha")
+	eventually(t, 15*time.Second, "the link to the macmini is up", func() bool { return l.Bridges() > 0 && linked(b) })
+	visit(t, x, "macmini", "beta")
+	return a, b, l, x
+}
+
+func TestAReconnectedLinkSendsTheImagesAgain(t *testing.T) {
+	t.Parallel()
+	_, _, l, x := imageFleet(t)
+	showImage(t, x, 7, 6000, 4, 2)
+	sum := imageSum(7, 6000)
+	before := waitTransmits(t, x, 10*time.Second, sum, 1)
+	mark := len(x.Graphics())
+	l.Block(string(remote.Unreachable))
+	l.Cut()
+	waitText(t, x, 20*time.Second, ui.BannerPaused)
+	l.Block("")
+	waitUntil(t, x, 30*time.Second, "the live view of beta again", func(rows []string) bool {
+		return !strings.Contains(strings.Join(rows, "\n"), ui.BannerPaused) && shows(rows, "macmini", "beta")
+	})
+	// The new link is a new connection: the macmini sends the image again
+	// without its program sending it, and the window takes a new id.
+	after := waitTransmits(t, x, 15*time.Second, sum, len(before)+1)
+	tr := after[len(after)-1]
+	waitCells(t, x, 10*time.Second, tr.ID, 4, 2)
+	// And places it again: a placement from before the cut does not count.
+	waitPlaced(t, x, 10*time.Second, mark, tr.ID, 4, 2)
+}
+
+func TestARemoteWindowGetsASixMiBImageThroughTheBridge(t *testing.T) {
+	t.Parallel()
+	_, _, _, x := imageFleet(t)
+	const size = 6 << 20
+	showImage(t, x, 7, size, 8, 4)
+	// The image crosses the bridge as six image.put of at most
+	// proto.MaxImageChunk each, behind the frames; the window assembles it
+	// and writes one transmit in kitty's chunks of 4096 bytes of base64.
+	tr := waitTransmits(t, x, 60*time.Second, imageSum(7, size), 1)[0]
+	if want := base64.StdEncoding.EncodedLen(size) / graphics.ChunkMax; tr.Size != size || tr.Chunks != want {
+		t.Errorf("the transmit: %d bytes in %d chunks; want %d bytes in %d", tr.Size, tr.Chunks, size, want)
+	}
+	waitCells(t, x, 10*time.Second, tr.ID, 8, 4)
+	waitPlaced(t, x, 10*time.Second, 0, tr.ID, 8, 4)
+	// Typing still reaches the pane after the image went through.
+	x.Type("x")
+	x.Type("echo after-$((6*7))\r")
+	waitText(t, x, 10*time.Second, "after-42")
 }

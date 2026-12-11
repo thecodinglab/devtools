@@ -323,3 +323,258 @@ func TestTheInventoryRoundTripsOrIsRefused(t *testing.T) {
 		t.Fatalf("a path with ; round-tripped: %q", e.String())
 	}
 }
+
+// imagesPayload writes a payload of schema (0: Version) whose two panes
+// each have an images section, and returns it with its header as written.
+func imagesPayload(t *testing.T, schema int) (*os.File, Header) {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "payload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+	w := Writer{Schema: schema}
+	screen, err := w.Add("ghostty-snapshot/1", []byte("SCREEN-BYTES"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	one, err := w.Add(KittyImages, []byte(KittyImages+"\nIMAGES-OF-P1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := w.Add(KittyImages, []byte(KittyImages+"\nIMAGES-OF-P2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Header{
+		Attempt: "0123456789abcdef",
+		Panes: []Pane{
+			{ID: "p1", Kind: PaneRunning, Pid: 42, Master: 4096, TTY: "/dev/pts/3", Cols: 80, Rows: 24, Screen: screen, Images: &one},
+			{ID: "p2", Kind: PaneExited, Master: -1, Cols: 80, Rows: 24, Exit: &Exit{Code: 1}, Images: &two},
+		},
+	}
+	if err := w.Write(f, h); err != nil {
+		t.Fatal(err)
+	}
+	return f, h
+}
+
+// headerJSON is the JSON header of the payload in f, as written.
+func headerJSON(t *testing.T, f *os.File) (version int, header []byte) {
+	t.Helper()
+	b, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hl := binary.LittleEndian.Uint32(b[12:16])
+	return int(binary.LittleEndian.Uint16(b[8:10])), b[20 : 20+hl]
+}
+
+func TestASchemaTwoPayloadCarriesEachPanesImages(t *testing.T) {
+	f, _ := imagesPayload(t, 0)
+	if v, _ := headerJSON(t, f); v != 2 {
+		t.Fatalf("a Writer without a Schema wrote version %d, want 2", v)
+	}
+	r, err := Open(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := r.Header()
+	if h.Format != 2 {
+		t.Errorf("header format %d, want 2", h.Format)
+	}
+	for i, want := range []string{"IMAGES-OF-P1", "IMAGES-OF-P2"} {
+		p := h.Panes[i]
+		if p.Images == nil {
+			t.Fatalf("pane %s lost its images", p.ID)
+		}
+		b, err := r.Section(*p.Images)
+		if err != nil || string(b) != KittyImages+"\n"+want || p.Images.Format != KittyImages {
+			t.Errorf("pane %s: images %q of format %q, %v", p.ID, b, p.Images.Format, err)
+		}
+	}
+	if b, err := r.Section(h.Panes[0].Screen); err != nil || string(b) != "SCREEN-BYTES" {
+		t.Errorf("screen %q, %v", b, err)
+	}
+}
+
+// A payload for a build that reads version 1 only is still written and
+// read: its header names no images, so that build's reader, which refuses
+// unknown fields, takes it; the programs go across and the images stay.
+func TestASchemaOnePayloadIsStillWrittenAndReadWithoutImages(t *testing.T) {
+	f, _ := imagesPayload(t, 1)
+	v, hb := headerJSON(t, f)
+	if v != 1 {
+		t.Fatalf("a Writer of Schema 1 wrote version %d", v)
+	}
+	if strings.Contains(string(hb), `"images"`) {
+		t.Fatalf("a header of version 1 names images: %s", hb)
+	}
+	// What a build of version 1 alone reads: the header of version 1,
+	// unknown fields refused.
+	var v1 struct {
+		Format int `json:"format"`
+		Panes  []struct {
+			ID      string  `json:"id"`
+			Kind    string  `json:"kind"`
+			Pid     int     `json:"pid"`
+			Shell   int     `json:"shell"`
+			Fg      int     `json:"fg"`
+			Master  int     `json:"master"`
+			TTY     string  `json:"tty"`
+			Cols    int     `json:"cols"`
+			Rows    int     `json:"rows"`
+			Title   string  `json:"title"`
+			Cwd     string  `json:"cwd"`
+			Exit    *Exit   `json:"exit,omitempty"`
+			First   int64   `json:"first"`
+			Base    int64   `json:"base"`
+			Screen  Section `json:"screen"`
+			Pending Section `json:"pending"`
+		} `json:"panes"`
+		From     Build                      `json:"from"`
+		Created  int64                      `json:"created"`
+		Boot     string                     `json:"boot"`
+		Rev      uint64                     `json:"rev"`
+		Socket   string                     `json:"socket"`
+		Attempt  string                     `json:"attempt"`
+		State    State                      `json:"state"`
+		HelloEnv map[string]string          `json:"helloEnv"`
+		Colors   map[string]Colors          `json:"colors"`
+		Ext      map[string]json.RawMessage `json:"ext"`
+		Upgraded *Upgraded                  `json:"upgraded,omitempty"`
+	}
+	dec := json.NewDecoder(strings.NewReader(string(hb)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v1); err != nil || v1.Format != 1 || len(v1.Panes) != 2 {
+		t.Fatalf("the header as version 1 reads it: %+v, %v", v1, err)
+	}
+	r, err := Open(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := r.Header()
+	if h.Format != 1 || len(h.Panes) != 2 || h.Panes[0].Images != nil || h.Panes[1].Images != nil {
+		t.Fatalf("header %+v", h)
+	}
+	if b, err := r.Section(h.Panes[0].Screen); err != nil || string(b) != "SCREEN-BYTES" {
+		t.Errorf("screen %q, %v", b, err)
+	}
+	// The writer leaves the images out of a copy: the caller's header is
+	// unchanged.
+	g, err := os.CreateTemp(t.TempDir(), "payload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	sec := Section{}
+	hdr := Header{Attempt: "0123456789abcdef", Panes: []Pane{{ID: "p1", Kind: PaneExited, Master: -1, Cols: 1, Rows: 1, Images: &sec}}}
+	if err := (&Writer{Schema: 1}).Write(g, hdr); err != nil || hdr.Panes[0].Images == nil {
+		t.Fatalf("Write of version 1 = %v; the caller's images %v", err, hdr.Panes[0].Images)
+	}
+	if err := (&Writer{Schema: 3}).Write(g, hdr); err == nil {
+		t.Fatal("a Writer wrote schema version 3")
+	}
+}
+
+// openRewritten rewrites the header of the payload in f with edit, sets
+// the prefix's version to v, and opens the result.
+func openRewritten(t *testing.T, f *os.File, v int, edit func(h map[string]any)) error {
+	t.Helper()
+	b, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = rewriteHeader(t, b, edit)
+	binary.LittleEndian.PutUint16(b[8:10], uint16(v))
+	g, err := os.CreateTemp(t.TempDir(), "rewritten")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	g.Write(b)
+	_, err = Open(g)
+	return err
+}
+
+func TestASchemaOneHeaderWithImagesIsRefused(t *testing.T) {
+	f, _ := imagesPayload(t, 0)
+	if err := openRewritten(t, f, 2, func(h map[string]any) {}); err != nil {
+		t.Fatalf("the payload of version 2, unchanged: %v", err)
+	}
+	err := openRewritten(t, f, 1, func(h map[string]any) { h["format"] = 1 })
+	if err == nil || !strings.Contains(err.Error(), "images in a header of version 1") {
+		t.Fatalf("a header of version 1 with images: %v", err)
+	}
+	// The version of the prefix and the header's format agree.
+	if err := openRewritten(t, f, 1, func(h map[string]any) {}); err == nil {
+		t.Fatal("a header of format 2 in a payload of version 1 was read")
+	}
+	if err := openRewritten(t, f, 3, func(h map[string]any) { h["format"] = 3 }); err == nil {
+		t.Fatal("a payload of version 3 was read")
+	}
+	// Images of another format are refused too.
+	err = openRewritten(t, f, 2, func(h map[string]any) {
+		h["panes"].([]any)[0].(map[string]any)["images"].(map[string]any)["format"] = "kitty-images/9"
+	})
+	if err == nil {
+		t.Fatal("images of format kitty-images/9 were read")
+	}
+}
+
+func TestAnImagesSectionOverMaxImagesIsRefused(t *testing.T) {
+	f, _ := imagesPayload(t, 0)
+	err := openRewritten(t, f, 2, func(h map[string]any) {
+		h["panes"].([]any)[0].(map[string]any)["images"].(map[string]any)["len"] = MaxImages + 1
+	})
+	if err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Fatalf("an images section of %d bytes: %v", MaxImages+1, err)
+	}
+	// The writer refuses it as well, before an exec.
+	g, err := os.CreateTemp(t.TempDir(), "payload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	var w Writer
+	sec, err := w.Add(KittyImages, make([]byte, MaxImages+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := Header{Attempt: "0123456789abcdef", Panes: []Pane{{ID: "p1", Kind: PaneRunning, Pid: 42, Master: 4096, Cols: 80, Rows: 24, Images: &sec}}}
+	if err := w.Write(g, h); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Fatalf("Write of %d bytes of images = %v, want the reader's refusal", MaxImages+1, err)
+	}
+	// The images count in the total and must not overlap another section.
+	err = openRewritten(t, f, 2, func(h map[string]any) {
+		p := h["panes"].([]any)[0].(map[string]any)
+		p["images"].(map[string]any)["off"] = p["screen"].(map[string]any)["off"]
+	})
+	if err == nil {
+		t.Fatal("images overlapping the screen were read")
+	}
+}
+
+func TestChooseTakesSchemaTwoWithANewTargetAndOneWithAnOldOne(t *testing.T) {
+	local := Check{Handover: Versions, Screens: []string{"ghostty-snapshot/1"}, Gens: []int{1}, GOOS: "linux", GOARCH: "amd64"}
+	if len(Versions) != 2 || Versions[0] != 1 || Versions[1] != 2 || Version != 2 {
+		t.Fatalf("Versions %v, Version %d; want [1 2] and 2", Versions, Version)
+	}
+	for _, c := range []struct {
+		target []int
+		want   int
+	}{{[]int{1, 2}, 2}, {[]int{1}, 1}, {[]int{2}, 2}, {[]int{1, 2, 3}, 2}} {
+		target := local
+		target.Handover = c.target
+		got, err := Choose(local, target, nil)
+		if err != nil || got.Schema != c.want {
+			t.Errorf("a target reading %v: %+v, %v; want schema %d", c.target, got, err, c.want)
+		}
+	}
+	// The old image of a build of version 1 alone chooses 1 with this one.
+	old := local
+	old.Handover = []int{1}
+	if got, err := Choose(old, local, nil); err != nil || got.Schema != 1 {
+		t.Errorf("an old build choosing with this one: %+v, %v", got, err)
+	}
+}

@@ -18,7 +18,12 @@ import (
 //     routed message cannot name one (SEC11). From any other link they are
 //     dropped;
 //   - event.clipboard and event.bell reach the client only from the link of
-//     the shown view (SEC15);
+//     the shown view (SEC15), and so do image.put, image.place and
+//     image.del: the images of another machine, or of a view the window no
+//     longer shows, are dropped;
+//   - image.resend, which the client sends through Input, goes to the
+//     shown server only when its welcome lists graphics; to any other it
+//     is dropped, as a notification has no reply to refuse it with;
 //   - Request sends a command of the client to the shown server and hands
 //     back its one reply. A request whose link is lost is answered locally
 //     with err{code:"lost"} and never sent again (3.5.2). One of a family
@@ -109,6 +114,38 @@ func (s *switcher) bell(mc *machine, m proto.Msg) {
 	s.f.update(Update{Kind: Bell, Target: s.cur.target, Frame: proto.Encode(b)})
 }
 
+// image is image.put, image.place or image.del on mc's link. One of the
+// shown view reaches the client as an Image update, unread: the client
+// checks it (proto/graphics.go) as it checks a frame. One that comes after
+// the view.ok of a switch on the same link and before its commit is of
+// the switch's target, which the client does not show yet: it is dropped,
+// and the commit asks the server for every image again (resend), since
+// the server counts it as the window's. Any other is dropped: the images
+// of a machine not shown, and of a stale view, never reach the client.
+// The hub never asks for images, and no image reaches it.
+func (s *switcher) image(mc *machine, m proto.Msg) {
+	if p := s.pend; p != nil && p.mc == mc && p.gotOK && s.lastOK[mc] == p.id {
+		p.images = true
+		return
+	}
+	if !s.displays(mc) {
+		return
+	}
+	s.f.update(Update{Kind: Image, Target: s.cur.target, Frame: m})
+}
+
+// resend sends image.resend to the server of c, the shown view, when its
+// welcome lists graphics; a server without it is never asked, as a
+// request of a family it lacks is not sent either. A server sends images
+// only to a window that claimed graphics, so the window that never claimed
+// it never asks.
+func (s *switcher) resend(c *view) {
+	if c == nil || c.stale || !hasCap(c.mc, proto.CapGraphics) {
+		return
+	}
+	s.f.send(c.mc, proto.Encode(proto.ImageResend{}))
+}
+
 // notForRequest are the message types the client does not send through
 // Request: the window's own messages are the fleet's.
 var notForRequest = map[string]bool{
@@ -116,7 +153,7 @@ var notForRequest = map[string]bool{
 	proto.TypeViewColors: true, proto.TypeInputKey: true, proto.TypeInputMouse: true, proto.TypeInputPaste: true,
 	proto.TypeInputFocus: true, proto.TypePaneScroll: true, proto.TypeUIHub: true, proto.TypeUISwitch: true,
 	proto.TypeCatalogWatch: true, proto.TypeCatalogStop: true, proto.TypePing: true, proto.TypePong: true,
-	proto.TypeInputActivity: true,
+	proto.TypeInputActivity: true, proto.TypeImageResend: true,
 }
 
 // needs are the requests of the client that belong to a wire family, with

@@ -9,6 +9,7 @@ package pane
 import (
 	"time"
 
+	"devtools/internal/graphics"
 	"devtools/internal/vt"
 )
 
@@ -25,6 +26,22 @@ type Options struct {
 	Colors   vt.Colors
 	Notify   func(Event)                                      // called from the pane's goroutines; must return quickly
 	OnReflow func(remap func(abs int64) (now int64, ok bool)) // vt.Options.OnReflow, called from the pane's goroutine during a resize; must return quickly. remap answers only for lines passed to Follow
+	// Graphics bounds the kitty images of every pane that shares it; the
+	// server makes one per process (NewGraphicsBudget, 128 MiB). With it
+	// set the pane keeps its program's images in a store of its own (at
+	// most graphics.StoreMax, 32 MiB) until it is closed, and the
+	// terminal engine keeps none and answers no kitty command itself.
+	// nil: Images is empty and the engine handles kitty graphics as
+	// without the hook (internal/vt): it answers the query and keeps what
+	// it is sent, which nothing shows; the tests' panes run so.
+	Graphics *graphics.Budget
+	// GraphicsViewers is how many viewers draw images as the program
+	// starts, as SetGraphicsViewers says later: with Graphics and a count
+	// above 0 the program's kitty graphics query is answered from its
+	// first byte of output on, so a program that asks as it starts, before
+	// the server could call SetGraphicsViewers, learns that images are
+	// shown.
+	GraphicsViewers int
 
 	KillGrace time.Duration // 250 ms
 	SyncHold  time.Duration // 150 ms
@@ -80,3 +97,17 @@ type Event struct {
 	Clipboard []byte
 	Agent     vt.AgentReport
 }
+
+// ImageInfo describes one kitty image of a pane (Pane.Images). It is
+// graphics.Info, named here so that the server reaches the images through
+// the pane alone.
+type ImageInfo = graphics.Info
+
+// GraphicsBudget is the bound of the images of every pane that shares it
+// (Options.Graphics), named here for the server as ImageInfo is.
+type GraphicsBudget = graphics.Budget
+
+// NewGraphicsBudget is the budget of the panes of one server:
+// graphics.BudgetMax, 128 MiB of image data together. When a transmit
+// needs room the least recently transmitted image of any pane goes.
+func NewGraphicsBudget() *GraphicsBudget { return graphics.NewBudget() }

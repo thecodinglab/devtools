@@ -31,6 +31,12 @@ type handle struct {
 	cols    int                // the newest width the pane was given
 	viewers map[*conn]bool     // connections whose displayed set holds the pane
 	scrolls map[*conn]*scrolls // connections scrolled in the pane, or holding marks in it
+	// graphics is how many of viewers draw images (conn.graphics), 0
+	// while any of them draws none (answering), as the current pane
+	// object was last told (Pane.SetGraphicsViewers), or as a spawn
+	// expected them (core.expectGraphics) until the next change of the
+	// viewers.
+	graphics int
 
 	// fmu orders the Follow and Unfollow calls of one pane.scroll after
 	// another; it is never held while h.mu is wanted by the pane's own
@@ -81,6 +87,100 @@ func (h *handle) Snapshot(top int64, scrolled bool) pane.Snap {
 	return s
 }
 
+// Images and ImageData are the lane's ImageSource: the images of the
+// current pane object, none once the pane went. A new pane object under
+// the id (swap) has a store of its own, whose gens may repeat the old
+// one's; swap tells the lanes (ImagesReplaced) while it holds h.mu, which
+// these take, so a lane never reads the new object's images against the
+// gens of the old.
+func (h *handle) Images() []pane.ImageInfo {
+	p := h.pane()
+	if p == nil {
+		return nil
+	}
+	return p.Images()
+}
+
+func (h *handle) ImageData(id uint32, gen uint64) ([]byte, bool) {
+	p := h.pane()
+	if p == nil {
+		return nil, false
+	}
+	return p.ImageData(id, gen)
+}
+
+// setViewer adds cn to the viewers of the pane or removes it, and keeps
+// the pane's count of viewers that draw images current (answering), so
+// the pane answers its program's kitty graphics query exactly while a
+// graphics connection displays it and no connection that draws no images
+// does. On the loop, as every change of the viewers and every swap, so
+// the counts reach the pane in order.
+func (h *handle) setViewer(cn *conn, on bool) {
+	h.mu.Lock()
+	if on {
+		h.viewers[cn] = true
+	} else {
+		delete(h.viewers, cn)
+	}
+	var vs []*conn
+	for v := range h.viewers {
+		vs = append(vs, v)
+	}
+	n := answering(vs)
+	changed := n != h.graphics
+	h.graphics = n
+	p := h.p
+	h.mu.Unlock()
+	if changed && p != nil {
+		p.SetGraphicsViewers(n)
+	}
+}
+
+// answering is the count a pane whose viewers are vs is told
+// (Pane.SetGraphicsViewers): how many of them draw images, or 0 when any
+// of them draws none. A program told there are images draws its images
+// as kitty placeholders, which a window without graphics shows as
+// blanks; told there are none, devtools ai draws half blocks, which
+// every window shows (and asks again every few seconds, so it follows
+// the windows that come and go: internal/ai/tui/kitty.go).
+func answering(vs []*conn) int {
+	n := 0
+	for _, v := range vs {
+		if !v.graphics {
+			return 0
+		}
+		n++
+	}
+	return n
+}
+
+// expectGraphics is how many connections that draw images are to show
+// the pane h of session as its new pane object starts (spawn), and makes
+// it the count the object is told (h.graphics): the viewers of h and
+// every other connection whose view is the session, counted by answering,
+// so one among them that draws no images makes it 0. A
+// spawn comes before the show of the connections it is for (view.set
+// spawns the dormant panes of the tab it then shows, a split or a new tab
+// is shown by the deltas after it), so without them a program that asks
+// the kitty query as it starts would be told there are no images for the
+// whole of its run. The next change of the viewers (setViewer) puts the
+// count right; until then a connection counted here that shows another
+// tab of the session at most has the program told that images are
+// shown, and they wait in its store for the tab. On the loop.
+func (c *core) expectGraphics(h *handle, session string) int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var vs []*conn
+	for _, cn := range c.reg.list() {
+		if cn.kind == proto.KindInteractive && !cn.gone && (h.viewers[cn] || cn.view == session) {
+			vs = append(vs, cn)
+		}
+	}
+	n := answering(vs)
+	h.graphics = n
+	return n
+}
+
 // wake marks the pane dirty on the lane of every connection that displays
 // it. It is the pane's Watch callback and never blocks.
 func (h *handle) wake() {
@@ -100,14 +200,21 @@ func (h *handle) setCols(cols int) {
 // swap puts a new pane object in. The scroll positions belonged to the
 // lines of the old object; they end, and each connection that was scrolled
 // is told that it is live again. The new program has not been told about
-// focus yet.
+// focus yet. Its images are another store's: every lane that displays the
+// pane compares them anew, and the new object learns how many viewers
+// draw images.
 func (h *handle) swap(p Pane) {
 	h.mu.Lock()
 	h.p = p
 	h.focusDone = false
 	ended := h.scrolls
 	h.scrolls = map[*conn]*scrolls{}
+	for cn := range h.viewers {
+		cn.lane.ImagesReplaced(h.id)
+	}
+	n := h.graphics
 	h.mu.Unlock()
+	p.SetGraphicsViewers(n)
 	for cn, st := range ended {
 		cn.reflow(h.id, live(st), 0, false)
 	}
@@ -411,9 +518,7 @@ func (c *core) leave(cn *conn) {
 		if h == nil {
 			continue
 		}
-		h.mu.Lock()
-		delete(h.viewers, cn)
-		h.mu.Unlock()
+		h.setViewer(cn, false)
 		h.endScroll(cn)
 	}
 	cn.shown, cn.shownTab = nil, ""
@@ -457,6 +562,12 @@ func (c *core) stale(cn *conn) bool {
 // Every pane of the set starts again at seq 1, full. A scroll position in a
 // pane that stays is given to the new slot again; one in a pane that left
 // ends.
+//
+// cn is a viewer of every pane of the set before the lane shows it: a
+// change of a pane after the lane's first look at it then reaches the
+// lane (handle.wake marks it dirty there), where a viewer added after
+// the lane's Show could miss a change made in between, a frame or an
+// image the pane would then not send until it changed again.
 func (c *core) show(cn *conn, m *proto.Msg) {
 	if cn.gone {
 		return
@@ -471,9 +582,7 @@ func (c *core) show(cn *conn, m *proto.Msg) {
 			continue
 		}
 		if now[id] != h {
-			h.mu.Lock()
-			delete(h.viewers, cn)
-			h.mu.Unlock()
+			h.setViewer(cn, false)
 			h.endScroll(cn)
 		}
 	}
@@ -492,14 +601,20 @@ func (c *core) show(cn *conn, m *proto.Msg) {
 		cn.viewp.Store(&viewState{session: cn.view, panes: panes})
 	}
 	cn.shown, cn.shownTab = now, tab
+	for _, h := range panes {
+		h.setViewer(cn, true)
+	}
 	if !cn.lane.Show(m, sources) {
+		// drop takes cn off the viewers of cn.shown.
 		c.s.log.Warn("connection closed: its control queue is full", "conn", cn.id)
 		c.drop(cn)
 		return
 	}
+	if afterLaneShow != nil {
+		afterLaneShow(cn)
+	}
 	for _, h := range panes {
 		h.mu.Lock()
-		h.viewers[cn] = true
 		st := h.scrolls[cn]
 		var top int64
 		var scrolled bool
@@ -512,6 +627,11 @@ func (c *core) show(cn *conn, m *proto.Msg) {
 		}
 	}
 }
+
+// afterLaneShow, nil but in the tests, runs in show right after the lane
+// of cn took its new displayed set: a test changes a pane there, in the
+// moment a viewer added after the Show would have missed it.
+var afterLaneShow func(cn *conn)
 
 // syncViews gives every connection whose displayed set went stale without a
 // delta to carry the change the current set; the deltas carry it in

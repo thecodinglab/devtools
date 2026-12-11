@@ -99,6 +99,13 @@ func TestAZeroPassIsNotValid(t *testing.T) {
 	if zero.Valid() {
 		t.Error("the zero Pass is valid")
 	}
+	// No probe made them, so they carry no answer.
+	if a := zero.Answer(); a != (Answer{}) {
+		t.Errorf("the zero Pass answers %+v", a)
+	}
+	if a := nilPass.Answer(); a != (Answer{}) {
+		t.Errorf("a nil *Pass answers %+v", a)
+	}
 	if ErrNoPass == nil || ErrNoPass.Error() != "devtools: no guard pass" {
 		t.Errorf("ErrNoPass = %v", ErrNoPass)
 	}
@@ -221,5 +228,27 @@ func TestEveryPassOfCheckIsValidAndNew(t *testing.T) {
 	}
 	if p1 == p2 {
 		t.Error("two Checks returned the same *Pass")
+	}
+}
+
+// The pass keeps what the terminal answered, the second stage included,
+// so that the window need not probe again.
+func TestAPassKeepsTheAnswerOfItsProbe(t *testing.T) {
+	env := testkit.CleanEnv("/tmp/home")
+	f := newFakeTerm(t, nil, []string{answerTerminal})
+	f.second = []string{answerKittyOK + answerDA1}
+	p, _, err := Check(f, env, nil, time.Second)
+	if err != nil || !p.Valid() {
+		t.Fatalf("Check: %v, %v", p, err)
+	}
+	if a := p.Answer(); a != (Answer{XTVersion: "ghostty 1.3.1", DA1: true, Graphics: true}) {
+		t.Errorf("the pass answers %+v", a)
+	}
+	p, _, err = Check(newFakeTerm(t, nil, []string{answerXterm}), env, nil, time.Second)
+	if err != nil || !p.Valid() {
+		t.Fatalf("Check: %v, %v", p, err)
+	}
+	if a := p.Answer(); a.XTVersion != "XTerm(390)" || !a.DA1 || a.Graphics {
+		t.Errorf("the pass of xterm answers %+v", a)
 	}
 }

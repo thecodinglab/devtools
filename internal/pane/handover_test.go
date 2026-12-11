@@ -2,17 +2,21 @@ package pane
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"hash/crc32"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"devtools/internal/graphics"
+	"devtools/internal/handover"
 	"devtools/internal/platform"
 	"devtools/internal/testkit"
 	"devtools/internal/vt"
@@ -77,7 +81,7 @@ func adopt(t *testing.T, old *Pane, f Frozen, o Options) *Pane {
 	}
 	m := os.NewFile(uintptr(fd), "/dev/ptmx")
 	platform.SetCloexec(fd, true)
-	s, err := StageAdopt(o, Adoption{Kind: f.Kind, Master: m, Pid: f.Pid, Info: f.Info, Screen: f.Screen, First: f.First, Base: f.Base, Pending: f.Pending})
+	s, err := StageAdopt(o, Adoption{Kind: f.Kind, Master: m, Pid: f.Pid, Info: f.Info, Screen: f.Screen, First: f.First, Base: f.Base, Pending: f.Pending, Images: old.FrozenImages()})
 	if err != nil {
 		m.Close()
 		t.Fatalf("StageAdopt: %v", err)
@@ -323,4 +327,142 @@ func TestADeadlineAfterThawLosesNoInput(t *testing.T) {
 	p.master.SetWriteDeadline(time.Time{})
 	os.WriteFile(trigger, nil, 0o600)
 	waitScreen(t, p, fmt.Sprintf("got %d %08x", len(data), crc32.ChecksumIEEE([]byte(data))))
+}
+
+// sameImages fails unless got and want describe the same images: ids,
+// gens, formats, sizes and placements.
+func sameImages(t *testing.T, got, want []graphics.Info) {
+	t.Helper()
+	if !slices.EqualFunc(got, want, func(a, b graphics.Info) bool {
+		return a.ID == b.ID && a.DataGen == b.DataGen && a.PlaceGen == b.PlaceGen && a.Format == b.Format &&
+			a.Width == b.Width && a.Height == b.Height && a.Compressed == b.Compressed && a.Size == b.Size &&
+			slices.Equal(a.Placements, b.Placements)
+	}) {
+		t.Fatalf("images %+v, want %+v", got, want)
+	}
+}
+
+func TestAFrozenPaneWithAnImageIsAdoptedWithTheSameImagesAndGens(t *testing.T) {
+	if ImagesFormat != handover.KittyImages {
+		t.Fatalf("pane writes images as %q, the payload names them %q", ImagesFormat, handover.KittyImages)
+	}
+	old := NewGraphicsBudget()
+	o := graphicsOptions(t, old, "kitty", "1:500:4:2", fmt.Sprintf("5:%d:2:1:p", 2*kittyChunk), "9:200:1:1")
+	p := start(t, o)
+	// Image 5 is still on its way, its last chunk not sent, at the cut.
+	waitScreen(t, p, "half 5")
+	before := waitImages(t, p, 1)
+	f := freeze(t, p)
+	if images := p.FrozenImages(); !bytes.HasPrefix(images, []byte(ImagesFormat+"\n")) {
+		t.Fatalf("the frozen images start %q", images[:min(len(images), 20)])
+	}
+	o2 := o
+	o2.Notify = nil
+	o2.Graphics = NewGraphicsBudget() // the new image's
+	q := adopt(t, p, f, o2)
+	sameImages(t, q.Images(), before)
+	if data, ok := q.ImageData(1, before[0].DataGen); !ok || !bytes.Equal(data, kittyData(500)) {
+		t.Errorf("the adopted image's data: %d bytes, %v", len(data), ok)
+	}
+	if old.Used() != 0 || o2.Graphics.Used() != 500 {
+		t.Errorf("the old budget holds %d bytes and the new one %d, want 0 and 500", old.Used(), o2.Graphics.Used())
+	}
+	// The transfer that was mid-chunk is dropped: its last chunk keeps
+	// nothing. The next image takes a gen after every adopted one.
+	q.Paste("x", false, false)
+	waitScreen(t, q, "sent 9")
+	after := waitImages(t, q, 1, 9)
+	sameImages(t, after[:1], before)
+	if after[1].DataGen <= before[0].DataGen || after[1].PlaceGen <= before[0].PlaceGen {
+		t.Errorf("the image sent after the adoption has gens %d/%d, the adopted one %d/%d",
+			after[1].DataGen, after[1].PlaceGen, before[0].DataGen, before[0].PlaceGen)
+	}
+
+	// An exited pane is restored with the images of its last screen.
+	o3 := graphicsOptions(t, NewGraphicsBudget(), "kitty", "3:300:2:2", "exit")
+	r := &recorder{}
+	o3.Notify = r.notify
+	e := start(t, o3)
+	waitExit(t, e, r)
+	gone := waitImages(t, e, 3)
+	fe := freeze(t, e)
+	feImages := e.FrozenImages()
+	o4 := o3
+	o4.Graphics = NewGraphicsBudget()
+	o4.Notify = nil
+	s, err := StageRestore(o4, Restored{Info: fe.Info, Screen: fe.Screen, First: fe.First, Base: fe.Base, Images: feImages})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Thaw()
+	restored := s.Start()
+	t.Cleanup(restored.Close)
+	sameImages(t, restored.Images(), gone)
+
+	// Images that do not read fail the adoption, and a discarded staged
+	// pane gives its images back.
+	if _, err := StageRestore(o4, Restored{Info: fe.Info, Screen: fe.Screen, Images: []byte("kitty-images/9\n")}); err == nil {
+		t.Error("images of another format were restored")
+	}
+	b := NewGraphicsBudget()
+	o4.Graphics = b
+	s, err = StageRestore(o4, Restored{Info: fe.Info, Screen: fe.Screen, First: fe.First, Base: fe.Base, Images: feImages})
+	if err != nil || b.Used() != 300 {
+		t.Fatalf("StageRestore: %v, the budget holds %d", err, b.Used())
+	}
+	s.Discard()
+	if b.Used() != 0 {
+		t.Errorf("a discarded pane's images hold %d bytes", b.Used())
+	}
+}
+
+func TestAnUpgradeKeepsTheImagesOfOneStateOfTheBudgetInTheOrderTheyWereSent(t *testing.T) {
+	// Under a budget of 1000 three panes hold images of 300 bytes, sent in
+	// the order a, l, o. Pane a freezes first; o's next transmit then
+	// evicts a's image, the oldest, before l and o freeze. The images are
+	// taken once every pane is frozen, so a's evicted image is not among
+	// them, and adopted in the order o, l, a (not the order of their
+	// transmits) under a new budget of 1000 every image that was kept is
+	// kept, and the first transmit after the upgrade evicts l's image, as
+	// it would have before.
+	old := graphics.NewBudgetOf(1000)
+	oa := graphicsOptions(t, old, "kitty", "1:300:1:1")
+	a := start(t, oa)
+	waitImages(t, a, 1)
+	ol := graphicsOptions(t, old, "kitty", "2:300:1:1")
+	l := start(t, ol)
+	waitImages(t, l, 2)
+	oo := graphicsOptions(t, old, "kitty", "3:300:1:1", "wait", "4:300:1:1")
+	o := start(t, oo)
+	waitImages(t, o, 3)
+	fa := freeze(t, a)
+	if early := a.FrozenImages(); !bytes.Contains(early, kittyData(300)) {
+		t.Fatal("a frozen pane's images do not hold its image")
+	}
+	o.Paste("x", false, false)
+	waitImages(t, o, 3, 4)
+	waitImages(t, a)
+	fl, fo := freeze(t, l), freeze(t, o)
+
+	nb := graphics.NewBudgetOf(1000)
+	adopted := map[string]*Pane{}
+	for _, c := range []struct {
+		name string
+		p    *Pane
+		f    Frozen
+		o    Options
+	}{{"o", o, fo, oo}, {"l", l, fl, ol}, {"a", a, fa, oa}} {
+		c.o.Notify, c.o.Graphics = nil, nb
+		adopted[c.name] = adopt(t, c.p, c.f, c.o)
+	}
+	waitImages(t, adopted["a"])
+	waitImages(t, adopted["l"], 2)
+	waitImages(t, adopted["o"], 3, 4)
+	if used := nb.Used(); used != 900 {
+		t.Fatalf("the new budget holds %d bytes, want 900", used)
+	}
+	n := start(t, graphicsOptions(t, nb, "kitty", "5:300:1:1"))
+	waitImages(t, n, 5)
+	waitImages(t, adopted["l"])
+	waitImages(t, adopted["o"], 3, 4)
 }

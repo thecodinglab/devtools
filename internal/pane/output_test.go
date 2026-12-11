@@ -1,7 +1,12 @@
 package pane
 
 import (
+	"bytes"
+	"encoding/base64"
+	"fmt"
+	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -9,9 +14,148 @@ import (
 	"testing"
 	"time"
 
+	"devtools/internal/graphics"
 	"devtools/internal/testkit"
 	"devtools/internal/vt"
 )
+
+func init() {
+	testkit.RegisterHelper("kitty", helperKitty)
+	testkit.RegisterHelper("kittyquery", helperKittyQuery)
+	testkit.RegisterHelper("kittyopen", helperKittyOpen)
+}
+
+// kittyData is the data of an image of size bytes the helper kitty sends:
+// a PNG signature, which is all the store checks of a PNG, then a pattern.
+func kittyData(size int) []byte {
+	b := []byte("\x89PNG\r\n\x1a\n")
+	for i := len(b); i < size; i++ {
+		b = append(b, byte(i%251))
+	}
+	return b[:size]
+}
+
+// kittyChunk is the base64 bytes of one chunk the helper kitty writes, as
+// kitty's own clients do (a multiple of 4).
+const kittyChunk = 4096
+
+// helperKitty puts its terminal in raw mode, prints "ready" and runs its
+// steps in order, then sleeps:
+//   - "<id>:<size>:<cols>:<rows>" transmits an image of kittyData(size)
+//     as PNG with a virtual placement of cols by rows (a=T,U=1,f=100,
+//     q=2), in chunks of kittyChunk base64 bytes with m=1 and the last
+//     with m=0, then prints "sent <id>"; a fifth field "p" prints "half
+//     <id>" before the last chunk and waits for a byte of input first;
+//   - "wait" waits for a byte of input;
+//   - "exit" exits.
+func helperKitty(args []string) int {
+	rawNoRead()
+	os.Stdout.WriteString("ready\r\n")
+	one := make([]byte, 1)
+	for _, step := range args {
+		switch step {
+		case "wait":
+			os.Stdin.Read(one)
+			continue
+		case "exit":
+			return 0
+		}
+		f := strings.Split(step, ":")
+		n := make([]int, 4)
+		for i := range n {
+			n[i], _ = strconv.Atoi(f[i])
+		}
+		enc := base64.StdEncoding.EncodeToString(kittyData(n[1]))
+		var chunks []string
+		for len(enc) > kittyChunk {
+			chunks, enc = append(chunks, enc[:kittyChunk]), enc[kittyChunk:]
+		}
+		chunks = append(chunks, enc)
+		for i, c := range chunks {
+			last := i == len(chunks)-1
+			if last && len(f) > 4 && f[4] == "p" {
+				fmt.Printf("half %d\r\n", n[0])
+				os.Stdin.Read(one)
+			}
+			keys := "m=1,q=2"
+			if last {
+				keys = "m=0,q=2"
+			}
+			if i == 0 {
+				keys = fmt.Sprintf("a=T,U=1,f=100,i=%d,c=%d,r=%d,", n[0], n[2], n[3]) + keys
+			}
+			os.Stdout.WriteString("\x1b_G" + keys + ";" + c + "\x1b\\")
+		}
+		fmt.Printf("sent %d\r\n", n[0])
+	}
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+
+// helperKittyQuery puts its terminal in raw mode and prints "ready"; for
+// every byte of input it writes the kitty graphics query of an image of
+// one RGB pixel (i=31) and DA1, reads until the answer to DA1 is complete
+// and prints "reply " and every byte it read in hex.
+func helperKittyQuery(args []string) int {
+	rawNoRead()
+	os.Stdout.WriteString("ready\r\n")
+	buf := make([]byte, 256)
+	for {
+		if _, err := os.Stdin.Read(buf[:1]); err != nil {
+			return 0
+		}
+		os.Stdout.WriteString("\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c")
+		var got []byte
+		for {
+			n, err := os.Stdin.Read(buf)
+			got = append(got, buf[:n]...)
+			if i := bytes.Index(got, []byte("\x1b[?")); i >= 0 && bytes.IndexByte(got[i:], 'c') > 0 || err != nil {
+				break
+			}
+		}
+		fmt.Printf("reply %s\r\n", hex(string(got)))
+	}
+}
+
+// helperKittyOpen writes the start of a kitty transmit in one escape with
+// a payload of args[0] bytes; with a second argument "end" it ends the
+// escape and prints "done", otherwise it leaves it unfinished. Then it
+// sleeps.
+func helperKittyOpen(args []string) int {
+	n, _ := strconv.Atoi(args[0])
+	os.Stdout.WriteString("\x1b_Ga=t,f=100,i=1;" + strings.Repeat("A", n))
+	if len(args) > 1 && args[1] == "end" {
+		os.Stdout.WriteString("\x1b\\done\r\n")
+	}
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+
+// graphicsOptions are the options of a pane that runs the helper name
+// with args and keeps its images under b.
+func graphicsOptions(t *testing.T, b *graphics.Budget, name string, args ...string) Options {
+	t.Helper()
+	o, _ := options(t, name, args...)
+	o.Graphics = b
+	return o
+}
+
+// waitImages waits until the pane keeps exactly the images ids.
+func waitImages(t *testing.T, p *Pane, ids ...uint32) []graphics.Info {
+	t.Helper()
+	var got []graphics.Info
+	testkit.Eventually(t, 20*time.Second, fmt.Sprintf("the images %v", ids), func() bool {
+		got = p.Images()
+		have := make([]uint32, 0, len(got))
+		for _, in := range got {
+			have = append(have, in.ID)
+		}
+		return slices.Equal(have, ids)
+	})
+	return got
+}
 
 // unhex reads a line the helper query printed ("1b 5b 3f ...").
 func unhex(line string) (string, bool) {
@@ -376,5 +520,173 @@ func TestWatchWakesOncePerChunkAndNeverBlocks(t *testing.T) {
 	testkit.Eventually(t, 20*time.Second, "the echo is parsed", func() bool { return p.a.parsed.Load() > before })
 	if n := after.Load(); n != 0 {
 		t.Errorf("a cancelled watcher was woken %d times", n)
+	}
+}
+
+func TestAProgramsChunkedPNGIsInItsPanesImagesOnceComplete(t *testing.T) {
+	const size = 3*kittyChunk + 100 // four chunks of base64
+	p := start(t, graphicsOptions(t, NewGraphicsBudget(), "kitty", fmt.Sprintf("7:%d:10:3:p", size)))
+	waitScreen(t, p, "half 7")
+	// Every chunk but the last has been parsed: nothing is kept yet.
+	probe(p, func(a *actor) {})
+	if got := p.Images(); len(got) != 0 {
+		t.Fatalf("before its last chunk the pane keeps %+v", got)
+	}
+	p.Paste("x", false, false)
+	waitScreen(t, p, "sent 7")
+	imgs := waitImages(t, p, 7)
+	in := imgs[0]
+	if in.Format != graphics.FormatPNG || in.Size != size || in.Compressed || in.DataGen == 0 {
+		t.Errorf("image %+v", in)
+	}
+	if want := []graphics.Placement{{ID: 0, Cols: 10, Rows: 3}}; !slices.Equal(in.Placements, want) {
+		t.Errorf("placements %+v, want %+v", in.Placements, want)
+	}
+	if data, ok := p.ImageData(7, in.DataGen); !ok || !bytes.Equal(data, kittyData(size)) {
+		t.Errorf("ImageData(7, %d) = %d bytes, %v; want the %d bytes sent", in.DataGen, len(data), ok, size)
+	}
+	if _, ok := p.ImageData(7, in.DataGen+1); ok {
+		t.Error("ImageData answered for a gen the image never had")
+	}
+	if _, ok := p.ImageData(8, in.DataGen); ok {
+		t.Error("ImageData answered for an image the program never sent")
+	}
+	// Nothing of the commands reached the screen.
+	if strings.Contains(screen(p), "a=T") || strings.Contains(screen(p), "iVBOR") {
+		t.Errorf("the commands were drawn:\n%s", screen(p))
+	}
+}
+
+// replyOf is the reply the helper kittyquery printed last, read from its
+// hex, after waiting for its count'th reply.
+func replyOf(t *testing.T, p *Pane, count int) string {
+	t.Helper()
+	var lines []string
+	testkit.Eventually(t, 20*time.Second, fmt.Sprintf("reply %d", count), func() bool {
+		lines = lines[:0]
+		for _, l := range strings.Split(screen(p), "\n") {
+			if r, ok := strings.CutPrefix(l, "reply "); ok {
+				lines = append(lines, r)
+			}
+		}
+		return len(lines) >= count
+	})
+	r, ok := unhex(lines[count-1])
+	if !ok {
+		t.Fatalf("reply %q is not hex", lines[count-1])
+	}
+	return r
+}
+
+func TestAProgramsKittyQueryIsAnsweredOnlyWhileAGraphicsViewerIsCounted(t *testing.T) {
+	p := start(t, graphicsOptions(t, NewGraphicsBudget(), "kittyquery"))
+	waitScreen(t, p, "ready")
+	const ok = "\x1b_Gi=31;OK\x1b\\"
+	steps := []struct {
+		viewers int
+		answer  bool
+	}{{0, false}, {1, true}, {2, true}, {0, false}}
+	for i, step := range steps {
+		p.SetGraphicsViewers(step.viewers)
+		p.Paste("q", false, false)
+		r := replyOf(t, p, i+1)
+		if !strings.HasPrefix(r, "\x1b[?") && !strings.HasPrefix(r, ok+"\x1b[?") || !strings.HasSuffix(r, "c") {
+			t.Fatalf("with %d viewers the program read %q", step.viewers, r)
+		}
+		if got := strings.HasPrefix(r, ok); got != step.answer {
+			t.Errorf("with %d viewers the query was answered: %v (the program read %q)", step.viewers, got, r)
+		}
+	}
+	// A pane without a budget lists no images; its terminal answers as it
+	// always did, whatever the viewers.
+	o, _ := options(t, "kittyquery")
+	q := start(t, o)
+	waitScreen(t, q, "ready")
+	q.SetGraphicsViewers(0)
+	q.Paste("q", false, false)
+	if r := replyOf(t, q, 1); !strings.HasSuffix(r, "c") || q.Images() != nil {
+		t.Errorf("a pane without a budget: the program read %q, Images %v", r, q.Images())
+	}
+}
+
+func TestAPanesImagesWakeItsWatchers(t *testing.T) {
+	b := graphics.NewBudgetOf(1000)
+	a := start(t, graphicsOptions(t, b, "kitty", "1:600:4:2"))
+	waitImages(t, a, 1)
+	waitScreen(t, a, "sent 1")
+	var wakes atomic.Int64
+	a.Watch(func() { wakes.Add(1) })
+	// The program of a writes nothing more; the transmit of another
+	// pane under the same budget evicts a's image, and that wakes a's
+	// watchers.
+	other := start(t, graphicsOptions(t, b, "kitty", "2:600:4:2"))
+	waitImages(t, other, 2)
+	waitImages(t, a)
+	testkit.Eventually(t, 5*time.Second, "a wake of the pane whose image was evicted", func() bool { return wakes.Load() > 0 })
+}
+
+func TestTwoPanesShareTheBudgetAndTheOldestImageIsEvicted(t *testing.T) {
+	b := graphics.NewBudgetOf(1000)
+	a := start(t, graphicsOptions(t, b, "kitty", "1:400:4:2"))
+	waitImages(t, a, 1)
+	other := start(t, graphicsOptions(t, b, "kitty", "2:400:4:2", "wait", "3:400:4:2"))
+	waitImages(t, other, 2)
+	if used := b.Used(); used != 800 {
+		t.Fatalf("the budget holds %d bytes, want 800", used)
+	}
+	// The third image does not fit: the oldest of any pane goes, a's.
+	other.Paste("x", false, false)
+	waitImages(t, other, 2, 3)
+	waitImages(t, a)
+	if used := b.Used(); used != 800 {
+		t.Errorf("the budget holds %d bytes, want 800", used)
+	}
+}
+
+func TestAClosedPaneGivesItsImagesBackToTheBudget(t *testing.T) {
+	b := graphics.NewBudgetOf(1 << 20)
+	o := graphicsOptions(t, b, "kitty", "1:500:4:2", "exit")
+	r := &recorder{}
+	o.Notify = r.notify
+	p := Start(o)
+	waitExit(t, p, r)
+	// An exited pane keeps the images of its last screen.
+	imgs := waitImages(t, p, 1)
+	if used := b.Used(); used != 500 {
+		t.Fatalf("the budget holds %d bytes, want 500", used)
+	}
+	p.Close()
+	if used := b.Used(); used != 0 {
+		t.Errorf("after Close the budget holds %d bytes", used)
+	}
+	if got := p.Images(); len(got) != 0 {
+		t.Errorf("a closed pane lists %+v", got)
+	}
+	if _, ok := p.ImageData(1, imgs[0].DataGen); ok {
+		t.Error("a closed pane still gives the data of its image")
+	}
+}
+
+func TestAnUnfinishedKittyCommandIsCountedInTheBudgetUntilThePaneCloses(t *testing.T) {
+	// The program writes the start of a kitty command of 200 KiB in one
+	// escape and never ends it: the pane's terminal holds it, counted in
+	// the budget the images share, and gives it back when the pane closes.
+	const size = 200 << 10
+	b := graphics.NewBudgetOf(1 << 20)
+	p := Start(graphicsOptions(t, b, "kittyopen", strconv.Itoa(size)))
+	// Its buffer is counted past the 64 KiB a terminal keeps (internal/vt).
+	testkit.Eventually(t, 10*time.Second, "the unfinished command counted", func() bool { return b.Buffered() >= size-64<<10 })
+	p.Close()
+	if n := b.Buffered(); n != 0 {
+		t.Fatalf("after Close the budget counts %d bytes of unfinished commands", n)
+	}
+
+	// Under a budget whose buffers have no room for it the command is
+	// dropped, and nothing stays counted.
+	small := graphics.NewBudgetOf(64 << 10)
+	q := start(t, graphicsOptions(t, small, "kittyopen", strconv.Itoa(size), "end"))
+	waitScreen(t, q, "done")
+	if n := small.Buffered(); n > 64<<10 || len(q.Images()) != 0 {
+		t.Fatalf("a command without room counts %d bytes and kept %+v", n, q.Images())
 	}
 }

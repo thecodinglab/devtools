@@ -267,7 +267,7 @@ func (r *run) execStep(h *server.Handover, sigs chan os.Signal) (error, os.Signa
 		return fail(fmt.Errorf("the payload: %w", err))
 	}
 	payloadFD := int(payload.Fd())
-	env := handover.Env{V: handover.Version, ID: h.Attempt, Attempt: 1, Payload: payloadFD, Lock: lockFD, Listener: lnFD, Lo: lo, Hi: hi, Exe: exeFD, From: r.self.Path}
+	env := handover.Env{V: h.Data.Format(), ID: h.Attempt, Attempt: 1, Payload: payloadFD, Lock: lockFD, Listener: lnFD, Lo: lo, Hi: hi, Exe: exeFD, From: r.self.Path}
 	// The new image reads the inventory first, and one it cannot read ends
 	// every program: what it would refuse is refused here.
 	if back, err := handover.ParseEnv(env.String()); err != nil || back != env {

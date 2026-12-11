@@ -310,8 +310,12 @@ type term struct {
 	probe   C.GhosttyMouseEncoder
 	probeEv C.GhosttyMouseEvent
 
-	// Filled by the callbacks inside Write and Resize, drained by Replies.
+	// Filled by the callbacks inside Write and Resize, and by
+	// Options.OnGraphics inside Write (graphics.go), drained by Replies.
 	replies []byte
+
+	// The kitty graphics command being collected for Options.OnGraphics.
+	graphics graphicsState
 
 	// xtv is this terminal's copy of the XTVERSION answer in C memory,
 	// valid until Close; nil when SetIdentity was not called.
@@ -389,6 +393,10 @@ func New(o Options) Term {
 			panic("vt: " + s.what + ": result " + strconv.Itoa(int(s.r)))
 		}
 	}
+	if err := t.initGraphics(); err != nil {
+		t.free()
+		panic(err.Error())
+	}
 	if err := t.finish(); err != nil {
 		panic(err.Error())
 	}
@@ -446,7 +454,9 @@ func (t *term) lineLimit(cols int) int { return t.history + historyHeadroom(cols
 func (t *term) setLineLimit(cols int) { C.dt_set_lines(t.h, C.size_t(t.lineLimit(cols))) }
 
 // Write feeds program output to the library in pieces of at most writePiece
-// bytes and calls historyState.afterWrite after each piece.
+// bytes and calls historyState.afterWrite after each piece. With
+// Options.OnGraphics set a piece goes in through writeGraphics, which stops
+// at the boundaries of APC strings (graphics.go).
 func (t *term) Write(p []byte) {
 	if t.h == nil || len(p) == 0 {
 		return
@@ -454,7 +464,11 @@ func (t *term) Write(p []byte) {
 	t.dirty = true
 	for len(p) > 0 {
 		n := min(len(p), writePiece)
-		C.ghostty_terminal_vt_write(t.h, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(p))), C.size_t(n))
+		if t.o.OnGraphics != nil {
+			t.writeGraphics(p[:n])
+		} else {
+			C.ghostty_terminal_vt_write(t.h, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(p))), C.size_t(n))
+		}
 		t.keepSize()
 		t.historyState.afterWrite(t)
 		if t.onPiece != nil {
@@ -626,6 +640,8 @@ func (t *term) free() {
 		C.free(unsafe.Pointer(t.xtv))
 		t.xtv = nil
 	}
+	// The capture buffer's bytes go back to GraphicsFree (graphics.go).
+	t.graphics.release()
 	t.handle.Delete()
 }
 

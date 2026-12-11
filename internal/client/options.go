@@ -64,6 +64,12 @@ type Options struct {
 	Version string
 	In, Out *os.File // nil: os.Stdin, os.Stdout
 	Env     []string // nil: os.Environ()
+	// Graphics: the outer terminal draws kitty's Unicode placeholders
+	// (guard.Answer.Graphics of Pass) and the window's hello claimed
+	// proto.CapGraphics, so its servers send the images of the displayed
+	// panes. Drawing them also needs 24-bit colour, which is not known
+	// before Run starts; Run checks it itself.
+	Graphics bool
 	// Font reports which code points the outer terminal's font draws
 	// (ui.ThemeOptions.Font). nil: Run reads the font of a Linux console
 	// (consoleFont); NewModel takes nil as a font that draws everything.

@@ -223,7 +223,7 @@ func (m *Model) drawPanes(pc *screen.Canvas, area screen.Rect, layout panes.Layo
 	}
 	if inactive {
 		for _, r := range layout.Panes {
-			pc.Restyle(r, func(s screen.Style) screen.Style { return m.chrome.Inactive(st, s) })
+			restyleText(pc, r, func(s screen.Style) screen.Style { return m.chrome.Inactive(st, s) })
 		}
 		if m.view == "stale" {
 			m.chrome.Banner(pc, st)
@@ -231,6 +231,31 @@ func (m *Model) drawPanes(pc *screen.Canvas, area screen.Rect, layout panes.Layo
 		return
 	}
 	m.drawCopy(pc, layout, st)
+}
+
+// restyleText changes the style of the cells of r as Canvas.Restyle does,
+// but leaves every placeholder cell of kitty graphics as it is: its
+// foreground is the id of its image outside (images.go), and another
+// colour would show another image there, or none.
+func restyleText(c *screen.Canvas, r screen.Rect, f func(screen.Style) screen.Style) {
+	w, h := c.Size()
+	x0, y0 := max(r.X, 0), max(r.Y, 0)
+	x1, y1 := min(r.X+r.W, w), min(r.Y+r.H, h)
+	for y := y0; y < y1; y++ {
+		from := x0
+		for x := x0; x < x1; x++ {
+			if !panes.IsPlaceholder(c.At(x, y)) {
+				continue
+			}
+			if x > from {
+				c.Restyle(screen.Rect{X: from, Y: y, W: x - from, H: 1}, f)
+			}
+			from = x + 1
+		}
+		if x1 > from {
+			c.Restyle(screen.Rect{X: from, Y: y, W: x1 - from, H: 1}, f)
+		}
+	}
 }
 
 // dividerKey is what the dividers are drawn from besides the layout.

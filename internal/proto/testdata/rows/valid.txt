@@ -20,3 +20,4 @@
 "e\u0301 combining"
 "nbsp\u00a0ä ö ü ß €"
 "\ufffd replaced"
+"\x1b[0;38;2;0;0;42m\U0010eeee\u0305\u0305\U0010eeee\u0305\u030d\x1b[0;38;5;42m\U0010eeee\u030d\u0305\x1b[0;38;2;1;2;3m\U0010eeee\u0305\u0305\u030e\x1b[0m kitty placeholders"

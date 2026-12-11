@@ -15,8 +15,8 @@ import (
 	"testing"
 )
 
-// The import rules of 5.2 that are held as data: rules 1 to 8 and 12 to 16
-// (14 to 16 from section 6 of docs/ai-plan.md).
+// The import rules of 5.2 that are held as data: rules 1 to 8 and 12 to 18
+// (14 to 17 from section 6 of docs/ai-plan.md, 18 from its phase P6b).
 // Rules 9 to 11 and the second half of rule 13 are source-level tests of
 // internal/srccheck (7.4).
 //
@@ -215,6 +215,13 @@ var rules = []rule{
 		ID: "17", Text: "internal/ai/mcp, the MCP server, imports the standard library only",
 		In:    []pattern{"devtools/internal/ai/mcp"},
 		Allow: []pattern{},
+	},
+	{
+		// Kitty graphics are shared by the server, the client and the
+		// view of devtools ai (P6b), so the package that holds them
+		// leans on none of them.
+		ID: "18", Text: "internal/graphics imports no devtools package",
+		In: []pattern{"devtools/internal/graphics/..."}, Allow: []pattern{}, AllowAll: true,
 	},
 }
 
@@ -581,6 +588,7 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 		{"internal/ai/mcp/t.go", "package mcp\nimport _ \"devtools/internal/ai/tools\"\n", "17"},
 		{"internal/ai/mcp/h.go", "package mcp\nimport _ \"devtools/internal/ai/harness\"\n", "17"},
 		{"internal/ai/mcp/x.go", "package mcp\nimport _ \"golang.org/x/sync/errgroup\"\n", "17"},
+		{"internal/graphics/g.go", "package graphics\nimport _ \"devtools/internal/screen\"\n", "18"},
 	} {
 		dir := t.TempDir()
 		root = dir

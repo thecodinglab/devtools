@@ -2,6 +2,7 @@ package fleet_test
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -821,5 +822,87 @@ func TestInputReachesTheShownPane(t *testing.T) {
 	time.Sleep(fleettest.Quiet)
 	if n := len(r.M("").SentOf(proto.TypePing)); n != 0 {
 		t.Fatal("Input sent something that is not input")
+	}
+}
+
+// withGraphics makes the welcome of the machine's next links list the
+// graphics capability, as every server that keeps pane images does.
+func withGraphics(r *fleettest.Rig, name string) {
+	w := r.M(name).Welcome()
+	w.Caps = append(slices.Clone(w.Caps), proto.CapGraphics)
+	r.M(name).SetWelcome(w)
+}
+
+// imageOf is the pane and type of an Image update, which carries the
+// message as its server sent it.
+func imageOf(t *testing.T, u fleet.Update) string {
+	t.Helper()
+	var head struct {
+		Pane string `json:"pane"`
+	}
+	if u.Kind != fleet.Image || u.Frame.Decode(&head) != nil {
+		t.Fatalf("not an image update: %s %s %s", fleettest.KindName(u.Kind), u.Frame.T, u.Frame.Body)
+	}
+	return head.Pane + " " + u.Frame.T
+}
+
+// The images of the displayed target reach the window, in order and as
+// their server sent them; those of a machine in the background, of a
+// switch's target before it commits, and of the view shown before a
+// switch committed do not. The commit asks the target's server for the
+// images it dropped again.
+func TestImageMessagesOfTheDisplayedTargetReachTheWindowAndOthersDoNot(t *testing.T) {
+	r := startShowing(t, "M connect")
+	withGraphics(r, "M")
+	online(t, r, "M", fleettest.Snapshot(ss(2)))
+	put := proto.ImagePut{Pane: "p1", ID: 7, Gen: 1, Format: proto.ImagePNG, Size: 3, Data: []byte("png")}
+	r.M("").Push(proto.Encode(put))
+	r.M("").Push(proto.Encode(proto.ImagePlace{Pane: "p1", ID: 7, Placements: []proto.ImagePlacement{{Cols: 4, Rows: 2}}}))
+	r.M("").Push(proto.Encode(proto.ImageDel{Pane: "p1", ID: 7}))
+	var got []string
+	for range 3 {
+		u := r.Next(fleet.Image)
+		if u.Target.Machine != "" || u.Target.Session != "s1" {
+			t.Fatalf("an image update for %+v, want the shown target", u.Target)
+		}
+		got = append(got, imageOf(t, u))
+	}
+	if want := []string{"p1 image.put", "p1 image.place", "p1 image.del"}; !slices.Equal(got, want) {
+		t.Fatalf("image updates %q, want %q", got, want)
+	}
+	// M is not shown: its images are dropped.
+	r.M("M").Push(proto.Encode(proto.ImagePut{Pane: "p2", ID: 1, Gen: 1, Format: proto.ImagePNG, Size: 1, Data: []byte("x")}))
+	r.None(fleet.Image)
+
+	// A switch to M: an image after its view.ok and before its commit is
+	// dropped, and the commit asks M for every image again.
+	r.F.Switch(target("M", 2))
+	id, _ := nextViewSet(t, r, "M", 0)
+	r.M("M").Push(viewOK(id, 2))
+	r.M("M").Push(proto.Encode(proto.ImagePlace{Pane: "p2", ID: 1}))
+	r.M("").Push(proto.Encode(proto.ImageDel{Pane: "p1", ID: 9})) // the local view is still shown
+	if u := r.Next(fleet.Image); imageOf(t, u) != "p1 image.del" || u.Target.Machine != "" {
+		t.Fatalf("image update %+v, want the local view's while the switch runs", u)
+	}
+	r.M("M").Push(frame("p2", 1, true, "first"))
+	r.NextWhere(fleet.Shown, func(u fleet.Update) bool { return u.Target.Machine == "M" })
+	r.None(fleet.Image)
+	r.Eventually("image.resend to M", func() bool { return len(r.M("M").SentOf(proto.TypeImageResend)) == 1 })
+	if n := len(r.M("").SentOf(proto.TypeImageResend)); n != 0 {
+		t.Fatalf("the local server was asked for its images %d times", n)
+	}
+	// Now M's images are the window's, the local machine's not.
+	r.M("").Push(proto.Encode(proto.ImageDel{Pane: "p1", ID: 9}))
+	r.M("M").Push(proto.Encode(proto.ImagePlace{Pane: "p2", ID: 1}))
+	if u := r.Next(fleet.Image); imageOf(t, u) != "p2 image.place" || u.Target.Machine != "M" || u.Target.Session != "s2" {
+		t.Fatalf("image update %+v, want M's", u)
+	}
+	r.None(fleet.Image)
+	// A switch that commits without dropping an image asks for nothing.
+	show(t, r, "", 1)
+	show(t, r, "M", 2)
+	time.Sleep(fleettest.Quiet)
+	if n := len(r.M("M").SentOf(proto.TypeImageResend)); n != 1 {
+		t.Fatalf("M was asked for its images %d times, want once", n)
 	}
 }

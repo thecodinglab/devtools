@@ -107,17 +107,22 @@ func (c *core) admit(nc net.Conn, h proto.Hello) (*conn, string, string) {
 			}
 		}
 	}
+	// Only a window displays panes, so only an interactive connection
+	// gets images; caps it does not know are ignored (4.1).
+	graphics := h.Kind == proto.KindInteractive && slices.Contains(h.Caps, proto.CapGraphics)
 	cn := &conn{
-		id:     c.reg.issue(),
-		kind:   h.Kind,
-		remote: h.Remote,
-		pane:   paneID,
-		hello:  h,
-		nc:     nc,
+		id:       c.reg.issue(),
+		kind:     h.Kind,
+		remote:   h.Remote,
+		pane:     paneID,
+		hello:    h,
+		graphics: graphics,
+		nc:       nc,
 		lane: lane.New(lane.Options{
 			FrameInterval: c.s.o.FrameInterval,
 			StallTimeout:  c.s.o.StallTimeout,
 			PingInterval:  c.s.o.PingInterval,
+			Graphics:      graphics,
 		}),
 		focused: h.Kind == proto.KindInteractive,
 		active:  activeAt(h, time.Now()),
@@ -180,14 +185,14 @@ func (c *core) paneOfProcess(id string, ancestors []int) bool {
 	return info.Pid > 0 && contains(ancestors, info.Pid)
 }
 
-// caps are welcome.caps: stateget, tree, update, zoom and ai-hosts, which
-// the core implements, ai-launch and ai-index when the server knows its running
+// caps are welcome.caps: stateget, tree, update, zoom, ai-hosts and
+// graphics, which the core implements, ai-launch and ai-index when the server knows its running
 // image and its state directory of devtools ai (ailaunch.go, aisearch.go),
 // drop when it has a paste directory, upgrade when the server can upgrade
 // itself live, activity when it hands out the ssh agent (sshagent.go),
 // and what the extensions add.
 func (c *core) caps() []string {
-	caps := []string{proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom, proto.CapAIHosts}
+	caps := []string{proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom, proto.CapAIHosts, proto.CapGraphics}
 	if c.canLaunch() {
 		caps = append(caps, proto.CapAILaunch, proto.CapAIIndex)
 	}

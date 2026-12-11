@@ -152,8 +152,16 @@ type Pane interface {
 	Info() pane.Info
 	Watch(wake func()) (cancel func())
 	Close()
-	// The live upgrade (pane/handover.go).
+	// The kitty images of the pane's program (pane.go): read from any
+	// goroutine; the query is answered while a viewer draws images.
+	Images() []pane.ImageInfo
+	ImageData(id uint32, gen uint64) ([]byte, bool)
+	SetGraphicsViewers(n int)
+	// The live upgrade (pane/handover.go). FrozenImages is taken once
+	// every pane is frozen, so the images of all are one state of the
+	// budget they share.
 	Freeze(ctx context.Context) (pane.Frozen, error)
+	FrozenImages() []byte
 	Thaw()
 	Abandon()
 }

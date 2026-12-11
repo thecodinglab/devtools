@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"devtools/internal/graphics"
 	"devtools/internal/platform"
 	"devtools/internal/vt"
 )
@@ -55,11 +56,30 @@ func newActor(p *Pane) *actor {
 	return a
 }
 
+// graphicsMax is vt.Options.GraphicsMax of a pane with an image store:
+// the longest kitty command whose payload is the bound of the whole store
+// (graphics.StoreMax) in base64, with room for its keys (at most 32, each
+// a letter, '=', at most eleven characters and a comma, after the 'G'
+// and before the ';'). A transmit in one command up to the store's bound
+// thus reaches the store, which refuses what is over the bound of one
+// image itself; a longer command is dropped whole by the terminal. The
+// buffer is let go after a command past 64 KiB (internal/vt), so a pane
+// holds it only while such a command arrives, and its capacity past
+// those 64 KiB is held in the budget the images share
+// (Budget.HoldBuffer), with the buffers of
+// the transmits in chunks: an unfinished command, which a program may
+// leave so for as long as it likes, is bounded across every pane of the
+// server, and one that finds no room is dropped whole.
+const graphicsMax = (graphics.StoreMax+2)/3*4 + 512
+
 // options are the terminal options of the pane, with the callbacks that
-// record into the actor.
+// record into the actor. A pane with an image store hands every kitty
+// graphics command to it, on this goroutine, inside Write; its reply goes
+// into the terminal's reply queue at that point of the stream, so a
+// query's answer comes before the answer to a DA1 written after it.
 func (a *actor) options() vt.Options {
 	o := a.p.o
-	return vt.Options{
+	vo := vt.Options{
 		Cols:    o.Cols,
 		Rows:    o.Rows,
 		History: o.History,
@@ -84,6 +104,14 @@ func (a *actor) options() vt.Options {
 		},
 		OnReflow: o.OnReflow,
 	}
+	if st := a.p.store; st != nil {
+		b := a.p.o.Graphics
+		vo.OnGraphics = st.Handle
+		vo.GraphicsMax = graphicsMax
+		vo.GraphicsHold = func(n int) bool { return b.HoldBuffer(int64(n)) }
+		vo.GraphicsFree = func(n int) { b.FreeBuffer(int64(n)) }
+	}
+	return vo
 }
 
 // run is the actor's loop. It is the only caller of the terminal.
@@ -91,6 +119,12 @@ func (a *actor) run() {
 	p := a.p
 	defer close(p.actorDone)
 	defer a.term.Close()
+	// The images go with the pane: an exited pane keeps those of its last
+	// screen until Close (or Abandon) ends the actor, and then gives their
+	// bytes back to the budget.
+	if p.store != nil {
+		defer p.store.Close()
+	}
 	var tick <-chan time.Time
 	if p.master != nil {
 		t := time.NewTicker(fgInterval)

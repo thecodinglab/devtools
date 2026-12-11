@@ -4,8 +4,34 @@ package vt
 
 import (
 	"math/rand/v2"
+	"strings"
 	"testing"
 )
+
+// fuzzGraphicsMax is the GraphicsMax of the fuzzed terminals: small, so that
+// commands longer than it are common.
+const fuzzGraphicsMax = 64
+
+// fuzzGraphics sets an OnGraphics that answers every other command, so the
+// fuzzed terminals run the capture of graphics.go.
+func fuzzGraphics(o *Options) {
+	n := 0
+	o.GraphicsMax = fuzzGraphicsMax
+	o.OnGraphics = func(cmd []byte) []byte {
+		if n++; n%2 == 0 {
+			return []byte("\x1b_Gi=1;OK\x1b\\")
+		}
+		return nil
+	}
+}
+
+// checkGraphicsBuf fails when the capture holds more than GraphicsMax.
+func checkGraphicsBuf(t testing.TB, tm *term) {
+	t.Helper()
+	if c := cap(tm.graphics.buf); c > tm.graphics.max {
+		t.Fatalf("the graphics buffer holds %d bytes, GraphicsMax is %d", c, tm.graphics.max)
+	}
+}
 
 // checkGrid checks what C15 promises after any input: the size is the one
 // the terminal was given, every row is inside the grammar of 4.2.5 and no
@@ -84,6 +110,13 @@ func FuzzWrite(f *testing.F) {
 		"\x1bP+q544e\x1b\\\x1b_Ga=q\x1b\\",
 		"\xff\xfe\xc3\x28\xe2\x82",
 		"\U00011A870", // a Prepend character swallows what follows it (found by FuzzWrite)
+		// Kitty graphics: a query, a transmit longer than fuzzGraphicsMax,
+		// a command cut by CAN and one by an 8-bit CSI, an 8-bit ST, SOS
+		// and PM, and placeholder cells.
+		"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c",
+		"\x1b_Ga=T,f=24,s=8,v=8,i=5,m=1;" + strings.Repeat("QUFB", 40) + "\x1b\\\x1b_Gm=0;AAAA\x9c",
+		"\x1b_Ga=q\x18\x1b_Ga=q\x9b1m\x1bXGsos\x1b\\\x1b^Gpm\x9c",
+		"\x1b[38;2;0;0;42;58;5;7m\U0010EEEE\u0305\u0305\U0010EEEE\u0305\u030D\u030E",
 	}
 	for i, s := range seeds {
 		f.Add(uint8(i*7), uint8(i*3), []byte(s))
@@ -98,12 +131,13 @@ func FuzzWrite(f *testing.F) {
 			o.OnClipboard = func([]byte) {}
 			o.OnBell = func() {}
 			o.OnAgent = func(AgentReport) {}
-		})
+		}, fuzzGraphics)
 		// Pieces of varying size, so sequences are cut everywhere.
 		for p := data; len(p) > 0; {
 			n := min(len(p), 1+int(p[0])%97)
 			tm.Write(p[:n])
 			_ = tm.Replies()
+			checkGraphicsBuf(t, tm)
 			p = p[n:]
 		}
 		checkGrid(t, tm, cols, rows)
@@ -119,7 +153,7 @@ func FuzzWrite(f *testing.F) {
 }
 
 // biased are the bytes that start and end escape sequences.
-const biased = "\x1b[;?0123456789m]\x07\\P_H\r\n"
+const biased = "\x1b[;?0123456789m]\x07\\P_GH\r\n\x9c\x18"
 
 func TestGarbageNeverCrashes(t *testing.T) {
 	const total = 48 << 20
@@ -132,7 +166,7 @@ func TestGarbageNeverCrashes(t *testing.T) {
 		o.OnClipboard = func([]byte) {}
 		o.OnBell = func() {}
 		o.OnAgent = func(AgentReport) {}
-	})
+	}, fuzzGraphics)
 	piece := make([]byte, 4<<10)
 	for written := 0; written < total; written += len(piece) {
 		for i := 0; i < len(piece); i += 8 {
@@ -150,6 +184,7 @@ func TestGarbageNeverCrashes(t *testing.T) {
 		}
 		tm.Write(piece)
 		_ = tm.Replies()
+		checkGraphicsBuf(t, tm)
 	}
 	checkGrid(t, tm, 100, 30)
 }

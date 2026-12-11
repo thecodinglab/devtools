@@ -16,7 +16,10 @@ import (
 // removed, block takes the same column range of every line, and a
 // soft-wrapped line is not joined then. Columns are cells: a wide character
 // is taken when one of its two cells is inside the range. A max of 0 or less
-// is no limit. The text is cut at a character, never inside one.
+// is no limit. The text is cut at a character, never inside one. The
+// Unicode placeholders of kitty graphics (a cluster that starts with
+// U+10EEEE) are part of an image, not text: they are left out, and still
+// count as the cells they take.
 func Extract(t Term, from, to Pos, block bool, max int) (text string, cut bool) {
 	if to.Line < from.Line || (to.Line == from.Line && to.Col < from.Col) {
 		from, to = to, from
@@ -89,11 +92,15 @@ func Extract(t Term, from, to Pos, block bool, max int) (text string, cut bool) 
 	return out.String(), false
 }
 
+// kittyPlaceholder is the first code point of a placeholder cell of kitty
+// graphics.
+const kittyPlaceholder = "\U0010EEEE"
+
 // textColumns is the part of a line's text that lies in the cells start to end,
-// both included. The cells are counted by the client's measure, the
-// grapheme clusters of x/ansi with their width.
+// both included, without kitty placeholders. The cells are counted by the
+// client's measure, the grapheme clusters of x/ansi with their width.
 func textColumns(s string, start, end int) string {
-	if start <= 0 && end >= len(s)*2 {
+	if start <= 0 && end >= len(s)*2 && !strings.Contains(s, kittyPlaceholder) {
 		return s
 	}
 	var b strings.Builder
@@ -104,7 +111,7 @@ func textColumns(s string, start, end int) string {
 			break
 		}
 		last := col + max(w, 1) - 1
-		if last >= start && col <= end {
+		if last >= start && col <= end && !strings.HasPrefix(c, kittyPlaceholder) {
 			b.WriteString(c)
 		}
 		col += w

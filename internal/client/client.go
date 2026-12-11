@@ -46,7 +46,9 @@ type runConfig struct {
 // local server does not answer at the start, with or without machine lines
 // (3.5.6, F45), both before it touches the terminal. A client that is
 // already running when its server goes away stays; its local link retries
-// (3.5.2). The program runs with tea.WithFPS(120).
+// (3.5.2). The program runs with tea.WithFPS(120). SIGTERM ends it as a
+// detach does, once the images in the outer terminal are freed
+// (quitFilter).
 func Run(o Options) error {
 	return run(o, runConfig{})
 }
@@ -114,6 +116,7 @@ func run(o Options, cfg runConfig) error {
 		tea.WithEnvironment(o.Env),
 		tea.WithFPS(fps),
 		tea.WithContext(ctx),
+		tea.WithFilter(quitFilter),
 	}
 	p := tea.NewProgram(m, append(opts, cfg.options...)...)
 	wg.Add(1)

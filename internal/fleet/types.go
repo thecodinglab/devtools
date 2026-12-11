@@ -53,13 +53,34 @@ const (
 	Bell                        // ring the outer terminal once
 	OpenHub                     // a routed ui.hub arrived, or nothing is left to show
 	Clipboard                   // event.clipboard of the displayed target
+	// Image: an image.put, image.place or image.del of the displayed
+	// target, in Frame, as its server sent it (proto/graphics.go); the
+	// client checks it. Only a window whose hello claimed graphics gets
+	// any. Added by P6b after the contract.
+	Image
+	// ImagesLost: image updates were dropped because the client did not
+	// take them fast enough (imageBound). The client drops every image of
+	// the view, as it lacks some of what its server sent, and the fleet
+	// has asked that server for all of them again. Every image update
+	// before it was delivered and none that was dropped comes after it.
+	// It also comes when the server showed the view again, after another,
+	// while a switch runs, which leaves no Shown to carry Update.Anew.
+	ImagesLost
 )
 
 // Update is one thing the client renders.
 type Update struct {
-	Kind    UpdateKind
-	Target  session.Target
-	View    proto.ViewOK
+	Kind   UpdateKind
+	Target session.Target
+	View   proto.ViewOK
+	// Anew, of a Shown: the server showed another view on the link since
+	// the window last got a Shown of this one (a switch it accepted and
+	// that was rolled back, or replaced by a switch back), so it sends the
+	// view's images from scratch, and the window cannot tell which of
+	// those it holds were deleted meanwhile. The window drops every image
+	// of the view, and the fleet has asked the server for all of them
+	// again (image.resend). Added by P6b after the contract.
+	Anew    bool
 	Frame   proto.Msg
 	Summary SummaryData
 	Problem hub.Problem

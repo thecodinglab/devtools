@@ -22,8 +22,9 @@ static void dt_snapshot_free(uint8_t *ptr, size_t len) {
 // memory (the decoder borrows the bytes until it is freed). The options are
 // those of the live upgrade: the continuation is kept and stays tracked with
 // the same limit, so the next upgrade can encode the terminal mid-sequence;
-// history is compressed while it is restored; images are dropped, because
-// devtools draws none.
+// history is compressed while it is restored; images are dropped: the
+// engine draws none, and a pane with Options.OnGraphics keeps its images on
+// the Go side (graphics.go).
 static GhosttyResult dt_snapshot_decode(const uint8_t *ptr, size_t len, size_t cont, GhosttyTerminal *out) {
 	*out = NULL;
 	GhosttySnapshotDecoder d = NULL;
@@ -99,11 +100,17 @@ func ScreenFormats() []string {
 // Encode returns the snapshot of the terminal: its screens with their
 // history, modes, cursor, title, directory, colours and the unfinished
 // sequence of its parser. It fails when the parser is inside a sequence
-// longer than continuationMax.
+// longer than continuationMax, and when a kitty command for
+// Options.OnGraphics waits for the byte after the ESC that ended it: the
+// snapshot cannot say that the command was there (graphics.go), and the
+// next byte of the program settles it, so the freeze is tried again later.
 func Encode(t Term) ([]byte, error) {
 	tt, ok := t.(*term)
 	if !ok || tt.h == nil {
 		return nil, errors.New("vt: encode: not a terminal of the engine")
+	}
+	if tt.graphics.pending {
+		return nil, errors.New("vt: encode: a kitty graphics command waits for the backslash of its terminator")
 	}
 	var ptr *C.uint8_t
 	var n C.size_t
@@ -148,6 +155,15 @@ func Restore(o Options, data []byte, first, base int64) (Term, error) {
 	if err := t.callbacks(); err != nil {
 		t.free()
 		return nil, err
+	}
+	// The capture goes on inside the string the snapshot was taken in the
+	// middle of: the rest of a kitty command completes it (graphics.go).
+	if err := t.initGraphics(); err != nil {
+		t.free()
+		return nil, err
+	}
+	if t.o.OnGraphics != nil {
+		t.resumeGraphics()
 	}
 	if c, rr := t.libSize(); c != t.cols || rr != t.rows {
 		if c < 1 || rr < 1 || c > maxDim || rr > maxDim {

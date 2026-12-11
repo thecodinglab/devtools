@@ -32,6 +32,18 @@ func CanvasOf(m *Model) *screen.Canvas { return m.canvas }
 // StatusDrawsOf counts how often the status row was drawn.
 func StatusDrawsOf(m *Model) int { return m.comp.statusDraws }
 
+// SetImagePendingMax sets the bound of the image data the model holds for
+// the terminal (pendingMax), for a test that reaches it with little data.
+func SetImagePendingMax(m *Model, n int64) { m.imgs.pendingMax = n }
+
+// ImagePendingOf is the image data the model holds for the terminal now,
+// as it counts it against pendingMax.
+func ImagePendingOf(m *Model) int64 { return m.imgs.pending() }
+
+// HeldImagesOf is the number of image messages the model holds for panes
+// it does not show yet.
+func HeldImagesOf(m *Model) int { return len(m.imgs.held) }
+
 func TestPasteChunksNeverSplitARune(t *testing.T) {
 	s := strings.Repeat("aé€😀", 1000)
 	for _, n := range []int{4, 5, 6, 7, 64} {

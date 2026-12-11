@@ -65,6 +65,13 @@ func (m *Model) updates(batch UpdatesMsg) tea.Cmd {
 			cmds = append(cmds, m.openHub(u.Hub))
 		case fleet.Clipboard:
 			cmds = append(cmds, m.programClipboard(u))
+		case fleet.Image:
+			cmds = append(cmds, m.imageUpdate(u.Frame))
+		case fleet.ImagesLost:
+			// what the window holds may lack a chunk, a placement or a
+			// delete the fleet dropped: every image is freed, and the
+			// server, which the fleet asked again, sends them anew
+			m.imagesReset()
 		}
 	}
 	if framed && m.view == "showing" && m.hk.Now().Sub(m.comp.refreshed) >= refreshEvery {
@@ -75,9 +82,18 @@ func (m *Model) updates(batch UpdatesMsg) tea.Cmd {
 
 // shown is a committed view: its panes start empty and the first frame of
 // each is full (4.2.3).
+//
+// The images of a view that showed the same session of the same machine
+// stay for the panes that stay: the server keeps counting them as the
+// window's. Any other view's images are freed (images.go), and so are
+// those of a Shown anew (fleet.Update.Anew), whose server may have shown
+// something else since and sends the view's images from scratch.
 func (m *Model) shown(u fleet.Update) tea.Cmd {
 	if u.Target.Machine != m.target.Machine {
 		m.state = nil
+	}
+	if m.view != "showing" || u.Target.Machine != m.target.Machine || u.Target.Session != m.target.Session || u.Anew {
+		m.imagesReset()
 	}
 	// a state read still in flight belongs to the view before: its reply
 	// is ignored, and this view asks for its own at once
@@ -100,6 +116,7 @@ func (m *Model) shown(u fleet.Update) tea.Cmd {
 			m.panes.Retab(t)
 		}
 	}
+	m.imagesFollow()
 	m.comp.full = true
 	return tea.Batch(switched, m.refreshState())
 }
@@ -107,10 +124,13 @@ func (m *Model) shown(u fleet.Update) tea.Cmd {
 // stale is the displayed machine lost (3.5.5): the picture stays, typing
 // is dropped, and copy mode, the scrolled view and the confirm, which need
 // the machine, end. A pending prefix and a running switch stay (5a.10.1).
+// The images are freed outside and their cells drawn blank: the server
+// of the next connection sends them all again.
 func (m *Model) stale() {
 	if m.view == "none" {
 		return
 	}
+	m.imagesReset()
 	m.view = "stale"
 	m.confirm = nil
 	m.endView()
@@ -132,6 +152,7 @@ func (m *Model) summaryUpdate(s fleet.SummaryData) tea.Cmd {
 		m.comp.again = false
 		m.ok = proto.ViewOK{}
 		m.panes.Reset(proto.ViewOK{})
+		m.imagesReset()
 		m.state = nil
 		m.confirm = nil
 		m.endView()
@@ -273,13 +294,14 @@ func (m *Model) replayHeld(read int) tea.Cmd {
 // of this view is applied, the notice says so, and the link the frame came
 // on is dropped (Fleet.Drop, contract change 14): the fleet turns the view
 // stale and supervises the link, and the Shown that follows its reconnect
-// starts every pane from a full frame.
+// starts every pane from a full frame. The images are freed outside.
 func (m *Model) invalidFrame() tea.Cmd {
 	if m.broken {
 		return nil
 	}
 	m.broken = true
 	m.held = nil
+	m.imagesReset()
 	m.fleet.Drop(m.target)
 	return m.setNotice(ui.Notice("bad-frame", m.machineName(m.target.Machine)))
 }
@@ -322,7 +344,7 @@ func (m *Model) stateRead(r stateReply) tea.Cmd {
 			}
 		}
 	}
-	cmds = append(cmds, m.replayHeld(read))
+	cmds = append(cmds, m.replayHeld(read), m.replayImages(read))
 	if m.comp.again {
 		m.comp.again = false
 		cmds = append(cmds, m.refreshState())
@@ -344,6 +366,7 @@ func (m *Model) setState(st *proto.State) tea.Cmd {
 		m.panes.Retab(t)
 		delete(m.bells, t.ID)
 		m.followTab()
+		m.imagesFollow()
 	}
 	if m.confirm != nil {
 		if _, ok := m.pane(m.confirm.pane); !ok {

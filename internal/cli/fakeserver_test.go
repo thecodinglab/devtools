@@ -43,6 +43,7 @@ type fakeServer struct {
 	garbage   bool            // answer the hello with bytes that are no message
 	hangup    map[string]bool // close the connection instead of answering these types
 	version   string          // welcome.version; "" is "fake"
+	gen       *int            // welcome.gen; nil is proto.Gen
 	installed string          // welcome.installed
 	hellos    []proto.Hello
 	requests  []string // "type {body}" of every request, in order
@@ -128,6 +129,9 @@ func (f *fakeServer) handle(conn net.Conn) {
 	w := proto.Welcome{Gen: proto.Gen, Version: "fake", Boot: "b1", Host: "fakehost", Pid: 1, Client: "c1", Caps: f.caps, Installed: f.installed, Upgraded: f.upgraded, AIState: f.aiState}
 	if f.version != "" {
 		w.Version = f.version
+	}
+	if f.gen != nil {
+		w.Gen = *f.gen
 	}
 	f.mu.Unlock()
 	proto.WriteMsg(conn, proto.Encode(w))

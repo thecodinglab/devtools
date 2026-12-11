@@ -295,3 +295,32 @@ func TestHelloFromADescendantOfAPaneIsRefused(t *testing.T) {
 	o.Ancestors = h.Ancestors
 	welcomed(t, ts.socket, o)
 }
+
+// Every server names graphics in its welcome, to every kind of
+// connection; only an interactive connection whose hello claims it gets
+// images, and a hello with caps the server does not know is welcomed.
+func TestTheWelcomeNamesTheGraphicsCapability(t *testing.T) {
+	ts := newTestServer(t)
+	g := ts.interactiveWith(proto.CapGraphics, "some-cap-of-a-later-build")
+	plain := ts.interactive()
+	one := prototest.Oneshot("")
+	one.Caps = []string{proto.CapGraphics}
+	oneshot := prototest.Dial(t, ts.socket, one)
+	bridged := prototest.Dial(t, ts.socket, bridgeHello())
+	for _, c := range []*prototest.Client{g, plain, oneshot, bridged} {
+		if n := countOf(c.Welcome().Caps, proto.CapGraphics); n != 1 {
+			t.Fatalf("welcome.caps %v has %s %d times, want once", c.Welcome().Caps, proto.CapGraphics, n)
+		}
+	}
+	got := map[string]bool{}
+	ts.do(func(c *core) {
+		for _, cn := range c.reg.list() {
+			got[cn.id] = cn.graphics
+		}
+	})
+	for c, want := range map[*prototest.Client]bool{g: true, plain: false, oneshot: false, bridged: false} {
+		if got[c.Welcome().Client] != want {
+			t.Errorf("connection %s draws images: %t, want %t", c.Welcome().Client, got[c.Welcome().Client], want)
+		}
+	}
+}

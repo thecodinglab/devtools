@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -12,7 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"devtools/internal/graphics"
+	"devtools/internal/pane"
 	"devtools/internal/proto"
+	"devtools/internal/server/lane"
 	"devtools/internal/testkit"
 )
 
@@ -387,4 +391,99 @@ func TestTheBridgeMakesEveryHelloRemote(t *testing.T) {
 			}
 		})
 	}
+}
+
+// bridgeImageSource is a pane with one image, as the server's lane reads
+// it.
+type bridgeImageSource struct{ data []byte }
+
+func (s bridgeImageSource) Snapshot(int64, bool) pane.Snap {
+	return pane.Snap{Cols: 10, Rows: 1, Lines: []string{"image"}}
+}
+
+func (s bridgeImageSource) Images() []pane.ImageInfo {
+	return []pane.ImageInfo{{ID: 3, DataGen: 1, PlaceGen: 2, Format: proto.ImagePNG, Size: len(s.data),
+		Placements: []graphics.Placement{{Cols: 8, Rows: 4}}}}
+}
+
+func (s bridgeImageSource) ImageData(id uint32, gen uint64) ([]byte, bool) {
+	return s.data, id == 3 && gen == 1
+}
+
+// The bridge copies the server's bytes as they are, so an image the lane
+// of a graphics connection sends in chunks reaches the window whole: each
+// chunk a message of its own, under the message limit, in order, then the
+// placement.
+func TestAnImageOfSixMiBCrossesTheBridgeInChunks(t *testing.T) {
+	ln, socket := listen(t)
+	b := startBridge(t, socket)
+	conn := accept(t, ln)
+	b.ready(t)
+	b.hello(t, conn, `{"t":"hello","gen":1,"kind":"interactive","caps":["graphics"]}`)
+
+	data := []byte("\x89PNG\r\n\x1a\n")
+	for len(data) < 6<<20 {
+		data = append(data, byte(len(data)%251))
+	}
+	l := lane.New(lane.Options{Graphics: true})
+	ran := make(chan error, 1)
+	go func() { ran <- l.Run(conn) }()
+	l.Show(nil, map[string]lane.Source{"p1": bridgeImageSource{data: data}})
+
+	type result struct {
+		got    []byte
+		chunks int
+		place  proto.ImagePlace
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var r result
+		for {
+			m, err := proto.ReadMsg(b.stdout)
+			if err != nil {
+				r.err = err
+				done <- r
+				return
+			}
+			switch m.T {
+			case proto.TypeImagePut:
+				var q proto.ImagePut
+				if err := m.Decode(&q); err != nil || q.Check() != nil || q.Off != len(r.got) || q.Size != len(data) {
+					r.err = fmt.Errorf("image.put at %d after %d bytes: %v %v", q.Off, len(r.got), err, q.Check())
+					done <- r
+					return
+				}
+				if len(m.Body) >= proto.MaxMessage {
+					r.err = fmt.Errorf("a chunk of %d bytes", len(m.Body))
+				}
+				r.got = append(r.got, q.Data...)
+				r.chunks++
+			case proto.TypeImagePlace:
+				m.Decode(&r.place)
+				done <- r
+				return
+			}
+		}
+	}()
+	var r result
+	select {
+	case r = <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the image did not cross the bridge")
+	}
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
+	if !bytes.Equal(r.got, data) || r.chunks != 6 {
+		t.Fatalf("%d bytes in %d chunks crossed, want the %d bytes of the image in 6", len(r.got), r.chunks, len(data))
+	}
+	if r.place.Pane != "p1" || r.place.ID != 3 || len(r.place.Placements) != 1 || r.place.Placements[0].Cols != 8 {
+		t.Fatalf("the placement crossed as %+v", r.place)
+	}
+	l.Close(0)
+	conn.Close()
+	<-ran
+	b.stdin.Close()
+	b.exit(t)
 }

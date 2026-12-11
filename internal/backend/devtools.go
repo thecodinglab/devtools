@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -24,6 +25,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/charmbracelet/colorprofile"
 
 	"devtools/internal/client"
 	"devtools/internal/client/chrome"
@@ -298,6 +301,33 @@ func (m *DevtoolsMultiplexer) Enter(p *guard.Pass, e mux.Entry) error {
 	return err
 }
 
+// windowGraphics reports whether a window entered with the pass p draws
+// the images of its panes: the probe of the pass found an outer terminal
+// that draws kitty's Unicode placeholders (guard.Answer.Graphics), and
+// that terminal has 24-bit colour as bubbletea will find it for the client
+// (colorprofile.Detect of the same output and environment), since a
+// placeholder carries the low 24 bits of its image's id in its
+// foreground. The window's hello claims graphics, and the client passes
+// images on, only then. A window that claimed graphics without drawing
+// them would still count as one that does: its server would answer the
+// kitty graphics query of the panes it shows, and a program there that
+// trusts the answer (devtools ai with Options.PaneGraphics) would draw
+// placeholders the window then shows as blanks.
+func (m *DevtoolsMultiplexer) windowGraphics(p *guard.Pass) bool {
+	if !p.Answer().Graphics {
+		return false
+	}
+	env := m.deps.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	var out io.Writer
+	if m.deps.Out != nil {
+		out = m.deps.Out
+	}
+	return colorprofile.Detect(out, env) == colorprofile.TrueColor
+}
+
 // clientOptions builds what Enter hands the client.
 func (m *DevtoolsMultiplexer) clientOptions(p *guard.Pass, e mux.Entry) (client.Options, error) {
 	var cfg config.Config
@@ -337,7 +367,7 @@ func (m *DevtoolsMultiplexer) clientOptions(p *guard.Pass, e mux.Entry) (client.
 		Dialer: remote.NewDialer(remote.DialOptions{
 			SSH:        "ssh",
 			Socket:     m.socket,
-			Hello:      m.interactiveHello(version),
+			Hello:      m.interactiveHello(version, p),
 			Idle:       func() time.Duration { return f.Idle() },
 			ControlDir: controlDir,
 		}),
@@ -346,16 +376,17 @@ func (m *DevtoolsMultiplexer) clientOptions(p *guard.Pass, e mux.Entry) (client.
 	})
 	here, _ := os.Getwd()
 	o := client.Options{
-		Pass:    p,
-		Fleet:   f,
-		OpenHub: m.openHub(),
-		Keys:    table,
-		Chrome:  chrome.NewLook(chrome.LookOptions{Chords: table.Chords}),
-		Colors:  cfg.Colors,
-		Version: version,
-		In:      m.deps.In,
-		Out:     m.deps.Out,
-		Env:     m.deps.Env,
+		Pass:     p,
+		Graphics: m.windowGraphics(p),
+		Fleet:    f,
+		OpenHub:  m.openHub(),
+		Keys:     table,
+		Chrome:   chrome.NewLook(chrome.LookOptions{Chords: table.Chords}),
+		Colors:   cfg.Colors,
+		Version:  version,
+		In:       m.deps.In,
+		Out:      m.deps.Out,
+		Env:      m.deps.Env,
 	}
 	if e.Target != nil {
 		t := *e.Target
@@ -435,8 +466,10 @@ func (m *DevtoolsMultiplexer) openHub() func(req fleet.HubRequest, events <-chan
 // the display variables of the allow-list (3.2.1), and the ssh agent of
 // the window, its SSH_AUTH_SOCK (server/sshagent.go). It claims ai-hosts:
 // the fleet reads the records of hosts outside devtools and cleans them
-// (fleet/clean.go).
-func (m *DevtoolsMultiplexer) interactiveHello(version string) proto.Hello {
+// (fleet/clean.go). It claims graphics only when the window will draw
+// pane images (windowGraphics), so no server sends images to a window
+// that cannot show them, nor answers the kitty query of a pane it shows.
+func (m *DevtoolsMultiplexer) interactiveHello(version string, p *guard.Pass) proto.Hello {
 	h := proto.Hello{
 		Gen:       proto.Gen,
 		Version:   version,
@@ -444,6 +477,9 @@ func (m *DevtoolsMultiplexer) interactiveHello(version string) proto.Hello {
 		Kind:      proto.KindInteractive,
 		Ancestors: ancestors(),
 		Agent:     m.env["SSH_AUTH_SOCK"],
+	}
+	if m.windowGraphics(p) {
+		h.Caps = append(h.Caps, proto.CapGraphics)
 	}
 	if m.deps.In != nil {
 		if tty, err := platform.TTYName(m.deps.In); err == nil {
@@ -668,6 +704,42 @@ func (m *DevtoolsMultiplexer) CanLaunch(ctx context.Context, state string) error
 		return err
 	}
 	return conn.Close()
+}
+
+// ServerCaps are the wire capabilities the devtools server of env
+// (os.Environ form; nil: the process environment) announces in its
+// welcome: DEVTOOLS_SOCKET when it is set, else the default socket. It is
+// one one-shot hello without a pane, as CanLaunch says it, and nothing
+// more: the connection is closed once the welcome came. version is what
+// the hello says ("" says "devtools"). ctx bounds the dial and the wait for
+// the welcome, within requestLimit at most; a server that does not answer
+// by then, refuses the hello or is not there is the error of the
+// connection. The caps of the welcome are the server's, not those of the
+// hello's connection: a caller asks this to learn what the server it runs
+// under can do (devtools ai inside a pane: proto.CapGraphics). A welcome of
+// a generation this build does not speak (proto.Speaks) is an error and no
+// caps, as the remote handshake has it: whatever it claims comes from a
+// peer whose messages this build cannot read, so none of it is trusted.
+func ServerCaps(ctx context.Context, env []string, version string) ([]string, error) {
+	socket, err := socketOf(envMap(env))
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if version == "" {
+		version = unknownVersion
+	}
+	conn, w, err := dialClaimingCtx(ctx, socket, version, "", oneshotCaps, launchDeadline(ctx))
+	if err != nil {
+		return nil, err
+	}
+	conn.Close()
+	if !proto.Speaks(w.Gen) {
+		return nil, fmt.Errorf("the server speaks protocol %d, this client %d", w.Gen, proto.Gen)
+	}
+	return w.Caps, nil
 }
 
 // launchDeadline is the deadline of the connection of Launch and

@@ -703,3 +703,168 @@ func TestTypesAreSorted(t *testing.T) {
 		t.Fatalf("Types() not sorted: %v", ts)
 	}
 }
+
+// graphicsExamples are the wire examples of the pane images, written from
+// their structs: a whole image in one chunk, a chunk from the middle of a
+// larger one, its placements, a delete and a window's resend.
+func graphicsExamples() map[string]Msg {
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+	return map[string]Msg{
+		"image.put.json": Request(0, ImagePut{
+			Pane: "p3", ID: 7, Gen: 12, Format: ImagePNG, Size: len(png), Data: png,
+		}),
+		"image.put-chunk.json": Request(0, ImagePut{
+			Pane: "p3", ID: 8, Gen: 15, Format: ImageRGBA, Width: 800, Height: 600, Compressed: true,
+			Size: 1500000, Off: MaxImageChunk, Data: []byte{0x78, 0x9c, 0x63, 0x60}, More: true,
+		}),
+		"image.put-png-zlib.json": Request(0, ImagePut{
+			Pane: "p3", ID: 9, Gen: 16, Format: ImagePNG, Compressed: true, PNGSize: 5321,
+			Size: 4, Data: []byte{0x78, 0x9c, 0x63, 0x60},
+		}),
+		"image.place.json": Request(0, ImagePlace{Pane: "p3", ID: 7, Placements: []ImagePlacement{
+			{ID: 0, Cols: 40, Rows: 12}, {ID: 2, Cols: 10, Rows: 0},
+		}}),
+		"image.del.json":    Request(0, ImageDel{Pane: "p3", ID: 7}),
+		"image.resend.json": Request(0, ImageResend{}),
+	}
+}
+
+// TestTheGraphicsExamplesAreWrittenFromTheirStructs: the wire examples of
+// the pane images are the structs' encodings, one line each, and go test
+// -update writes them; TestWireExamplesDecode round-trips them as every
+// example, and each one passes its Check.
+func TestTheGraphicsExamplesAreWrittenFromTheirStructs(t *testing.T) {
+	for name, m := range graphicsExamples() {
+		path := filepath.Join("testdata", "wire", name)
+		got := string(m.Body) + "\n"
+		v, _ := NewMessage(m.T)
+		if err := m.Decode(v); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if c, ok := v.(interface{ Check() error }); ok {
+			if err := c.Check(); err != nil {
+				t.Errorf("%s does not pass its Check: %v", name, err)
+			}
+		}
+		if golden.Updating() {
+			if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		want, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%v (run go test -update to write it); got:\n%s", err, got)
+		}
+		if string(want) != got {
+			t.Errorf("%s holds\n  %s\nthe struct encodes as\n  %s", path, want, got)
+		}
+	}
+}
+
+// TestAnImageChunkOfMaxImageChunkStaysUnderTheMessageLimit: the largest
+// chunk, in base64 with every other field at its longest, frames.
+func TestAnImageChunkOfMaxImageChunkStaysUnderTheMessageLimit(t *testing.T) {
+	q := ImagePut{
+		Pane: strings.Repeat("p", MaxImagePane), ID: 1<<32 - 1, Gen: 1<<64 - 1, Format: ImageRGBA,
+		Width: MaxImageSide, Height: MaxImageSide, Compressed: true, Size: MaxImage,
+		Off: MaxImage - MaxImageChunk, Data: bytes.Repeat([]byte{0xff}, MaxImageChunk),
+	}
+	if err := q.Check(); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := WriteMsg(&buf, Encode(q)); err != nil {
+		t.Fatalf("the largest chunk does not frame: %v", err)
+	}
+	if n := buf.Len(); n > MaxMessage/2 {
+		t.Errorf("the largest chunk is %d bytes framed, more than half of MaxMessage", n)
+	}
+}
+
+func TestImageMessageChecksRefuseEachBadField(t *testing.T) {
+	good := ImagePut{Pane: "p3", ID: 7, Gen: 1, Format: ImagePNG, Size: 10, Data: make([]byte, 10)}
+	put := func(f func(*ImagePut)) ImagePut {
+		q := good
+		f(&q)
+		return q
+	}
+	puts := []struct {
+		name string
+		q    ImagePut
+		ok   bool
+	}{
+		{"a whole image in one chunk", good, true},
+		{"the first of two chunks", put(func(q *ImagePut) { q.Data, q.More = make([]byte, 6), true }), true},
+		{"the last of two chunks", put(func(q *ImagePut) { q.Off, q.Data = 6, make([]byte, 4) }), true},
+		{"pixels of three bytes with a size", put(func(q *ImagePut) { q.Format, q.Width, q.Height = ImageRGB, 10000, 1 }), true},
+		{"pixels of four bytes, compressed", put(func(q *ImagePut) { q.Format, q.Compressed = ImageRGBA, true }), true},
+		{"a compressed PNG with its size inflated", put(func(q *ImagePut) { q.Compressed, q.PNGSize = true, MaxImage }), true},
+		{"a chunk of 1 MiB of an image of 32 MiB", put(func(q *ImagePut) {
+			q.Size, q.Off, q.Data, q.More = MaxImage, MaxImage-2*MaxImageChunk, make([]byte, MaxImageChunk), true
+		}), true},
+		{"no pane", put(func(q *ImagePut) { q.Pane = "" }), false},
+		{"a pane id longer than 64 bytes", put(func(q *ImagePut) { q.Pane = strings.Repeat("p", MaxImagePane+1) }), false},
+		{"no id", put(func(q *ImagePut) { q.ID = 0 }), false},
+		{"no gen", put(func(q *ImagePut) { q.Gen = 0 }), false},
+		{"a format of kitty that is not taken", put(func(q *ImagePut) { q.Format = 0 }), false},
+		{"a format of 99", put(func(q *ImagePut) { q.Format = 99 }), false},
+		{"a width above 10000", put(func(q *ImagePut) { q.Width = MaxImageSide + 1 }), false},
+		{"a height above 10000", put(func(q *ImagePut) { q.Height = MaxImageSide + 1 }), false},
+		{"a PNG size above 32 MiB", put(func(q *ImagePut) { q.Compressed, q.PNGSize = true, MaxImage+1 }), false},
+		{"a PNG size of a PNG not compressed", put(func(q *ImagePut) { q.PNGSize = 100 }), false},
+		{"a PNG size of compressed pixels", put(func(q *ImagePut) { q.Format, q.Compressed, q.PNGSize = ImageRGBA, true, 100 }), false},
+		{"a size of 0", put(func(q *ImagePut) { q.Size, q.Data = 0, nil }), false},
+		{"a negative size", put(func(q *ImagePut) { q.Size = -1 }), false},
+		{"a size above 32 MiB", put(func(q *ImagePut) { q.Size, q.More = MaxImage+1, true }), false},
+		{"no data", put(func(q *ImagePut) { q.Data, q.More = nil, true }), false},
+		{"data above 1 MiB", put(func(q *ImagePut) { q.Size, q.Data = MaxImageChunk+1, make([]byte, MaxImageChunk+1) }), false},
+		{"a negative offset", put(func(q *ImagePut) { q.Off = -1 }), false},
+		{"data past the size", put(func(q *ImagePut) { q.Off = 1 }), false},
+		{"more on the last chunk", put(func(q *ImagePut) { q.More = true }), false},
+		{"no more with bytes left", put(func(q *ImagePut) { q.Data = make([]byte, 6) }), false},
+	}
+	for _, tc := range puts {
+		if err := tc.q.Check(); (err == nil) != tc.ok {
+			t.Errorf("image.put, %s: Check() = %v, want ok %t", tc.name, err, tc.ok)
+		}
+	}
+
+	many := make([]ImagePlacement, MaxImagePlacements+1)
+	places := []struct {
+		name string
+		q    ImagePlace
+		ok   bool
+	}{
+		{"no placement", ImagePlace{Pane: "p3", ID: 7}, true},
+		{"64 placements", ImagePlace{Pane: "p3", ID: 7, Placements: many[:MaxImagePlacements]}, true},
+		{"a placement of the largest pane", ImagePlace{Pane: "p3", ID: 7, Placements: []ImagePlacement{{ID: 3, Cols: MaxCols, Rows: MaxRows}}}, true},
+		{"65 placements", ImagePlace{Pane: "p3", ID: 7, Placements: many}, false},
+		{"no pane", ImagePlace{ID: 7}, false},
+		{"no id", ImagePlace{Pane: "p3"}, false},
+		{"a placement wider than 1000 cells", ImagePlace{Pane: "p3", ID: 7, Placements: []ImagePlacement{{Cols: MaxCols + 1}}}, false},
+		{"a placement taller than 500 cells", ImagePlace{Pane: "p3", ID: 7, Placements: []ImagePlacement{{Rows: MaxRows + 1}}}, false},
+		{"a negative side", ImagePlace{Pane: "p3", ID: 7, Placements: []ImagePlacement{{Cols: -1}}}, false},
+	}
+	for _, tc := range places {
+		if err := tc.q.Check(); (err == nil) != tc.ok {
+			t.Errorf("image.place, %s: Check() = %v, want ok %t", tc.name, err, tc.ok)
+		}
+	}
+
+	dels := []struct {
+		name string
+		q    ImageDel
+		ok   bool
+	}{
+		{"an image of a pane", ImageDel{Pane: "p3", ID: 7}, true},
+		{"no pane", ImageDel{ID: 7}, false},
+		{"no id", ImageDel{Pane: "p3"}, false},
+		{"a pane id longer than 64 bytes", ImageDel{Pane: strings.Repeat("p", MaxImagePane+1), ID: 7}, false},
+	}
+	for _, tc := range dels {
+		if err := tc.q.Check(); (err == nil) != tc.ok {
+			t.Errorf("image.del, %s: Check() = %v, want ok %t", tc.name, err, tc.ok)
+		}
+	}
+}

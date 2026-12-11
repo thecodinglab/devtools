@@ -29,6 +29,7 @@ import (
 	"devtools/internal/ai/tools"
 	"devtools/internal/ai/tui"
 	"devtools/internal/ai/wire"
+	"devtools/internal/backend"
 	"devtools/internal/platform"
 	"devtools/internal/proto"
 	"devtools/internal/remote"
@@ -2689,6 +2690,109 @@ func TestTheToolsOfTheHostAndOfAiMcpAskTheMachinesWithoutLogin(t *testing.T) {
 		t.Errorf("the dials were %v, want one of each tools", d.dials)
 	}
 	d.closedAll()
+}
+
+func TestTheCliSetsPaneGraphicsFromTheWelcomeCaps(t *testing.T) {
+	f := newFakeServer(t, proto.Snapshot{})
+	t.Setenv(proto.EnvSocket, f.socket)
+	d := store.At(filepath.Join(testkit.ShortTempDir(t), "ai"))
+	for _, c := range []struct {
+		name string
+		pane string
+		caps []string
+		want bool
+	}{
+		{"a pane of a server that passes images on", "p1", []string{proto.CapStateGet, proto.CapGraphics}, true},
+		{"a pane of a server older than graphics", "p1", []string{proto.CapStateGet, proto.CapAILaunch}, false},
+		{"a pane of a server that lists no caps", "p1", nil, false},
+		{"outside a pane", "", []string{proto.CapGraphics}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv(proto.EnvPane, c.pane)
+			f.set(func(f *fakeServer) { f.caps, f.hellos = c.caps, nil })
+			var view tui.Options
+			aiImages(&view, os.Environ(), d)
+			if view.InPane != (c.pane != "") || view.PaneGraphics != c.want {
+				t.Fatalf("InPane %v, PaneGraphics %v; want %v, %v", view.InPane, view.PaneGraphics, c.pane != "", c.want)
+			}
+			hellos := f.Hellos()
+			if c.pane == "" {
+				// Outside a pane nothing is asked: the answer would
+				// change nothing.
+				if len(hellos) != 0 {
+					t.Fatalf("outside a pane the server was asked: %+v", hellos)
+				}
+				return
+			}
+			// One one-shot hello without a pane, and no request after it.
+			if len(hellos) != 1 || hellos[0].Kind != proto.KindOneshot || hellos[0].Pane != "" || hellos[0].Version != version {
+				t.Fatalf("the hellos were %+v, want one one-shot without a pane", hellos)
+			}
+			if r := f.Requests(); len(r) != 0 {
+				t.Fatalf("the hello was followed by %q", r)
+			}
+		})
+	}
+}
+
+func TestAServerThatDoesNotAnswerLeavesPaneGraphicsOff(t *testing.T) {
+	old := aiPaneGraphicsWait
+	aiPaneGraphicsWait = 300 * time.Millisecond
+	t.Cleanup(func() { aiPaneGraphicsWait = old })
+	t.Setenv(proto.EnvPane, "p1")
+	silent := newFakeServer(t, proto.Snapshot{})
+	silent.set(func(f *fakeServer) { f.silent, f.caps = true, []string{proto.CapGraphics} })
+	garbage := newFakeServer(t, proto.Snapshot{})
+	garbage.set(func(f *fakeServer) { f.garbage, f.caps = true, []string{proto.CapGraphics} })
+	for name, socket := range map[string]string{
+		"a server that never answers":        silent.socket,
+		"a server that answers garbage":      garbage.socket,
+		"a socket nothing listens on":        refusedSocket(t),
+		"no socket":                          filepath.Join(testkit.ShortTempDir(t), "none.sock"),
+		"a socket path that is not absolute": "relative.sock",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(proto.EnvSocket, socket)
+			start := time.Now()
+			if aiPaneGraphics(os.Environ()) {
+				t.Fatal("PaneGraphics is on")
+			}
+			// Bounded by the wait, with room for a loaded machine.
+			if took := time.Since(start); took > aiPaneGraphicsWait+2*time.Second {
+				t.Fatalf("the hello took %v, past its bound of %v", took, aiPaneGraphicsWait)
+			}
+		})
+	}
+}
+
+func TestAWelcomeOfAGenerationThisBuildDoesNotSpeakLeavesPaneGraphicsOff(t *testing.T) {
+	// A socket that answers the hello with a welcome this build cannot
+	// read (no generation, or one from the future) is not a server whose
+	// caps can be trusted, whatever they claim: the view must draw half
+	// blocks rather than placeholders the pane's server may never pass on.
+	t.Setenv(proto.EnvPane, "p1")
+	f := newFakeServer(t, proto.Snapshot{})
+	t.Setenv(proto.EnvSocket, f.socket)
+	for _, gen := range []int{0, proto.Gen + 100} {
+		t.Run(fmt.Sprint("gen ", gen), func(t *testing.T) {
+			f.set(func(f *fakeServer) { f.gen, f.caps, f.hellos = &gen, []string{proto.CapGraphics}, nil })
+			if aiPaneGraphics(os.Environ()) {
+				t.Fatal("PaneGraphics is on")
+			}
+			caps, err := backend.ServerCaps(context.Background(), os.Environ(), version)
+			if err == nil || caps != nil {
+				t.Fatalf("ServerCaps = %v, %v; want an error and no caps", caps, err)
+			}
+			if len(f.Hellos()) != 2 {
+				t.Fatalf("the server was greeted %d times, want 2", len(f.Hellos()))
+			}
+		})
+	}
+	// The same server in this build's generation passes images on.
+	f.set(func(f *fakeServer) { f.gen = nil })
+	if !aiPaneGraphics(os.Environ()) {
+		t.Fatal("PaneGraphics is off for a welcome of this build's generation")
+	}
 }
 
 func TestAHostRegistersWithTheServerOfItsSocketOnlyOutsideAPane(t *testing.T) {

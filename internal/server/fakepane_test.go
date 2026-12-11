@@ -776,5 +776,11 @@ func (fp *fakePanes) list() []*fakePane {
 func (f *fakePane) Freeze(ctx context.Context) (pane.Frozen, error) {
 	return pane.Frozen{}, errors.New("fake pane: no live upgrade")
 }
-func (f *fakePane) Thaw()    {}
-func (f *fakePane) Abandon() {}
+func (f *fakePane) FrozenImages() []byte { return nil }
+func (f *fakePane) Thaw()                {}
+func (f *fakePane) Abandon()             {}
+
+// A fake pane keeps no images and answers no kitty graphics query.
+func (f *fakePane) Images() []pane.ImageInfo                       { return nil }
+func (f *fakePane) ImageData(id uint32, gen uint64) ([]byte, bool) { return nil, false }
+func (f *fakePane) SetGraphicsViewers(n int)                       {}

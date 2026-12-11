@@ -12,6 +12,13 @@
 // a change of the schema is a new version, and a build keeps the reader and
 // the writer of every version it lists in Versions.
 //
+// Version 1 is the header as it was first written. Version 2 adds one
+// field, Pane.Images, the pane's kitty images: a pointer with omitempty, so
+// the header of a version 1 payload is byte for byte what a build of
+// version 1 alone writes. A version 1 header with images is refused, as a
+// reader of version 1 would refuse it, and a version 1 payload is written
+// without them.
+//
 // The package imports the standard library only.
 package handover
 
@@ -24,17 +31,21 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"slices"
 )
 
 // Magic is the first 8 bytes of a payload.
 const Magic = "DTHANDOV"
 
-// Version is the schema version this build writes; Versions are those it
-// reads and writes.
-const Version = 1
+// Version is the newest schema version this build writes; Versions are
+// those it reads and writes.
+const Version = 2
 
-// Versions are the schema versions this build reads and writes.
-var Versions = []int{Version}
+// Versions are the schema versions this build reads and writes, oldest
+// first. The old image writes the highest one the new build lists
+// (Choose), so an upgrade to a build that reads only version 1 still
+// keeps every program and loses only the images.
+var Versions = []int{1, Version}
 
 // Limits of a payload, checked by the reader against the size of the file
 // before anything is allocated, and by the writer the same way.
@@ -43,13 +54,15 @@ const (
 	MaxPanes   = 1024
 	MaxScreen  = 64 << 20
 	MaxPending = 2 << 20
+	MaxImages  = 40 << 20 // Pane.Images: a full store marshals to about 34 MiB
 	MaxTotal   = 512 << 20
 	prefixLen  = 20
 )
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
 
-// Header is the JSON header of schema version 1.
+// Header is the JSON header of schema versions 1 and 2, which differ only
+// in Pane.Images.
 type Header struct {
 	Format   int                        `json:"format"`
 	From     Build                      `json:"from"`
@@ -117,6 +130,9 @@ type Pane struct {
 	Base    int64   `json:"base"`
 	Screen  Section `json:"screen"`
 	Pending Section `json:"pending"`
+	// Images are the pane's kitty images, in KittyImages; version 2 only.
+	// nil: the pane had no store, or the payload is of version 1.
+	Images *Section `json:"images,omitempty"`
 }
 
 // Exit is how a pane's program ended (pane.Exit).
@@ -139,9 +155,26 @@ type Section struct {
 // Raw is the format of a section of plain bytes (Pending).
 const Raw = "raw"
 
+// KittyImages is the format of Pane.Images: a pane's image store as
+// internal/graphics marshals it (pane.ImagesFormat), copied here because
+// this package imports the standard library only.
+const KittyImages = "kitty-images/3"
+
 // Writer builds a payload: sections are added first, the header last.
+// Schema is the version it writes, the Choice.Schema of the negotiation;
+// 0 is Version.
 type Writer struct {
-	data bytes.Buffer
+	Schema int
+	data   bytes.Buffer
+}
+
+// Format is the schema version Write writes: Schema, or Version when it
+// is 0.
+func (w *Writer) Format() int {
+	if w.Schema == 0 {
+		return Version
+	}
+	return w.Schema
 }
 
 // Add appends a section and returns its reference; an empty b is the empty
@@ -161,10 +194,13 @@ func (w *Writer) Add(format string, b []byte) (Section, error) {
 	return s, nil
 }
 
-// Write writes the payload with header h to f, from the start of f, and
-// leaves f at its start. The payload is then opened as the reader opens
-// it: one the reader would refuse is an error here, before anything is
-// exec'd, not in the new image, where only the programs' end is left.
+// Write writes the payload with header h in schema version Format to f,
+// from the start of f, and leaves f at its start. A version that lacks a
+// field of h leaves it out (version 1: every pane's Images); its section,
+// if it was added, stays in the file unreferenced. A version this build
+// does not list is an error. The payload is then opened as the reader
+// opens it: one the reader would refuse is an error here, before anything
+// is exec'd, not in the new image, where only the programs' end is left.
 func (w *Writer) Write(f *os.File, h Header) error {
 	if err := w.write(f, h); err != nil {
 		return err
@@ -176,7 +212,17 @@ func (w *Writer) Write(f *os.File, h Header) error {
 }
 
 func (w *Writer) write(f *os.File, h Header) error {
-	h.Format = Version
+	v := w.Format()
+	if !slices.Contains(Versions, v) {
+		return fmt.Errorf("handover: schema version %d; this build writes %v", v, Versions)
+	}
+	h.Format = v
+	if v < 2 {
+		h.Panes = slices.Clone(h.Panes)
+		for i := range h.Panes {
+			h.Panes[i].Images = nil
+		}
+	}
 	if err := checkHeader(&h); err != nil {
 		return err
 	}
@@ -189,7 +235,7 @@ func (w *Writer) write(f *os.File, h Header) error {
 	}
 	var out bytes.Buffer
 	out.WriteString(Magic)
-	binary.Write(&out, binary.LittleEndian, uint16(Version))
+	binary.Write(&out, binary.LittleEndian, uint16(v))
 	binary.Write(&out, binary.LittleEndian, uint16(0))
 	binary.Write(&out, binary.LittleEndian, uint32(len(hb)))
 	binary.Write(&out, binary.LittleEndian, crc32.Checksum(hb, castagnoli))
@@ -244,7 +290,7 @@ func Open(f *os.File) (*Reader, error) {
 		return nil, ErrNotPayload
 	}
 	v := int(binary.LittleEndian.Uint16(prefix[8:10]))
-	if v != Version {
+	if !slices.Contains(Versions, v) {
 		return nil, fmt.Errorf("handover: schema version %d; this build reads %v", v, Versions)
 	}
 	hl := int64(binary.LittleEndian.Uint32(prefix[12:16]))
@@ -265,8 +311,8 @@ func Open(f *os.File) (*Reader, error) {
 	if err := dec.Decode(&h); err != nil {
 		return nil, fmt.Errorf("handover: header: %w", err)
 	}
-	if h.Format != Version {
-		return nil, fmt.Errorf("handover: header format %d", h.Format)
+	if h.Format != v {
+		return nil, fmt.Errorf("handover: header format %d in a payload of version %d", h.Format, v)
 	}
 	if err := checkHeader(&h); err != nil {
 		return nil, err
@@ -309,6 +355,12 @@ func (r *Reader) bounds(s Section) error {
 	return nil
 }
 
+// limited is a section of a pane and the most bytes it may hold.
+type limited struct {
+	sec   Section
+	limit uint64
+}
+
 // checkSections checks every section against the file and the others:
 // within the file, not overlapping, each within its limit, in total within
 // MaxTotal.
@@ -317,10 +369,11 @@ func (r *Reader) checkSections() error {
 	var spans []span
 	var total uint64
 	for _, p := range r.header.Panes {
-		for _, s := range []struct {
-			sec   Section
-			limit uint64
-		}{{p.Screen, MaxScreen}, {p.Pending, MaxPending}} {
+		secs := []limited{{p.Screen, MaxScreen}, {p.Pending, MaxPending}}
+		if p.Images != nil {
+			secs = append(secs, limited{*p.Images, MaxImages})
+		}
+		for _, s := range secs {
 			if s.sec.Len == 0 {
 				continue
 			}
@@ -345,7 +398,8 @@ func (r *Reader) checkSections() error {
 	return nil
 }
 
-// checkHeader checks the limits of a header that do not need the file.
+// checkHeader checks the limits of a header that do not need the file,
+// and that it has no field its version (Format) lacks.
 func checkHeader(h *Header) error {
 	if len(h.Panes) > MaxPanes {
 		return fmt.Errorf("handover: %d panes, more than %d", len(h.Panes), MaxPanes)
@@ -376,6 +430,14 @@ func checkHeader(h *Header) error {
 		}
 		if p.Pending.Len > 0 && p.Pending.Format != Raw {
 			return fmt.Errorf("handover: pane %s with pending input of format %q", p.ID, p.Pending.Format)
+		}
+		if p.Images != nil {
+			if h.Format < 2 {
+				return fmt.Errorf("handover: pane %s with images in a header of version %d", p.ID, h.Format)
+			}
+			if p.Images.Len > 0 && p.Images.Format != KittyImages {
+				return fmt.Errorf("handover: pane %s with images of format %q", p.ID, p.Images.Format)
+			}
 		}
 	}
 	return nil

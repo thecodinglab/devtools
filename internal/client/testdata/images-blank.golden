@@ -1,0 +1,7 @@
+size 26x6 cursor 0,0 visible
+\e[0;48;5;4m  \e[0m a        |\e[0;48;5;4m  \e[0m a|
+  b         |  b|
+            \e[0;1m<\e[0m|
+            ||
+            ||
+ desktop  \e[0;1mdevtools-main\e[0m|

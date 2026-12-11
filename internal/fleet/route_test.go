@@ -1,7 +1,9 @@
 package fleet_test
 
 import (
+	"slices"
 	"testing"
+	"time"
 
 	"devtools/internal/fleet"
 	"devtools/internal/fleet/fleettest"
@@ -284,5 +286,235 @@ func TestRequestInAndInputInStayInTheirView(t *testing.T) {
 	var p proto.Paste
 	if pastes[0].Decode(&p); p.Text != "here" {
 		t.Fatalf("the paste of another view reached M: %q", p.Text)
+	}
+}
+
+// image.resend goes through Input to the shown server, and only to one
+// whose welcome lists graphics; it is no request. One asked for while a
+// switch runs goes out when the switch is cancelled and the view stays;
+// while the view is stale it goes nowhere.
+func TestImageResendIsNotSentToAServerWithoutGraphics(t *testing.T) {
+	r := startShowing(t, "M connect")
+	withGraphics(r, "M")
+	online(t, r, "M", fleettest.Snapshot(ss(2)))
+	resends := func(name string) int { return len(r.M(name).SentOf(proto.TypeImageResend)) }
+	// the local server's welcome lacks graphics
+	r.F.Input(proto.Encode(proto.ImageResend{}))
+	r.F.Input(key("p1", "a"))
+	r.Eventually("the key after it", func() bool { return len(keysOf(t, r, "")) == 1 })
+	if resends("") != 0 || resends("M") != 0 {
+		t.Fatalf("image.resend reached a server without graphics (%d) or one not shown (%d)", resends(""), resends("M"))
+	}
+	show(t, r, "M", 2)
+	r.F.Input(proto.Encode(proto.ImageResend{}))
+	r.Eventually("image.resend to M", func() bool { return resends("M") == 1 })
+	if m := r.M("M").SentOf(proto.TypeImageResend)[0]; m.ID != 0 {
+		t.Fatalf("image.resend went out with id %d, want a notification", m.ID)
+	}
+	// it is the window's own message, never a request
+	rep, _ := proto.AsReply(<-r.F.Request(proto.Request(4, proto.ImageResend{})))
+	if rep.OK || rep.Code != proto.CodeInvalid || rep.Msg.ID != 4 {
+		t.Fatalf("Request of image.resend = %+v, want err invalid", rep)
+	}
+	// while a switch runs it waits for the switch to end; while the view
+	// is stale nobody is asked
+	r.F.Switch(target("", 1))
+	nextViewSet(t, r, "", 1)
+	r.F.Input(proto.Encode(proto.ImageResend{}))
+	time.Sleep(fleettest.Quiet)
+	if resends("M") != 1 {
+		t.Fatalf("image.resend reached M while a switch ran")
+	}
+	r.F.Cancel()
+	r.Eventually("image.resend to M after the cancel", func() bool { return resends("M") == 2 })
+	r.M("M").Drop()
+	r.Next(fleet.Stale)
+	r.F.Input(proto.Encode(proto.ImageResend{}))
+	time.Sleep(fleettest.Quiet)
+	if resends("M") != 2 || resends("") != 0 {
+		t.Fatalf("image.resend went out %d times to M and %d to the local server, want twice and never", resends("M"), resends(""))
+	}
+}
+
+// TestAnImageResendDuringASwitchGoesOutWhenTheViewStays: the window
+// dropped the images of the view it shows and asked for them again while
+// a switch ran. That view stays shown when the switch is cancelled or
+// fails, and when it commits to the same session, whose images the window
+// keeps: its server is asked then, after the view.set that shows the view
+// again. A commit to another session drops the request, since the window
+// drops every image of the view before and the new view's server sends
+// its own.
+func TestAnImageResendDuringASwitchGoesOutWhenTheViewStays(t *testing.T) {
+	r := startShowing(t, "M connect")
+	withGraphics(r, "M")
+	online(t, r, "M", fleettest.Snapshot(ss(2), ss(3)))
+	show(t, r, "M", 2)
+	resends := func() int { return len(r.M("M").SentOf(proto.TypeImageResend)) }
+
+	// A switch to another machine that is cancelled.
+	r.F.Switch(target("", 1))
+	nextViewSet(t, r, "", 1)
+	r.F.Input(proto.Encode(proto.ImageResend{}))
+	time.Sleep(fleettest.Quiet)
+	if n := resends(); n != 0 {
+		t.Fatalf("M was asked for its images %d times while the switch ran", n)
+	}
+	r.F.Cancel()
+	r.Eventually("image.resend to M after the cancel", func() bool { return resends() == 1 })
+
+	// A switch that fails: the local server refuses it.
+	r.F.Switch(target("", 1))
+	id, _ := nextViewSet(t, r, "", 2)
+	r.F.Input(proto.Encode(proto.ImageResend{}))
+	r.M("").Push(proto.ErrReply(id, proto.CodeNoSession, "no such session"))
+	r.Eventually("image.resend to M after the refusal", func() bool { return resends() == 2 })
+
+	// A switch to another session of M, replaced by one back to the
+	// session shown: the view.set of s2 goes out before the resend, and
+	// its commit asks.
+	before := viewSets(r, "M")
+	r.F.Switch(target("M", 3))
+	nextViewSet(t, r, "M", before)
+	r.F.Input(proto.Encode(proto.ImageResend{}))
+	r.F.Switch(target("M", 2))
+	id, _ = nextViewSet(t, r, "M", before+1)
+	time.Sleep(fleettest.Quiet)
+	if n := resends(); n != 2 {
+		t.Fatalf("M was asked for its images %d times before the commit, want 2", n)
+	}
+	r.M("M").Push(viewOK(id, 2))
+	r.M("M").Push(frame("p2", 1, true, "again"))
+	r.NextWhere(fleet.Shown, func(u fleet.Update) bool { return u.Target.Session == "s2" })
+	r.Eventually("image.resend to M after the commit to s2", func() bool { return resends() == 3 })
+
+	// A switch to another session of M that is cancelled: the view.set
+	// that shows s2 again goes out first, then the resend.
+	before = viewSets(r, "M")
+	r.F.Switch(target("M", 3))
+	nextViewSet(t, r, "M", before)
+	r.F.Input(proto.Encode(proto.ImageResend{}))
+	r.F.Cancel()
+	r.Eventually("image.resend to M after the cancel", func() bool { return resends() == 4 })
+	var order []string
+	for _, m := range r.M("M").Sent() {
+		if m.T == proto.TypeViewSet || m.T == proto.TypeImageResend {
+			order = append(order, m.T)
+		}
+	}
+	if got := order[len(order)-3:]; !slices.Equal(got, []string{proto.TypeViewSet, proto.TypeViewSet, proto.TypeImageResend}) {
+		t.Fatalf("M got %q last, want the view.set of s3, the one of s2 again, then image.resend", got)
+	}
+	var vs proto.ViewSet
+	if sets := r.M("M").SentOf(proto.TypeViewSet); sets[len(sets)-1].Decode(&vs) != nil || vs.Session != "s2" {
+		t.Fatalf("the last view.set to M is for %q, want s2", vs.Session)
+	}
+	r.M("M").Push(viewOK(r.M("M").SentOf(proto.TypeViewSet)[before+1].ID, 2))
+	r.NextWhere(fleet.Shown, func(u fleet.Update) bool { return u.Target.Session == "s2" })
+
+	// A switch that commits to another session of M drops the request.
+	before = viewSets(r, "M")
+	r.F.Switch(target("M", 3))
+	id, _ = nextViewSet(t, r, "M", before)
+	r.F.Input(proto.Encode(proto.ImageResend{}))
+	r.M("M").Push(viewOK(id, 3))
+	r.M("M").Push(frame("p3", 1, true, "other"))
+	r.NextWhere(fleet.Shown, func(u fleet.Update) bool { return u.Target.Session == "s3" })
+	time.Sleep(fleettest.Quiet)
+	if n := resends(); n != 4 {
+		t.Fatalf("M was asked for its images %d times after a commit to another session, want 4", n)
+	}
+	// And one that is cancelled after the view turned stale asks nobody.
+	r.F.Switch(target("", 1))
+	nextViewSet(t, r, "", 3)
+	r.F.Input(proto.Encode(proto.ImageResend{}))
+	r.M("M").Drop()
+	r.Next(fleet.Stale)
+	r.F.Cancel()
+	time.Sleep(fleettest.Quiet)
+	if n := resends(); n != 4 {
+		t.Fatalf("M was asked for its images %d times after its view turned stale, want 4", n)
+	}
+}
+
+// TestAViewTheServerShowedAgainAfterAnotherIsShownAnew: a switch to
+// another session of the shown machine that its server accepted and that
+// then does not commit. The server showed the other session, and shows
+// the first one again from scratch: it sends that view's images anew, and
+// no image.del of an image deleted meanwhile. So the Shown of the view
+// again is anew (the window drops its images), and the server is asked
+// for every image, after the view.set that shows the view again. The same
+// holds for a commit back to the shown session after the server accepted
+// another. A switch the server refused leaves everything as it was.
+func TestAViewTheServerShowedAgainAfterAnotherIsShownAnew(t *testing.T) {
+	r := startShowing(t, "M connect")
+	withGraphics(r, "M")
+	online(t, r, "M", fleettest.Snapshot(ss(2), ss(3)))
+	if u := show(t, r, "M", 2); u.Anew {
+		t.Fatal("the first Shown of s2 is anew")
+	}
+	resends := func() int { return len(r.M("M").SentOf(proto.TypeImageResend)) }
+
+	// Refused: the server never showed s3.
+	before := viewSets(r, "M")
+	r.F.Switch(target("M", 3))
+	id, _ := nextViewSet(t, r, "M", before)
+	r.M("M").Push(proto.ErrReply(id, proto.CodeNoSession, "no such session"))
+	mode(t, r, "showing", "M", 2)
+	time.Sleep(fleettest.Quiet)
+	r.None(fleet.Shown)
+	if n := resends(); n != 0 {
+		t.Fatalf("M was asked for its images %d times after a refused switch, want never", n)
+	}
+
+	// Accepted, then cancelled: s2 is shown again, anew.
+	before = viewSets(r, "M")
+	r.F.Switch(target("M", 3))
+	id, _ = nextViewSet(t, r, "M", before)
+	r.M("M").Push(viewOK(id, 3))
+	r.F.Cancel()
+	restore, vs := nextViewSet(t, r, "M", before+1)
+	if vs.Session != "s2" {
+		t.Fatalf("view.set %+v after the cancel, want s2 again", vs)
+	}
+	r.M("M").Push(viewOK(restore, 2))
+	r.M("M").Push(frame("p2", 1, true, "s2 again"))
+	if u := r.NextWhere(fleet.Shown, func(u fleet.Update) bool { return u.Target.Session == "s2" }); !u.Anew {
+		t.Fatal("s2 shown again after the server showed s3 is not anew")
+	}
+	r.Eventually("image.resend to M", func() bool { return resends() == 1 })
+	var order []string
+	for _, m := range r.M("M").Sent() {
+		if m.T == proto.TypeViewSet || m.T == proto.TypeImageResend {
+			order = append(order, m.T)
+		}
+	}
+	if got := order[len(order)-2:]; !slices.Equal(got, []string{proto.TypeViewSet, proto.TypeImageResend}) {
+		t.Fatalf("M got %q last, want the view.set of s2 again, then image.resend", got)
+	}
+
+	// Accepted, then replaced by a switch back to s2, which commits: anew.
+	before = viewSets(r, "M")
+	r.F.Switch(target("M", 3))
+	id, _ = nextViewSet(t, r, "M", before)
+	r.M("M").Push(viewOK(id, 3))
+	r.F.Switch(target("M", 2))
+	id, _ = nextViewSet(t, r, "M", before+1)
+	r.M("M").Push(viewOK(id, 2))
+	r.M("M").Push(frame("p2", 1, true, "s2 once more"))
+	if u := r.NextWhere(fleet.Shown, func(u fleet.Update) bool { return u.Target.Session == "s2" }); !u.Anew {
+		t.Fatal("a commit to s2 after the server showed s3 is not anew")
+	}
+	r.Eventually("image.resend to M after the commit", func() bool { return resends() == 2 })
+
+	// A commit to s3 and back, each shown in turn, is never anew.
+	if u := show(t, r, "M", 3); u.Anew {
+		t.Fatal("s3 shown after s2 is anew")
+	}
+	if u := show(t, r, "M", 2); u.Anew {
+		t.Fatal("s2 shown after s3 is anew")
+	}
+	time.Sleep(fleettest.Quiet)
+	if n := resends(); n != 2 {
+		t.Fatalf("M was asked for its images %d times, want 2", n)
 	}
 }

@@ -67,6 +67,12 @@ type Server struct {
 	agent agentState // the relays of the ssh agent (sshagent.go)
 	sleep sleepGuard // the hold on the machine's sleep while an agent works (sleep.go)
 
+	// graphics bounds the kitty images of every pane of the server
+	// together (pane.Options.Graphics): one budget for the process, as a
+	// process runs one server; a live upgrade's new image makes its own
+	// and reserves the adopted images in it.
+	graphics *pane.GraphicsBudget
+
 	wg sync.WaitGroup // the loop, the saver, the scan's ticker, the watch of the installed build, every connection's goroutines
 }
 
@@ -109,6 +115,7 @@ func newServer(o Options, boot string) *Server {
 		conns:   map[*conn]bool{},
 		stopped: make(chan struct{}),
 	}
+	s.graphics = pane.NewGraphicsBudget()
 	s.socket.Store("")
 	s.sleep.start = o.InhibitSleep
 	s.sleep.log = o.Log

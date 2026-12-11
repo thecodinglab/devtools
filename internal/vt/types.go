@@ -67,6 +67,39 @@ type Options struct {
 	// and for a line whose new number would be below first (Range), ok is
 	// false. A reflow never lowers first.
 	OnReflow func(remap func(abs int64) (now int64, ok bool))
+	// OnGraphics, when set, receives every complete kitty graphics command
+	// of the program's output, in stream order: the content of an APC
+	// string that starts with 'G' and was ended by ST (ESC \ or 0x9C),
+	// without its introducer and terminator. cmd is borrowed for the call;
+	// the hook copies what it keeps. Its reply goes into the reply queue at
+	// that point of the stream, before any reply to output that follows the
+	// command. A string cancelled by CAN or SUB, cut short by an 8-bit
+	// control, ended by an ESC whose next byte is no backslash, an APC that
+	// does not start with 'G', SOS and PM strings, and a command longer
+	// than GraphicsMax never reach it. A command a snapshot was taken in
+	// the middle of reaches the hook of the restored terminal. With the
+	// hook set the engine keeps no images, buffers no kitty command and
+	// answers none itself (graphics.go); without it the engine behaves as
+	// it always did.
+	OnGraphics func(cmd []byte) (reply []byte)
+	// GraphicsMax is the longest command OnGraphics is handed, in bytes; 0
+	// or less is 1 MiB. A longer command is dropped whole, and the buffer
+	// that collects a command never holds more than GraphicsMax bytes.
+	GraphicsMax int
+	// GraphicsHold, when set, is asked before the buffer that collects a
+	// kitty command grows past 64 KiB, for the bytes it grows by past
+	// that, and GraphicsFree is told the bytes past 64 KiB it lets go, so
+	// the capacity of the buffer is always 64 KiB at most plus what
+	// GraphicsHold granted and GraphicsFree did not take back (all of it
+	// by Close). The first 64 KiB, which the buffer keeps between
+	// commands, are bounded per terminal and not asked for. A growth
+	// GraphicsHold refuses drops the command whole, as one longer than
+	// GraphicsMax. Both are called on the goroutine
+	// that calls the terminal; a pane counts the buffer in the budget its
+	// images share (graphics.Budget.HoldBuffer), so an unfinished command
+	// is bounded across the panes of a server, not only per terminal.
+	GraphicsHold func(n int) bool
+	GraphicsFree func(n int)
 }
 
 // Term is one terminal of the engine. It is not safe for concurrent use:

@@ -3,14 +3,17 @@ package backend
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"devtools/internal/client"
+	"devtools/internal/client/guard"
 	"devtools/internal/config"
 	"devtools/internal/fleet"
 	"devtools/internal/hub"
@@ -469,7 +472,7 @@ func TestDevtoolsListsSessionsAgentsAndTheSnapshot(t *testing.T) {
 func TestTheHelloOfTheWindowAndOfACommandClaimAiHosts(t *testing.T) {
 	f := newFakeServer(t, paneSnapshot)
 	m := openDevtools(t, f, inTerminal, "", Deps{})
-	if h := m.interactiveHello("v"); !slices.Contains(h.Caps, proto.CapAIHosts) || !slices.Contains(h.Caps, proto.CapAgents) {
+	if h := m.interactiveHello("v", realPass(t)); !slices.Contains(h.Caps, proto.CapAIHosts) || !slices.Contains(h.Caps, proto.CapAgents) {
 		t.Fatalf("the interactive hello claims %v, want %s among them", h.Caps, proto.CapAIHosts)
 	}
 	if _, err := m.Snapshot(t.Context()); err != nil {
@@ -485,6 +488,132 @@ func TestTheHelloOfTheWindowAndOfACommandClaimAiHosts(t *testing.T) {
 		}
 	}
 }
+
+// kittyTerminal is a scripted terminal that answers the probe of the guard
+// as kitty does: XTVERSION and DA1 once the first queries were written,
+// then OK to the graphics query, under its id, and DA1 once that was
+// written. A read waits for the next answer; after the last the reader
+// sees io.EOF.
+type kittyTerminal struct {
+	mu      sync.Mutex
+	answers chan string
+	stage   int
+	pending string
+}
+
+func newKittyTerminal() *kittyTerminal { return &kittyTerminal{answers: make(chan string, 2)} }
+
+func (k *kittyTerminal) Write(p []byte) (int, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	switch {
+	case k.stage == 0 && strings.Contains(string(p), "\x1b[>q"):
+		k.answers <- "\x1bP>|kitty(0.35.2)\x1b\\\x1b[?62;c"
+		k.stage = 1
+	case k.stage == 1 && strings.Contains(string(p), "\x1b_G"):
+		// kitty answers under the id the query was sent with
+		_, keys, _ := strings.Cut(string(p), "\x1b_G")
+		keys, _, _ = strings.Cut(keys, ";")
+		id := ""
+		for _, kv := range strings.Split(keys, ",") {
+			if v, ok := strings.CutPrefix(kv, "i="); ok {
+				id = v
+			}
+		}
+		k.answers <- "\x1b_Gi=" + id + ";OK\x1b\\\x1b[?62;c"
+		close(k.answers)
+		k.stage = 2
+	}
+	return len(p), nil
+}
+
+// SetWriteDeadline does nothing: a write never blocks. The probe asks
+// about graphics only a terminal whose writes it can bound.
+func (k *kittyTerminal) SetWriteDeadline(time.Time) error { return nil }
+
+func (k *kittyTerminal) Read(p []byte) (int, error) {
+	if k.pending == "" {
+		a, ok := <-k.answers
+		if !ok {
+			return 0, io.EOF
+		}
+		k.pending = a
+	}
+	n := copy(p, k.pending)
+	k.pending = k.pending[n:]
+	return n, nil
+}
+
+// The window claims graphics in the hello of its links, and its client is
+// told to draw images, exactly when the probe of its pass found a
+// terminal that draws kitty's Unicode placeholders; an ordinary terminal
+// (Ghostty without the graphics answer here) and a pass that no probe made
+// claim nothing.
+func TestTheInteractiveHelloClaimsGraphicsOnlyWhenTheTerminalDrawsPlaceholders(t *testing.T) {
+	f := newFakeServer(t, paneSnapshot)
+	// The terminal reports 24-bit colour (CLICOLOR_FORCE stands for a
+	// terminal on the output, which a test has not).
+	m := openDevtools(t, f, inTerminal, "", Deps{Env: trueColorEnv})
+	kitty, nested, err := guard.Check(newKittyTerminal(), []string{"TERM=xterm-kitty", "HOME=/nonexistent"}, nil, 2*time.Second)
+	if err != nil || nested != nil || !kitty.Valid() || !kitty.Answer().Graphics {
+		t.Fatalf("guard.Check on kitty = %+v, %+v, %v; want a valid pass with graphics", kitty.Answer(), nested, err)
+	}
+	for _, c := range []struct {
+		name string
+		pass *guard.Pass
+		want bool
+	}{
+		{"kitty", kitty, true},
+		{"an ordinary terminal", realPass(t), false},
+		{"no pass", nil, false},
+		{"the zero pass", &guard.Pass{}, false},
+	} {
+		h := m.interactiveHello("v", c.pass)
+		if got := slices.Contains(h.Caps, proto.CapGraphics); got != c.want {
+			t.Errorf("%s: the hello claims %v, want graphics %v", c.name, h.Caps, c.want)
+		}
+		if !slices.Contains(h.Caps, proto.CapAIHosts) {
+			t.Errorf("%s: the hello claims %v, without ai-hosts", c.name, h.Caps)
+		}
+	}
+	for _, c := range []struct {
+		name string
+		pass *guard.Pass
+	}{{"kitty", kitty}, {"an ordinary terminal", realPass(t)}} {
+		seen := recordClient(t, nil)
+		if err := m.Enter(c.pass, mux.Entry{Target: &session.Target{Session: "s1"}}); err != nil {
+			t.Fatal(err)
+		}
+		if len(*seen) != 1 || (*seen)[0].Graphics != c.pass.Answer().Graphics {
+			t.Errorf("%s: the client options are %+v, want Graphics %v", c.name, *seen, c.pass.Answer().Graphics)
+		}
+	}
+
+	// Without 24-bit colour the window cannot carry an image's id in a
+	// placeholder's foreground: it neither claims graphics nor draws them,
+	// so its server does not answer the kitty query of the panes it
+	// shows.
+	for name, env := range map[string][]string{
+		"256 colours":       {"TERM=xterm-256color", "CLICOLOR_FORCE=1"},
+		"truecolor, no tty": {"TERM=xterm-kitty", "COLORTERM=truecolor"},
+	} {
+		m := openDevtools(t, f, inTerminal, "", Deps{Env: env})
+		if h := m.interactiveHello("v", kitty); slices.Contains(h.Caps, proto.CapGraphics) {
+			t.Errorf("kitty with %s: the hello claims %v", name, h.Caps)
+		}
+		seen := recordClient(t, nil)
+		if err := m.Enter(kitty, mux.Entry{Target: &session.Target{Session: "s1"}}); err != nil {
+			t.Fatal(err)
+		}
+		if len(*seen) != 1 || (*seen)[0].Graphics {
+			t.Errorf("kitty with %s: the client options are %+v, want no Graphics", name, *seen)
+		}
+	}
+}
+
+// trueColorEnv is the environment of a terminal of 24-bit colour, taken
+// for one on the output (CLICOLOR_FORCE), as colorprofile.Detect reads it.
+var trueColorEnv = []string{"TERM=xterm-kitty", "COLORTERM=truecolor", "CLICOLOR_FORCE=1"}
 
 func TestDevtoolsFocusPaneMovesFromThePane(t *testing.T) {
 	f := newFakeServer(t, paneSnapshot)

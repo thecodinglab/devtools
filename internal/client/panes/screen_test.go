@@ -321,3 +321,89 @@ func TestScrolledScreenReportsItsTop(t *testing.T) {
 		t.Fatalf("Top back at live = %d, want the base 12001", sc.Top())
 	}
 }
+
+// TestKittyPlaceholdersAreOneCellOfWidthOne: a row of kitty graphics
+// placeholders (U+10EEEE, the row, column and id diacritics, the image id
+// in the foreground) is kept by the client canvas cell for cell, each
+// cluster whole in one cell of width 1 with its colour.
+func TestKittyPlaceholdersAreOneCellOfWidthOne(t *testing.T) {
+	const (
+		p00  = "\U0010EEEE\u0305\u0305"
+		p01  = "\U0010EEEE\u0305\u030D"
+		p10  = "\U0010EEEE\u030D\u0305"
+		p00h = "\U0010EEEE\u0305\u0305\u030E"
+	)
+	row := "\x1b[0;38;2;0;0;42m" + p00 + p01 + "\x1b[0;38;5;42m" + p10 + "\x1b[0;38;2;1;2;3m" + p00h + "\x1b[0m x"
+	var sc Screen
+	mustApply(t, &sc, full("p1", 1, 6, 1, row))
+	want := []screen.Cell{
+		{S: p00, W: 1, Style: screen.Style{Fg: screen.Color{Kind: 3, V: 42}}},
+		{S: p01, W: 1, Style: screen.Style{Fg: screen.Color{Kind: 3, V: 42}}},
+		{S: p10, W: 1, Style: screen.Style{Fg: screen.Color{Kind: 2, V: 42}}},
+		{S: p00h, W: 1, Style: screen.Style{Fg: screen.Color{Kind: 3, V: 0x010203}}},
+		{S: " ", W: 1},
+		{S: "x", W: 1},
+	}
+	for x, w := range want {
+		if c := sc.Cell(0, x); c != w {
+			t.Errorf("cell %d = %+v, want %+v", x, c, w)
+		}
+	}
+}
+
+// TestDrawGivesPlaceholderCellsTheirIdsOutside: a row of placeholder
+// cells is drawn with both diacritics explicit, inferred along the row
+// where the program left them out, without the third, and with the id
+// ImageIDs gives as its 24-bit foreground; it is rewritten only when it
+// is drawn again, not on every Draw. Without ids, and for an id that has
+// none outside, the cells are blank with their background.
+func TestDrawGivesPlaceholderCellsTheirIdsOutside(t *testing.T) {
+	const (
+		ph = "\U0010EEEE"
+		d0 = "\u0305"
+		d1 = "\u030D"
+		d2 = "\u030E"
+	)
+	row := "\x1b[0;38;5;7;48;5;4m" + ph + d1 + ph + ph + d1 + d2 + d0 + "\x1b[0;38;5;9m" + ph + d0 + d0 + "\x1b[0m z"
+	var sc Screen
+	mustApply(t, &sc, full("p1", 1, 6, 1, row))
+	var asked []uint32
+	ids := func(pane string, id uint32) uint32 {
+		asked = append(asked, id)
+		if pane != "p1" || id != 7 {
+			return 0
+		}
+		return 0x123456
+	}
+	c := screen.New(6, 1)
+	sc.draw(c, false, "p1", ids)
+	fg := screen.Color{Kind: 3, V: 0x123456}
+	bg := screen.Color{Kind: 2, V: 4}
+	want := []screen.Cell{
+		{S: ph + d1 + d0, W: 1, Style: screen.Style{Fg: fg, Bg: bg}},
+		{S: ph + d1 + d1, W: 1, Style: screen.Style{Fg: fg, Bg: bg}},
+		{S: ph + d1 + d2, W: 1, Style: screen.Style{Fg: fg, Bg: bg}},
+		{S: " ", W: 1}, // image 9 has no id outside
+		{S: " ", W: 1},
+		{S: "z", W: 1},
+	}
+	for x, w := range want {
+		if got := c.At(x, 0); got != w {
+			t.Errorf("cell %d = %+v, want %+v", x, got, w)
+		}
+	}
+	if len(asked) != 4 {
+		t.Errorf("ids asked %v, want once per placeholder cell", asked)
+	}
+	asked = nil
+	sc.draw(c, false, "p1", ids)
+	if len(asked) != 0 {
+		t.Errorf("a row that did not change was rewritten: ids asked %v", asked)
+	}
+	sc.draw(c, true, "p1", nil)
+	for x := range 3 {
+		if got := c.At(x, 0); got != (screen.Cell{S: " ", W: 1, Style: screen.Style{Bg: bg}}) {
+			t.Errorf("cell %d without ids = %+v, want a blank of its background", x, got)
+		}
+	}
+}

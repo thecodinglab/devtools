@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"devtools/internal/graphics"
 )
 
 func TestProbeRefusesDevtoolsAndNamesTheHost(t *testing.T) {
@@ -272,8 +275,10 @@ func TestProbeDiscardsTypedBytes(t *testing.T) {
 	}
 }
 
+// TestProbeWritesExactlyTheTwoQueries: a terminal that is not kitty or
+// Ghostty is asked XTVERSION and DA1, and nothing else.
 func TestProbeWritesExactlyTheTwoQueries(t *testing.T) {
-	f := newFakeTerm(t, nil, []string{answerTerminal})
+	f := newFakeTerm(t, nil, []string{answerXterm})
 	if _, err := Probe(f, time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +296,7 @@ func TestProbeWritesExactlyTheTwoQueries(t *testing.T) {
 	}
 	// And through a pipe.
 	p := newPipeTerm(t)
-	p.answerAfterQueries(t, answerTerminal)
+	p.answerAfterQueries(t, answerXterm)
 	if _, err := Probe(p, 2*time.Second); err != nil {
 		t.Fatal(err)
 	}
@@ -321,6 +326,7 @@ func FuzzProbeAnswer(f *testing.F) {
 		"", "\x1b", "\x1bP>|", "\x1bP>|x\x1b", "\x1b[?", "\x1b[?c", "\x1b[?1;2c",
 		"typed\x1b[A\x1bP>|tmux 3.8\x1b\\\x1b[?62c",
 		"\x1bP>|ghostty\x1b\\\x1bP>|tmux\x1b\\",
+		"\x1bP>|kitty(0.35.2)\x1b\\\x1b[?62;c\x1b_Gi=31;OK\x1b\\\x1b[?62;c",
 	} {
 		f.Add([]byte(s), uint8(1))
 	}
@@ -332,6 +338,15 @@ func FuzzProbeAnswer(f *testing.F) {
 			pieces = append(pieces, data[i:min(i+size, len(data))])
 		}
 		split, errSplit := probeAll(t, pieces)
+		// What follows the first DA1 answer in the same read is dropped,
+		// so whether a graphics answer is found in it may depend on the
+		// split; nothing else does.
+		for _, a := range []Answer{whole, split} {
+			if a.Graphics && (!a.DA1 || !graphics.DrawsPlaceholders(a.XTVersion)) {
+				t.Fatalf("graphics without DA1 or a name that draws placeholders: %+v", a)
+			}
+		}
+		whole.Graphics, split.Graphics = false, false
 		if whole != split || (errWhole == nil) != (errSplit == nil) {
 			t.Fatalf("whole %+v (%v), split by %d %+v (%v)", whole, errWhole, size, split, errSplit)
 		}
@@ -372,4 +387,284 @@ func probeAll(t *testing.T, pieces [][]byte) (Answer, error) {
 	ft := newFakeTerm(t, nil, reply)
 	ft.eof = true
 	return Probe(ft, 5*time.Second)
+}
+
+// TestTheProbeAsksAboutKittyGraphicsOnlyAfterXTVersionNamedKittyOrGhostty:
+// the graphics query is an APC string, which a terminal that does not know
+// it may show as text, so only kitty from 0.28 and Ghostty from 1.0, by
+// their XTVERSION answer and after their DA1 answer, are sent it, in a
+// write of its own after the first two queries.
+func TestTheProbeAsksAboutKittyGraphicsOnlyAfterXTVersionNamedKittyOrGhostty(t *testing.T) {
+	if kittyQueries(31) != "\x1b_Ga=q,t=d,f=24,s=1,v=1,i=31;AAAA\x1b\\\x1b[c" {
+		t.Fatalf("the second stage is %q, want the query of one pixel under i=31 and DA1", kittyQueries(31))
+	}
+	for _, reply := range []string{
+		"\x1bP>|xterm(390)\x1b\\" + answerDA1,
+		"\x1bP>|devtools 1.0 host\x1b\\" + answerDA1,
+		answerLibghostty,
+		answerTmux,
+		answerScreen, // no name at all
+		"\x1bP>|kitty(0.27.1)\x1b\\" + answerDA1,
+		"\x1bP>|ghostty 0.9.9\x1b\\" + answerDA1,
+		"\x1bP>|WezTerm 20240203-110809\x1b\\" + answerDA1,
+		// kitty and Ghostty whose DA1 answer did not come in time
+		"\x1bP>|kitty(0.35.2)\x1b\\",
+		"\x1bP>|ghostty 1.1.3\x1b\\",
+	} {
+		f := newFakeTerm(t, nil, []string{reply})
+		f.second = []string{answerKittyOK + answerDA1}
+		a, err := Probe(f, 100*time.Millisecond)
+		if err != nil || a.Graphics {
+			t.Errorf("Probe of %q = %+v, %v; want no graphics", reply, a, err)
+		}
+		if written, writes := f.Written(); written != queries || writes != 1 || strings.Contains(written, "\x1b_") {
+			t.Errorf("Probe of %q wrote %q in %d writes, want the two queries alone", reply, written, writes)
+		}
+	}
+	for _, reply := range []string{
+		"\x1bP>|kitty(0.35.2)\x1b\\" + answerDA1,
+		"\x1bP>|kitty(0.28.0)\x1b\\" + answerDA1,
+		"\x1bP>|ghostty 1.1.3\x1b\\" + answerDA1,
+		"\x1bP>|ghostty 1.3.0-main+4f1c2a9\x1b\\" + answerDA1,
+	} {
+		f := newFakeTerm(t, nil, []string{reply})
+		f.second = []string{answerKittyOK + answerDA1}
+		a, err := Probe(f, 2*time.Second)
+		if err != nil || !a.Graphics || !a.DA1 {
+			t.Errorf("Probe of %q = %+v, %v; want graphics", reply, a, err)
+		}
+		if written, writes := f.Written(); written != queries+kittyQueries(testQueryID) || writes != 2 {
+			t.Errorf("Probe of %q wrote %q in %d writes, want the two stages in two", reply, written, writes)
+		}
+	}
+}
+
+// TestAKittyOKBeforeDA1MeansGraphics, in one read, split at every byte,
+// with typed bytes around it, and through a pipe with a read deadline.
+func TestAKittyOKBeforeDA1MeansGraphics(t *testing.T) {
+	want := Answer{XTVersion: "ghostty 1.3.1", DA1: true, Graphics: true}
+	second := answerKittyOK + answerDA1
+	var splits [][]string
+	for i := 1; i < len(second); i++ {
+		splits = append(splits, []string{second[:i], second[i:]})
+	}
+	splits = append(splits,
+		[]string{second},
+		[]string{"ls\r\x1b[A", answerKittyOK, "typed", answerDA1},
+		// an answer that echoes more keys is the same OK
+		[]string{"\x1b_Gi=31,p=0;OK\x1b\\" + answerDA1},
+	)
+	for _, pieces := range splits {
+		f := newFakeTerm(t, nil, []string{answerTerminal})
+		f.second = pieces
+		if a, err := Probe(f, 2*time.Second); err != nil || a != want {
+			t.Errorf("Probe with the second stage answered %q = %+v, %v; want %+v", pieces, a, err, want)
+		}
+	}
+	p := newPipeTerm(t)
+	p.answerStages(t, answerTerminal, []string{answerKittyOK, answerDA1})
+	if a, err := Probe(p, 2*time.Second); err != nil || a != want {
+		t.Errorf("Probe through a pipe = %+v, %v; want %+v", a, err, want)
+	}
+}
+
+// TestAKittyAnswerAfterDA1OrNoneMeansNoGraphics: DA1 ends the second
+// stage, so an OK after it is not looked at; an error, the OK of another
+// id, and an OK that came before the query was sent (typed or pasted) are
+// no OK. The second stage never changes the name or the verdict.
+func TestAKittyAnswerAfterDA1OrNoneMeansNoGraphics(t *testing.T) {
+	want := Answer{XTVersion: "ghostty 1.3.1", DA1: true}
+	for _, c := range []struct {
+		first  string
+		second []string
+	}{
+		{answerTerminal, []string{answerDA1 + answerKittyOK}},
+		{answerTerminal, []string{answerDA1, answerKittyOK}},
+		{answerTerminal, []string{answerDA1}},
+		{answerTerminal, []string{"\x1b_Gi=31;ENODATA:Insufficient image data\x1b\\" + answerDA1}},
+		{answerTerminal, []string{"\x1b_Gi=7;OK\x1b\\" + answerDA1}},
+		{answerTerminal, []string{"\x1b_Gi=31;OK" + answerDA1}}, // no ST: no answer
+		{answerTerminal, []string{"\x1b_Gi=31;OK" + strings.Repeat("K", 100) + "\x1b\\" + answerDA1}},
+		{answerTerminal, []string{"\x1bP>|tmux 3.8\x1b\\" + answerDA1}},
+		{"\x1bP>|ghostty 1.3.1\x1b\\" + answerKittyOK + answerDA1, []string{answerDA1}},
+	} {
+		f := newFakeTerm(t, nil, []string{c.first})
+		f.second = c.second
+		a, err := Probe(f, 2*time.Second)
+		if err != nil || a != want {
+			t.Errorf("Probe of %q then %q = %+v, %v; want %+v", c.first, c.second, a, err, want)
+		}
+		if n := a.Nested(); n != nil {
+			t.Errorf("Probe of %q then %q refused: %+v", c.first, c.second, *n)
+		}
+	}
+	// A terminal that hangs up in the second stage passes without graphics
+	// and without an error: the first stage was answered.
+	f := newFakeTerm(t, nil, []string{answerTerminal})
+	f.eof = true
+	if a, err := Probe(f, 2*time.Second); err != nil || a != want {
+		t.Errorf("Probe of a terminal that hangs up after its DA1 = %+v, %v; want %+v", a, err, want)
+	}
+}
+
+// TestASilentSecondStageEndsAtTheDeadline: the two stages share the
+// timeout, so a terminal that answers the first and not the second ends
+// Probe when the timeout ends, not later, and what is typed meanwhile is
+// read and discarded as in the first stage.
+func TestASilentSecondStageEndsAtTheDeadline(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	want := Answer{XTVersion: "ghostty 1.3.1", DA1: true}
+	check := func(t *testing.T, a Answer, err error, elapsed time.Duration) {
+		t.Helper()
+		if err != nil || a != want {
+			t.Errorf("Probe = %+v, %v; want %+v", a, err, want)
+		}
+		if elapsed < timeout || elapsed > timeout+time.Second {
+			t.Errorf("Probe returned after %v, want the timeout %v", elapsed, timeout)
+		}
+	}
+	t.Run("scripted", func(t *testing.T) {
+		f := newFakeTerm(t, nil, []string{answerTerminal})
+		f.second = []string{"typed", "\x1b[A", answerKittyOK, "\x1b[?62"}
+		start := time.Now()
+		a, err := Probe(f, timeout)
+		check(t, a, err, time.Since(start))
+	})
+	t.Run("with a read deadline", func(t *testing.T) {
+		p := newPipeTerm(t)
+		p.answerStages(t, answerTerminal, []string{"typed\x1b[A", answerKittyOK})
+		start := time.Now()
+		a, err := Probe(p, timeout)
+		check(t, a, err, time.Since(start))
+		// The deadline is gone afterwards: the next read waits for its bytes.
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			p.answers.WriteString("k")
+		}()
+		buf := make([]byte, 1)
+		if n, err := p.Read(buf); err != nil || n != 1 || buf[0] != 'k' {
+			t.Errorf("read after Probe = %d, %q, %v", n, buf[:n], err)
+		}
+	})
+}
+
+// TestAnOKWaitingBeforeTheQueryIsNoAnswer: an OK that was on its way
+// before the second stage went out (the late answer of another probe, or
+// one typed or pasted) and arrives in a read of its own after the first
+// DA1 is not the answer to this probe's query, which asks under an id of
+// its own; a terminal that ignored the query answers DA1 alone. Only an OK
+// under the query's id counts, wherever the reads split.
+func TestAnOKWaitingBeforeTheQueryIsNoAnswer(t *testing.T) {
+	queryID(t, 4711)
+	want := Answer{XTVersion: "ghostty 1.3.1", DA1: true}
+	for _, first := range [][]string{
+		{answerTerminal, answerKittyOK},
+		{answerTerminal + answerKittyOK},
+		{answerTerminal, "\x1b_Gi=31", ";OK\x1b\\"},
+	} {
+		f := newFakeTerm(t, nil, first)
+		a, err := Probe(f, 2*time.Second)
+		if err != nil || a != want {
+			t.Errorf("Probe of %q, the query ignored, = %+v, %v; want %+v", first, a, err, want)
+		}
+		f = newFakeTerm(t, nil, first)
+		f.second = []string{"\x1b_Gi=4711;OK\x1b\\" + answerDA1}
+		want := want
+		want.Graphics = true
+		if a, err := Probe(f, 2*time.Second); err != nil || a != want {
+			t.Errorf("Probe of %q, the query answered, = %+v, %v; want %+v", first, a, err, want)
+		}
+	}
+	// Every probe asks under an id of its own, above every id a window
+	// gives its images.
+	newQueryID = realQueryID
+	seen := map[uint32]bool{}
+	for range 64 {
+		f := newFakeTerm(t, nil, []string{answerTerminal})
+		if _, err := Probe(f, 2*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		written, _ := f.Written()
+		_, keys, _ := strings.Cut(written, "\x1b_G")
+		keys, _, _ = strings.Cut(keys, ";")
+		var id uint32
+		for _, kv := range strings.Split(keys, ",") {
+			if v, ok := strings.CutPrefix(kv, "i="); ok {
+				n, err := strconv.ParseUint(v, 10, 32)
+				if err != nil {
+					t.Fatalf("query %q: %v", written, err)
+				}
+				id = uint32(n)
+			}
+		}
+		if id < 1<<24 {
+			t.Fatalf("a query under id %d, want one above 2^24 (%q)", id, written)
+		}
+		seen[id] = true
+	}
+	if len(seen) < 60 {
+		t.Errorf("64 probes asked under %d ids, want a fresh one each", len(seen))
+	}
+}
+
+// TestTheSecondStageNeverWaitsInAWritePastTheTimeout: a terminal that
+// answered the first stage and then stopped reading, its output queue
+// full, does not hold Probe in the write of the graphics query past the
+// timeout; the first stage's verdict stands, without graphics. A terminal
+// whose writes cannot be bounded is not sent the query at all.
+func TestTheSecondStageNeverWaitsInAWritePastTheTimeout(t *testing.T) {
+	const timeout = 300 * time.Millisecond
+	want := Answer{XTVersion: "ghostty 1.3.1", DA1: true}
+	p := newPipeTerm(t)
+	go func() {
+		buf := make([]byte, len(queries))
+		if _, err := io.ReadFull(p.queries, buf); err != nil {
+			return
+		}
+		// Fill what Probe writes to until a write blocks, then answer.
+		p.w.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+		chunk := make([]byte, 4096)
+		for {
+			if _, err := p.w.Write(chunk); err != nil {
+				break
+			}
+		}
+		p.w.SetWriteDeadline(time.Time{})
+		p.answers.WriteString(answerTerminal)
+	}()
+	type result struct {
+		a   Answer
+		err error
+	}
+	done := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		a, err := Probe(p, timeout)
+		done <- result{a, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil || r.a != want {
+			t.Errorf("Probe = %+v, %v; want %+v", r.a, r.err, want)
+		}
+		if elapsed := time.Since(start); elapsed > timeout+time.Second {
+			t.Errorf("Probe returned after %v, want within the timeout %v", elapsed, timeout)
+		}
+	case <-time.After(timeout + 5*time.Second):
+		t.Fatalf("Probe still waits %v after its timeout of %v", 5*time.Second, timeout)
+	}
+
+	// Without SetWriteDeadline only the first stage goes out.
+	f := newFakeTerm(t, nil, []string{answerTerminal})
+	f.second = []string{answerKittyOK + answerDA1}
+	a, err := Probe(struct {
+		io.Reader
+		io.Writer
+	}{f, f}, 2*time.Second)
+	if err != nil || a != want {
+		t.Errorf("Probe of a terminal without a write deadline = %+v, %v; want %+v", a, err, want)
+	}
+	if written, writes := f.Written(); written != queries || writes != 1 {
+		t.Errorf("Probe of a terminal without a write deadline wrote %q in %d writes, want the first stage alone", written, writes)
+	}
 }

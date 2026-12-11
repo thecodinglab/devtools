@@ -90,3 +90,22 @@ func TestExtractStopsAtOneMiBAndSaysCut(t *testing.T) {
 		t.Errorf("Extract cut at 7 bytes = %q, %v", got, cut)
 	}
 }
+
+func TestExtractLeavesKittyPlaceholdersOut(t *testing.T) {
+	// Placeholder cells of kitty graphics are part of an image, not text:
+	// copied text has the words around them and nothing of the image.
+	tm := termAt(t, 20, 3)
+	tm.Write([]byte("a\x1b[38;2;0;0;42m\U0010EEEE\u0305\u0305\U0010EEEE\u0305\u030D\x1b[0mb\r\n" +
+		"\x1b[38;5;42m\U0010EEEE\u030D\u0305\U0010EEEE\u030D\u030D\u030E\x1b[0m\r\nc"))
+	_, base := tm.Range()
+	if got, cut := Extract(tm, Pos{base, 0}, Pos{base + 2, 19}, false, 0); got != "ab\n\nc" || cut {
+		t.Errorf("Extract = %q, %v; want \"ab\\n\\nc\"", got, cut)
+	}
+	// Columns still count the placeholder cells: column 3 is the b.
+	if got, _ := Extract(tm, Pos{base, 3}, Pos{base, 3}, false, 0); got != "b" {
+		t.Errorf("Extract of column 3 = %q, want b", got)
+	}
+	if got, _ := Extract(tm, Pos{base, 0}, Pos{base + 1, 2}, true, 0); got != "a\n" {
+		t.Errorf("block Extract = %q, want \"a\\n\"", got)
+	}
+}

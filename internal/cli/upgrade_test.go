@@ -151,7 +151,7 @@ func TestTheColdRestartRestartsOnlyTheServiceServer(t *testing.T) {
 func TestUpgradeCheckSaysWhatThisBuildTakesOver(t *testing.T) {
 	newWorld(t)
 	r := executeWith("", "server", "upgrade-check", "--json")
-	if r.code != 0 || !strings.Contains(r.stdout, `"handover":[1]`) || !strings.Contains(r.stdout, `"gens":[1,2]`) {
+	if r.code != 0 || !strings.Contains(r.stdout, `"handover":[1,2]`) || !strings.Contains(r.stdout, `"gens":[1,2]`) {
 		t.Fatalf("upgrade-check: %+v", r)
 	}
 }

@@ -20,12 +20,16 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"devtools/internal/testkit"
 )
 
 // The identity every test terminal answers XTVERSION with.
 const testVersion, testHost = "9.8.7-test", "test-host"
 
 func TestMain(m *testing.M) {
+	// The test binary run as a helper (kittyRSSHelper) never comes back.
+	testkit.RunHelper()
 	// Hermetic: nothing of the developer's multiplexer or devtools session
 	// reaches a test (10.1).
 	for _, kv := range os.Environ() {

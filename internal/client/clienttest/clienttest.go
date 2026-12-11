@@ -7,6 +7,7 @@
 package clienttest
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -115,6 +116,14 @@ func (f *Fleet) Reset() {
 func (f *Fleet) SetState(s proto.Snapshot) {
 	f.mu.Lock()
 	f.state = &s
+	f.mu.Unlock()
+}
+
+// HoldState makes state.get wait for Answer from now on, as SetState
+// does before it is called: the state the server sends is late.
+func (f *Fleet) HoldState() {
+	f.mu.Lock()
+	f.state = nil
 	f.mu.Unlock()
 }
 
@@ -239,6 +248,9 @@ type Driver struct {
 	raw    []string
 	w, h   int
 	depth  int
+	// hold: the echoes of tea.Raw wait in echoes for Echo
+	hold   bool
+	echoes []tea.RawMsg
 }
 
 // New makes a model with opts and a window of 80 by 24. A nil opts.Fleet
@@ -268,6 +280,8 @@ func New(t *testing.T, opts client.Options) *Driver {
 				return nil
 			}
 		},
+		// there is no renderer: the alternate screen is up at once
+		Screen: func(msg tea.Msg) tea.Cmd { return func() tea.Msg { return msg } },
 	})
 	if err != nil {
 		t.Fatalf("clienttest: NewModel: %v", err)
@@ -319,18 +333,36 @@ func (d *Driver) run(cmd tea.Cmd) {
 	case tea.QuitMsg:
 		d.quit = true
 	case tea.RawMsg:
-		d.raw = append(d.raw, toString(msg.Msg))
+		// bubbletea writes the Raw and hands it to the model as well
+		d.raw = append(d.raw, fmt.Sprint(msg.Msg))
+		if d.hold {
+			d.echoes = append(d.echoes, msg)
+			return
+		}
+		_, next := d.M.Update(msg)
+		d.run(next)
 	default:
 		_, next := d.M.Update(msg)
 		d.run(next)
 	}
 }
 
-func toString(v any) string {
-	if s, ok := v.(string); ok {
-		return s
+// HoldRaw makes the echoes of tea.Raw wait: bubbletea hands the model
+// each Raw as a tea.RawMsg once it queued its bytes, which may be later
+// than other messages; from now on Echo delivers them, one at a time.
+func (d *Driver) HoldRaw() { d.hold = true }
+
+// Echo hands the model the oldest echo of a tea.Raw that waits and runs
+// what it starts; false when none waits.
+func (d *Driver) Echo() bool {
+	d.t.Helper()
+	if len(d.echoes) == 0 {
+		return false
 	}
-	return ""
+	msg := d.echoes[0]
+	d.echoes = d.echoes[1:]
+	d.Send(msg)
+	return true
 }
 
 // pump delivers every reply that has arrived.

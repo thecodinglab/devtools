@@ -16,7 +16,14 @@ type Set struct {
 	tree    proto.Node
 	order   []string
 	screens map[string]*Screen
+	ids     ImageIDs // the image ids outside of placeholder cells; nil draws them blank
 }
+
+// SetImages sets how Draw finds the image ids outside of the placeholder
+// cells of kitty graphics: nil, the zero value, draws every placeholder
+// cell blank. A change of what ids gives is drawn with the next Draw of
+// every row: the caller draws them all.
+func (s *Set) SetImages(ids ImageIDs) { s.ids = ids }
 
 // Reset starts a new view (view.ok, 4.2.3): the panes of v.Tab, each
 // without content and expecting seq 1. view.ok carries no layout, so the
@@ -276,7 +283,8 @@ func (l Layout) Hit(x, y int) (pane string, px, py int, ok bool) {
 // every row when all is set (the layout, the mode, the overlay or the
 // window size changed, 3.2.4), else only the rows that changed since the
 // last Draw. It draws pane cells only; the divider and the pad are the
-// chrome's (Chrome.Divider, Chrome.Pad).
+// chrome's (Chrome.Divider, Chrome.Pad). Placeholder cells of kitty
+// graphics are drawn with the ids SetImages gave (placeholders).
 func (s *Set) Draw(c *screen.Canvas, l Layout, all bool) {
 	for _, id := range s.order {
 		r, ok := l.Panes[id]
@@ -284,6 +292,6 @@ func (s *Set) Draw(c *screen.Canvas, l Layout, all bool) {
 		if !ok || sc == nil || r.W == 0 || r.H == 0 {
 			continue
 		}
-		sc.draw(c.Sub(r), all)
+		sc.draw(c.Sub(r), all, id, s.ids)
 	}
 }

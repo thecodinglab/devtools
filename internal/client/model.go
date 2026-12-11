@@ -37,10 +37,15 @@ type Hooks struct {
 	// Await returns a command that yields wrap of the one message reply
 	// delivers.
 	Await func(reply <-chan proto.Msg, wrap func(proto.Msg) tea.Msg) tea.Cmd
+	// Screen returns a command that yields msg once bubbletea has entered
+	// the alternate screen, which it does with the first frame it writes
+	// after the start or a resume (images.go): Run waits screenDelay, and
+	// clienttest yields msg at once.
+	Screen func(msg tea.Msg) tea.Cmd
 }
 
-// RealHooks are the hooks Run uses: the wall clock, tea.Tick and a command
-// that blocks on the reply.
+// RealHooks are the hooks Run uses: the wall clock, tea.Tick, a command
+// that blocks on the reply, and screenDelay for the alternate screen.
 func RealHooks() Hooks {
 	return Hooks{
 		Now: time.Now,
@@ -56,6 +61,9 @@ func RealHooks() Hooks {
 				return wrap(m)
 			}
 		},
+		Screen: func(msg tea.Msg) tea.Cmd {
+			return tea.Tick(screenDelay, func(time.Time) tea.Msg { return msg })
+		},
 	}
 }
 
@@ -69,6 +77,27 @@ const maxBatch = 64
 
 // fleetEnded: the fleet's updates channel was closed; the program ends.
 type fleetEnded struct{}
+
+// quitAsked: the program was asked to end from outside, by SIGTERM, which
+// bubbletea turns into a tea.QuitMsg; it ends as a detach does, once the
+// images are freed (quitFilter).
+type quitAsked struct{}
+
+// quitFilter is the program's filter (tea.WithFilter). bubbletea ends the
+// program at a tea.QuitMsg before Update sees it and leaves the alternate
+// screen at once, so the frees of the images (images.quit) would never be
+// written. A QuitMsg that comes while the model does not quit is
+// therefore turned into quitAsked, and the model quits its own way; once
+// it quits (Model.quitting) a QuitMsg passes, its own tea.Quit or a second
+// one from outside, which does not wait for the frees.
+func quitFilter(tm tea.Model, msg tea.Msg) tea.Msg {
+	if _, ok := msg.(tea.QuitMsg); ok {
+		if m, ok := tm.(*Model); ok && !m.quitting {
+			return quitAsked{}
+		}
+	}
+	return msg
+}
 
 // The model's timer messages. Each carries the generation of what armed it,
 // so a timer of something that ended since does nothing.
@@ -163,6 +192,9 @@ type Model struct {
 	// composition (compose.go)
 	comp composition
 	ids  uint64 // request ids of the client
+
+	// the images of the displayed panes in the outer terminal (images.go)
+	imgs images
 }
 
 // confirmPane is the pending question of pane-close (C4).
@@ -173,7 +205,7 @@ type confirmPane struct {
 // NewModel returns the model Run runs. It touches neither the terminal nor
 // the fleet; an error is a `color` line that ui.NewTheme refuses.
 func NewModel(o Options, h Hooks) (*Model, error) {
-	if h.Now == nil || h.After == nil || h.Await == nil {
+	if h.Now == nil || h.After == nil || h.Await == nil || h.Screen == nil {
 		rh := RealHooks()
 		if h.Now == nil {
 			h.Now = rh.Now
@@ -183,6 +215,9 @@ func NewModel(o Options, h Hooks) (*Model, error) {
 		}
 		if h.Await == nil {
 			h.Await = rh.Await
+		}
+		if h.Screen == nil {
+			h.Screen = rh.Screen
 		}
 	}
 	if o.Clipboard == nil {
@@ -204,7 +239,10 @@ func NewModel(o Options, h Hooks) (*Model, error) {
 		focused: true,
 		view:    "none",
 		bells:   map[string]bool{},
+		imgs:    newImages(),
 	}
+	m.panes.SetImages(m.imageID)
+	m.imgs.screen = m.panes.Screen
 	if m.chrome == nil {
 		m.chrome = chrome.Plain{}
 	}
@@ -221,20 +259,44 @@ func NewModel(o Options, h Hooks) (*Model, error) {
 }
 
 // Init asks the terminal for its colours, starts the clock of the status
-// row and, when the client starts in the hub, opens it.
+// row, waits for the alternate screen before any kitty command is written
+// (images.go) and, when the client starts in the hub, opens it.
 func (m *Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{m.askColors(), m.nextMinute()}
+	cmds := []tea.Cmd{m.askColors(), m.nextMinute(), m.awaitScreen()}
 	if m.o.Hub != nil {
 		cmds = append(cmds, m.openHub(*m.o.Hub))
 	}
 	return tea.Batch(cmds...)
 }
 
-// Update is the one entry of every message.
+// Update is the one entry of every message. Whatever it queued for the
+// outer terminal's images goes out after it (images.write), one Raw at a
+// time.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.quitting {
+		// the quit waits for the frees of the images (images.quit)
+		switch msg := msg.(type) {
+		case tea.RawMsg:
+			if _, ok := msg.Msg.(imageOutput); ok {
+				return m, m.imgs.written(m.hk)
+			}
+		case screenUp:
+			m.imgs.screenIsUp(msg)
+			return m, m.imgs.write()
+		case quitDue:
+			return m, tea.Quit
+		}
 		return m, nil
 	}
+	cmd := m.update(msg)
+	if w := m.imgs.write(); w != nil {
+		cmd = tea.Batch(cmd, w)
+	}
+	return m, cmd
+}
+
+// update is Update for a program that does not quit.
+func (m *Model) update(msg tea.Msg) tea.Cmd {
 	switch msg.(type) {
 	case tea.KeyPressMsg, tea.PasteMsg, tea.FocusMsg, tea.MouseMsg:
 		m.fleet.Active()
@@ -265,6 +327,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = m.foreground(msg)
 	case tea.ColorProfileMsg:
 		cmd = m.profile(msg)
+		m.syncGraphics()
 	case replyMsg:
 		cmd = m.reply(msg)
 	case stateReply:
@@ -290,16 +353,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.switchSlow(msg)
 	case tea.MouseMsg:
 		cmd = m.mouse(msg)
+	case tea.RawMsg:
+		if _, ok := msg.Msg.(imageOutput); ok {
+			cmd = m.imgs.written(m.hk)
+		} else {
+			cmd = m.toOverlay(msg)
+		}
+	case tea.ResumeMsg:
+		cmd = tea.Batch(m.resumed(), m.toOverlay(msg))
+	case screenUp:
+		m.imgs.screenIsUp(msg)
+	case quitAsked:
+		cmd = m.quit()
 	default:
 		cmd = m.toOverlay(msg)
 	}
-	return m, cmd
+	return cmd
 }
 
-// quit ends the program.
+// quit ends the program: at once, or once the frees of the images the
+// outer terminal may hold are written (images.quit).
 func (m *Model) quit() tea.Cmd {
 	m.quitting = true
-	return tea.Quit
+	return m.imgs.quit()
 }
 
 // nextMinute arms the timer of the next full minute (C2).

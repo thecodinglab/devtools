@@ -11,7 +11,8 @@ import (
 
 // Requests (4.2.7) and the dispatch of everything the reader posts to the
 // loop. The core answers session.open, session.close, tab.*, pane.split,
-// pane.focus, pane.resize, pane.close, pane.zoom and state.get here,
+// pane.focus, pane.resize, pane.close, pane.zoom, state.get and
+// image.resend here,
 // ai.launch in ailaunch.go, ai.host in aihost.go, ai.search in aisearch.go (its answer comes
 // later, from a program the loop does not wait for, as server.upgrade's
 // does) and the view messages in view.go; input, pane.scroll and
@@ -56,6 +57,10 @@ func (c *core) handle(cn *conn, m proto.Msg) {
 		c.aiSearch(cn, m) // answered off the loop, not through requests
 		return
 	}
+	if m.T == proto.TypeImageResend {
+		c.imageResend(cn, m)
+		return
+	}
 	if c.viewMsg(cn, m) {
 		return
 	}
@@ -77,6 +82,19 @@ func (c *core) handle(cn *conn, m proto.Msg) {
 	}
 	if m.ID != 0 {
 		c.Fail(cn, m.ID, proto.CodeUnsupported, "this server does not implement "+m.T)
+	}
+}
+
+// imageResend is image.resend, a notification of a window that lost its
+// images: every displayed pane sends all of them again. A connection that
+// did not claim graphics gets none to begin with and is not answered.
+func (c *core) imageResend(cn *conn, m proto.Msg) {
+	if m.ID != 0 {
+		c.Fail(cn, m.ID, proto.CodeInvalid, m.T+" is a notification")
+		return
+	}
+	if cn.graphics {
+		cn.lane.Resend()
 	}
 }
 

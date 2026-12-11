@@ -531,7 +531,10 @@ func blank(c *cell, plain bool) bool {
 }
 
 // normal drops what the grammar cannot say: overline, and an underline
-// colour without an underline.
+// colour without an underline. Known limit: a kitty graphics placeholder
+// carries its placement id in that colour (SGR 58), so the id does not
+// reach clients; the image id, in the foreground, does
+// (TestPlaceholderCellsKeepTheirDiacriticsAndForegroundInRows).
 func normal(s style) style {
 	s.flags &= knownFlags
 	if s.flags&underlineMask == 0 {

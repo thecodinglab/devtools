@@ -512,9 +512,10 @@ func newAttemptID() string {
 
 // frozenPane is one pane of the handover.
 type frozenPane struct {
-	id string
-	p  Pane
-	f  pane.Frozen
+	id     string
+	p      Pane
+	f      pane.Frozen
+	images []byte // FrozenImages, taken once every pane is frozen; nil for a payload of version 1
 }
 
 // prepare enters the handover state, freezes the panes and collects the
@@ -628,7 +629,10 @@ func (s *Server) prepare(ctx context.Context, req upgradeReq, id string, target 
 		}
 	}
 
-	h := &Handover{Attempt: id, Target: target, Data: &handover.Writer{}}
+	// The payload is of the version the negotiation chose: one of version
+	// 1, for a build that reads no other, carries no images, and that
+	// build's panes then keep none.
+	h := &Handover{Attempt: id, Target: target, Data: &handover.Writer{Schema: choice.Schema}}
 	var st persist.State
 	var collectErr error
 	s.onLoop(func(c *core) {
@@ -668,6 +672,15 @@ func (s *Server) prepare(ctx context.Context, req upgradeReq, id string, target 
 	if collectErr != nil {
 		return fail(upgradeErr(proto.CodeBusy, "%v", collectErr))
 	}
+	// The images of every pane only now that all are frozen: a pane that
+	// still ran could evict an image of one frozen before it, and the
+	// payload would carry both (pane.FrozenImages). A payload of version
+	// 1 carries none.
+	if choice.Schema >= 2 {
+		for i := range frozen {
+			frozen[i].images = frozen[i].p.FrozenImages()
+		}
+	}
 	kept := 0
 	for _, fp := range frozen {
 		// What the reader of the payload refuses, the attempt refuses now,
@@ -679,6 +692,9 @@ func (s *Server) prepare(ctx context.Context, req upgradeReq, id string, target 
 		}
 		if n := len(fp.f.Screen); n > handover.MaxScreen {
 			return fail(upgradeErr(proto.CodeBusy, "the screen of pane %s is %d bytes", fp.id, n))
+		}
+		if n := len(fp.images); n > handover.MaxImages {
+			return fail(upgradeErr(proto.CodeBusy, "the images of pane %s are %d bytes", fp.id, n))
 		}
 		hp := handover.Pane{
 			ID: fp.id, Kind: fp.f.Kind, Pid: fp.f.Pid, Shell: fp.f.Info.Shell, Fg: fp.f.Info.Fg, Master: -1,
@@ -693,6 +709,13 @@ func (s *Server) prepare(ctx context.Context, req upgradeReq, id string, target 
 		}
 		if hp.Pending, err = h.Data.Add(handover.Raw, fp.f.Pending); err != nil {
 			return fail(upgradeErr(proto.CodeBusy, "%v", err))
+		}
+		if fp.images != nil {
+			sec, err := h.Data.Add(handover.KittyImages, fp.images)
+			if err != nil {
+				return fail(upgradeErr(proto.CodeBusy, "%v", err))
+			}
+			hp.Images = &sec
 		}
 		if fp.f.Kind == pane.FrozenExited {
 			hp.Pid = max(hp.Pid, 0)

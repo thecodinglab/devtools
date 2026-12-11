@@ -116,8 +116,8 @@ func devtoolsHost(name string) string {
 }
 
 // Check is Env, then Probe, then Answer.Nested. It returns exactly one of a
-// valid *Pass (nothing refused), a *Nested (the refusal) or an error (the
-// terminal could not be asked).
+// valid *Pass (nothing refused), which keeps the probe's Answer, a *Nested
+// (the refusal) or an error (the terminal could not be asked).
 //
 // When Env refuses, the terminal is not touched. tty must be the terminal
 // the client would draw on, in raw mode (without it the answers wait in the
@@ -135,5 +135,5 @@ func Check(tty io.ReadWriter, env, dead []string, timeout time.Duration) (*Pass,
 	}
 	// The only place in the tree that makes a valid Pass
 	// (TestOnlyCheckMakesAValidPass).
-	return &Pass{ok: true}, nil, nil
+	return &Pass{ok: true, answer: a}, nil, nil
 }

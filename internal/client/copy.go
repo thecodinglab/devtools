@@ -244,6 +244,8 @@ func (m *Model) followTab() {
 
 // drawCopy draws the selection and the copy cursor over the copy pane
 // (5.3.5: Chrome.Selection and Chrome.CopyCursor). pc is the pane area.
+// Neither recolours a placeholder cell of kitty graphics (restyleText):
+// the image stays as it is under the selection.
 func (m *Model) drawCopy(pc *screen.Canvas, layout panes.Layout, st chrome.State) {
 	c := m.copy
 	if c == nil {
@@ -261,13 +263,13 @@ func (m *Model) drawCopy(pc *screen.Canvas, layout panes.Layout, st chrome.State
 			if !ok {
 				continue
 			}
-			pc.Restyle(screen.Rect{X: r.X + a, Y: r.Y + y, W: b - a + 1, H: 1},
+			restyleText(pc, screen.Rect{X: r.X + a, Y: r.Y + y, W: b - a + 1, H: 1},
 				func(s screen.Style) screen.Style { return m.chrome.Selection(st, s) })
 		}
 	}
 	cur := c.m.Cursor()
 	if y := cur.Line - top; y >= 0 && y < int64(r.H) && cur.Col >= 0 && cur.Col < r.W {
-		pc.Restyle(screen.Rect{X: r.X + cur.Col, Y: r.Y + int(y), W: 1, H: 1},
+		restyleText(pc, screen.Rect{X: r.X + cur.Col, Y: r.Y + int(y), W: 1, H: 1},
 			func(s screen.Style) screen.Style { return m.chrome.CopyCursor(st, s) })
 	}
 }

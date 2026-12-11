@@ -23,6 +23,10 @@
 //     false and Run ends with an error, so the connection is closed and
 //     nothing is silently lost. A peer that accepts nothing for StallTimeout
 //     ends Run the same way.
+//
+// With Options.Graphics the lane also sends the displayed panes' images
+// (images.go): after the control queue and the frames that are due, one
+// message at a time, never through the control queue.
 package lane
 
 import (
@@ -30,6 +34,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -67,6 +72,10 @@ type Source interface {
 type Options struct {
 	ControlMax                                int // bytes; 8 MiB
 	FrameInterval, StallTimeout, PingInterval time.Duration
+	// Graphics: the peer claimed proto.CapGraphics, so the images of the
+	// displayed panes whose Source is an ImageSource are sent too
+	// (images.go). Without it no image message is ever written.
+	Graphics bool
 }
 
 // Lane is the output of one connection: control queue, frame slots, wake
@@ -80,6 +89,9 @@ type Lane struct {
 	broken    error // sticky: the queue overflowed, or Run ended with an error
 	slots     map[string]*slot
 	order     []string // the pane ids of slots, sorted, for a stable choice
+	// imgLast is the pane whose images Run last chose in turn (imageDue);
+	// the next turn starts after it. It may name a pane no longer shown.
+	imgLast string
 
 	running  bool
 	conn     net.Conn  // set while Run runs
@@ -93,9 +105,10 @@ type Lane struct {
 }
 
 // slot is one displayed pane. pane and src never change; dirty, top,
-// scrolled and last are guarded by Lane.mu; seq and sent belong to Run, which
-// writes them under Lane.mu in the commit and reads them without it. Show
-// never changes a slot: it replaces the set with new ones.
+// scrolled, last, imgDirty and img are guarded by Lane.mu; seq and sent
+// belong to Run, which writes them under Lane.mu in the commit and reads
+// them without it. Show never changes a slot: it replaces the set with new
+// ones, handing img on to the new slot of a pane that stays.
 type slot struct {
 	pane     string
 	src      Source
@@ -103,6 +116,11 @@ type slot struct {
 	top      int64
 	scrolled bool
 	last     time.Time // when the last frame was committed; zero before the first
+
+	// imgDirty: the pane's images may differ from what was sent; img is
+	// what was sent of them, nil without Options.Graphics (images.go).
+	imgDirty bool
+	img      *imageState
 
 	seq  uint64
 	sent sent
@@ -189,6 +207,10 @@ func (l *Lane) Send(m proto.Msg) bool {
 // Show queues m (when not nil) and replaces the displayed set in one step, so
 // no frame of the old set can follow m (W4, W8). Every pane starts again at
 // seq 1, full. False as for Send; the displayed set is then left as it was.
+//
+// With Options.Graphics a pane that stays displayed keeps what was sent of
+// its images, so none is sent twice (a new Source under its id counts as
+// ImagesReplaced); a pane shown anew starts with none, so all are sent.
 func (l *Lane) Show(m *proto.Msg, panes map[string]Source) bool {
 	l.mu.Lock()
 	if m != nil && !l.queue(*m) {
@@ -196,13 +218,26 @@ func (l *Lane) Show(m *proto.Msg, panes map[string]Source) bool {
 		l.signal()
 		return false
 	}
+	old := l.slots
 	l.slots = make(map[string]*slot, len(panes))
 	l.order = l.order[:0]
 	for id, src := range panes {
 		if src == nil {
 			continue
 		}
-		l.slots[id] = &slot{pane: id, src: src, dirty: true}
+		s := &slot{pane: id, src: src, dirty: true}
+		if l.o.Graphics {
+			s.imgDirty = true
+			if o := old[id]; o != nil {
+				s.img = o.img
+				if !sameSource(o.src, src) {
+					s.img.replaced()
+				}
+			} else {
+				s.img = newImageState()
+			}
+		}
+		l.slots[id] = s
 		l.order = append(l.order, id)
 	}
 	sort.Strings(l.order)
@@ -211,19 +246,28 @@ func (l *Lane) Show(m *proto.Msg, panes map[string]Source) bool {
 	return true
 }
 
+// sameSource reports whether a and b are one Source. Source does not ask
+// for a comparable type: a value whose comparison would panic (a struct
+// with a slice, say) counts as another Source, which costs only sending
+// its images again.
+func sameSource(a, b Source) bool {
+	return reflect.ValueOf(a).Comparable() && a == b
+}
+
 // Hide empties the displayed set: no frame is built until the next Show.
 func (l *Lane) Hide() {
 	l.Show(nil, nil)
 }
 
-// Dirty marks a displayed pane's output as changed; called from Pane.Watch.
-// It never blocks: it takes the lane's mutex, which nobody holds across I/O
-// or a Snapshot, and wakes Run without waiting. A pane that is not displayed
-// is ignored.
+// Dirty marks a displayed pane's output, and its images, as changed;
+// called from Pane.Watch, which wakes for both. It never blocks: it takes
+// the lane's mutex, which nobody holds across I/O or a Snapshot, and wakes
+// Run without waiting. A pane that is not displayed is ignored.
 func (l *Lane) Dirty(pane string) {
 	l.mu.Lock()
 	if s := l.slots[pane]; s != nil {
 		s.dirty = true
+		s.imgDirty = true
 	}
 	l.mu.Unlock()
 	l.signal()
@@ -334,11 +378,24 @@ func (r *runner) loop() error {
 		s, next := l.due(now)
 		var top int64
 		var scrolled bool
+		var img *slot
+		var ver uint64
+		var follow uint32
 		if s != nil {
 			s.dirty = false
 			top, scrolled = s.top, s.scrolled
+		} else {
+			// No frame is due: at most one image message this pass.
+			img, ver, follow = l.imageDue()
 		}
 		l.mu.Unlock()
+
+		if img != nil {
+			if done, err := r.sendImage(img, ver, follow); done || err != nil {
+				return err
+			}
+			continue
+		}
 
 		if s != nil {
 			// The Source may block (up to SyncHold for a real pane), so it is

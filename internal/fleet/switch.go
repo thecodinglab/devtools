@@ -71,6 +71,19 @@ type view struct {
 	prob    hub.Problem
 	gone    bool // the session cannot come back: a rollback to it ends in none
 	resume  bool // the link came back while a switch away from the stale view ran
+	// resend: the window asked for every image again (image.resend) while
+	// a switch ran. It is sent when this view stays shown: at the
+	// rollback, or at a commit to the same session of the same machine,
+	// whose images the window keeps (client.shown). A view that turns
+	// stale or ends never sends it: the window drops its images then.
+	resend bool
+	// others counts the view.oks on mc's link for other view.sets than
+	// this view's own since the window got this view's last Shown: the
+	// server showed something else then, and starting a pane's images
+	// from scratch when it shows the view again, it sends no image.del
+	// of an image deleted meanwhile. A Shown of the view again, or a
+	// commit to its session, is anew then (Update.Anew).
+	others int
 
 	// view.set requests for other targets sent on mc's link that were not
 	// refused yet: while one is out, the server may show something else
@@ -96,6 +109,7 @@ type pending struct {
 	bytes  int                 // the bodies of the buffered frames
 	wait   *timer              // the timer of the current phase
 	notice string              // what the commit tells the user (restarted)
+	images bool                // an image message of the target came before the commit and was dropped (route.go)
 }
 
 // bufFrame is one buffered frame message of a pending target.
@@ -221,6 +235,8 @@ func (s *switcher) receive(mc *machine, m proto.Msg) {
 		s.clipboard(mc, m)
 	case proto.TypeEventBell:
 		s.bell(mc, m)
+	case proto.TypeImagePut, proto.TypeImagePlace, proto.TypeImageDel:
+		s.image(mc, m)
 	case proto.TypeUIHub, proto.TypeUISwitch:
 		s.routed(mc, m)
 	}
@@ -254,8 +270,8 @@ func (s *switcher) linkDown(mc *machine, p hub.Problem) {
 		}
 	}
 	if c := s.cur; c != nil && c.mc == mc {
-		c.restore, c.again, c.foreign = 0, 0, nil
-		c.resume = false
+		c.restore, c.again, c.foreign, c.others = 0, 0, nil, 0
+		c.resume, c.resend = false, false
 		c.stale, c.prob = true, p
 		s.f.update(Update{Kind: Stale, Target: c.target, Problem: p})
 		s.f.dirty = true
@@ -449,6 +465,9 @@ func (s *switcher) viewOK(mc *machine, m proto.Msg) {
 	s.lastOK[mc] = m.ID
 	if c := s.cur; c != nil && c.mc == mc {
 		delete(c.foreign, m.ID)
+		if m.ID != c.id && m.ID != c.restore && m.ID != c.again {
+			c.others++
+		}
 	}
 	var ok proto.ViewOK
 	readable := m.Decode(&ok) == nil && cleanViewOK(&ok)
@@ -461,9 +480,19 @@ func (s *switcher) viewOK(mc *machine, m proto.Msg) {
 		c.id, c.ok = m.ID, ok
 		c.target.Session = ok.Session
 		c.foreign = nil
+		// shown again after the server showed something else: the window
+		// drops the view's images, with the Shown or, while a switch
+		// runs, at once, and the server sends them all again
+		anew := c.others > 0
+		c.others = 0
 		if s.pend == nil {
-			s.f.update(Update{Kind: Shown, Target: c.target, View: ok})
+			s.f.update(Update{Kind: Shown, Target: c.target, View: ok, Anew: anew})
 			s.sendState(c)
+		} else if anew {
+			s.f.update(Update{Kind: ImagesLost})
+		}
+		if anew {
+			s.resend(c)
 		}
 		return
 	}
@@ -681,10 +710,22 @@ func (s *switcher) commit() {
 		c.label = p.mc.st.Sessions[p.ok.Session].Label
 	}
 	s.cur = c
-	s.f.update(Update{Kind: Shown, Target: t, View: p.ok})
+	// The window keeps the images of old when c is the same session of the
+	// same machine; a refresh it asked for while the switch ran is due
+	// then. Any other view's images it drops, and c's server sends its own.
+	// So does it when the server showed something else before c, besides
+	// c's own view.ok (view.others): it showed c anew.
+	keeps := old != nil && !old.stale && old.mc == c.mc && old.target.Session == c.target.Session
+	anew := keeps && old.others > 1
+	s.f.update(Update{Kind: Shown, Target: t, View: p.ok, Anew: anew})
 	s.sendState(c) // the state comes right after Shown, before the frames
 	for _, b := range p.frames {
 		s.f.update(Update{Kind: Frame, Target: t, Frame: b.msg})
+	}
+	if p.images || (keeps && old.resend) || anew {
+		// p.images: the server counts the images it sent as the window's
+		// and sends them all again
+		s.resend(c)
 	}
 	s.hist.push(histEntry{machine: p.mc.name, session: p.ok.Session, dir: p.ok.Dir, boot: c.boot, label: c.label})
 	// step 8: what was held goes to the target, in order
@@ -777,6 +818,12 @@ func (s *switcher) rollbackAs(notice string, unanswered, cancelled bool) {
 		}
 	default:
 		s.restoreIfReplaced()
+		if c.resend {
+			// after the view.set that restores c, if one went out: the
+			// server answers its link in order
+			c.resend = false
+			s.resend(c)
+		}
 	}
 	if s.pend == nil || s.pend.mc != p.mc {
 		s.f.startIdle(p.mc)
@@ -841,7 +888,24 @@ func (s *switcher) closeHold() {
 // input is Input(m): input.* and pane.scroll for what is shown. While a
 // switch runs, keys and paste of its first 2 s are held for the target;
 // everything else typed then is dropped. A stale view gets nothing.
+// image.resend goes to the shown server when it has graphics (resend). While
+// a switch runs it waits on the shown view (view.resend) and goes out when
+// that view stays shown: the switch rolls back, or commits to the same
+// session, whose images the window keeps. A commit to another view makes
+// the client drop every image, and the target's server sends its own; a
+// stale view gets nothing, its window dropped its images already.
 func (s *switcher) input(m proto.Msg) {
+	if m.T == proto.TypeImageResend {
+		c := s.cur
+		switch {
+		case c == nil || c.stale:
+		case s.pend != nil:
+			c.resend = true
+		default:
+			s.resend(c)
+		}
+		return
+	}
 	switch m.T {
 	case proto.TypeInputKey, proto.TypeInputMouse, proto.TypeInputPaste, proto.TypeInputFocus, proto.TypePaneScroll:
 	default:

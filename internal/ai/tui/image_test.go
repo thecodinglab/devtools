@@ -24,9 +24,12 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/colorprofile"
+	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi/kitty"
 
 	"devtools/internal/ai/aitest"
 	"devtools/internal/ai/harness"
+	"devtools/internal/testkit/golden"
 	"devtools/internal/ui"
 )
 
@@ -646,5 +649,82 @@ func TestTheDecodeCostIsNoLessThanWhatTheDecoderAllocates(t *testing.T) {
 			}
 			t.Logf("cost %d bytes, allocated %d", cost, allocated)
 		})
+	}
+}
+
+// frameRuns is the Runs form of the model's frame, styles included, as
+// the goldens hold it.
+func frameRuns(m *Model) string {
+	m.View()
+	return golden.Screen{Cols: m.w, Rows: m.h, Lines: m.canvas.Lines()}.Runs()
+}
+
+func TestAPaneDrawsItsImagesAsATerminalOutsideThatAnsweredAlike(t *testing.T) {
+	// The decision is kittyState's alone: a pane with graphics whose
+	// window answered draws the frame of kitty outside, placeholders and
+	// ids included, and a pane without them that of a terminal that does
+	// not know kitty, so the goldens of both paths hold in a pane too.
+	da1 := uv.PrimaryDeviceAttributesEvent{62, 22}
+	outsideKitty := []tea.Msg{kittyOK, tea.TerminalVersionMsg{Name: kittyVersion}, da1}
+	for _, c := range []struct {
+		name             string
+		pane             Options
+		paneAnswers      []tea.Msg
+		outsideAnswers   []tea.Msg
+		wantPlaceholders bool
+	}{
+		{"a pane with graphics shown in a window that draws images", Options{InPane: true, PaneGraphics: true}, paneAnswers, outsideKitty, true},
+		{"a pane with graphics shown in a plain terminal", Options{InPane: true, PaneGraphics: true}, []tea.Msg{tea.TerminalVersionMsg{Name: paneVersion}, da1}, []tea.Msg{da1}, false},
+		{"a pane of a server without graphics", Options{InPane: true}, paneAnswers, []tea.Msg{da1}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			path := sunset(t)
+			frame := func(o Options, answers []tea.Msg) string {
+				conv := aitest.NewConversation(fakeState(harness.Claude))
+				o.Conv, o.In, o.Place = conv, strings.NewReader(""), "devtools/feature-ai"
+				m := newModelWith(t, o, 80, 24, nil, truecolorLook)
+				m.Init()
+				for _, msg := range answers {
+					m.Update(msg)
+				}
+				userImages(conv, "u1", "Where is the sun?", path)
+				feed(m)
+				settleImages(t, m)
+				return frameRuns(m)
+			}
+			inPane, outside := frame(c.pane, c.paneAnswers), frame(Options{}, c.outsideAnswers)
+			if inPane != outside {
+				t.Fatalf("the pane's frame:\n%s\nis not the frame outside:\n%s", inPane, outside)
+			}
+			if got := strings.Contains(inPane, string(kitty.Placeholder)); got != c.wantPlaceholders {
+				t.Fatalf("placeholders drawn: %v, want %v:\n%s", got, c.wantPlaceholders, inPane)
+			}
+		})
+	}
+}
+
+func TestAPaneOfTrueColourDrawsPlaceholders(t *testing.T) {
+	// The 24-bit requirement holds in a pane as outside: the profile the
+	// pane's environment gives (COLORTERM=truecolor) is what makes it.
+	for _, c := range []struct {
+		env  []string
+		want imageMode
+	}{
+		{[]string{"TERM=xterm-256color", "COLORTERM=truecolor"}, imageKitty},
+		{[]string{"TERM=xterm-256color"}, imageHalf16},
+	} {
+		conv := aitest.NewConversation(fakeState(harness.Claude))
+		m := newModelWith(t, Options{Conv: conv, In: strings.NewReader(""), InPane: true, PaneGraphics: true}, 80, 24, nil, ui.ThemeOptions{Tokens: goldenTokens, Dark: true, Known: true, UTF8: true})
+		m.Update(tea.ColorProfileMsg{Profile: colorprofile.Env(c.env)})
+		m.Init()
+		for _, msg := range paneAnswers {
+			m.Update(msg)
+		}
+		userImages(conv, "u1", "Look.", sunset(t))
+		feed(m)
+		settleImages(t, m)
+		if m.imgs.mode != c.want {
+			t.Errorf("a pane with graphics under %q draws in mode %d, want %d", c.env, m.imgs.mode, c.want)
+		}
 	}
 }

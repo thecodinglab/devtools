@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"devtools/internal/graphics"
 	"devtools/internal/platform"
 	"devtools/internal/proto"
 	"devtools/internal/vt"
@@ -47,6 +48,12 @@ type Pane struct {
 	pid    int      // 0 when the program did not start
 
 	a *actor
+
+	// store keeps the program's kitty images (Options.Graphics); nil
+	// without a budget. It is set before the pane's goroutines start and
+	// never changes; the actor applies the commands, any goroutine reads
+	// it under the store's own lock.
+	store *graphics.Store
 
 	in     chan input    // input events, taken by the actor while the queue has room
 	chunks chan []byte   // output read from the PTY
@@ -109,6 +116,9 @@ type input struct {
 // exited and Info().Exit.Text says why.
 func Start(o Options) *Pane {
 	p := newPane(o)
+	if o.Graphics != nil {
+		p.setStore(graphics.NewStore(o.Graphics))
+	}
 	p.a = newActor(p)
 
 	if err := p.spawn(); err != nil {
@@ -413,6 +423,54 @@ func (p *Pane) Info() Info {
 
 var errNoFg = errors.New("pane: no foreground group")
 
+// setStore makes st the pane's image store, before the actor is made: a
+// visible change of it (an image kept, replaced, removed or evicted, a
+// placement made or removed) wakes the watchers, and it answers the kitty
+// query from the start when Options.GraphicsViewers says a viewer draws
+// images. OnChange runs without
+// any lock of a store, on the actor of this pane or, for an eviction by
+// the budget, on the actor of the pane whose transmit needed the room;
+// wakeWatchers takes only this pane's mu and never waits.
+func (p *Pane) setStore(st *graphics.Store) {
+	p.store = st
+	st.SetAnswer(p.o.GraphicsViewers > 0)
+	st.OnChange(p.wakeWatchers)
+}
+
+// Images describes the kitty images the pane's program transmitted and
+// the pane still keeps, by id, each with its virtual placements; nil for a
+// pane without a store (Options.Graphics) and once it is closed. Safe from
+// any goroutine.
+func (p *Pane) Images() []graphics.Info {
+	if p.store == nil {
+		return nil
+	}
+	return p.store.List()
+}
+
+// ImageData is the data of the image id as it was at its DataGen gen, as
+// the program sent it (PNG, or RGB or RGBA pixels, zlib-compressed when
+// Info.Compressed); the caller only reads it. False when the image is
+// gone or has other data by now. Safe from any goroutine.
+func (p *Pane) ImageData(id uint32, gen uint64) ([]byte, bool) {
+	if p.store == nil {
+		return nil, false
+	}
+	return p.store.Data(id, gen)
+}
+
+// SetGraphicsViewers says how many viewers of the pane draw kitty images
+// now. While n > 0 the pane answers its program's kitty graphics query as
+// kitty does, before the answer to a DA1 that follows it; otherwise the
+// query gets no answer, as from a terminal without kitty graphics, so a
+// program sends no image that nobody would see. Transmits are kept either
+// way. Safe from any goroutine; it does not block.
+func (p *Pane) SetGraphicsViewers(n int) {
+	if p.store != nil {
+		p.store.SetAnswer(n > 0)
+	}
+}
+
 // watcher is one Watch: a goroutine that runs wake, and a signal of at most
 // one pending wake, so the actor never waits for a watcher.
 type watcher struct {
@@ -421,9 +479,10 @@ type watcher struct {
 }
 
 // Watch registers wake, which runs after output changed what Snapshot
-// returns: at most once per parsed chunk, from a goroutine of the watcher's
-// own, so a slow wake never holds up the PTY side. cancel ends it; Close
-// ends every watcher.
+// returns, and after the pane's images (Images) changed, also by an
+// eviction another pane's transmit caused: at most once per parsed chunk
+// or change, from a goroutine of the watcher's own, so a slow wake never
+// holds up the PTY side. cancel ends it; Close ends every watcher.
 func (p *Pane) Watch(wake func()) (cancel func()) {
 	w := &watcher{c: make(chan struct{}, 1), quit: make(chan struct{})}
 	p.mu.Lock()
