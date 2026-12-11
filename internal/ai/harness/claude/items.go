@@ -30,9 +30,15 @@ import (
 //     would make of the list, in the order they started.
 //   - system/status "compacting" starts a compaction item, and
 //     system/compact_boundary ends it with the trigger and the tokens
-//     before; its id is the uuid of the first of those frames. A status
+//     before; its id is the uuid of the first of those frames. The status
+//     with compact_result "success" comes before the boundary and leaves
+//     the item running for it. A status
 //     null without a compact_result while it runs ends it declined: claude
-//     skipped the compaction (a PreCompact hook blocked it).
+//     skipped the compaction (a PreCompact hook blocked it). A
+//     compact_result "failed" ends it failed with compact_error; the
+//     synthetic assistant message (model <synthetic>) that repeats that
+//     error is no agent item, and the result's text that does is not the
+//     turn's final text.
 
 // reasoningID returns the id of the reasoning item of a message.
 func reasoningID(msgID string) string { return msgID + "/thinking" }
@@ -42,7 +48,9 @@ func planID(turnID string) string { return turnID + "/plan" }
 
 // The tools whose calls make the plan item: TodoWrite writes the whole
 // list each time; TaskCreate and TaskUpdate, which claude 2.1.336 offers
-// in its place by default, add and change one task of it.
+// in its place unless CLAUDE_CODE_ENABLE_TASKS is false, add and change
+// one task of it. Claude offers either to a current model only with
+// CLAUDE_CODE_ENABLE_TODO_TOOLS true, which the driver sets (Env).
 const (
 	todoWrite  = "TodoWrite"
 	taskCreate = "TaskCreate"

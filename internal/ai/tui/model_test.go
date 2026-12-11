@@ -1353,3 +1353,44 @@ func TestANoteDevtoolsQueuedShowsUnderItsLabelWithoutItsMark(t *testing.T) {
 		t.Fatalf("the label is not above the note, or the user's message is labelled:\n%s", s)
 	}
 }
+
+// A view that attaches while a command runs, after a resume or from a
+// parent's sidebar, counts its elapsed time from when the host saw the
+// command start (Item.Started), not from when the view first saw it.
+func TestARunningCardOfAViewThatAttachedLateCountsFromTheItemsStart(t *testing.T) {
+	clk := newClock()
+	st := fakeState(harness.Claude)
+	st.Status, st.Turn = conv.Working, "t1"
+	st.Items = []harness.Item{
+		{ID: "u1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: "Run the slow command."},
+		{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "sleep 30", Started: clk.now().Add(-7 * time.Second)},
+	}
+	c := aitest.NewConversation(st)
+	m := newModel(t, c, 80, 24, clk)
+	feed(m)
+	card := func() string {
+		for _, row := range strings.Split(screenText(m), "\n") {
+			if strings.Contains(row, "Run sleep 30") {
+				return row
+			}
+		}
+		t.Fatalf("no card of the command:\n%s", screenText(m))
+		return ""
+	}
+	if row := card(); !strings.Contains(row, "7.0s") {
+		t.Fatalf("the card of a command that started 7s before the attach says %q", row)
+	}
+	clk.advance(2 * time.Second)
+	m.Update(tickMsg{})
+	if row := card(); !strings.Contains(row, "9.0s") {
+		t.Fatalf("2s later the card says %q", row)
+	}
+	// A later snapshot of the item, its start kept, counts on from it.
+	item(c, harness.Item{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "sleep 30", Output: "x", Started: clk.now().Add(-9 * time.Second)})
+	feed(m)
+	clk.advance(time.Second)
+	m.Update(tickMsg{})
+	if row := card(); !strings.HasSuffix(row, " 10s") {
+		t.Fatalf("after an update the card says %q", row)
+	}
+}

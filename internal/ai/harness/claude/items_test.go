@@ -226,7 +226,7 @@ func statuses(steps []harness.Step) []harness.StepStatus {
 
 func TestTodoWriteBecomesAPlanItemThatUpdatesInPlace(t *testing.T) {
 	evs := playScenario(t, filepath.Join("testdata", "todo-write.ndjson"))
-	for _, id := range []string{"toolu_0021", "toolu_0051"} {
+	for _, id := range []string{"toolu_0002", "toolu_0003"} {
 		if it, ok := lastItem(evs, id); ok {
 			t.Fatalf("the TodoWrite call %s became an item of its own: %+v", id, it)
 		}
@@ -242,16 +242,16 @@ func TestTodoWriteBecomesAPlanItemThatUpdatesInPlace(t *testing.T) {
 		}
 	}
 	first, last := plans[0], plans[len(plans)-1]
-	want := []harness.StepStatus{harness.StepInProgress, harness.StepPending, harness.StepPending}
+	want := []harness.StepStatus{harness.StepInProgress, harness.StepPending}
 	if first.State != harness.ItemRunning || !slices.Equal(statuses(first.Steps), want) {
 		t.Fatalf("the first plan is %+v, want running with %v", first, want)
 	}
-	want = []harness.StepStatus{harness.StepCompleted, harness.StepInProgress, harness.StepPending}
+	if s := first.Steps[0]; s.Text != "Say hello" || s.Active != "Saying hello" {
+		t.Fatalf("the step in progress is %+v", s)
+	}
+	want = []harness.StepStatus{harness.StepCompleted, harness.StepCompleted}
 	if last.State != harness.ItemDone || !slices.Equal(statuses(last.Steps), want) {
 		t.Fatalf("the last plan is %+v, want done with %v", last, want)
-	}
-	if s := last.Steps[1]; s.Text != "Fix the tab handling" || s.Active != "Fixing the tab handling" {
-		t.Fatalf("the step in progress is %+v", s)
 	}
 	// Each call's result ends the item it set running.
 	var states []harness.ItemState
@@ -336,7 +336,7 @@ func TestTwoTodoWritesAtOnceEachCommitOnlyTheirOwnList(t *testing.T) {
 
 func TestTheTaskToolsMakeALivePlanKeyedByTaskID(t *testing.T) {
 	evs := playScenario(t, filepath.Join("testdata", "task-tools.ndjson"))
-	for _, id := range []string{"toolu_0021", "toolu_0051", "toolu_0081", "toolu_0111", "toolu_0141"} {
+	for _, id := range []string{"toolu_0002", "toolu_0003", "toolu_0004", "toolu_0005"} {
 		if it, ok := lastItem(evs, id); ok {
 			t.Fatalf("the task call %s became an item of its own: %+v", id, it)
 		}
@@ -346,9 +346,10 @@ func TestTheTaskToolsMakeALivePlanKeyedByTaskID(t *testing.T) {
 		t.Fatal("no plan item")
 	}
 	last := plans[len(plans)-1]
+	// The model gave no activeForm.
 	want := []harness.Step{
-		{Text: "Read the parser", Status: harness.StepCompleted, Active: "Reading the parser"},
-		{Text: "Fix the tab handling", Status: harness.StepInProgress, Active: "Fixing the tab handling"},
+		{Text: "Say hello", Status: harness.StepCompleted},
+		{Text: "Say goodbye", Status: harness.StepPending},
 	}
 	if last.ID != planID(last.Turn) || last.State != harness.ItemDone || !reflect.DeepEqual(last.Steps, want) {
 		t.Fatalf("the last plan is %+v, want done with %+v", last, want)
@@ -442,11 +443,14 @@ func TestACompactBoundaryBecomesACompactionItem(t *testing.T) {
 			snaps = append(snaps, *ev.Item)
 		}
 	}
+	// Claude ends the compaction with its status, then writes a
+	// system/init and the boundary: the item runs on until the boundary,
+	// and is done only once, with its trigger and size.
 	if len(snaps) != 2 || snaps[0].ID != snaps[1].ID || snaps[0].State != harness.ItemRunning {
-		t.Fatalf("the compaction's snapshots: %+v, want one item running, then done", snaps)
+		t.Fatalf("the compaction's snapshots: %+v, want one item running, then done with its boundary", snaps)
 	}
-	if done := snaps[1]; done.State != harness.ItemDone || done.Trigger != harness.CompactManual || done.Before != 52340 {
-		t.Fatalf("the compaction ended %+v, want done, manual, 52340 tokens before", done)
+	if done := snaps[1]; done.State != harness.ItemDone || done.Trigger != harness.CompactManual || done.Before != 21290 {
+		t.Fatalf("the compaction ended %+v, want done, manual, 21290 tokens before", done)
 	}
 
 	t.Run("a boundary without a status before it, inside a turn", func(t *testing.T) {
@@ -485,6 +489,31 @@ func TestACompactBoundaryBecomesACompactionItem(t *testing.T) {
 		}
 	})
 
+	t.Run("a compaction that succeeds without a boundary before the turn ends", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("go on", harness.Queue)
+		s.w.frame(
+			`{"type":"system","subtype":"status","status":"compacting","uuid":"00000000-0000-4000-8000-000000000083"}`,
+			`{"type":"system","subtype":"status","status":null,"compact_result":"success","uuid":"00000000-0000-4000-8000-000000000084"}`,
+			`{"type":"system","subtype":"status","status":null,"uuid":"00000000-0000-4000-8000-000000000085"}`,
+			`{"type":"system","subtype":"status","status":"compacting","uuid":"00000000-0000-4000-8000-000000000086"}`,
+			`{"type":"system","subtype":"status","status":null,"compact_result":"success","uuid":"00000000-0000-4000-8000-000000000087"}`,
+			resultOK(string(ref)),
+		)
+		evs := s.until("the end of the turn", endedTurn)
+		for _, id := range []string{"00000000-0000-4000-8000-000000000083", "00000000-0000-4000-8000-000000000086"} {
+			var states []harness.ItemState
+			for _, ev := range evs {
+				if ev.Item != nil && ev.Item.ID == id {
+					states = append(states, ev.Item.State)
+				}
+			}
+			if !slices.Equal(states, []harness.ItemState{harness.ItemRunning, harness.ItemDone}) {
+				t.Fatalf("the compaction %s went %v, want running, then done", id, states)
+			}
+		}
+	})
+
 	t.Run("a compaction claude skips, then one that runs", func(t *testing.T) {
 		s := startWire(t, testDriver())
 		ref, _ := s.send("go on", harness.Queue)
@@ -520,6 +549,68 @@ func TestACompactBoundaryBecomesACompactionItem(t *testing.T) {
 		it, ok := lastItem(evs, "00000000-0000-4000-8000-000000000078")
 		if !ok || it.State != harness.ItemFailed || it.Err != "Not enough messages to compact." {
 			t.Fatalf("the failed compaction: %+v, %v", it, ok)
+		}
+	})
+}
+
+// A /compact in a new session (recorded live): claude refuses with
+// compact_result failed, then repeats the error as a synthetic assistant
+// message and as the result's text. The failed compaction item tells it
+// once; the repeats are no agent item and no final text.
+func TestARefusedCompactionShowsOnce(t *testing.T) {
+	evs := playScenario(t, filepath.Join("testdata", "compact-not-enough.ndjson"))
+	var failed int
+	var end *harness.Turn
+	for _, ev := range evs {
+		switch {
+		case ev.Item != nil && ev.Item.Type == harness.ItemAgent:
+			t.Fatalf("the refusal became an agent item: %+v", *ev.Item)
+		case ev.Item != nil && ev.Item.Type == harness.ItemCompaction && ev.Item.State == harness.ItemFailed:
+			failed++
+			if ev.Item.Err != "Not enough messages to compact." {
+				t.Fatalf("the failed compaction: %+v", *ev.Item)
+			}
+		case ev.Turn != nil && ev.Turn.Phase == harness.TurnEnded:
+			end = ev.Turn
+		}
+	}
+	if failed != 1 {
+		t.Fatalf("%d failed compaction snapshots, want 1", failed)
+	}
+	// The /compact asked for failed, and its turn says so to a caller that
+	// sees only the turn's outcome.
+	if end == nil || end.Status != harness.TurnFailed || end.Err != "Not enough messages to compact." || end.Final != "" {
+		t.Fatalf("the turn ended %+v, want failed with the refusal and without a final text", end)
+	}
+
+	t.Run("a prompt whose automatic compaction fails still ends ok", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("go on", harness.Queue)
+		s.w.frame(
+			`{"type":"system","subtype":"status","status":"compacting","uuid":"00000000-0000-4000-8000-000000000093"}`,
+			`{"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"Conversation too long.","uuid":"00000000-0000-4000-8000-000000000094"}`,
+			`{"type":"assistant","message":{"id":"msg_1","model":"claude-haiku-5-5","content":[{"type":"text","text":"done"}]}}`,
+			`{"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed","user_message_uuids":["`+string(ref)+`"],`+
+				`"duration_ms":1200,"total_cost_usd":0.01,"usage":{"input_tokens":3,"output_tokens":5},"result":"done"}`,
+		)
+		evs := s.until("the end of the turn", endedTurn)
+		if end := evs[len(evs)-1].Turn; end.Status != harness.TurnOK || end.Err != "" || end.Final != "done" {
+			t.Fatalf("the prompt's turn ended %+v, want ok with its answer", end)
+		}
+	})
+
+	t.Run("a synthetic message with other text stays an agent item", func(t *testing.T) {
+		s := startWire(t, testDriver())
+		ref, _ := s.send("/compact", harness.Queue)
+		s.w.frame(
+			`{"type":"system","subtype":"status","status":"compacting","uuid":"00000000-0000-4000-8000-000000000090"}`,
+			`{"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"Not enough messages to compact.","uuid":"00000000-0000-4000-8000-000000000091"}`,
+			`{"type":"assistant","message":{"id":"00000000-0000-4000-8000-000000000092","model":"<synthetic>","content":[{"type":"text","text":"API Error: 500"}]}}`,
+			resultOK(string(ref)),
+		)
+		evs := s.until("the end of the turn", endedTurn)
+		if it, ok := lastItem(evs, "00000000-0000-4000-8000-000000000092"); !ok || it.Type != harness.ItemAgent || it.Text != "API Error: 500" {
+			t.Fatalf("the synthetic message: %+v, %v", it, ok)
 		}
 	})
 }

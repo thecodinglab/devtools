@@ -275,7 +275,7 @@ func (w *workspace) claudeSession(cwd, prompt string) string {
 
 func (w *workspace) claudeSessionID(id, cwd, prompt string) string {
 	w.t.Helper()
-	project := strings.NewReplacer("/", "-", "_", "-").Replace(cwd)
+	project := ProjectName(cwd)
 	path := writeSession(w.t, w.home, project, id,
 		userLine(w.t, cwd, "main", prompt),
 		assistantLine(w.t, cwd, "main", map[string]any{"type": "text", "text": "done: " + prompt}),
@@ -603,6 +603,59 @@ func TestATextSearchFindsTheCodexThreadsOfTheScopeBehindThoseOfOtherCwds(t *test
 	}
 }
 
+func TestATextSearchOfADirectoryWarnsOfNoCutOfClaudeSessionsElsewhere(t *testing.T) {
+	w := newWorkspace(t)
+	mine := w.claudeSession(w.plain, "the heron is grey")
+	// A newer session of plainx, longer than the per-file bound, holds the
+	// term past it.
+	project := ProjectName(w.plain + "x")
+	big := writeSession(t, w.home, project, "big",
+		userLine(t, w.plain+"x", "main", "a heron"),
+		paddedLine(t, "attachment", searchPerFile+1024),
+	)
+	at := w.tick()
+	if err := os.Chtimes(big, at, at); err != nil {
+		t.Fatal(err)
+	}
+	ix := w.index()
+	res := list(t, ix, Query{Cwd: w.plain, Text: "heron", Harness: harness.Claude})
+	if got := refs(res.Items); !slices.Equal(got, refStrings([]Ref{{SourceClaude, mine}})) || len(res.Notices) != 0 {
+		t.Fatalf("a search of the directory = %v, notices %+v; want its session and no notice", got, res.Notices)
+	}
+	// Every scope holds the cut file, and says so.
+	res = list(t, ix, Query{Cwd: w.plain, Text: "heron", Harness: harness.Claude, Scope: Scope{Kind: ScopeAll}})
+	if len(res.Items) != 2 || len(res.Notices) != 1 || res.Notices[0].Source != SourceClaude || res.Notices[0].Kind != NoticeCut {
+		t.Fatalf("a search of every scope = %v, notices %+v; want both and a cut of claude", refs(res.Items), res.Notices)
+	}
+}
+
+func TestATextSearchOfADirectoryListsItsClaudeSessionsBeforeThoseOfOtherProjects(t *testing.T) {
+	w := newWorkspace(t)
+	mine := w.claudeSession(w.plain, "the osprey dives")
+	// Another project, whose directory sorts first, has sessions slow to
+	// open on a cold cache: listing them all would take longer than the
+	// search's time bound.
+	const other = "-aaa-other"
+	for i := range 10 {
+		writeSession(t, w.home, other, fmt.Sprintf("o%d", i), userLine(t, "/aaa/other", "main", "an osprey"))
+	}
+	ix := w.index()
+	ix.init()
+	slow := filepath.Join(w.home, ".claude", "projects", other)
+	ix.claude.opened = func(path string) {
+		if filepath.Dir(path) == slow {
+			time.Sleep(searchTime / 4)
+		}
+	}
+	res := list(t, ix, Query{Cwd: w.plain, Text: "osprey", Harness: harness.Claude})
+	if got := refs(res.Items); !slices.Equal(got, refStrings([]Ref{{SourceClaude, mine}})) {
+		t.Fatalf("a search of the directory = %v, notices %+v; want its session", got, res.Notices)
+	}
+	if len(res.Notices) != 1 || res.Notices[0].Kind != NoticeCut || !strings.Contains(res.Notices[0].Detail, "other project directories") {
+		t.Fatalf("the notices %+v; want one that tells of the sessions of other projects left unlisted", res.Notices)
+	}
+}
+
 func TestASearchThatReadOnlyTheEndOfALongLogSaysSo(t *testing.T) {
 	w := newWorkspace(t)
 	id := w.record(w.plain, "a long conversation")
@@ -721,7 +774,7 @@ func TestASessionIDInTwoClaudeProjectsIsTheOneCopyReadWouldRead(t *testing.T) {
 	// Copies of the same time are one session too: the one Read reads.
 	at := w.tick()
 	for _, cwd := range []string{w.plain, w.plain + "x"} {
-		project := strings.NewReplacer("/", "-", "_", "-").Replace(cwd)
+		project := ProjectName(cwd)
 		if err := os.Chtimes(filepath.Join(w.home, ".claude", "projects", project, id+".jsonl"), at, at); err != nil {
 			t.Fatal(err)
 		}

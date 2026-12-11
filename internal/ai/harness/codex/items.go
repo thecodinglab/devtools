@@ -40,13 +40,14 @@ import (
 // recorded with 0.174.0 after P0 (testdata/review.ndjson): Codex sends an
 // agentMessage with the same text after exitedReviewMode, and one with the
 // phase final_answer and no text that never completes before it, which
-// the turn's end leaves interrupted.
+// the driver ends as done when exitedReviewMode comes (endBlank), so that
+// the findings stay the turn's last final message.
 //
 // Two notifications make items too: turn/plan/updated is the turn's one
 // plan item, "<turn id>/plan", its Steps the plan and its Text the
-// explanation, replaced whole by every update; thread/compacted is a
-// compaction item only when no contextCompaction item stands for it
-// (onCompacted). A compaction item has the trigger manual in the turn
+// explanation, replaced whole by every update; thread/compacted, which
+// 0.174.0 does not send, is a compaction item only when no
+// contextCompaction item stands for it (onCompacted). A compaction item has the trigger manual in the turn
 // the driver's Compact runs as, none while a Compact waits for that turn,
 // and auto otherwise (compactFacts), and the tokens of the context before
 // it are those the last request took (thread/tokenUsage's last), 0 before
@@ -96,16 +97,40 @@ func (s *Session) onItem(n itemNote, completed bool) {
 		return
 	}
 	it := mapItem(n.Item, n.TurnID, completed)
-	switch it.Type {
-	case harness.ItemUser:
+	switch {
+	case it.Type == harness.ItemUser:
 		it.Text = t.userText(it.ID, it.Text)
-	case harness.ItemCompaction:
+	case it.Type == harness.ItemCompaction:
 		if !s.compaction(t, &it) {
 			return
+		}
+	case n.Item.Type == itemExitedReview:
+		s.endBlank(t)
+	case it.Type == harness.ItemAgent && it.State == harness.ItemRunning && it.Text == "" && (t.review || t.entered != ""):
+		if _, seen := t.items.Get(it.ID); !seen {
+			t.blank = append(t.blank, it.ID)
 		}
 	}
 	t.items.Put(it)
 	s.emitItem(it)
+}
+
+// endBlank ends, as done, the agent items of the review's turn t that
+// started without text and are still running and without text when the
+// review's findings come (turn.blank). The findings stand for them: left
+// running, the turn's end would close them as interrupted after the
+// findings, so that a review that ended well showed an interrupted
+// message, and its empty text, the last final agent message of the turn,
+// would be the host's final_message instead of the findings. mu is held.
+func (s *Session) endBlank(t *turn) {
+	for _, id := range t.blank {
+		if it, ok := t.items.Get(id); ok && it.State == harness.ItemRunning && it.Text == "" {
+			it.State = harness.ItemDone
+			t.items.Put(it)
+			s.emitItem(it)
+		}
+	}
+	t.blank = nil
 }
 
 // planID returns the id of the plan item turn/plan/updated makes for a
@@ -165,12 +190,14 @@ func (s *Session) compactFacts(t *turn) (harness.CompactTrigger, int64) {
 	return harness.CompactAuto, s.ctxUsed
 }
 
-// onCompacted takes thread/compacted. Codex sends it along with the
-// contextCompaction item of the same compaction, so it makes an item only
-// when the turn has had fewer such items than notifications: the item,
-// done, stands for the compaction until its contextCompaction item comes
-// and takes it over (compaction). One for a turn that has ended, which no
-// item can join any more, is dropped. mu is held.
+// onCompacted takes thread/compacted, which 0.174.0 does not send (its
+// compactions bring the contextCompaction item alone); a version that sends
+// it is taken to send it along with the item of the same compaction, so it
+// makes an item only when the turn has had fewer such items than
+// notifications: the item, done, stands for the compaction until its
+// contextCompaction item comes and takes it over (compaction). One for a
+// turn that has ended, which no item can join any more, is dropped. mu is
+// held.
 func (s *Session) onCompacted(n compactedNote) {
 	t := s.turnFor(n.TurnID)
 	if t == nil {

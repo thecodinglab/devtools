@@ -435,3 +435,48 @@ func TestTwoViewsCompletingAtOnceEachGetTheirMatches(t *testing.T) {
 		t.Fatalf("the second view's completion = %q, %v", r.paths, r.err)
 	}
 }
+
+// usageNote is a thread/tokenUsage/updated of turn with the thread's
+// total and the last request's input and output.
+func usageNote(turn string, totalIn, totalOut, lastIn, lastOut int64) string {
+	return fmt.Sprintf(`{"method":"thread/tokenUsage/updated","params":{"threadId":%q,"turnId":%q,"tokenUsage":{"total":{"totalTokens":%d,"inputTokens":%d,"cachedInputTokens":0,"outputTokens":%d,"reasoningOutputTokens":0},"last":{"totalTokens":%d,"inputTokens":%d,"cachedInputTokens":0,"outputTokens":%d,"reasoningOutputTokens":0},"modelContextWindow":258400}}}`,
+		threadID, turn, totalIn+totalOut, totalIn, totalOut, lastIn+lastOut, lastIn, lastOut)
+}
+
+// Codex 0.174.0 sends no thread/tokenUsage/updated after a thread/fork
+// answer, so the fork's first turn has no reported total to start from
+// (testdata/fork.ndjson). Its usage must still be its own, across every
+// request it makes, and the next turn's must start from the total the
+// first one left.
+func TestTheFirstTurnOfAForkDoesNotCountItsParentsTokens(t *testing.T) {
+	o := everyOption
+	o.Resume, o.Fork = "thread-0", true
+	s, _ := startWire(t, testDriver(), o)
+	lastUsage := func(evs []harness.Event) *harness.Usage {
+		var u *harness.Usage
+		for _, ev := range evs {
+			if ev.Usage != nil {
+				u = ev.Usage
+			}
+		}
+		return u
+	}
+
+	// The parent had used 1000 in and 10 out; the turn makes two requests.
+	s.start("go on", turnOne)
+	s.w.frame(turnStarted(turnOne),
+		usageNote(turnOne, 1000+300, 10+5, 300, 5),
+		usageNote(turnOne, 1000+300+320, 10+5+7, 320, 7),
+		turnCompletedNote(turnOne, "completed"))
+	if u := lastUsage(s.until("the first turn's end", endedTurn)); u == nil || u.In != 620 || u.Out != 12 || u.ContextUsed != 327 {
+		t.Fatalf("the fork's first turn used %+v, want in 620, out 12, context 327", u)
+	}
+
+	s.start("and again", turnTwo)
+	s.w.frame(turnStarted(turnTwo),
+		usageNote(turnTwo, 1620+400, 22+4, 400, 4),
+		turnCompletedNote(turnTwo, "completed"))
+	if u := lastUsage(s.until("the second turn's end", endedTurn)); u == nil || u.In != 400 || u.Out != 4 {
+		t.Fatalf("the fork's second turn used %+v, want in 400, out 4", u)
+	}
+}

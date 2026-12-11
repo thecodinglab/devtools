@@ -82,55 +82,63 @@ func TestSetModelSendsSetModelAndReportsTheModel(t *testing.T) {
 	if req["type"] != "control_request" || sub(req, "request", "subtype") != "set_model" || sub(req, "request", "model") != "sonnet" {
 		t.Fatalf("SetModel wrote %v", req)
 	}
-	s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) + `","response":{"model":"sonnet"}}}`)
+	// Claude 2.1.336 answers an alias with the id it resolves it to, and
+	// that id, which system/init reports too, is the session's model.
+	s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) + `","response":{"model":"claude-sonnet-5-5"}}}`)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if ev := s.event(); ev.Session == nil || ev.Session.Model != "sonnet" || ev.Session.Effort != "" || s.Info().Model != "sonnet" {
+	if ev := s.event(); ev.Session == nil || ev.Session.Model != "claude-sonnet-5-5" || ev.Session.Effort != "" || s.Info().Model != "claude-sonnet-5-5" {
 		t.Fatalf("after SetModel: %+v", ev)
 	}
 	s.w.quiet(50*time.Millisecond, "SetModel without an effort")
+
+	// An answer that names no model leaves the model asked for.
+	go func() { done <- s.SetModel(context.Background(), "opus", "") }()
+	req = s.w.next()
+	s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) + `"}}`)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if ev := s.event(); ev.Session == nil || ev.Session.Model != "opus" || s.Info().Model != "opus" {
+		t.Fatalf("after a SetModel answered without a model: %+v", ev)
+	}
 
 	// A refusal is SetModel's error, and the effort is not sent after it.
 	go func() { done <- s.SetModel(context.Background(), "nope", "high") }()
 	req = s.w.next()
 	s.w.frame(`{"type":"control_response","response":{"subtype":"error","request_id":"` + req["request_id"].(string) + `","error":"unknown model nope"}}`)
-	if err := <-done; err == nil || s.Info().Model != "sonnet" || s.Info().Effort != "" {
+	if err := <-done; err == nil || s.Info().Model != "opus" || s.Info().Effort != "" {
 		t.Fatalf("a refused SetModel = %v, info %+v", err, s.Info())
 	}
 	s.w.quiet(50*time.Millisecond, "a refused set_model")
 }
 
-func TestAnEffortAloneSetsTheThinkingTokensAndAnUnknownOneSendsNothing(t *testing.T) {
+func TestAnEffortAloneAppliesTheEffortLevelAndAnUnknownOneSendsNothing(t *testing.T) {
 	s := startWire(t, testDriver())
 	if err := s.SetModel(context.Background(), "opus", "extreme"); err == nil {
-		t.Fatal("SetModel took an effort without a budget")
+		t.Fatal("SetModel took an effort claude does not list")
 	}
 	s.w.quiet(50*time.Millisecond, "SetModel with an unknown effort")
 
 	done := make(chan error, 1)
 	go func() { done <- s.SetModel(context.Background(), "", "low") }()
 	req := s.w.next()
-	body, _ := req["request"].(map[string]any)
-	if sub(req, "request", "subtype") != "set_max_thinking_tokens" || body["max_thinking_tokens"] != float64(thinkingTokens["low"]) {
+	if sub(req, "request", "subtype") != "apply_flag_settings" || sub(req, "request", "settings", "effortLevel") != "low" {
 		t.Fatalf("SetModel of an effort alone wrote %v", req)
 	}
-	s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) + `","response":{}}}`)
+	s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) + `"}}`)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
 	if ev := s.event(); ev.Session == nil || ev.Session.Effort != "low" || ev.Session.Model != "" {
 		t.Fatalf("after the effort: %+v", ev)
 	}
-	// Every level claude 2.1.336 lists has a budget, rising with the
-	// level.
-	last := 0
+	// Every level claude 2.1.336 lists is one SetModel takes.
 	for _, level := range []string{"low", "medium", "high", "xhigh", "max"} {
-		n, ok := thinkingTokens[level]
-		if !ok || n <= last {
-			t.Errorf("the budget of %s is %d, after %d", level, n, last)
+		if err := checkEffort(level); err != nil {
+			t.Error(err)
 		}
-		last = n
 	}
 }
 

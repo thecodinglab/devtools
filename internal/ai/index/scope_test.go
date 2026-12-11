@@ -275,3 +275,24 @@ func TestADeletedWorktreeUnderASymlinkedRootIsAskedOfCodexInTheRootsSpelling(t *
 		}
 	}
 }
+
+func TestAScopeNamesTheClaudeProjectDirectoriesOfItsDirectories(t *testing.T) {
+	if ProjectName("/private/tmp/a_b.c/.bare") != "-private-tmp-a-b-c--bare" {
+		t.Errorf("ProjectName = %q", ProjectName("/private/tmp/a_b.c/.bare"))
+	}
+	if (Resolved{Kind: ScopeAll}).claudeNear() != nil {
+		t.Error("the all scope names project directories; its sessions are everywhere")
+	}
+	near := exactScope(ScopeDirectory, "/private/tmp/w", "/tmp/w").claudeNear()
+	for project, want := range map[string]bool{
+		"-private-tmp-w":     true,
+		"-private-tmp-w-sub": true,
+		"-tmp-w":             true,
+		"-private-tmp-x":     false,
+		"-Users-me-w":        false,
+	} {
+		if near(project) != want {
+			t.Errorf("near(%q) = %v, want %v", project, !want, want)
+		}
+	}
+}

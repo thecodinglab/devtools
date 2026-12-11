@@ -231,7 +231,7 @@ func noticeOf(evs []harness.Event, code string) *harness.Notice {
 	return nil
 }
 
-func TestAnExitCodeOfOneAfterAnInterruptedTurnIsNotACrash(t *testing.T) {
+func TestAnExitCodeOfOneAfterAnInterruptedOrFailedTurnIsNotACrash(t *testing.T) {
 	s := startWire(t, testDriver())
 	interruptedTurn(t, s)
 	s.w.exitOnEOF(1)
@@ -240,9 +240,39 @@ func TestAnExitCodeOfOneAfterAnInterruptedTurnIsNotACrash(t *testing.T) {
 		t.Fatalf("exit code 1 after an interrupted turn is reported: %+v", n)
 	}
 
-	// The same exit after a turn that ended well is a crash.
+	// So is the same exit after a turn an API error failed.
 	s = startWire(t, testDriver())
 	ref, _ := s.send("hi", harness.Queue)
+	s.w.frame(`{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","user_message_uuids":["` + string(ref) + `"],` +
+		`"duration_ms":1200,"total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0},"result":"API Error: 529 Overloaded."}`)
+	s.until("the end of the failed turn", endedTurn)
+	s.w.exitOnEOF(1)
+	s.Close()
+	if n := noticeOf(s.rest(), NoticeExited); n != nil {
+		t.Fatalf("exit code 1 after a failed turn is reported: %+v", n)
+	}
+
+	// But claude exiting by itself, while the driver keeps stdin open, is
+	// a crash, whatever the last turn was.
+	s = startWire(t, testDriver())
+	ref, _ = s.send("hi", harness.Queue)
+	s.w.frame(`{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","user_message_uuids":["` + string(ref) + `"],` +
+		`"duration_ms":1200,"total_cost_usd":0,"usage":{"input_tokens":0,"output_tokens":0},"result":"API Error: 529 Overloaded."}`)
+	s.until("the end of the failed turn", endedTurn)
+	s.w.end(1)
+	if n := noticeOf(s.rest(), NoticeExited); n == nil || n.Level != harness.NoticeError || !strings.Contains(n.Text, "exit code 1") {
+		t.Fatalf("exit code 1 of its own after a failed turn: %+v", n)
+	}
+	s = startWire(t, testDriver())
+	interruptedTurn(t, s)
+	s.w.end(1)
+	if n := noticeOf(s.rest(), NoticeExited); n == nil || n.Level != harness.NoticeError || !strings.Contains(n.Text, "exit code 1") {
+		t.Fatalf("exit code 1 of its own after an interrupted turn: %+v", n)
+	}
+
+	// The same exit after a turn that ended well is a crash.
+	s = startWire(t, testDriver())
+	ref, _ = s.send("hi", harness.Queue)
 	s.w.frame(resultOK(string(ref)))
 	s.until("the end of the turn", endedTurn)
 	s.w.exitOnEOF(1)

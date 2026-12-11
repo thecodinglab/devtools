@@ -427,7 +427,7 @@ func TestModelSwitchesApplyInTheOrderClaudeAnsweredThem(t *testing.T) {
 func TestTwoSwitchesAtOnceNeverEndOnTheModelOfOneAndTheEffortOfTheOther(t *testing.T) {
 	// Two views switch at once, one to sonnet at low, the other to opus
 	// at high. Were the four requests to interleave, set_model sonnet,
-	// set_model opus, then the budget of high and last the budget of low,
+	// set_model opus, then the effort high and last the effort low,
 	// claude would end on opus at low, which neither view chose. The
 	// second switch is written only once the first has had both answers.
 	s := startWire(t, testDriver())
@@ -452,10 +452,10 @@ func TestTwoSwitchesAtOnceNeverEndOnTheModelOfOneAndTheEffortOfTheOther(t *testi
 
 	answer(req)
 	req = s.w.next()
-	if body, _ := req["request"].(map[string]any); sub(req, "request", "subtype") != "set_max_thinking_tokens" || body["max_thinking_tokens"] != float64(thinkingTokens["low"]) {
-		t.Fatalf("after set_model sonnet the session wrote %v, not the budget of low", req)
+	if sub(req, "request", "subtype") != "apply_flag_settings" || sub(req, "request", "settings", "effortLevel") != "low" {
+		t.Fatalf("after set_model sonnet the session wrote %v, not the effort low", req)
 	}
-	s.w.quiet(50*time.Millisecond, "the second switch before the first's budget is answered")
+	s.w.quiet(50*time.Millisecond, "the second switch before the first's effort is answered")
 	answer(req)
 	if err := <-sonnet; err != nil {
 		t.Fatal(err)
@@ -467,8 +467,8 @@ func TestTwoSwitchesAtOnceNeverEndOnTheModelOfOneAndTheEffortOfTheOther(t *testi
 	}
 	answer(req)
 	req = s.w.next()
-	if body, _ := req["request"].(map[string]any); sub(req, "request", "subtype") != "set_max_thinking_tokens" || body["max_thinking_tokens"] != float64(thinkingTokens["high"]) {
-		t.Fatalf("after set_model opus the session wrote %v, not the budget of high", req)
+	if sub(req, "request", "subtype") != "apply_flag_settings" || sub(req, "request", "settings", "effortLevel") != "high" {
+		t.Fatalf("after set_model opus the session wrote %v, not the effort high", req)
 	}
 	answer(req)
 	if err := <-opus; err != nil {

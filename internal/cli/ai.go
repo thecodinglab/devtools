@@ -41,8 +41,8 @@ package cli
 //
 // Both harnesses run with every permission (claude --permission-mode
 // bypassPermissions, codex with approval never and the danger-full-access
-// sandbox), as section 4 of the plan settles: a conversation can do what
-// the user can.
+// sandbox on every turn), as section 4 of the plan settles: a conversation
+// can do what the user can.
 
 import (
 	"context"

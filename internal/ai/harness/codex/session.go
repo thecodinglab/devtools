@@ -75,7 +75,13 @@ type Session struct {
 	statusText string
 	started    bool        // the Session event is out; a Status before it waits for it
 	total      tokenCounts // the thread's token total as last reported
-	ctxUsed    int64       // the tokens the last request took of the context, 0 before any
+	// haveTotal is set once Codex has reported the thread's total. A
+	// resumed thread's comes after the thread/resume answer; a fork's does
+	// not come before its first turn's first request (0.174.0,
+	// testdata/fork.ndjson), though the fork holds its parent's whole
+	// total.
+	haveTotal bool
+	ctxUsed   int64 // the tokens the last request took of the context, 0 before any
 	// compactAsks holds the Compacts whose compaction has no turn yet,
 	// oldest first: sent, and not refused. Codex runs a compaction asked
 	// for as a turn of its own and answers thread/compact/start with no
@@ -158,9 +164,13 @@ type turn struct {
 	// sent with Steer during it, as with Queue.
 	review bool
 
-	items        harness.Items
-	covers       []harness.TurnRef // refs of the messages steered into it
-	base         tokenCounts       // the thread's token total when it began
+	items  harness.Items
+	covers []harness.TurnRef // refs of the messages steered into it
+	base   tokenCounts       // the thread's token total when it began
+	// noBase marks a turn that began before Codex had reported the
+	// thread's total (Session.haveTotal): its base is taken from its first
+	// thread/tokenUsage/updated instead (onTokenUsage).
+	noBase       bool
 	interrupting bool
 	diff         string // the last turn/diff/updated
 	// carried is the catch-up block the turn/start of this turn put
@@ -171,13 +181,13 @@ type turn struct {
 	// turn, keeps its text whole even when the user pasted the block.
 	carried, carriedItem string
 
-	// A compaction comes as a contextCompaction item and as a
-	// thread/compacted notification, which 0.174.0 still sends; the turn
-	// shows it once. compactItems and compactNotes count the two of them;
-	// a notification that comes before its item makes the item itself, and
-	// orphans holds the ids of such items, which the next new
-	// contextCompaction item takes over: alias maps Codex's id of that
-	// item to the id it took.
+	// A compaction comes as a contextCompaction item. 0.174.0 sends no
+	// thread/compacted for it, but its schema still lists that deprecated
+	// notification; should both come, the turn shows the compaction once.
+	// compactItems and compactNotes count the two of them; a notification
+	// that comes before its item makes the item itself, and orphans holds
+	// the ids of such items, which the next new contextCompaction item
+	// takes over: alias maps Codex's id of that item to the id it took.
 	compactItems, compactNotes int
 	orphans                    []string
 	alias                      map[string]string
@@ -188,6 +198,12 @@ type turn struct {
 	// notice is out, so that its item/started and item/completed tell it
 	// once.
 	entered string
+	// blank holds the ids of the agentMessage items of a review's turn
+	// that started without text: Codex starts one, phase final_answer,
+	// before the review's findings and never completes it (0.174.0,
+	// testdata/review.ndjson). The exitedReviewMode item ends those still
+	// running and still without text (endBlank).
+	blank []string
 }
 
 // compactAsk is one Compact whose compaction turn has not begun; accepted
@@ -708,12 +724,16 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 }
 
 // retryNumbers reads the numbers of a retry from the message of an error
-// notification with willRetry: Codex 0.174.0 words it "Reconnecting...
-// <retry>/<max>" (its binary holds "Reconnecting... ", and the notification
-// carries no numbers of its own). The wording is not part of the schema
-// and no retry was recorded in P0, so it is provisional: a message without
-// two positive numbers around a / after "Reconnecting..." gives 0, 0, and
-// the notice goes out without them.
+// notification with willRetry, which carries no numbers of its own. Codex
+// 0.174.0 has two wordings. A stream that disconnects is "Reconnecting...
+// <retry>/<max>" (its binary holds "Reconnecting... "; not yet recorded,
+// so provisional). A provider it cannot reach at all is "Reconnecting...
+// waiting for network" (recorded, error-will-retry-offline.ndjson): Codex
+// then retries with a growing delay for as long as the network is down,
+// past stream_max_retries and request_max_retries, so there is no max.
+// The wording is not part of the schema: a message without two positive
+// numbers around a / after "Reconnecting..." gives 0, 0, and the notice
+// goes out without them.
 func retryNumbers(msg string) (attempt, of int) {
 	_, rest, ok := strings.Cut(msg, "Reconnecting...")
 	if !ok {
@@ -805,7 +825,10 @@ func (s *Session) onStatus(st threadStatus) {
 // resumed takes the status from retrying back to working once Codex
 // streams the turn again after a retry it announced: the thread stays
 // active throughout, so no thread/status/changed is to be expected for it
-// (provisional, as no retry was recorded). mu is held.
+// (provisional, as no retry that succeeded was recorded). A retry that
+// waits for the network may never succeed: the status then stays retrying
+// until the user interrupts, and the turn/completed of the interrupt
+// comes after a thread/status/changed to idle, as recorded. mu is held.
 func (s *Session) resumed() {
 	if s.status == harness.StatusRetrying {
 		s.setStatus(harness.StatusWorking, "active")
@@ -830,8 +853,23 @@ func (s *Session) setStatus(state harness.StatusState, text string) {
 // of the model's window, and no cost, which Codex does not report. An
 // update while no turn runs (after a resume) reports the context only;
 // one before the Session event only sets the total.
+//
+// A turn that began before any total was reported (turn.noBase), the first
+// after a fork, takes its base from its first update: the total less the
+// request it reports in last, which is the turn's first. Its own s.total
+// would be zero, and the turn would count the tokens the fork took over
+// from its parent as its own.
 func (s *Session) onTokenUsage(u tokenUsage) {
-	s.total = u.Total
+	if t := s.cur; t != nil && t.noBase {
+		t.base = tokenCounts{
+			Input:     max(u.Total.Input-u.Last.Input, 0),
+			Cached:    max(u.Total.Cached-u.Last.Cached, 0),
+			Output:    max(u.Total.Output-u.Last.Output, 0),
+			Reasoning: max(u.Total.Reasoning-u.Last.Reasoning, 0),
+		}
+		t.noBase = false
+	}
+	s.total, s.haveTotal = u.Total, true
 	s.ctxUsed = u.Last.Total
 	if !s.started {
 		return
@@ -872,7 +910,7 @@ func (s *Session) beginTurn(id string) *turn {
 		}
 		s.starting = nil
 	}
-	t := &turn{id: id, ref: ref, base: s.total, carried: carried, review: review}
+	t := &turn{id: id, ref: ref, base: s.total, noBase: !s.haveTotal, carried: carried, review: review}
 	if !review {
 		t.exec = id
 	}
@@ -1099,11 +1137,12 @@ func userInputs(in harness.Input) []userInput {
 //     next turn once turn/completed has ended the running one, one held
 //     message per turn. Send returns at once with a ref the driver makes,
 //     which the Turn events of that turn carry;
-//   - Steer during a turn writes turn/steer, which 0.174.0's schema
-//     offers (not exercised in P0), and returns the running turn's id; the
-//     turn's end lists it in Covers when that turn started with another
-//     ref. A review's turn cannot be steered, so Steer during it holds the
-//     message as Queue does;
+//   - Steer during a turn writes turn/steer, whose answer names the
+//     running turn, and returns that turn's id; the steered text comes
+//     back as a user item of the same turn (recorded with 0.174.0 after
+//     P0, testdata/steer.ndjson). The turn's end lists it in Covers when
+//     that turn started with another ref. A review's turn cannot be
+//     steered, so Steer during it holds the message as Queue does;
 //   - Now during a turn holds the message first in line and interrupts the
 //     running turn, so it runs next: "interrupt and send". An error means
 //     that the message will not run (interruptAndSend).
@@ -1372,13 +1411,13 @@ func (s *Session) SetModel(ctx context.Context, model, effort string) error {
 	return nil
 }
 
-// Compact asks Codex to compact the thread with thread/compact/start
-// (provisional: in 0.174.0's schema, not exercised in P0); the compaction
-// arrives as a contextCompaction item.
+// Compact asks Codex to compact the thread with thread/compact/start; the
+// compaction arrives as a contextCompaction item, and no thread/compacted
+// comes with it (testdata/compact.ndjson, recorded with 0.174.0).
 //
 // The compaction of the turn Codex runs for it is the user's: its item
-// has the trigger manual (claimCompact). Codex 0.174.0 runs it as a turn
-// of its own (provisional: no compaction was recorded). Codex's answer,
+// has the trigger manual (claimCompact). Codex 0.174.0 answers {} at once
+// and runs the compaction as a turn of its own. Codex's answer,
 // which runs with mu held, refuses or accepts the ask even after a caller
 // that gave up.
 func (s *Session) Compact(ctx context.Context) error {

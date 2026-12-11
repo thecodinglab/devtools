@@ -36,6 +36,10 @@ var SeenConfigKeys = []ConfigKey{
 	// Provisional (section 11 of the plan): the feature is marked under
 	// development, and Codex warns about it on every thread/start.
 	{Key: featureUserInput, Seen: "Seen with Codex 0.174.0"},
+	// Codex 0.174.0 offers the model no update_plan tool without it, so
+	// no turn/plan/updated would ever come (a live recording got the answer
+	// that update_plan is unavailable).
+	{Key: toolUpdatePlan, Seen: "Seen with Codex 0.174.0"},
 }
 
 // serverName is the form of an MCP server name in a dotted key.
@@ -60,16 +64,17 @@ func KnownConfigKey(key string) bool {
 	return false
 }
 
-// threadConfig returns the config object of thread/start and
-// thread/resume: the question feature, always, and for every MCP server
-// its command, arguments, tool timeout in whole seconds (rounded up, as a
-// timeout must not shrink) and the names of its environment variables.
+// threadConfig returns the config object of thread/start, thread/resume
+// and thread/fork: the question feature and the update_plan tool, always,
+// and for every MCP server its command, arguments, tool timeout in whole
+// seconds (rounded up, as a timeout must not shrink) and the names of its
+// environment variables.
 // The values of those variables are passed in the app-server's own
 // environment (serverEnv), never in the config, so a credential stays out
 // of the thread's settings (section 9). The config does not persist in a
 // thread (P0), so a resume sends it again.
 func threadConfig(servers []harness.MCPServer) (map[string]any, error) {
-	cfg := map[string]any{featureUserInput: true}
+	cfg := map[string]any{featureUserInput: true, toolUpdatePlan: true}
 	seen := map[string]bool{}
 	for _, m := range servers {
 		if !serverName.MatchString(m.Name) {

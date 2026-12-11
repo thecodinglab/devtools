@@ -140,21 +140,36 @@ func MCPConfig(servers []harness.MCPServer) ([]byte, error) {
 // milliseconds, for every server alike.
 const mcpTimeoutVar = "MCP_TOOL_TIMEOUT"
 
-// Env returns claude's environment for servers: base with MCP_TOOL_TIMEOUT
-// set to the largest ToolTimeout of the servers in milliseconds, replacing
-// any the base has, since claude has one timeout for every server and the
-// devtools tools that wait must not be cut by a shorter one (section 7,
-// Timeouts). With no timeout among the servers base is returned as it is.
-// The credential is not added: it is in the config file's env only.
+// todoToolsVar is the variable that makes claude offer its checklist tools
+// to every model. Claude 2.1.336 offers TodoWrite and the task tools
+// (TaskCreate, TaskUpdate and the rest, in place of TodoWrite unless
+// CLAUDE_CODE_ENABLE_TASKS is false) only to older models, an unknown
+// model, or with this variable true; a current model (haiku 5.5) gets
+// neither without it, and a session would never show a plan item.
+const todoToolsVar = "CLAUDE_CODE_ENABLE_TODO_TOOLS"
+
+// Env returns claude's environment for servers: a copy of base with
+// CLAUDE_CODE_ENABLE_TODO_TOOLS=true added when base does not set it, so
+// that the model can keep the checklist the plan item shows, and a value
+// the user set is kept. MCP_TOOL_TIMEOUT is set to the largest ToolTimeout
+// of the servers in milliseconds, replacing any the base has, since claude
+// has one timeout for every server and the devtools tools that wait must
+// not be cut by a shorter one (section 7, Timeouts); with no timeout among
+// the servers the base's is kept. The credential is not added: it is in
+// the config file's env only.
 func Env(base []string, servers []harness.MCPServer) []string {
+	env := slices.Clone(base)
+	if !slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, todoToolsVar+"=") }) {
+		env = append(env, todoToolsVar+"=true")
+	}
 	var longest int64
 	for _, m := range servers {
 		longest = max(longest, m.ToolTimeout.Milliseconds())
 	}
 	if longest <= 0 {
-		return base
+		return env
 	}
-	env := slices.DeleteFunc(slices.Clone(base), func(kv string) bool {
+	env = slices.DeleteFunc(env, func(kv string) bool {
 		return strings.HasPrefix(kv, mcpTimeoutVar+"=")
 	})
 	return append(env, mcpTimeoutVar+"="+strconv.FormatInt(longest, 10))

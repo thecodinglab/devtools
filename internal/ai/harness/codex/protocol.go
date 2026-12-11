@@ -75,14 +75,32 @@ var ignoredNotes = []string{
 	"warning",
 }
 
-// The values every thread/start, thread/resume and turn/start passes
-// explicitly, so that the user's own defaults change nothing (section 4,
-// Permissions): no approval is asked for, and the sandbox is off.
+// The values every thread/start, thread/resume, thread/fork and turn/start
+// passes explicitly, so that the user's own defaults change nothing
+// (section 4, Permissions): no approval is asked for, and the sandbox is
+// off for every turn.
+//
+// thread/start alone passes the sandbox read-only. Codex 0.174.0 takes a
+// thread/start with sandbox danger-full-access or workspace-write, or with
+// neither when the user's own sandbox_mode is one of them, in a directory
+// of a Git checkout no trust entry names, as the user trusting the project,
+// and writes [projects."<root>"] trust_level = "trusted" into the user's
+// ~/.codex/config.toml, for good (a live smoke test left an entry for the
+// temporary repository it ran Codex in). A read-only thread/start writes
+// nothing; the first turn/start then sets the thread to danger-full-access
+// for that turn and every later one, and thread/resume and thread/fork
+// with danger-full-access write nothing either. So devtools makes no trust
+// decision for the user: a project the user never trusted keeps its
+// .codex config, hooks and exec policies unloaded, as Codex itself would,
+// and one the user marked untrusted stays so. A review/start before the
+// first turn runs read-only.
 const (
 	approvalNever        = "never"
-	sandboxFullAccess    = "danger-full-access" // thread/start, thread/resume: SandboxMode
+	sandboxReadOnly      = "read-only"          // thread/start: SandboxMode
+	sandboxFullAccess    = "danger-full-access" // thread/resume, thread/fork: SandboxMode
 	sandboxPolicyFull    = "dangerFullAccess"   // turn/start: SandboxPolicy.type
 	featureUserInput     = "features.default_mode_request_user_input"
+	toolUpdatePlan       = "tools.update_plan.enabled"
 	inputText            = "text"
 	inputLocalImage      = "localImage"
 	clientName           = "devtools"
@@ -204,8 +222,10 @@ type threadResumeParams struct {
 // history holds already. ExcludeTurns is always set: without it the
 // answer carries the whole history of the thread in thread.turns, one
 // line that can pass the 64 MiB bound of a line (section 5, Codex limits).
-// thread/fork is in 0.174.0's schema; P0 did not record a fork, so what
-// Codex sends around it is provisional (testdata/fork.ndjson).
+// Recorded with 0.174.0 after P0 (testdata/fork.ndjson): the answer names
+// the new thread, with forkedFromId the old one and no turns, and, as
+// after thread/start, thread/started and the first thread/status/changed
+// come only once the first turn/start has been written.
 type threadForkParams struct {
 	ThreadID       string         `json:"threadId"`
 	Cwd            string         `json:"cwd,omitempty"`
@@ -554,8 +574,11 @@ type diffNote struct {
 
 // planUpdatedNote is turn/plan/updated: the whole checklist of a turn as
 // Codex's update_plan tool last wrote it, with the model's explanation of
-// the change. Status is pending, inProgress or completed. It is in
-// 0.174.0's schema; P0 recorded none, so it is provisional.
+// the change. Status is pending, inProgress or completed. Recorded with
+// 0.174.0 after P0 (testdata/plan-updated.ndjson), which sent it twice in
+// a turn with a null explanation. Codex offers the model its update_plan
+// tool only with tools.update_plan.enabled in the thread's config
+// (toolUpdatePlan); without it no turn/plan/updated comes at all.
 type planUpdatedNote struct {
 	TurnID      string     `json:"turnId"`
 	Explanation *string    `json:"explanation"`
@@ -568,10 +591,10 @@ type planStep struct {
 }
 
 // compactedNote is thread/compacted: Codex has compacted the thread's
-// context during this turn. 0.174.0's schema marks it deprecated in favour
-// of the contextCompaction item, which a compaction brings as well; P0
-// recorded none, so which of the two comes, and in which order, is
-// provisional.
+// context during this turn. 0.174.0's schema still lists it, deprecated in
+// favour of the contextCompaction item, but 0.174.0 does not send it: a
+// compaction asked for brings the item alone (testdata/compact.ndjson).
+// The driver takes it should a version send it as well (onCompacted).
 type compactedNote struct {
 	TurnID string `json:"turnId"`
 }

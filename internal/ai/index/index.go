@@ -510,7 +510,10 @@ func (l *listing) claudeSessions(ctx context.Context) []candidate {
 			found = append(found, session{s: s})
 		}
 	} else {
-		res, err := l.ix.claude.Search(ctx, l.q.Text)
+		// The search reads only the sessions of the scope, so that its
+		// bounds, and the cuts it reports, are those of the scope; it
+		// lists the project directories of the scope first.
+		res, err := l.ix.claude.Search(ctx, l.q.Text, func(s ClaudeSession) bool { return l.inScope(s.Cwd) }, l.scope.claudeNear())
 		if err != nil {
 			l.notice(SourceClaude, NoticeFailed, err.Error())
 			return nil
@@ -520,6 +523,9 @@ func (l *listing) claudeSessions(ctx context.Context) []candidate {
 		}
 		if res.Cut || res.FilesCut > 0 {
 			l.notice(SourceClaude, NoticeCut, fmt.Sprintf("the text search read part of the sessions (%d files cut)", res.FilesCut))
+		}
+		if res.Unlisted > 0 {
+			l.notice(SourceClaude, NoticeCut, fmt.Sprintf("the text search had no time to list %d sessions of other project directories, which may hold some of the scope", res.Unlisted))
 		}
 		for _, h := range res.Hits {
 			found = append(found, session{s: h.Session, snippet: h.Snippet})

@@ -70,6 +70,11 @@ type Item struct {
 	// item it is the elapsed time of the last heartbeat (claude
 	// tool_progress).
 	Duration time.Duration `json:"duration,omitempty"`
+	// Started is when the host first saw a running item running, set by
+	// the host and kept while the item runs; zero once it has ended. A
+	// view that attaches while the item runs counts its elapsed time from
+	// it, rather than from when the view first saw it.
+	Started time.Time `json:"started,omitzero"`
 }
 
 // ItemType is the type of an Item.

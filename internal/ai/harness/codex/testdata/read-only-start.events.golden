@@ -1,0 +1,14 @@
+{"seq":1,"kind":"session","session":{"harness":"codex","id":"00000000-0000-4000-8000-000000000002","version":"0.174.0","pid":4000,"cwd":"/tmp/p0cx.w1","model":"gpt-6-luna","effort":"low"}}
+{"seq":2,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000003","ref":"00000000-0000-4000-8000-000000000003","phase":"started"}}
+{"seq":3,"kind":"status","status":{"state":"working","text":"active"}}
+{"seq":4,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000003","type":"user","state":"running","text":"Run the shell command `touch marker.txt` in the working directory, then answer with the single word done."}}
+{"seq":5,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000003","type":"user","state":"done","text":"Run the shell command `touch marker.txt` in the working directory, then answer with the single word done."}}
+{"seq":6,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000005","turn":"00000000-0000-4000-8000-000000000003","type":"command","state":"running","command":"/bin/zsh -lc 'touch marker.txt'","cwd":"/tmp/p0cx.w1"}}
+{"seq":7,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000005","turn":"00000000-0000-4000-8000-000000000003","type":"command","state":"done","command":"/bin/zsh -lc 'touch marker.txt'","cwd":"/tmp/p0cx.w1","exit_code":0}}
+{"seq":8,"kind":"usage","usage":{"in":13962,"out":28,"context_used":13990,"context_max":258400}}
+{"seq":9,"kind":"item","item":{"id":"msg_0006","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"running","phase":"final"}}
+{"seq":10,"kind":"delta","delta":{"item":"msg_0006","field":"text","text":"done"}}
+{"seq":11,"kind":"item","item":{"id":"msg_0006","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"done","text":"done","phase":"final"}}
+{"seq":12,"kind":"usage","usage":{"in":27975,"cached_in":13824,"out":33,"context_used":14018,"context_max":258400}}
+{"seq":13,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":14,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000003","ref":"00000000-0000-4000-8000-000000000003","phase":"ended","status":"ok","duration":4164000000}}

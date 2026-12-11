@@ -98,7 +98,7 @@ type entry struct {
 	ver      uint64    // the version of the item's element; grows with every change
 	md       *mdDoc    // the parse of an agent message
 	expanded bool      // a card shows its body
-	since    time.Time // when the item was first seen running
+	since    time.Time // when the item was first seen running; Item.Started comes first
 	el       *widget.Element
 	elVer    uint64 // the version el was built at
 	// out is the converted output of a command or a tool, and outPanel
@@ -272,7 +272,7 @@ func sameItem(a, b harness.Item) bool {
 		a.Input == b.Input && a.Result == b.Result && a.Err == b.Err && a.Duration == b.Duration &&
 		a.Tool == b.Tool && a.Query == b.Query && len(a.Files) == len(b.Files) && len(a.Steps) == len(b.Steps) &&
 		filesEqual(a.Files, b.Files) && stepsEqual(a.Steps, b.Steps) && a.Agent == b.Agent && exitEqual(a.ExitCode, b.ExitCode) &&
-		a.Trigger == b.Trigger && a.Before == b.Before
+		a.Trigger == b.Trigger && a.Before == b.Before && a.Started.Equal(b.Started)
 }
 
 func filesEqual(a, b []harness.File) bool {

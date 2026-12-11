@@ -199,38 +199,85 @@ func (c *Claude) List(ctx context.Context) (ClaudeList, error) {
 // windows (counted in Skipped too), which the search still reads: a
 // record longer than the windows can hide a valid session from them.
 func (c *Claude) list(ctx context.Context) (ClaudeList, []ClaudeSession, error) {
-	var out ClaudeList
-	var corrupt []ClaudeSession
 	paths, skipped, truncated, err := c.files(ctx)
 	if err != nil {
 		return ClaudeList{}, nil, err
 	}
-	out.Skipped, out.Truncated = skipped, truncated
-	seen := make(map[string]bool, len(paths))
-	for _, path := range paths {
-		if err := ctx.Err(); err != nil {
-			return ClaudeList{}, nil, err
+	var p parsed
+	if c.parse(ctx, paths, &p) < len(paths) {
+		return ClaudeList{}, nil, ctx.Err()
+	}
+	c.prune(paths)
+	out, corrupt := p.list(skipped, truncated)
+	return out, corrupt, nil
+}
+
+// parsed gathers the light parses of the files a list reads.
+type parsed struct {
+	sessions, corrupt []ClaudeSession
+	skipped           int
+}
+
+// list is the ClaudeList of p, with the skipped and truncated of the
+// files' listing, and its corrupt files, each session once and newest
+// first.
+func (p *parsed) list(skipped int, truncated bool) (ClaudeList, []ClaudeSession) {
+	out := ClaudeList{Skipped: skipped + p.skipped, Truncated: truncated}
+	var corrupt []ClaudeSession
+	out.Sessions, corrupt = oneCopy(p.sessions, p.corrupt)
+	slices.SortStableFunc(out.Sessions, newestFirst)
+	return out, corrupt
+}
+
+// parse adds the light parse of each of paths to p, in order, until ctx
+// ends; it returns how many it parsed. A corrupt file counts in skipped
+// too.
+func (c *Claude) parse(ctx context.Context, paths []string, p *parsed) int {
+	for i, path := range paths {
+		if ctx.Err() != nil {
+			return i
 		}
-		seen[path] = true
 		s, state := c.light(path)
 		switch state {
 		case lightListed:
-			out.Sessions = append(out.Sessions, s)
+			p.sessions = append(p.sessions, s)
 		case lightCorrupt:
-			corrupt = append(corrupt, s)
-			out.Skipped++
+			p.corrupt = append(p.corrupt, s)
+			p.skipped++
 		default:
-			out.Skipped++
+			p.skipped++
 		}
+	}
+	return len(paths)
+}
+
+// prune forgets the cached parses of the files that are not among paths,
+// every file there is.
+func (c *Claude) prune(paths []string) {
+	seen := make(map[string]bool, len(paths))
+	for _, path := range paths {
+		seen[path] = true
 	}
 	for path := range c.cache {
 		if !seen[path] {
 			delete(c.cache, path)
 		}
 	}
-	out.Sessions, corrupt = oneCopy(out.Sessions, corrupt)
-	slices.SortStableFunc(out.Sessions, newestFirst)
-	return out, corrupt, nil
+}
+
+// ProjectName is the name of the directory under <home>/.claude/projects
+// that Claude gives the sessions started in dir: dir with every byte that
+// is not an ASCII letter or digit made a '-' (the recorded directories
+// have '/', '.' and '_' each made one). Claude shortens a very long name
+// and appends a hash; such a name is not this one.
+func ProjectName(dir string) string {
+	b := []byte(dir)
+	for i, c := range b {
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9') {
+			b[i] = '-'
+		}
+	}
+	return string(b)
 }
 
 // oneCopy keeps, of the sessions and the corrupt files that share an id
@@ -952,12 +999,16 @@ type ClaudeSearch struct {
 	// not be opened for the search, less the files the listing skipped as
 	// corrupt in which the search found a session.
 	Skipped int
-	// FilesCut counts the files of which only the first searchPerFile
-	// bytes were searched.
+	// FilesCut counts the files of the scope of which only the first
+	// searchPerFile bytes were searched.
 	FilesCut int
 	// Cut is set when the total or the time bound ended the pass before
-	// every file had been read to its own bound.
+	// every file of the scope had been read to its own bound.
 	Cut bool
+	// Unlisted counts the files outside the scope's project directories
+	// that the listing had no time to read: whether their sessions are in
+	// the scope is not known.
+	Unlisted int
 	// Truncated is set when there were more than claudeMaxFiles files, as
 	// in List, and the rest were not searched.
 	Truncated bool
@@ -983,11 +1034,30 @@ type searchBounds struct {
 // made from the records the search read. A blank term, or one over 1 KiB,
 // is refused. Only the end of the caller's ctx fails a Search; its own
 // deadline cuts it.
-func (c *Claude) Search(ctx context.Context, term string) (ClaudeSearch, error) {
-	return c.search(ctx, term, searchBounds{perFile: searchPerFile, total: searchTotal, time: searchTime})
+//
+// keep, when not nil, is the caller's scope: a listed session it does not
+// keep is neither read nor counted against a bound, so that the bounds go
+// to the sessions the caller wants, and FilesCut and Cut say only what was
+// lost of those. near, when not nil, tells the project directories (by
+// name, see ProjectName) where the sessions of the scope are likely to
+// be: their files are listed first, under the whole deadline, and the
+// files of the others only for half of the time then left, so that the
+// light parse of other projects on a cold cache cannot spend the time of
+// the scope's; Unlisted counts what that half left unlisted. Whether a
+// session is in the scope is still told by keep alone.
+//
+// A corrupt file, whose cwd is known only once read, is read; it yields a
+// hit only when keep keeps the session made of it, and counts in FilesCut
+// and Cut unless what was read of it shows it outside the scope: one
+// whose cwd a bound left unread counts.
+func (c *Claude) Search(ctx context.Context, term string, keep func(ClaudeSession) bool, near func(project string) bool) (ClaudeSearch, error) {
+	return c.search(ctx, term, keep, near, searchBounds{perFile: searchPerFile, total: searchTotal, time: searchTime})
 }
 
-func (c *Claude) search(ctx context.Context, term string, b searchBounds) (ClaudeSearch, error) {
+func (c *Claude) search(ctx context.Context, term string, keep func(ClaudeSession) bool, near func(project string) bool, b searchBounds) (ClaudeSearch, error) {
+	if keep == nil {
+		keep = func(ClaudeSession) bool { return true }
+	}
 	if strings.TrimSpace(term) == "" {
 		return ClaudeSearch{}, errors.New("index: the search term is blank")
 	}
@@ -1016,18 +1086,51 @@ func (c *Claude) search(ctx context.Context, term string, b searchBounds) (Claud
 		return out, nil
 	}
 	defer c.unlock()
-	list, corrupt, err := c.list(tctx)
-	if err != nil {
+	// cut ends the search at the end of a ctx: the caller's fails it, its
+	// own deadline cuts it.
+	cut := func(err error) (ClaudeSearch, error) {
 		stop, cerr := stopped()
 		if cerr != nil {
 			return ClaudeSearch{}, cerr
 		}
 		if stop {
-			out.Cut = true
-			return out, nil
+			return ClaudeSearch{Cut: true}, nil
 		}
 		return ClaudeSearch{}, err
 	}
+	paths, skipped, truncated, err := c.files(tctx)
+	if err != nil {
+		return cut(err)
+	}
+	// The files of the scope's likely directories are listed first.
+	first, rest := paths, []string(nil)
+	if near != nil {
+		first, rest = nil, nil
+		for _, p := range paths {
+			if near(filepath.Base(filepath.Dir(p))) {
+				first = append(first, p)
+			} else {
+				rest = append(rest, p)
+			}
+		}
+	}
+	var p parsed
+	if c.parse(tctx, first, &p) < len(first) {
+		return cut(tctx.Err())
+	}
+	if len(rest) > 0 {
+		dl, _ := tctx.Deadline()
+		rctx, rcancel := context.WithDeadline(tctx, time.Now().Add(time.Until(dl)/2))
+		out.Unlisted = len(rest) - c.parse(rctx, rest, &p)
+		rcancel()
+		if err := ctx.Err(); err != nil {
+			return ClaudeSearch{}, err
+		}
+	}
+	if out.Unlisted == 0 {
+		c.prune(paths)
+	}
+	list, corrupt := p.list(skipped, truncated)
 	out.Skipped, out.Truncated = list.Skipped, list.Truncated
 	// The candidates are the listed sessions and the corrupt files, newest
 	// first; a corrupt one is searched with a light parse of its own.
@@ -1046,7 +1149,15 @@ func (c *Claude) search(ctx context.Context, term string, b searchBounds) (Claud
 
 	m := newMatcher(term)
 	var total int64
-	for _, cd := range cands {
+	// pending reports whether a candidate from i on may be in the scope:
+	// a bound that ends the pass before it cuts the search.
+	pending := func(i int) bool {
+		return slices.ContainsFunc(cands[i:], func(cd candidate) bool { return cd.recover || keep(cd.s) })
+	}
+	for i, cd := range cands {
+		if !cd.recover && !keep(cd.s) {
+			continue
+		}
 		if stop, err := stopped(); err != nil {
 			return ClaudeSearch{}, err
 		} else if stop {
@@ -1078,13 +1189,7 @@ func (c *Claude) search(ctx context.Context, term string, b searchBounds) (Claud
 				continue
 			}
 			// What the pass found before its deadline still counts.
-			out.Cut, deadline = true, true
-		} else if size > limit {
-			if limit == b.perFile {
-				out.FilesCut++
-			} else {
-				out.Cut = true
-			}
+			deadline = true
 		}
 		s := cd.s
 		if rec != nil && rec.wellFormed {
@@ -1094,8 +1199,23 @@ func (c *Claude) search(ctx context.Context, term string, b searchBounds) (Claud
 			s.Cwd, s.Branch, s.FirstPrompt = rec.cwd, rec.branch, rec.firstPrompt
 			out.Skipped--
 		}
+		// A corrupt file outside the scope lost nothing the caller wants
+		// to a bound. One whose cwd the pass did not reach may be in it:
+		// a bound that cut it cuts the search.
+		wanted := !cd.recover || keep(s)
+		mayWant := wanted || cd.recover && s.Cwd == ""
+		switch {
+		case deadline:
+			out.Cut = out.Cut || mayWant || pending(i+1)
+		case size > limit && mayWant:
+			if limit == b.perFile {
+				out.FilesCut++
+			} else {
+				out.Cut = true
+			}
+		}
 		m.title(s, &fm)
-		if fm.hit.Matches > 0 {
+		if fm.hit.Matches > 0 && wanted {
 			fm.hit.Session = s
 			out.Hits = append(out.Hits, fm.hit)
 		}

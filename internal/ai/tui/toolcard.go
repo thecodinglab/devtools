@@ -127,8 +127,16 @@ func (t *transcript) cardTail(e *entry) string {
 		}
 	}
 	d := it.Duration
-	if it.State == harness.ItemRunning && !e.since.IsZero() {
-		d = max(d, t.now().Sub(e.since))
+	if it.State == harness.ItemRunning {
+		// The host's start of the item, when it gave one: a view that
+		// attached while the item ran saw it first only then.
+		since := it.Started
+		if since.IsZero() {
+			since = e.since
+		}
+		if !since.IsZero() {
+			d = max(d, t.now().Sub(since))
+		}
 	}
 	if d > 0 {
 		parts = append(parts, ui.AIDuration(d.Round(100*time.Millisecond)))

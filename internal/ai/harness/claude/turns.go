@@ -36,9 +36,17 @@ type turn struct {
 	planCalls []*planCall
 	// compaction is the id of the compaction item whose compact_boundary
 	// has not come yet, "" when there is none. Claude sends the status
-	// that ends an automatic compaction before its boundary (the 2.1.336
-	// bundle), so a compaction done may still wait for it.
+	// that ends a compaction before its boundary (recorded live with
+	// 2.1.336), so compacted tells that the item succeeded and waits only
+	// for the boundary: it stays running until the boundary ends it with
+	// its trigger and size, or the turn ends without one.
 	compaction string
+	compacted  bool
+	// refused is the error of the turn's last compaction that failed, ""
+	// when none did. Claude repeats it as a synthetic assistant message
+	// and as the result's text (a /compact in a new session), which the
+	// failed compaction item already shows, so neither is the turn's.
+	refused string
 }
 
 // message is one assistant message of the turn.
@@ -573,6 +581,9 @@ func (s *Session) finishItem(t *turn, id string, phase harness.AgentPhase) {
 // or thinking block, or the whole input of a tool_use block.
 func (s *Session) onAssistant(f assistantFrame) {
 	t := s.running()
+	if t.repeatsRefusal(f.Message) {
+		return
+	}
 	m := t.msg(f.Message.ID)
 	if f.Message.Usage != nil {
 		s.ctxUsed = f.Message.Usage.context()
@@ -602,6 +613,41 @@ func (s *Session) onAssistant(f assistantFrame) {
 			}
 		}
 	}
+	if f.IsAPIError && m.agent {
+		s.failItem(t, m.id)
+	}
+}
+
+// failItem ends the agent item of claude's synthetic message with the
+// error of a failed request as failed: the message is whole when it
+// comes, no stream ends it, and the turn it ends fails with the same
+// error. It is no final answer either. mu is held.
+func (s *Session) failItem(t *turn, id string) {
+	it, ok := t.current(id)
+	if !ok || it.State != harness.ItemRunning {
+		return
+	}
+	it.State = harness.ItemFailed
+	t.items.Put(it)
+	s.emitItem(it)
+}
+
+// syntheticModel is the model of an assistant message claude wrote itself.
+const syntheticModel = "<synthetic>"
+
+// repeatsRefusal reports whether m is claude's synthetic message that only
+// repeats the error of a compaction of the turn that failed: the item of
+// the compaction tells it already.
+func (t *turn) repeatsRefusal(m apiMessage) bool {
+	if t.refused == "" || m.Model != syntheticModel || len(m.Content) == 0 {
+		return false
+	}
+	for _, b := range m.Content {
+		if b.Type != "text" || strings.TrimSpace(b.Text) != t.refused {
+			return false
+		}
+	}
+	return true
 }
 
 // setText sets the whole text of an agent or reasoning item, which
@@ -755,18 +801,22 @@ func (s *Session) endPlanCall(t *turn, c *planCall, r toolResult, structured jso
 // onStatus takes a compaction's system/status frames: "compacting" starts
 // the compaction item of the running turn, once however often claude
 // repeats it; the status after it ends the item as failed when its
-// compact_result says so, and as done otherwise, whether or not the
-// compact_boundary came first. A status null without a compact_result
-// while the item runs is a compaction claude skipped: the 2.1.336 bundle
-// sends it when a PreCompact hook blocks a reactive compaction, and when
-// an attempt started early gives no result. No boundary follows, so the
-// item ends declined, and a later "compacting" of the turn makes an item
-// of its own. It reports whether the frame was about a compaction; the
-// other statuses are left alone. mu is held.
+// compact_result says so. A compact_result "success" comes before the
+// compact_boundary (a system/init between them), so the item runs on
+// until the boundary ends it done with its trigger and size, and is done
+// without them only when the turn ends, or another compaction starts,
+// before its boundary came (endCompaction). A status null without a
+// compact_result while the item runs is a compaction claude skipped: the
+// 2.1.336 bundle sends it when a PreCompact hook blocks a reactive
+// compaction, and when an attempt started early gives no result. No
+// boundary follows, so the item ends declined, and a later "compacting"
+// of the turn makes an item of its own. It reports whether the frame was
+// about a compaction; the other statuses are left alone. mu is held.
 func (s *Session) onStatus(f statusFrame) bool {
 	switch {
 	case f.Status != nil && *f.Status == "compacting":
 		t := s.running()
+		s.endCompaction(t)
 		if it, ok := t.items.Get(t.compaction); !ok || it.State != harness.ItemRunning {
 			id := f.UUID
 			if id == "" {
@@ -783,16 +833,16 @@ func (s *Session) onStatus(f statusFrame) bool {
 		if t == nil || t.compaction == "" {
 			return true
 		}
-		it, _ := t.items.Get(t.compaction)
-		if f.CompactResult == "failed" {
-			// No boundary follows a compaction that failed.
-			t.compaction = ""
-			it.State, it.Err = harness.ItemFailed, f.CompactError
-		} else if it.State == harness.ItemRunning {
-			it.State = harness.ItemDone
-		} else {
+		if f.CompactResult != "failed" {
+			// Its boundary follows and ends it.
+			t.compacted = true
 			return true
 		}
+		// No boundary follows a compaction that failed.
+		it, _ := t.items.Get(t.compaction)
+		t.compaction, t.compacted = "", false
+		it.State, it.Err = harness.ItemFailed, f.CompactError
+		t.refused = strings.TrimSpace(f.CompactError)
 		t.items.Put(it)
 		s.emitItem(it)
 		return true
@@ -800,6 +850,9 @@ func (s *Session) onStatus(f statusFrame) bool {
 		t := s.cur
 		if t == nil || t.compaction == "" {
 			return false
+		}
+		if t.compacted {
+			return true // the compaction succeeded; its boundary is still to come
 		}
 		it, ok := t.items.Get(t.compaction)
 		if !ok || it.State != harness.ItemRunning {
@@ -826,7 +879,7 @@ func (s *Session) onCompactBoundary(f compactBoundaryFrame) {
 	if id == "" {
 		id = s.ids()
 	}
-	t.compaction = ""
+	t.compaction, t.compacted = "", false
 	it, ok := t.items.Get(id)
 	if !ok {
 		it = harness.Item{ID: id, Turn: t.id, Type: harness.ItemCompaction}
@@ -834,6 +887,23 @@ func (s *Session) onCompactBoundary(f compactBoundaryFrame) {
 	it.State = harness.ItemDone
 	it.Trigger = compactTrigger(f.CompactMetadata.Trigger)
 	it.Before = max(f.CompactMetadata.PreTokens, 0)
+	t.items.Put(it)
+	s.emitItem(it)
+}
+
+// endCompaction ends done the compaction item of t that succeeded but
+// whose compact_boundary has not come, so that it is not left running:
+// without the boundary it has no trigger or size. mu is held.
+func (s *Session) endCompaction(t *turn) {
+	if t.compaction == "" || !t.compacted {
+		return
+	}
+	it, ok := t.items.Get(t.compaction)
+	t.compaction, t.compacted = "", false
+	if !ok || it.State != harness.ItemRunning {
+		return
+	}
+	it.State = harness.ItemDone
 	t.items.Put(it)
 	s.emitItem(it)
 }
@@ -909,11 +979,18 @@ func (s *Session) onResult(r resultFrame) {
 		t = s.promote(i)
 	}
 	status, errText := turnStatus(r, t.interrupting)
+	// A /compact the user asked for that claude refused failed, though
+	// claude ends its turn as a success; a compaction that failed along
+	// the way of a prompt fails nothing.
+	if status == harness.TurnOK && t.refused != "" && s.asksCompact(t.ref) {
+		status, errText = harness.TurnFailed, t.refused
+	}
 	if status == harness.TurnOK {
 		for _, id := range slices.Sorted(maps.Keys(t.msgs)) {
 			s.finishMessage(t, id, "end_turn") // a stream that ended without a message_delta
 		}
 	}
+	s.endCompaction(t)
 	s.fold(t)
 	for _, it := range t.items.EndTurn() {
 		s.emitItem(it)
@@ -938,8 +1015,11 @@ func (s *Session) onResult(r resultFrame) {
 	s.pending = keep
 	// result.result of a turn that ended ok is claude's own text of its
 	// answer, the turn's final message (section 7 of the plan).
+	// The text of a turn whose compaction failed may be only the error,
+	// which the compaction item tells (refused), and, of a /compact, the
+	// turn's error.
 	final := ""
-	if status == harness.TurnOK {
+	if status == harness.TurnOK && (t.refused == "" || strings.TrimSpace(r.Result) != t.refused) {
 		final = harness.CutUTF8(r.Result, harness.TurnFinalMax)
 	}
 	s.emit(harness.Event{Usage: &usage})
@@ -950,6 +1030,20 @@ func (s *Session) onResult(r resultFrame) {
 	s.cur = nil
 	s.lastStatus = status
 	s.advance()
+}
+
+// asksCompact reports whether the pending message ref is the /compact
+// command. mu is held.
+func (s *Session) asksCompact(ref string) bool {
+	if ref == "" {
+		return false
+	}
+	i := slices.IndexFunc(s.pending, func(p pendingMsg) bool { return p.ref == ref })
+	if i < 0 {
+		return false
+	}
+	f := strings.Fields(s.pending[i].item.Text)
+	return len(f) > 0 && f[0] == "/compact"
 }
 
 // advance starts what comes after a turn. While written messages wait for

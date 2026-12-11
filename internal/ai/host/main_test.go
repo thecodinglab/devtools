@@ -80,8 +80,8 @@ const testMCPCommand = "/opt/devtools-test/bin/devtools"
 // server's command, arguments and tool timeout, and the names, never the
 // values, of its variables.
 const (
-	bareConfig     = `"config":{"features.default_mode_request_user_input":true}`
-	injectedConfig = `"config":{"features.default_mode_request_user_input":true,` +
+	bareConfig     = `"config":{"features.default_mode_request_user_input":true,"tools.update_plan.enabled":true}`
+	injectedConfig = `"config":{"features.default_mode_request_user_input":true,"tools.update_plan.enabled":true,` +
 		`"mcp_servers.devtools.command":"` + testMCPCommand + `","mcp_servers.devtools.args":["ai","mcp"],` +
 		`"mcp_servers.devtools.tool_timeout_sec":900,` +
 		`"mcp_servers.devtools.env_vars":["DEVTOOLS_AI_CONVERSATION","DEVTOOLS_AI_CRED","DEVTOOLS_AI_ENDPOINT","DEVTOOLS_AI_STATE"]}`

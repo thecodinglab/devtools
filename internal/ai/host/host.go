@@ -1279,6 +1279,10 @@ func (h *Host) fromLive(l *live, ev harness.Event) {
 
 // apply folds one event of the harness of l in and passes it on.
 func (h *Host) apply(l *live, ev harness.Event) {
+	if ev.Item != nil {
+		it := h.stampStarted(*ev.Item)
+		ev.Item = &it
+	}
 	h.st.Apply(ev)
 	if o := h.turns.apply(l.seg, ev); o != nil {
 		h.noteLastTurn(o) // written with the count of turns below
@@ -1435,6 +1439,24 @@ func (h *Host) logItem(l *live, it harness.Item) {
 	} else if err != nil {
 		h.logf("the item log of %s: %v", h.id, err)
 	}
+}
+
+// stampStarted gives a running item the time it started (Item.Started):
+// that of its snapshot before, or now when it is new or was not running.
+// An item that has ended carries none. A view that attaches while the item
+// runs, after a resume or from a parent's sidebar, counts its elapsed time
+// from it.
+func (h *Host) stampStarted(it harness.Item) harness.Item {
+	if it.State != harness.ItemRunning {
+		it.Started = time.Time{}
+		return it
+	}
+	if prev, ok := h.st.Find(it.ID); ok && prev.State == harness.ItemRunning && !prev.Started.IsZero() {
+		it.Started = prev.Started
+	} else if it.Started.IsZero() {
+		it.Started = h.now()
+	}
+	return it
 }
 
 // emit numbers ev and pushes it to every subscriber.

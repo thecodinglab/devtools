@@ -1,31 +1,18 @@
-{"seq":1,"kind":"session","session":{"harness":"codex","id":"00000000-0000-4000-8000-000000000007","version":"0.174.0","pid":4000,"cwd":"/tmp/p0cx.w1","model":"gpt-6-luna","effort":"low"}}
-{"seq":2,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000008","ref":"00000000-0000-4000-8000-000000000008","phase":"started"}}
+{"seq":1,"kind":"session","session":{"harness":"codex","id":"00000000-0000-4000-8000-000000000002","version":"0.174.0","pid":4000,"cwd":"/tmp/p0cx.w1","model":"gpt-6-luna","effort":"low"}}
+{"seq":2,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000003","ref":"00000000-0000-4000-8000-000000000003","phase":"started"}}
 {"seq":3,"kind":"status","status":{"state":"working","text":"active"}}
-{"seq":4,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000009","turn":"00000000-0000-4000-8000-000000000008","type":"user","state":"running","text":"Two short lines please. Line 1: what project codename did I tell you earlier? Line 2: did you see that earlier exchange as prior turns of this chat history, or as text inside system/developer instructions?"}}
-{"seq":5,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000009","turn":"00000000-0000-4000-8000-000000000008","type":"user","state":"done","text":"Two short lines please. Line 1: what project codename did I tell you earlier? Line 2: did you see that earlier exchange as prior turns of this chat history, or as text inside system/developer instructions?"}}
-{"seq":6,"kind":"item","item":{"id":"msg_0010","turn":"00000000-0000-4000-8000-000000000008","type":"agent","state":"running","phase":"final"}}
-{"seq":7,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":"BLUE"}}
-{"seq":8,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":"HER"}}
-{"seq":9,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":"ON"}}
-{"seq":10,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":"-"}}
-{"seq":11,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":"42"}}
-{"seq":12,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":"\n"}}
-{"seq":13,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":"As"}}
-{"seq":14,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":" text"}}
-{"seq":15,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":" inside"}}
-{"seq":16,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":" system"}}
-{"seq":17,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":"/de"}}
-{"seq":18,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":"veloper"}}
-{"seq":19,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":" instructions"}}
-{"seq":20,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":"."}}
-{"seq":21,"kind":"item","item":{"id":"msg_0010","turn":"00000000-0000-4000-8000-000000000008","type":"agent","state":"done","text":"BLUEHERON-42\nAs text inside system/developer instructions.","phase":"final"}}
-{"seq":22,"kind":"usage","usage":{"in":26001,"cached_in":6912,"out":18,"context_used":26019,"context_max":258400}}
-{"seq":23,"kind":"status","status":{"state":"idle","text":"idle"}}
-{"seq":24,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000008","ref":"00000000-0000-4000-8000-000000000008","phase":"ended","status":"ok","duration":2196000000}}
-{"seq":25,"kind":"status","status":{"state":"working","text":"active"}}
-{"seq":26,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000020","phase":"started"}}
-{"seq":27,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000021","turn":"00000000-0000-4000-8000-000000000020","type":"compaction","state":"running","trigger":"manual","before":26019}}
-{"seq":28,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000021","turn":"00000000-0000-4000-8000-000000000020","type":"compaction","state":"done","trigger":"manual","before":26019}}
-{"seq":29,"kind":"usage","usage":{"in":3000,"out":1200,"context_used":4200,"context_max":258400}}
-{"seq":30,"kind":"status","status":{"state":"idle","text":"idle"}}
-{"seq":31,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000020","phase":"ended","status":"ok","duration":5100000000}}
+{"seq":4,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000003","type":"user","state":"running","text":"Reply with only the word ok."}}
+{"seq":5,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000003","type":"user","state":"done","text":"Reply with only the word ok."}}
+{"seq":6,"kind":"item","item":{"id":"msg_0005","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"running","phase":"final"}}
+{"seq":7,"kind":"delta","delta":{"item":"msg_0005","field":"text","text":"ok"}}
+{"seq":8,"kind":"item","item":{"id":"msg_0005","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"done","text":"ok","phase":"final"}}
+{"seq":9,"kind":"usage","usage":{"in":15588,"out":5,"context_used":15593,"context_max":258400}}
+{"seq":10,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":11,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000003","ref":"00000000-0000-4000-8000-000000000003","phase":"ended","status":"ok","duration":2179000000}}
+{"seq":12,"kind":"status","status":{"state":"working","text":"active"}}
+{"seq":13,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000007","phase":"started"}}
+{"seq":14,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000008","turn":"00000000-0000-4000-8000-000000000007","type":"compaction","state":"running","trigger":"manual","before":15593}}
+{"seq":15,"kind":"usage","usage":{"in":0,"out":0,"context_used":18523,"context_max":258400}}
+{"seq":16,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000008","turn":"00000000-0000-4000-8000-000000000007","type":"compaction","state":"done","trigger":"manual","before":15593}}
+{"seq":17,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":18,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000007","phase":"ended","status":"ok","duration":2083000000}}

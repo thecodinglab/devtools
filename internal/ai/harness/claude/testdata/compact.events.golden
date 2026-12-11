@@ -1,8 +1,24 @@
-{"seq":1,"kind":"session","session":{"harness":"claude","version":"2.1.336","pid":4000,"cwd":"/tmp/p0claude-w1","commands":[{"name":"clear","description":"Start a new session with empty context; loops carry over, and the old one stays in /resume","args":"[name]"},{"name":"compact","description":"Free up context by summarizing the conversation so far","args":"<optional custom summarization instructions>"},{"name":"model","description":"Set the AI model for Claude Code","args":"<model>"}]}}
+{"seq":1,"kind":"session","session":{"harness":"claude","version":"2.1.336","pid":4000,"cwd":"/tmp/live-w1","commands":[{"name":"clear","description":"Start a new session with empty context; loops carry over, and the old one stays in /resume","args":"[name]"},{"name":"compact","description":"Free up context by summarizing the conversation so far","args":"<optional custom summarization instructions>"},{"name":"model","description":"Set the AI model for Claude Code","args":"<model>"}]}}
 {"seq":2,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001001","ref":"00000000-0000-4000-8000-000000001001","phase":"started"}}
-{"seq":3,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000001001","turn":"00000000-0000-4000-8000-000000001001","type":"user","state":"done","text":"/compact"}}
-{"seq":4,"kind":"session","session":{"harness":"claude","id":"00000000-0000-4000-8000-000000000004","version":"2.1.336","pid":4000,"cwd":"/private/tmp/p0claude-w1","model":"claude-haiku-5-5","commands":[{"name":"clear","description":"Start a new session with empty context; loops carry over, and the old one stays in /resume","args":"[name]"},{"name":"compact","description":"Free up context by summarizing the conversation so far","args":"<optional custom summarization instructions>"},{"name":"model","description":"Set the AI model for Claude Code","args":"<model>"}]}}
-{"seq":5,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000020","turn":"00000000-0000-4000-8000-000000001001","type":"compaction","state":"running"}}
-{"seq":6,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000020","turn":"00000000-0000-4000-8000-000000001001","type":"compaction","state":"done","trigger":"manual","before":52340}}
-{"seq":7,"kind":"usage","usage":{"in":26571,"out":4,"context_max":1000000,"cost_usd":0.003323325}}
-{"seq":8,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001001","ref":"00000000-0000-4000-8000-000000001001","phase":"ended","status":"ok","duration":1026000000}}
+{"seq":3,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000001001","turn":"00000000-0000-4000-8000-000000001001","type":"user","state":"done","text":"Reply with exactly the word pong and nothing else."}}
+{"seq":4,"kind":"session","session":{"harness":"claude","id":"00000000-0000-4000-8000-000000000003","version":"2.1.336","pid":4000,"cwd":"/private/tmp/live-w1","model":"claude-haiku-5-5","commands":[{"name":"clear","description":"Start a new session with empty context; loops carry over, and the old one stays in /resume","args":"[name]"},{"name":"compact","description":"Free up context by summarizing the conversation so far","args":"<optional custom summarization instructions>"},{"name":"model","description":"Set the AI model for Claude Code","args":"<model>"}]}}
+{"seq":5,"kind":"item","item":{"id":"msg_0001","turn":"00000000-0000-4000-8000-000000001001","type":"agent","state":"running"}}
+{"seq":6,"kind":"delta","delta":{"item":"msg_0001","field":"text","text":"pong"}}
+{"seq":7,"kind":"item","item":{"id":"msg_0001","turn":"00000000-0000-4000-8000-000000001001","type":"agent","state":"running","text":"pong"}}
+{"seq":8,"kind":"item","item":{"id":"msg_0001","turn":"00000000-0000-4000-8000-000000001001","type":"agent","state":"done","text":"pong","phase":"final"}}
+{"seq":9,"kind":"usage","usage":{"in":21286,"cached_in":15289,"out":4,"context_used":21290,"context_max":1000000,"cost_usd":0.000904465}}
+{"seq":10,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001001","ref":"00000000-0000-4000-8000-000000001001","phase":"ended","status":"ok","duration":1121000000,"final":"pong"}}
+{"seq":11,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001002","ref":"00000000-0000-4000-8000-000000001002","phase":"started"}}
+{"seq":12,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000001002","turn":"00000000-0000-4000-8000-000000001002","type":"user","state":"done","text":"/compact"}}
+{"seq":13,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000022","turn":"00000000-0000-4000-8000-000000001002","type":"compaction","state":"running"}}
+{"seq":14,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000022","turn":"00000000-0000-4000-8000-000000001002","type":"compaction","state":"done","trigger":"manual","before":21290}}
+{"seq":15,"kind":"usage","usage":{"in":23541,"out":1367,"reasoning_out":192,"context_used":21290,"context_max":1000000,"cost_usd":0.005391300000000001}}
+{"seq":16,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001002","ref":"00000000-0000-4000-8000-000000001002","phase":"ended","status":"ok","duration":6255000000}}
+{"seq":17,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001003","ref":"00000000-0000-4000-8000-000000001003","phase":"started"}}
+{"seq":18,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000001003","turn":"00000000-0000-4000-8000-000000001003","type":"user","state":"done","text":"Reply with exactly the word ping and nothing else."}}
+{"seq":19,"kind":"item","item":{"id":"msg_0002","turn":"00000000-0000-4000-8000-000000001003","type":"agent","state":"running"}}
+{"seq":20,"kind":"delta","delta":{"item":"msg_0002","field":"text","text":"ping"}}
+{"seq":21,"kind":"item","item":{"id":"msg_0002","turn":"00000000-0000-4000-8000-000000001003","type":"agent","state":"running","text":"ping"}}
+{"seq":22,"kind":"item","item":{"id":"msg_0002","turn":"00000000-0000-4000-8000-000000001003","type":"agent","state":"done","text":"ping","phase":"final"}}
+{"seq":23,"kind":"usage","usage":{"in":22178,"cached_in":15289,"out":4,"context_used":22182,"context_max":1000000,"cost_usd":0.001015965}}
+{"seq":24,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000001003","ref":"00000000-0000-4000-8000-000000001003","phase":"ended","status":"ok","duration":984000000,"final":"ping"}}

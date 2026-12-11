@@ -18,7 +18,8 @@ import (
 )
 
 // The scenarios in testdata/*.ndjson are cut from the P0 recordings in
-// testdata/p0; each file's header says from where and what was changed.
+// testdata/p0, recorded live later, or, where no recording exists yet,
+// built by hand; each file's header says which, and what was changed.
 // A scenario is played to a session as the user would drive it: every >
 // line the transcript expects from the client is produced by the Session
 // call that writes it (a user message by Send, an interrupt by Interrupt,
@@ -81,6 +82,11 @@ func playScenarioCalls(t *testing.T, path string) ([]harness.Event, [][]string) 
 	s := hs.(*Session)
 	if carried != nil {
 		checkCarried(t, o, tr.Argv, r.Last().Argv())
+	}
+	// Every recording was played to a claude that offered the checklist
+	// tools only because the driver asked for them.
+	if env := r.Last().Env(); !slices.Contains(env, "CLAUDE_CODE_ENABLE_TODO_TOOLS=true") && os.Getenv("CLAUDE_CODE_ENABLE_TODO_TOOLS") == "" {
+		t.Errorf("%s: claude starts without CLAUDE_CODE_ENABLE_TODO_TOOLS=true", path)
 	}
 	// The catch-up block the driver puts before the first message: the
 	// Send of that message takes the text after it.
@@ -154,9 +160,8 @@ func settle(t *testing.T, s *Session, tr *aitest.Transcript, n int) {
 
 // act makes the Session call that writes the client line l. A user
 // message that starts with the catch-up block is sent as the text after it.
-// A set_model whose next client line is a set_max_thinking_tokens is one
-// SetModel with the effort whose budget that line sends, which writes
-// both. The paths of a Complete are returned, with ok set.
+// A set_model whose next client line is an apply_flag_settings of an
+// effortLevel is one SetModel with that effort, which writes both. The paths of a Complete are returned, with ok set.
 func act(t *testing.T, ctx context.Context, s *Session, tr *aitest.Transcript, l aitest.Line, block string) (paths []string, ok bool) {
 	t.Helper()
 	var f struct {
@@ -201,7 +206,7 @@ func act(t *testing.T, ctx context.Context, s *Session, tr *aitest.Transcript, l
 			effort = effortOf(t, next.Text)
 		}
 		err = s.SetModel(ctx, f.Request.Model, effort)
-	case f.Type == "control_request" && f.Request.Subtype == "set_max_thinking_tokens":
+	case f.Type == "control_request" && f.Request.Subtype == "apply_flag_settings" && effortOf(t, l.Text) != "":
 		err = s.SetModel(ctx, "", effortOf(t, l.Text))
 	case f.Type == "control_request" && f.Request.Subtype == "file_suggestions":
 		paths, err = s.Complete(ctx, f.Request.Query)
@@ -221,26 +226,22 @@ func act(t *testing.T, ctx context.Context, s *Session, tr *aitest.Transcript, l
 	return paths, ok
 }
 
-// effortOf returns the effort whose budget a set_max_thinking_tokens line
-// sends, "" for a line that is not one.
+// effortOf returns the effortLevel an apply_flag_settings line sends, ""
+// for a line that is not one.
 func effortOf(t *testing.T, line string) string {
 	t.Helper()
 	var f struct {
 		Request struct {
-			Subtype string `json:"subtype"`
-			Tokens  int    `json:"max_thinking_tokens"`
+			Subtype  string `json:"subtype"`
+			Settings struct {
+				EffortLevel string `json:"effortLevel"`
+			} `json:"settings"`
 		} `json:"request"`
 	}
-	if json.Unmarshal([]byte(line), &f) != nil || f.Request.Subtype != "set_max_thinking_tokens" {
+	if json.Unmarshal([]byte(line), &f) != nil || f.Request.Subtype != "apply_flag_settings" {
 		return ""
 	}
-	for effort, n := range thinkingTokens {
-		if n == f.Request.Tokens {
-			return effort
-		}
-	}
-	t.Fatalf("no effort has the budget %d", f.Request.Tokens)
-	return ""
+	return f.Request.Settings.EffortLevel
 }
 
 // userText returns the text of a user message line.
@@ -456,24 +457,30 @@ func TestClaudeCompletesFilesWithFileSuggestions(t *testing.T) {
 	}
 }
 
-func TestClaudeSetModelWithAnEffortAlsoSetsTheThinkingTokens(t *testing.T) {
-	// The transcript expects set_model, then set_max_thinking_tokens with
-	// the budget of high, each after the answer to the one before.
+func TestClaudeSetModelWithAnEffortAppliesTheEffortLevel(t *testing.T) {
+	// The live recording expects set_model sonnet, then apply_flag_settings
+	// with the effortLevel low, each after the answer to the one before,
+	// and later apply_flag_settings high alone: set_max_thinking_tokens,
+	// which the driver once sent, leaves claude's applied effort as it was.
+	// set_model's answer names the id claude resolved the alias to, so the
+	// session's model is that id from the answer on, not the alias until
+	// the next system/init.
 	evs := playScenario(t, filepath.Join("testdata", "set-model-effort.ndjson"))
-	var infos []harness.SessionInfo
+	var got [][2]string
 	for _, ev := range evs {
 		if ev.Session != nil {
-			infos = append(infos, *ev.Session)
+			got = append(got, [2]string{ev.Session.Model, ev.Session.Effort})
 		}
 	}
-	if len(infos) != 3 {
-		t.Fatalf("%d Session events, want the start's, the model's and the effort's", len(infos))
+	want := [][2]string{
+		{"", ""},                      // the start, whose options name no model
+		{"claude-haiku-5-5", ""},      // the first turn's system/init
+		{"claude-sonnet-5-5", ""},     // set_model sonnet
+		{"claude-sonnet-5-5", "low"},  // apply_flag_settings low
+		{"claude-sonnet-5-5", "high"}, // apply_flag_settings high
 	}
-	if m := infos[1]; m.Model != "sonnet" || m.Effort != "" {
-		t.Errorf("after set_model: %+v", m)
-	}
-	if e := infos[2]; e.Model != "sonnet" || e.Effort != "high" {
-		t.Errorf("after set_max_thinking_tokens: %+v", e)
+	if !slices.Equal(got, want) {
+		t.Fatalf("the Session events are (model, effort)\n %q\nwant\n %q", got, want)
 	}
 }
 
@@ -511,6 +518,37 @@ func TestARetryOfEitherHarnessBecomesARetryNotice(t *testing.T) {
 	}
 	if end == nil || end.Status != harness.TurnOK {
 		t.Errorf("the turn ended %+v", end)
+	}
+}
+
+// TestAnAPIErrorFailsTheTurnAndItsExitIsNoCrash plays a live recording:
+// claude retries a 529 until its retries run out, ends the turn with
+// result{is_error: true, subtype: success, terminal_reason: api_error},
+// and exits with code 1 on stdin EOF. The turn fails with claude's error
+// text, and that exit is no crash: no exited notice follows. The agent
+// item of the synthetic message with the error ends failed as the turn
+// does, not interrupted, and is no final answer.
+func TestAnAPIErrorFailsTheTurnAndItsExitIsNoCrash(t *testing.T) {
+	evs := playScenario(t, filepath.Join("testdata", "api-error.ndjson"))
+	aitest.AssertEvents(t, filepath.Join("testdata", "api-error.events.golden"), evs)
+	if n := noticeOf(evs, NoticeExited); n != nil {
+		t.Errorf("the exit after an API error is reported: %+v", n)
+	}
+	i := slices.IndexFunc(evs, endedTurn)
+	if i < 0 || evs[i].Turn.Status != harness.TurnFailed || evs[i].Turn.Exited || !strings.HasPrefix(evs[i].Turn.Err, "API Error: 529") {
+		t.Errorf("the turn did not fail with the API error: %s", eventsText(evs))
+	}
+	var agent []harness.Item
+	for _, ev := range evs {
+		if ev.Item != nil && ev.Item.Type == harness.ItemAgent {
+			agent = append(agent, *ev.Item)
+		}
+	}
+	if len(agent) == 0 {
+		t.Fatalf("no agent item: %s", eventsText(evs))
+	}
+	if last := agent[len(agent)-1]; last.State != harness.ItemFailed || last.Phase != "" || !strings.HasPrefix(last.Text, "API Error: 529") {
+		t.Errorf("the API error's agent item ended %+v, want failed with the error and no phase", last)
 	}
 }
 

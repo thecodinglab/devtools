@@ -50,7 +50,8 @@ claude -p --input-format stream-json --output-format stream-json --verbose \
   - `initialize`, which returns commands, models, capabilities, the version and the pid.
   - `interrupt`.
   - `set_model`.
-  - `set_max_thinking_tokens` `{max_thinking_tokens: integer or null, thinking_display?}`, answered with a success without a body (recorded after P0).
+  - `set_max_thinking_tokens` `{max_thinking_tokens: integer or null, thinking_display?}`, answered with a success without a body (recorded after P0). It leaves the effort as it was (`get_settings` `applied.effort`), so the driver does not use it.
+  - `apply_flag_settings` `{settings: {effortLevel}}`, answered with a success without a body; `get_settings` then reports the level as `applied.effort`. A level claude does not know is answered with a success too and changes nothing (recorded after P0).
   - `get_context_usage`.
   - `file_suggestions` `{query}`, answered with `{suggestions: [{path}], cwd?}`: paths relative to `cwd` (claude's spelling, `/private/tmp` for `/tmp`) or absolute, a directory ending in `/`, best first; empty while the file index is built (recorded after P0, without a model turn).
 - The harness can send:
@@ -384,9 +385,9 @@ type Session interface {
 
 ### Permissions
 
-There are no modes for now (section 11). Every start passes the harness's widest setting explicitly:
+There are no modes for now (section 11). Every start, and for Codex every turn, passes the harness's widest setting explicitly:
 - Claude: `--permission-mode bypassPermissions`.
-- Codex: `approvalPolicy: never` and `sandbox: danger-full-access`, on `thread/start` and on every `turn/start`.
+- Codex: `approvalPolicy: never` on `thread/start` and on every `turn/start`, and the sandbox `dangerFullAccess` on every `turn/start`. `thread/start` passes `sandbox: read-only`: with `danger-full-access` or `workspace-write`, Codex 0.174.0 writes the directory's repository into the user's `~/.codex/config.toml` as a trusted project, for good (found by a live test after P6). The first `turn/start` sets the thread to `dangerFullAccess`; `thread/resume` and `thread/fork` pass `danger-full-access` and write nothing. So devtools makes no trust decision for the user: Codex loads a project's own `.codex` config, hooks and exec policies only if the user trusts the project in Codex. A review started before the first turn runs read-only.
 
 Passing it explicitly means a change in the user's own harness defaults changes nothing. Modes can be added later as one more field in `Options`, without changing the shape of anything else.
 
@@ -456,8 +457,8 @@ Passing it explicitly means a change in the user's own harness defaults changes 
   - `mcp__*` becomes mcp. An MCP error comes as a plain string.
 - **Questions:** AskUserQuestion is answered as `allow` with `updatedInput: {questions, answers}`, where `answers` maps each question's text to the chosen label (verified).
 - **Interrupt:** the turn ends with a synthetic user frame `[Request interrupted by user]` and `result{subtype: error_during_execution}`. The exit code that follows on EOF is then 1, which is not a crash.
-- **Turn end:** `result` gives Turn and Usage, including cost.
-- **Effort:** `--effort <level>` on the command line at the start. Later, `SetModel` sends `set_model` and, once claude has taken it, `set_max_thinking_tokens` with the budget the driver's one table gives the effort (low 4,000, medium 10,000, high 31,999, xhigh 48,000, max 63,999 tokens; provisional). Each answer is a Session event.
+- **Turn end:** `result` gives Turn and Usage, including cost. An API error that outlasts the retries, or a missing credential, ends the turn with a synthetic assistant message and `result{is_error: true, subtype: success, terminal_reason: api_error}`; the turn fails, and the exit code 1 that follows on EOF is not a crash either.
+- **Effort:** `--effort <level>` on the command line at the start. Later, `SetModel` sends `set_model` and, once claude has taken it, `apply_flag_settings{settings: {effortLevel}}`. The driver refuses a level that is not one of low, medium, high, xhigh and max before claude sees it, at the start as in `SetModel`. Each answer is a Session event.
 - **`@` completion:** `file_suggestions{query}`. The paths come back relative to the session's cwd; those outside it are dropped.
 - **Retries:** `system/api_retry` becomes a warning Notice of code `retry` with the attempt and `max_retries`.
 - **Delivery** (verified):
@@ -475,6 +476,7 @@ Passing it explicitly means a change in the user's own harness defaults changes 
   - The answer maps each question `id` to `{answers: [label or free text]}`.
   - A question with `isBlocking: false` is shown the same way and does not stop the turn.
   - A question closes on `serverRequest/resolved`; it has no item of its own.
+- **Plan:** `turn/plan/updated` becomes the turn's plan item. Codex 0.174.0 offers the model its `update_plan` tool only with the dotted key `"tools.update_plan.enabled": true`, so `thread/start`, `thread/resume` and `thread/fork` always send it (verified live: without it the model reports the tool unavailable and no plan comes).
 - **Notifications to ignore:** `turn/moderationMetadata`, `account/rateLimits/updated`, `account/updated`, `thread/readState/changed`, `remoteControl/status/changed` and others are counted like unknown frames.
 
 ### Tests and protocol drift
@@ -488,12 +490,12 @@ Passing it explicitly means a change in the user's own harness defaults changes 
   - `fake-claude` and `fake-codex` are testkit helpers in the test-only package `internal/ai/aitest`.
   - Tests link them onto PATH under the real names.
   - A fake replays a transcript and fails on any `>` line it does not expect.
-  - The requests a view makes at any time are answered out of band where the transcript expects another line: `file_suggestions`, `set_model` and `set_max_thinking_tokens` by `fake-claude`, `fuzzyFileSearch` by `fake-codex`, with the paths of `DEVTOOLS_AI_FAKE_FILES`. `fake-codex` fails a search of any root but its working directory.
+  - The requests a view makes at any time are answered out of band where the transcript expects another line: `file_suggestions`, `set_model` and `apply_flag_settings` by `fake-claude`, `fuzzyFileSearch` by `fake-codex`, with the paths of `DEVTOOLS_AI_FAKE_FILES`. `fake-codex` fails a search of any root but its working directory.
 - **Codex schema:**
   - The part of the schema we use is committed under `codex/testdata/schema/0.174.0/`.
   - A conformance test checks the Go structs against it.
   - `devtools ai harnesses --check` reports drift from the installed Codex.
-- **Codex config keys:** Codex silently ignores unknown config keys (verified). A test therefore checks every dotted key we send against a list marked "Seen with Codex 0.174.0": `mcp_servers.<name>.command`, `.args`, `.tool_timeout_sec`, `.env_vars`, and `features.default_mode_request_user_input`.
+- **Codex config keys:** Codex silently ignores unknown config keys (verified). A test therefore checks every dotted key we send against a list marked "Seen with Codex 0.174.0": `mcp_servers.<name>.command`, `.args`, `.tool_timeout_sec`, `.env_vars`, `features.default_mode_request_user_input`, and `tools.update_plan.enabled`.
 
 ## 5. Conversations, switching harness, and the index
 
@@ -548,7 +550,8 @@ The index lives in `internal/ai/index`.
   - Single records can be larger than a window (100 KB and more, verified), so a cut line at either edge of a window is dropped, and record types other than the conversation and its titles (`api-request*`, `attachment`, `queue-operation`, `cost-state` and the like) are skipped without decoding.
   - It extracts the title (SDK order), `cwd`, `gitBranch` and mtime.
   - Results are cached by path, size and mtime.
-  - A second, bounded pass searches the full text: at most 8 MiB per file, 300 MB in total, 2 s.
+  - A second, bounded pass searches the full text of the sessions in the scope, newest first, so that the bounds and the cuts it reports are those of the scope: at most 8 MiB per file, 300 MB in total, 2 s.
+  - The 2 s include the light parse that tells a session's cwd. The project directories Claude names after the scope's directories are listed first; the others only for half of the time then left, and the files that leaves unlisted are reported as a cut of their own, since they may hold a session of the scope whose cwd changed.
 - **Codex:**
   - Listing and search use `thread/list` and `thread/search`, through a short-lived `codex app-server` or the host's own.
   - Codex's sqlite files are never read.

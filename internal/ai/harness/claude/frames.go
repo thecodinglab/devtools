@@ -80,8 +80,11 @@ type streamDelta struct {
 }
 
 // apiMessage is the message of an assistant frame or of message_start.
+// Model is "<synthetic>" (syntheticModel) for a message claude wrote
+// itself, without a model call.
 type apiMessage struct {
 	ID      string         `json:"id"`
+	Model   string         `json:"model"`
 	Content []contentBlock `json:"content"`
 	Usage   *apiUsage      `json:"usage"`
 }
@@ -113,8 +116,12 @@ func (u apiUsage) context() int64 {
 }
 
 // assistantFrame carries one finished content block of a message.
+// IsAPIError marks the synthetic message (model <synthetic>, never
+// streamed) claude writes with the error of a request that failed, such
+// as a 529 after its retries ran out.
 type assistantFrame struct {
-	Message apiMessage `json:"message"`
+	Message    apiMessage `json:"message"`
+	IsAPIError bool       `json:"is_api_error_message"`
 }
 
 // userFrame is a user message as claude writes it: the echo of one of the
@@ -260,9 +267,9 @@ func (f apiRetryFrame) text() string {
 // Status is "requesting", "compacting" or null; the driver reads only the
 // compaction: "compacting" comes when one starts, and again every 30 s
 // while it runs, and the status after it carries CompactResult, "success"
-// or "failed", with CompactError on a failure. The shape is the SDK schema
-// of the 2.1.336 bundle; no compaction was recorded in P0, so it is
-// provisional.
+// or "failed", with CompactError on a failure. A success comes before
+// the system/init and the compact_boundary that follow it (recorded live
+// with 2.1.336, testdata/compact.ndjson).
 type statusFrame struct {
 	UUID          string  `json:"uuid"`
 	Status        *string `json:"status"`
@@ -301,13 +308,14 @@ type todoInput struct {
 
 // taskInput is the input of TaskCreate and TaskUpdate, the task tools
 // that claude 2.1.336 offers instead of TodoWrite unless
-// CLAUDE_CODE_ENABLE_TASKS is false. TaskCreate{subject, description,
+// CLAUDE_CODE_ENABLE_TASKS is false, and to a current model only with
+// CLAUDE_CODE_ENABLE_TODO_TOOLS true (Env). TaskCreate{subject, description,
 // activeForm, metadata} adds one task, pending, whose id only its result
 // gives; TaskUpdate{taskId, subject, description, activeForm, status,
 // owner, addBlocks, addBlockedBy, metadata} changes one, and its status
 // "deleted" removes it. The driver reads the fields a checklist shows. The
-// shapes are the tools' schemas in the 2.1.336 bundle; P0 recorded no
-// task tool, so they are provisional.
+// shapes are the tools' schemas in the 2.1.336 bundle, as
+// testdata/task-tools.ndjson recorded them.
 type taskInput struct {
 	Subject    *string `json:"subject"`
 	ActiveForm *string `json:"activeForm"`
@@ -319,7 +327,7 @@ type taskInput struct {
 // description}}, and of TaskUpdate, {success, taskId, updatedFields,
 // error, statusChange}. A TaskUpdate claude could not apply (no such
 // task, a TaskCompleted hook that blocked it) is no error result: its
-// success is false, and its text is the error. Provisional, as taskInput.
+// success is false, and its text is the error.
 type taskResult struct {
 	Task *struct {
 		ID string `json:"id"`

@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"devtools/internal/ai/aitest"
 	"devtools/internal/ai/harness"
 )
 
@@ -302,6 +304,75 @@ func TestAHeldMessageCodexRefusesIsDroppedWithANoticeThatNamesIt(t *testing.T) {
 	}
 	if slices.ContainsFunc(evs, func(ev harness.Event) bool { return ev.Turn != nil && ev.Turn.Ref == two }) {
 		t.Fatalf("a turn carries the ref of the refused message: %s", eventsText(evs))
+	}
+}
+
+func TestARecordedSteerJoinsTheRunningTurnAsAUserItem(t *testing.T) {
+	path := filepath.Join("testdata", "steer.ndjson")
+	// Codex 0.174.0 answers turn/steer with the running turn's id, the
+	// one its expectedTurnId named.
+	tr, err := aitest.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var steer *rpcMessage
+	answered := 0
+	for _, l := range tr.Lines {
+		var f rpcMessage
+		if json.Unmarshal([]byte(l.Text), &f) != nil {
+			continue
+		}
+		switch {
+		case l.Kind == aitest.Client && f.Method == methodTurnSteer:
+			steer = &f
+		case l.Kind == aitest.Harness && steer != nil && string(f.ID) == string(steer.ID):
+			var p struct {
+				ExpectedTurnID string `json:"expectedTurnId"`
+			}
+			var r struct {
+				TurnID string `json:"turnId"`
+			}
+			if json.Unmarshal(steer.Params, &p) != nil || json.Unmarshal(f.Result, &r) != nil || r.TurnID == "" || r.TurnID != p.ExpectedTurnID {
+				t.Fatalf("line %d answers the turn/steer with %s, want the turn it named", l.N, l.Text)
+			}
+			steer, answered = nil, answered+1
+		}
+	}
+	if answered != 1 {
+		t.Fatalf("the recording answers %d turn/steer, want 1", answered)
+	}
+
+	// The steered text is a second user item of the one turn, done before
+	// the command it was sent during, and the turn ends once.
+	evs := playScenario(t, path)
+	const turn = "00000000-0000-4000-8000-000000000003"
+	var turns []harness.Turn
+	for _, ev := range evs {
+		if ev.Turn != nil {
+			turns = append(turns, *ev.Turn)
+		}
+	}
+	if len(turns) != 2 || turns[0].ID != turn || turns[1].ID != turn || turns[1].Phase != harness.TurnEnded || turns[1].Status != harness.TurnOK {
+		t.Fatalf("the turns of the steered scenario: %+v", turns)
+	}
+	var steered, command int
+	for i, ev := range evs {
+		it := ev.Item
+		if it == nil || it.State != harness.ItemDone {
+			continue
+		}
+		switch {
+		case it.Type == harness.ItemUser && it.Text == "After the output, add the word steered on the same line.":
+			if it.Turn != turn {
+				t.Fatalf("the steered message joined the turn %q", it.Turn)
+			}
+			steered = i
+		case it.Type == harness.ItemCommand:
+			command = i
+		}
+	}
+	if steered == 0 || command == 0 || steered > command {
+		t.Fatalf("the steered message is event %d, the command's end %d: %s", steered, command, eventsText(evs))
 	}
 }
 
@@ -667,6 +738,7 @@ func TestTheNumbersOfARetryComeFromCodexsReconnectingMessage(t *testing.T) {
 		{"Reconnecting... 1/5", 1, 5},
 		{"Reconnecting... 12/20 (stream disconnected)", 12, 20},
 		{"Reconnecting...2/5", 2, 5},
+		{"Reconnecting... waiting for network", 0, 0},
 		{"Reconnecting... 0/5", 0, 0},
 		{"Reconnecting... 3/", 0, 0},
 		{"Reconnecting... a/5", 0, 0},

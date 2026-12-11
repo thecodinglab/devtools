@@ -6,9 +6,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"devtools/internal/ai/aitest"
 	"devtools/internal/ai/harness"
 )
 
@@ -111,23 +113,23 @@ func TestTurnPlanUpdatedBecomesAPlanItemWithSteps(t *testing.T) {
 	if len(plans) != 3 {
 		t.Fatalf("the plan's snapshots: %+v, want two updates and the end", plans)
 	}
-	const turn = "00000000-0000-4000-8000-000000000008"
+	const turn = "00000000-0000-4000-8000-000000000003"
 	for _, p := range plans {
 		if p.ID != planID(turn) || p.Turn != turn {
 			t.Fatalf("a plan snapshot of another id or turn: %+v", p)
 		}
 	}
 	want := []harness.Step{
-		{Text: "Read the lexer", Status: harness.StepInProgress},
-		{Text: "Fix the tab handling", Status: harness.StepPending},
-		{Text: "Run the tests", Status: harness.StepPending},
+		{Text: "Pick a word", Status: harness.StepInProgress},
+		{Text: "Reply with it", Status: harness.StepPending},
 	}
-	if p := plans[0]; p.State != harness.ItemRunning || p.Text != "Read the lexer first, then fix how it takes tabs." || !reflect.DeepEqual(p.Steps, want) {
+	// Codex 0.174.0 sent both updates without an explanation.
+	if p := plans[0]; p.State != harness.ItemRunning || p.Text != "" || !reflect.DeepEqual(p.Steps, want) {
 		t.Fatalf("the first update: %+v", p)
 	}
 	want[0].Status, want[1].Status = harness.StepCompleted, harness.StepInProgress
 	if p := plans[1]; p.State != harness.ItemRunning || p.Text != "" || !reflect.DeepEqual(p.Steps, want) {
-		t.Fatalf("the second update, without an explanation: %+v", p)
+		t.Fatalf("the second update: %+v", p)
 	}
 	// The plan ends with its turn, which ended well.
 	if p := plans[2]; p.State != harness.ItemDone || !reflect.DeepEqual(p.Steps, want) {
@@ -138,11 +140,11 @@ func TestTurnPlanUpdatedBecomesAPlanItemWithSteps(t *testing.T) {
 		s, _ := startWire(t, testDriver(), harness.Options{Cwd: "/w"})
 		s.start("plan", turnOne)
 		s.w.frame(turnStarted(turnOne),
-			`{"method":"turn/plan/updated","params":{"threadId":"`+threadID+`","turnId":"`+turnOne+`","explanation":null,"plan":[{"step":"Read","status":"inProgress"},{"step":"Write","status":"later"}]}}`,
+			`{"method":"turn/plan/updated","params":{"threadId":"`+threadID+`","turnId":"`+turnOne+`","explanation":"Read first.","plan":[{"step":"Read","status":"inProgress"},{"step":"Write","status":"later"}]}}`,
 			turnCompletedNote(turnOne, "interrupted"))
 		evs := s.until("the end of the turn", endedTurn)
 		plans := itemsOf(evs, harness.ItemPlan)
-		if len(plans) != 2 || plans[1].State != harness.ItemInterrupted || plans[1].Steps[1].Status != harness.StepPending {
+		if len(plans) != 2 || plans[0].Text != "Read first." || plans[1].State != harness.ItemInterrupted || plans[1].Steps[1].Status != harness.StepPending {
 			t.Fatalf("the plan of the interrupted turn: %+v", plans)
 		}
 		// An update for the turn that has ended joins no turn.
@@ -156,13 +158,29 @@ func TestTurnPlanUpdatedBecomesAPlanItemWithSteps(t *testing.T) {
 }
 
 func TestAnIdleCompactGivesOneCompactionItem(t *testing.T) {
-	evs := playScenario(t, filepath.Join("testdata", "compact.ndjson"))
+	path := filepath.Join("testdata", "compact.ndjson")
+	// Codex 0.174.0 sends no thread/compacted for a compaction asked for:
+	// the recording brings the contextCompaction item alone, and the item
+	// keeps Codex's id, since no notification made one before it.
+	tr, err := aitest.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range tr.Lines {
+		if l.Kind == aitest.Harness && strings.Contains(l.Text, `"method":"`+noteCompacted+`"`) {
+			t.Fatalf("line %d of the recording is a %s: %s", l.N, noteCompacted, l.Text)
+		}
+	}
+	evs := playScenario(t, path)
 	snaps := itemsOf(evs, harness.ItemCompaction)
 	if len(snaps) != 2 || snaps[0].ID != snaps[1].ID || snaps[0].State != harness.ItemRunning || snaps[1].State != harness.ItemDone {
 		t.Fatalf("the compaction's snapshots: %+v, want one item running, then done", snaps)
 	}
-	// The user asked for it, and the turn before took 26019 tokens.
-	if c := snaps[1]; c.Trigger != harness.CompactManual || c.Before != 26019 {
+	if id := snaps[0].ID; id != "00000000-0000-4000-8000-000000000008" {
+		t.Fatalf("the compaction's id: %s, want the contextCompaction item's", id)
+	}
+	// The user asked for it, and the turn before took 15593 tokens.
+	if c := snaps[1]; c.Trigger != harness.CompactManual || c.Before != 15593 {
 		t.Fatalf("the compaction: %+v", c)
 	}
 

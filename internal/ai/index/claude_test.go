@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -351,7 +352,7 @@ func TestCorruptBinaryAndTruncatedFilesAreSkippedNotFatal(t *testing.T) {
 	}
 
 	// The search and the read pass over them as well.
-	res, err := c.Search(context.Background(), "GOOD")
+	res, err := c.Search(context.Background(), "GOOD", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +412,7 @@ func TestAFifoADirectoryOrADanglingSymlinkNamedJsonlIsNeverOpened(t *testing.T) 
 	if !slices.Equal(got, []string{"good", "to-good"}) || l.Skipped != 5 {
 		t.Errorf("listed %q and skipped %d; want good and to-good, and 5 skipped", got, l.Skipped)
 	}
-	if _, err := c.Search(context.Background(), "good"); err != nil {
+	if _, err := c.Search(context.Background(), "good", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -549,7 +550,7 @@ func TestTheFullTextPassStopsAtItsPerFileTotalAndTimeBounds(t *testing.T) {
 
 	// Within every bound both are found, case-insensitively, with a
 	// bounded snippet around the match.
-	r, err := c.search(ctx, "NEEDLE", searchBounds{perFile: 8 << 20, total: 300 << 20, time: time.Minute})
+	r, err := c.search(ctx, "NEEDLE", nil, nil, searchBounds{perFile: 8 << 20, total: 300 << 20, time: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -562,7 +563,7 @@ func TestTheFullTextPassStopsAtItsPerFileTotalAndTimeBounds(t *testing.T) {
 
 	// The per-file bound leaves late's needle unread; both files are
 	// longer than it.
-	r, err = c.search(ctx, "needle", searchBounds{perFile: 16 << 10, total: 300 << 20, time: time.Minute})
+	r, err = c.search(ctx, "needle", nil, nil, searchBounds{perFile: 16 << 10, total: 300 << 20, time: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -575,7 +576,7 @@ func TestTheFullTextPassStopsAtItsPerFileTotalAndTimeBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err = c.search(ctx, "needle", searchBounds{perFile: 8 << 20, total: info.Size() + 1024, time: time.Minute})
+	r, err = c.search(ctx, "needle", nil, nil, searchBounds{perFile: 8 << 20, total: info.Size() + 1024, time: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -584,20 +585,20 @@ func TestTheFullTextPassStopsAtItsPerFileTotalAndTimeBounds(t *testing.T) {
 	}
 
 	// The time bound cuts the pass, and is no error.
-	r, err = c.search(ctx, "needle", searchBounds{perFile: 8 << 20, total: 300 << 20, time: time.Nanosecond})
+	r, err = c.search(ctx, "needle", nil, nil, searchBounds{perFile: 8 << 20, total: 300 << 20, time: time.Nanosecond})
 	if err != nil || !r.Cut {
 		t.Errorf("time bound: %v, cut %v", err, r.Cut)
 	}
 	// The end of the caller's ctx is.
 	done, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, err := c.Search(done, "needle"); !errors.Is(err, context.Canceled) {
+	if _, err := c.Search(done, "needle", nil, nil); !errors.Is(err, context.Canceled) {
 		t.Errorf("a cancelled search: %v", err)
 	}
 
 	// A blank or an overlong term is refused.
 	for _, term := range []string{"", " \t", strings.Repeat("x", maxTerm+1)} {
-		if _, err := c.Search(ctx, term); err == nil {
+		if _, err := c.Search(ctx, term, nil, nil); err == nil {
 			t.Errorf("Search(%d bytes) was not refused", len(term))
 		}
 	}
@@ -605,13 +606,136 @@ func TestTheFullTextPassStopsAtItsPerFileTotalAndTimeBounds(t *testing.T) {
 	// A snippet stays within its bound however long the text.
 	long := strings.Repeat("ä", 4000) + "needle" + strings.Repeat("ö", 4000)
 	writeSession(t, home, "-long", "long", userLine(t, "/l", "main", long))
-	if r, err = c.Search(ctx, "needle"); err != nil {
+	if r, err = c.Search(ctx, "needle", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, h := range r.Hits {
 		if len(h.Snippet) > snippetMax || !strings.Contains(strings.ToLower(h.Snippet), "needle") {
 			t.Errorf("%s: snippet of %d bytes: %q", h.Session.ID, len(h.Snippet), h.Snippet)
 		}
+	}
+}
+
+func TestTheFullTextPassSpendsItsBoundsOnlyOnTheSessionsTheCallerKeeps(t *testing.T) {
+	home := t.TempDir()
+	// The recorded session of /private/tmp/p0claude-w1 is the older; a
+	// newer, longer session of another directory holds the term too.
+	b, err := os.ReadFile(filepath.Join("..", "harness", "claude", "testdata", "p0", "transcript-mcp.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine := filepath.Join(projectDir(t, home, testProject), "transcript-mcp.jsonl")
+	if err := os.WriteFile(mine, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines := []string{userLine(t, "/elsewhere", "main", "call mcp__p0__probe")}
+	for range 2000 {
+		lines = append(lines, assistantLine(t, "/elsewhere", "main", map[string]any{"type": "text", "text": strings.Repeat("filler ", 20)}))
+	}
+	other := writeSession(t, home, "-elsewhere", "other", lines...)
+	now := time.Now()
+	for i, p := range []string{other, mine} {
+		ts := now.Add(-time.Duration(i) * time.Minute)
+		if err := os.Chtimes(p, ts, ts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	otherInfo, err := os.Stat(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keep := func(s ClaudeSession) bool { return s.Cwd == "/private/tmp/p0claude-w1" }
+	c := NewClaude(home)
+	ctx := context.Background()
+	found := func(r ClaudeSearch) []string {
+		var out []string
+		for _, h := range r.Hits {
+			out = append(out, h.Session.ID)
+		}
+		return out
+	}
+
+	// The per-file bound cuts only the other session: within the scope
+	// nothing was cut.
+	perFile := searchBounds{perFile: int64(len(b)) + 1024, total: 300 << 20, time: time.Minute}
+	r, err := c.search(ctx, "mcp__p0__probe", keep, nil, perFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := found(r); !slices.Equal(got, []string{"transcript-mcp"}) || r.FilesCut != 0 || r.Cut {
+		t.Errorf("per-file bound in the scope: found %q, files cut %d, cut %v; want the recording, no cut", got, r.FilesCut, r.Cut)
+	}
+	r, err = c.search(ctx, "mcp__p0__probe", nil, nil, perFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := found(r); !slices.Equal(got, []string{"other", "transcript-mcp"}) || r.FilesCut != 1 {
+		t.Errorf("per-file bound everywhere: found %q, files cut %d; want both and one cut", got, r.FilesCut)
+	}
+
+	// A total bound the newer session alone would spend still reaches the
+	// older one of the scope, which is not read before it.
+	total := searchBounds{perFile: 8 << 20, total: otherInfo.Size(), time: time.Minute}
+	r, err = c.search(ctx, "mcp__p0__probe", keep, nil, total)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := found(r); !slices.Equal(got, []string{"transcript-mcp"}) || r.FilesCut != 0 || r.Cut {
+		t.Errorf("total bound in the scope: found %q, files cut %d, cut %v; want the recording, no cut", got, r.FilesCut, r.Cut)
+	}
+	r, err = c.search(ctx, "mcp__p0__probe", nil, nil, total)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := found(r); !slices.Equal(got, []string{"other"}) || !r.Cut {
+		t.Errorf("total bound everywhere: found %q, cut %v; want the newer only, and a cut", got, r.Cut)
+	}
+
+	// The time bound cuts a search with a session of the scope left, and
+	// not one with none.
+	short := searchBounds{perFile: 8 << 20, total: 300 << 20, time: time.Nanosecond}
+	if r, err = c.search(ctx, "mcp__p0__probe", keep, nil, short); err != nil || !r.Cut {
+		t.Errorf("time bound in the scope: %v, cut %v", err, r.Cut)
+	}
+	none := func(ClaudeSession) bool { return false }
+	if r, err = c.search(ctx, "mcp__p0__probe", none, nil, perFile); err != nil || r.Cut || r.FilesCut != 0 || len(r.Hits) != 0 {
+		t.Errorf("an empty scope: %v, cut %v, files cut %d, hits %q", err, r.Cut, r.FilesCut, found(r))
+	}
+}
+
+func TestAScopedSearchListsTheScopesProjectDirectoriesFirst(t *testing.T) {
+	// Ten sessions of another project, whose directory sorts first, are
+	// slow to open on a cold cache; together they take longer than the
+	// search's time bound. The one session of the scope, in the directory
+	// its cwd names, holds the term.
+	home := t.TempDir()
+	const other = "-aaa-other"
+	for i := range 10 {
+		writeSession(t, home, other, fmt.Sprintf("o%d", i), userLine(t, "/aaa/other", "main", "a kestrel elsewhere"))
+	}
+	writeSession(t, home, testProject, "mine", userLine(t, "/private/tmp/p0claude-w1", "main", "the kestrel"))
+	c := NewClaude(home)
+	slow := filepath.Join(home, ".claude", "projects", other)
+	c.opened = func(path string) {
+		if filepath.Dir(path) == slow {
+			time.Sleep(150 * time.Millisecond)
+		}
+	}
+	keep := func(s ClaudeSession) bool { return s.Cwd == "/private/tmp/p0claude-w1" }
+	near := func(project string) bool { return project == testProject }
+	b := searchBounds{perFile: 8 << 20, total: 300 << 20, time: time.Second}
+	r, err := c.search(context.Background(), "kestrel", keep, near, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, h := range r.Hits {
+		got = append(got, h.Session.ID)
+	}
+	// The other project's listing stops at its share of the time, and says
+	// how many it left; the session of the scope is searched in time.
+	if !slices.Equal(got, []string{"mine"}) || r.Cut || r.Unlisted == 0 || r.Unlisted == 10 {
+		t.Errorf("found %q, cut %v, unlisted %d; want mine, no cut, and some of the other project unlisted", got, r.Cut, r.Unlisted)
 	}
 }
 
@@ -756,7 +880,7 @@ func TestAProjectsPathThatIsAFifoFailsWithoutBlocking(t *testing.T) {
 	c := NewClaude(home)
 	var listErr, searchErr error
 	withinSeconds(t, "List over a fifo", unblockFifo(projects), func() { _, listErr = c.List(context.Background()) })
-	withinSeconds(t, "Search over a fifo", unblockFifo(projects), func() { _, searchErr = c.Search(context.Background(), "x") })
+	withinSeconds(t, "Search over a fifo", unblockFifo(projects), func() { _, searchErr = c.Search(context.Background(), "x", nil, nil) })
 	if listErr == nil || searchErr == nil {
 		t.Errorf("a projects fifo: List %v, Search %v; want both to fail", listErr, searchErr)
 	}
@@ -786,7 +910,7 @@ func TestACancelledContextFailsListAndSearchEvenOfAnEmptyHome(t *testing.T) {
 		if _, err := c.List(ctx); !errors.Is(err, context.Canceled) {
 			t.Errorf("List with a cancelled context: %v", err)
 		}
-		if _, err := c.Search(ctx, "x"); !errors.Is(err, context.Canceled) {
+		if _, err := c.Search(ctx, "x", nil, nil); !errors.Is(err, context.Canceled) {
 			t.Errorf("Search with a cancelled context: %v", err)
 		}
 	}
@@ -806,7 +930,7 @@ func TestASessionTheLightParseCannotReadIsStillSearched(t *testing.T) {
 	if tr, err := ReadClaude(path, ReadBounds{}); err != nil || len(tr.Turns) != 1 {
 		t.Fatalf("ReadClaude: %v, %d turns", err, len(tr.Turns))
 	}
-	res, err := c.Search(context.Background(), "kestrel")
+	res, err := c.Search(context.Background(), "kestrel", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -819,6 +943,49 @@ func TestASessionTheLightParseCannotReadIsStillSearched(t *testing.T) {
 	}
 	if !strings.HasPrefix(s.Title, "the kestrel term") || len(s.Title) > titleMax {
 		t.Errorf("the recovered title is %d bytes: %.40q", len(s.Title), s.Title)
+	}
+}
+
+func TestACutOfAFileWhoseCwdWasNotReadCutsAScopedSearch(t *testing.T) {
+	// The only record, of 130 KiB, fits in neither window of the light
+	// parse, and the per-file bound cuts it before its end: its cwd, and
+	// the term at its end, stay unread. It may be in the scope, so the cut
+	// is told.
+	home := t.TempDir()
+	writeSession(t, home, testProject, "long", userLine(t, "/w/long", "main", strings.Repeat("p", 130<<10)+" kestrel"))
+	c := NewClaude(home)
+	keep := func(s ClaudeSession) bool { return s.Cwd == "/w/long" }
+	ctx := context.Background()
+	perFile := searchBounds{perFile: 64 << 10, total: 300 << 20, time: time.Minute}
+	r, err := c.search(ctx, "kestrel", keep, nil, perFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Hits) != 0 || r.FilesCut != 1 {
+		t.Errorf("per-file bound before the cwd: %d hits, %d files cut; want the cut told", len(r.Hits), r.FilesCut)
+	}
+	// Read to its end, it is found.
+	r, err = c.search(ctx, "kestrel", keep, nil, searchBounds{perFile: 8 << 20, total: 300 << 20, time: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Hits) != 1 || r.FilesCut != 0 || r.Cut {
+		t.Errorf("within the bounds: %d hits, %d files cut, cut %v; want the session", len(r.Hits), r.FilesCut, r.Cut)
+	}
+
+	// A corrupt file whose first record shows it outside the scope lost
+	// nothing the scope wants to the same bound.
+	home = t.TempDir()
+	writeSession(t, home, testProject, "other",
+		userLine(t, "/elsewhere", "main", strings.Repeat("q", 130<<10)),
+		userLine(t, "/elsewhere", "main", strings.Repeat("q", 130<<10)+" kestrel"))
+	c = NewClaude(home)
+	r, err = c.search(ctx, "kestrel", keep, nil, searchBounds{perFile: 200 << 10, total: 300 << 20, time: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Hits) != 0 || r.FilesCut != 0 || r.Cut {
+		t.Errorf("a cut file shown outside the scope: %d hits, %d files cut, cut %v; want nothing", len(r.Hits), r.FilesCut, r.Cut)
 	}
 }
 
@@ -835,7 +1002,7 @@ func TestTheSearchMatchesWhatDecodingAndCaseFoldingMakeOfALine(t *testing.T) {
 		"kelvin": {"ascii", "escaped", "sign"},
 		"a/b":    {"escaped"},
 	} {
-		res, err := c.Search(context.Background(), term)
+		res, err := c.Search(context.Background(), term, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -860,7 +1027,7 @@ func TestTheDisplayedTitleFromALastPromptIsSearched(t *testing.T) {
 		userLine(t, "/w", "main", "the visible heading again"),
 		titleLine(t, "last-prompt", "the visible heading again"))
 	c := NewClaude(home)
-	res, err := c.Search(context.Background(), "visible heading")
+	res, err := c.Search(context.Background(), "visible heading", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -881,7 +1048,7 @@ func TestTheDisplayedTitleFromALastPromptIsSearched(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(projectDir(t, home, testProject), "p0.jsonl"), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if res, err = c.Search(context.Background(), "(PELICAN-...)…"); err != nil {
+	if res, err = c.Search(context.Background(), "(PELICAN-...)…", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(res.Hits) != 1 || res.Hits[0].Session.ID != "p0" {
@@ -926,7 +1093,7 @@ func TestAnInterruptionIsNoTurnOfTheUser(t *testing.T) {
 	if !slices.Equal(users, []string{"first", "second"}) {
 		t.Errorf("the turns' prompts are %q, want first and second", users)
 	}
-	res, err := NewClaude(home).Search(context.Background(), "interrupted")
+	res, err := NewClaude(home).Search(context.Background(), "interrupted", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -954,7 +1121,7 @@ func TestASearchWaitingForAnotherCallKeepsItsDeadline(t *testing.T) {
 	var err error
 	start := time.Now()
 	withinSeconds(t, "a search waiting for c", nil, func() {
-		res, err = c.search(context.Background(), "needle", searchBounds{perFile: 8 << 20, total: 300 << 20, time: 50 * time.Millisecond})
+		res, err = c.search(context.Background(), "needle", nil, nil, searchBounds{perFile: 8 << 20, total: 300 << 20, time: 50 * time.Millisecond})
 	})
 	if err != nil || !res.Cut || len(res.Hits) != 0 {
 		t.Errorf("a search that waited past its deadline: %v, cut %v, %d hits; want a cut and no error", err, res.Cut, len(res.Hits))
@@ -983,7 +1150,7 @@ func TestASearchPastTheFileBoundSaysItWasTruncated(t *testing.T) {
 	}
 	// Every file the bound let in is searched, and the one left out is
 	// reported.
-	res, err := c.Search(context.Background(), "needle")
+	res, err := c.Search(context.Background(), "needle", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

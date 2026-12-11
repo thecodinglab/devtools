@@ -385,7 +385,7 @@ func TestTheScriptedConversationRecordsSetModelCompactCommandAndComplete(t *test
 func TestTheFakesAnswerCompletionsAndModelSwitchesWheneverTheyCome(t *testing.T) {
 	files := FilesVar + "=cmd/main.go\nREADME.md\ninternal/main/\n"
 	// fake-claude, before the line the transcript expects and after the
-	// last one: file_suggestions, set_model and set_max_thinking_tokens.
+	// last one: file_suggestions, set_model and apply_flag_settings.
 	f := startFakeEnv(t, harness.Claude, greeting, []string{"claude"}, []string{files})
 	f.write(t, `{"type":"control_request","request_id":"c-1","request":{"subtype":"file_suggestions","query":"MAIN"}}`)
 	if got, want := f.line(t), `{"response":{"request_id":"c-1","response":{"suggestions":[{"path":"cmd/main.go"},{"path":"internal/main/"}]},"subtype":"success"},"type":"control_response"}`; got != want {
@@ -400,9 +400,9 @@ func TestTheFakesAnswerCompletionsAndModelSwitchesWheneverTheyCome(t *testing.T)
 		t.Fatalf("set_model answered %s", got)
 	}
 	f.write(t, `{"type":"bye"}`)
-	f.write(t, `{"type":"control_request","request_id":"c-3","request":{"subtype":"set_max_thinking_tokens","max_thinking_tokens":4000}}`)
-	if got := f.line(t); !strings.Contains(got, `"request_id":"c-3","response":{},"subtype":"success"`) {
-		t.Fatalf("set_max_thinking_tokens answered %s", got)
+	f.write(t, `{"type":"control_request","request_id":"c-3","request":{"subtype":"apply_flag_settings","settings":{"effortLevel":"low"}}}`)
+	if got, want := f.line(t), `{"response":{"request_id":"c-3","subtype":"success"},"type":"control_response"}`; got != want {
+		t.Fatalf("apply_flag_settings answered\n %s\nwant\n %s", got, want)
 	}
 	f.p.CloseWrite()
 	if code := f.exit(t); code != 7 || FakeLog(t, f.log) != "" {

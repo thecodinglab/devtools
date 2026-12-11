@@ -29,7 +29,9 @@ func TestEveryConfigKeyWeSendWasSeenWithCodex(t *testing.T) {
 			t.Errorf("the key %s is not marked as seen with Codex 0.174.0: %q", k.Key, k.Seen)
 		}
 	}
-	for _, o := range []harness.Options{everyOption, withResume(everyOption), {}} {
+	fork := withResume(everyOption)
+	fork.Fork = true
+	for _, o := range []harness.Options{everyOption, withResume(everyOption), fork, {}} {
 		_, thread := startWire(t, testDriver(), o)
 		cfg, ok := thread.Params["config"].(map[string]any)
 		if !ok {
@@ -40,8 +42,13 @@ func TestEveryConfigKeyWeSendWasSeenWithCodex(t *testing.T) {
 				t.Errorf("%s sends the config key %q, which is not in SeenConfigKeys", thread.Method, key)
 			}
 		}
-		if cfg[featureUserInput] != true {
-			t.Errorf("%s does not send %s: %s", thread.Method, featureUserInput, thread.raw)
+		// Both are sent with or without MCP servers: without the second,
+		// Codex 0.174.0 offers no update_plan tool and sends no
+		// turn/plan/updated (plan-updated.ndjson).
+		for _, key := range []string{featureUserInput, toolUpdatePlan} {
+			if cfg[key] != true {
+				t.Errorf("%s does not send %s: %s", thread.Method, key, thread.raw)
+			}
 		}
 		if len(o.MCP) == 0 {
 			continue
@@ -89,6 +96,8 @@ func TestOnlyTheListedKeysAreKnown(t *testing.T) {
 		"mcp_servers.devtools.command":             true,
 		"mcp_servers.dev-tools_2.env_vars":         true,
 		"features.default_mode_request_user_input": true,
+		"tools.update_plan.enabled":                true,
+		"tools.update_plan":                        false,
 		"mcp_servers.devtools.env.DEVTOOLS_X":      false, // the env map would put the value into the config
 		"mcp_servers..command":                     false,
 		"mcp_servers.a.b.command":                  false,

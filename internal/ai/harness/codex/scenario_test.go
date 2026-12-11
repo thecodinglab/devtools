@@ -31,12 +31,15 @@ import (
 // -update and reviewed by hand. The probe scenario and the lister's
 // transcripts (thread-*) make no events; their own tests play them.
 //
-// One scenario is provisional, not cut from a recording: fork.ndjson
-// (thread/fork) is written by hand from 0.174.0's schema, since P0 forked
-// no thread, and its golden follows from it. Its header says so; it is to
-// be replaced by a cut of a live recording once one is made. The review
-// scenarios (review.ndjson, review-interrupt.ndjson) are cut from
-// recordings made with 0.174.0 after P0.
+// Some scenarios are cut from recordings made with 0.174.0 after P0: the
+// review scenarios (review.ndjson, review-interrupt.ndjson), and
+// compact.ndjson, plan-updated.ndjson, steer.ndjson, resume.ndjson
+// (excludeTurns), fork.ndjson, error-will-retry-offline.ndjson and
+// read-only-start.ndjson (a thread started read-only so that Codex records
+// no project trust, whose turn still writes a file), recorded on
+// 2026-12-11. The thread/start of every other scenario passes read-only
+// too, edited by hand, as each header says. One is still written by hand:
+// error-will-retry.ndjson, whose header says so.
 //
 // The scenarios of carriedOptions add the context those options carry:
 // their thread/start line expects the developerInstructions the driver
@@ -540,6 +543,52 @@ func TestARetryOfEitherHarnessBecomesARetryNotice(t *testing.T) {
 		return ev.Turn != nil && ev.Turn.Phase == harness.TurnEnded
 	})]; end.Turn.Status != harness.TurnOK {
 		t.Errorf("the turn ended %s", end.Turn.Status)
+	}
+}
+
+// TestARetryWaitingForTheNetworkStaysRetryingUntilInterrupted replays a
+// recording of Codex 0.174.0 with a model provider it cannot reach: each
+// "Reconnecting... waiting for network" error notification with willRetry
+// is a retry notice without numbers, as Codex gives none and retries
+// without end; the status stays retrying, and the user's interrupt ends
+// the turn interrupted with the thread idle.
+func TestARetryWaitingForTheNetworkStaysRetryingUntilInterrupted(t *testing.T) {
+	golden := filepath.Join("testdata", "error-will-retry-offline.events.golden")
+	aitest.AssertEvents(t, golden, playScenario(t, filepath.Join("testdata", "error-will-retry-offline.ndjson")))
+	evs := readGolden(t, golden)
+	var retries []harness.Notice
+	var states []harness.StatusState
+	for _, ev := range evs {
+		if ev.Notice != nil {
+			if ev.Notice.Code == NoticeError {
+				t.Fatalf("a retry became an error notice: %+v", ev.Notice)
+			}
+			if ev.Notice.Code == harness.NoticeRetry {
+				retries = append(retries, *ev.Notice)
+			}
+		}
+		if ev.Status != nil {
+			states = append(states, ev.Status.State)
+		}
+	}
+	if len(retries) != 2 {
+		t.Fatalf("the golden holds %d retry notices, want 2", len(retries))
+	}
+	for i, n := range retries {
+		if n.Level != harness.NoticeWarn || n.Attempt != 0 || n.MaxRetries != 0 || !strings.Contains(n.Text, "waiting for network") {
+			t.Errorf("retry %d: %+v", i+1, n)
+		}
+	}
+	want := []harness.StatusState{harness.StatusWorking, harness.StatusRetrying, harness.StatusIdle}
+	if !slices.Equal(states, want) {
+		t.Errorf("the states went %v, want %v", states, want)
+	}
+	i := slices.IndexFunc(evs, func(ev harness.Event) bool { return ev.Turn != nil && ev.Turn.Phase == harness.TurnEnded })
+	if i < 0 {
+		t.Fatal("the turn never ended")
+	}
+	if evs[i].Turn.Status != harness.TurnInterrupted {
+		t.Errorf("the turn ended %s, want interrupted", evs[i].Turn.Status)
 	}
 }
 

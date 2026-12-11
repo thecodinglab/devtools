@@ -12,8 +12,12 @@
 //     is in initialize's user agent.
 //   - A session is one thread: thread/start, thread/resume with
 //     Options.Resume, or thread/fork with Options.Resume and Fork, each
-//     with approvalPolicy never and sandbox danger-full-access, and every turn/start repeats both, so the user's
-//     own defaults change nothing. The thread's config carries the dotted
+//     with approvalPolicy never, and every turn/start repeats it with the
+//     sandbox off, so the user's own defaults change nothing. thread/resume
+//     and thread/fork pass sandbox danger-full-access too; thread/start
+//     passes read-only, since with danger-full-access or workspace-write
+//     Codex records the directory as a trusted project in the user's own
+//     config (sandboxReadOnly). The thread's config carries the dotted
 //     keys of SeenConfigKeys only: the injected MCP servers and,
 //     provisionally, the feature that lets the model ask questions outside
 //     plan mode.
@@ -138,7 +142,7 @@ func (d *Driver) program() string {
 
 // Argv returns the command line of the app-server. Everything else goes
 // over the protocol: the approval policy and the sandbox on every thread
-// and turn, the MCP servers as dotted config keys.
+// and turn (sandboxReadOnly), the MCP servers as dotted config keys.
 func Argv(program string) []string { return []string{program, "app-server"} }
 
 func (d *Driver) initializeParams() initializeParams { return clientInitialize(d.ClientVersion) }
@@ -427,7 +431,7 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 	s.mu.Unlock()
 
 	method, params := methodThreadStart, any(threadStartParams{
-		Cwd: o.Cwd, Model: o.Model, Config: cfg, ApprovalPolicy: approvalNever, Sandbox: sandboxFullAccess,
+		Cwd: o.Cwd, Model: o.Model, Config: cfg, ApprovalPolicy: approvalNever, Sandbox: sandboxReadOnly,
 		DeveloperInstructions: o.StartInstructions(),
 	})
 	switch {

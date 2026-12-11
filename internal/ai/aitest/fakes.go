@@ -62,7 +62,7 @@ import (
 // fake answers them by itself, out of band, wherever the line it reads is
 // not the one the transcript expects (or the transcript expects none
 // there): fake-claude the control requests file_suggestions, set_model and
-// set_max_thinking_tokens, fake-codex fuzzyFileSearch (outOfBand). A line
+// apply_flag_settings, fake-codex fuzzyFileSearch (outOfBand). A line
 // the transcript expects is matched first, so a transcript that records
 // such a request still holds the client to it. The files they offer are
 // those of FilesVar; fake-codex fails when a search has any root but its
@@ -442,7 +442,8 @@ func (f *fake) outOfBand(text string) (answered bool, code int, failed bool) {
 // out of band: for file_suggestions the paths of FilesVar that contain
 // the query, case folded, in their order and relative to the cwd as claude
 // gives them; for set_model a success with the model, and for
-// set_max_thinking_tokens a success.
+// apply_flag_settings a success without a body, as claude 2.1.336 answers
+// it.
 func (f *fake) claudeAnswer(text string) (any, bool) {
 	var req struct {
 		Type      string `json:"type"`
@@ -469,8 +470,10 @@ func (f *fake) claudeAnswer(text string) (any, bool) {
 		body = map[string]any{"suggestions": list}
 	case "set_model":
 		body = map[string]any{"model": req.Request.Model}
-	case "set_max_thinking_tokens":
-		body = map[string]any{}
+	case "apply_flag_settings":
+		return map[string]any{"type": "control_response", "response": map[string]any{
+			"subtype": "success", "request_id": req.RequestID,
+		}}, true
 	default:
 		return nil, false
 	}

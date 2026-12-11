@@ -304,8 +304,10 @@ const (
 	// API failed and the harness retries it by itself after a delay, as
 	// claude's system/api_retry or a codex error notification with
 	// willRetry reports it. The turn goes on; only a failure after the
-	// last retry ends it. Attempt and MaxRetries carry the numbers, Text
-	// the harness's own words for the failure, untrusted.
+	// last retry, or the user's interrupt, ends it: codex waiting for the
+	// network retries without end. Attempt and MaxRetries carry the
+	// numbers when the harness gives them, Text the harness's own words
+	// for the failure, untrusted.
 	NoticeRetry = "retry"
 )
 

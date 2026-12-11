@@ -1,0 +1,20 @@
+{"seq":1,"kind":"session","session":{"harness":"codex","id":"00000000-0000-4000-8000-000000000002","version":"0.174.0","pid":4000,"cwd":"/tmp/p0cx.w1","model":"gpt-6-luna","effort":"low"}}
+{"seq":2,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000003","ref":"00000000-0000-4000-8000-000000000003","phase":"started"}}
+{"seq":3,"kind":"status","status":{"state":"working","text":"active"}}
+{"seq":4,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000003","type":"user","state":"running","text":"Run the shell command `sleep 8; echo first` and then reply with only its output."}}
+{"seq":5,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000003","type":"user","state":"done","text":"Run the shell command `sleep 8; echo first` and then reply with only its output."}}
+{"seq":6,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000005","turn":"00000000-0000-4000-8000-000000000003","type":"command","state":"running","command":"/bin/zsh -lc 'sleep 8; echo first'","cwd":"/tmp/p0cx.w1"}}
+{"seq":7,"kind":"usage","usage":{"in":13783,"out":38,"context_used":13821,"context_max":258400}}
+{"seq":8,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000006","turn":"00000000-0000-4000-8000-000000000003","type":"user","state":"running","text":"After the output, add the word steered on the same line."}}
+{"seq":9,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000006","turn":"00000000-0000-4000-8000-000000000003","type":"user","state":"done","text":"After the output, add the word steered on the same line."}}
+{"seq":10,"kind":"delta","delta":{"item":"exec-00000000-0000-4000-8000-000000000005","field":"output","text":"first\n"}}
+{"seq":11,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000005","turn":"00000000-0000-4000-8000-000000000003","type":"command","state":"done","command":"/bin/zsh -lc 'sleep 8; echo first'","cwd":"/tmp/p0cx.w1","output":"first\n","exit_code":0,"duration":7863000000}}
+{"seq":12,"kind":"usage","usage":{"in":27650,"cached_in":13696,"out":63,"context_used":13892,"context_max":258400}}
+{"seq":13,"kind":"item","item":{"id":"msg_0007","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"running","phase":"final"}}
+{"seq":14,"kind":"delta","delta":{"item":"msg_0007","field":"text","text":"first"}}
+{"seq":15,"kind":"delta","delta":{"item":"msg_0007","field":"text","text":" ste"}}
+{"seq":16,"kind":"delta","delta":{"item":"msg_0007","field":"text","text":"ered"}}
+{"seq":17,"kind":"item","item":{"id":"msg_0007","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"done","text":"first steered","phase":"final"}}
+{"seq":18,"kind":"usage","usage":{"in":41567,"cached_in":27392,"out":70,"context_used":13924,"context_max":258400}}
+{"seq":19,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":20,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000003","ref":"00000000-0000-4000-8000-000000000003","phase":"ended","status":"ok","duration":12606000000}}

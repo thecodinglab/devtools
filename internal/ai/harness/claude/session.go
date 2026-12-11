@@ -97,14 +97,17 @@ type Session struct {
 	catchUp string
 
 	// setting holds one token, taken by a SetModel for the whole of its
-	// set_model and set_max_thinking_tokens, so that two switches never
+	// set_model and apply_flag_settings, so that two switches never
 	// interleave: the effort of one cannot land on the model of another.
 	// It is a channel and not a mutex so that a caller waiting for it
 	// gives up when its ctx ends.
 	setting chan struct{}
 
-	closeOnce  sync.Once
-	killed     atomic.Bool // the driver killed the harness; its exit is no crash
+	closeOnce sync.Once
+	killed    atomic.Bool // the driver killed the harness; its exit is no crash
+	// closing is set once Close has queued the closing of stdin: only
+	// then is claude's exit code 1 after a turn that erred the EOF exit.
+	closing    atomic.Bool
 	done       chan struct{}
 	stderrDone chan struct{}
 }
@@ -119,8 +122,9 @@ const eventQueue = harness.EventBuffer
 const noticeText = 1 << 10
 
 // NoticeExited is the code of the error notice of a harness that ended
-// unexpectedly: an exit other than code 1 after an interrupted turn, or an
-// exit while a turn ran.
+// unexpectedly: an exit with an error, but for code 1 after a turn that
+// was interrupted or failed once the driver closed stdin, or any exit
+// while a turn ran (crashed).
 const NoticeExited = "exited"
 
 // write is one line for the writer, or the closing of stdin.
@@ -489,6 +493,7 @@ func (s *Session) finish() {
 	}
 	running := s.cur != nil
 	if t := s.cur; t != nil {
+		s.endCompaction(t)
 		s.fold(t)
 		for _, it := range t.items.EndTurn() {
 			s.emitItem(it)
@@ -522,7 +527,7 @@ func (s *Session) finish() {
 	}
 	s.pending, s.held = nil, nil
 	switch {
-	case crashed(exit, running, lastStatus, s.killed.Load()):
+	case crashed(exit, running, lastStatus, s.closing.Load(), s.killed.Load()):
 		s.notice(harness.NoticeError, NoticeExited, exit.Error())
 	case exit == nil && running:
 		s.notice(harness.NoticeError, NoticeExited, "")
@@ -543,15 +548,21 @@ func (s *Session) finish() {
 }
 
 // crashed tells whether an exit is a crash. A harness the driver killed
-// did not crash. Claude exits with code 1 on stdin EOF when its last turn
-// was interrupted (P0), so that exit is expected too, unless a turn was
-// still running.
-func crashed(exit error, running bool, last harness.TurnStatus, killed bool) bool {
+// did not crash. Claude exits with code 1 on stdin EOF when its last
+// result was an error: a turn that was interrupted (P0), or one that
+// failed, such as an API error after the retries ran out or without a
+// credential (result is_error true, terminal_reason api_error). That exit
+// is expected too once the driver closed stdin (closing), unless a turn
+// was still running; the failed turn already carries the error. Claude
+// exiting by itself while stdin is open is a crash, whatever its last
+// turn was.
+func crashed(exit error, running bool, last harness.TurnStatus, closing, killed bool) bool {
 	if exit == nil || killed {
 		return false
 	}
 	var ee *harness.ExitError
-	if !running && last == harness.TurnInterrupted && errors.As(exit, &ee) && ee.Code == 1 {
+	lastErred := last == harness.TurnInterrupted || last == harness.TurnFailed
+	if closing && !running && lastErred && errors.As(exit, &ee) && ee.Code == 1 {
 		return false
 	}
 	return true
@@ -891,54 +902,40 @@ func answerBody(req *openRequest, a harness.Answer) (any, error) {
 	return nil, fmt.Errorf("claude: %q is not one of the decisions %q", a.Decision, req.decisions)
 }
 
-// thinkingTokens is the one table of the efforts the driver sets after
-// the start: the max_thinking_tokens of set_max_thinking_tokens for each
-// effort level claude's initialize lists for a model (low, medium, high,
-// xhigh, max in 2.1.336). Claude's control protocol has no request for the
-// effort itself in a session that runs; a thinking budget is what it takes.
-// The budgets of low, medium and high are those Claude Code has long given
-// its "think", "think hard" and "ultrathink" keywords; xhigh and max go on
-// up to just under 64 Ki output tokens. They are the driver's own choice,
-// not taken from claude, and provisional: no model turn has checked how
-// claude treats them.
-var thinkingTokens = map[string]int{
-	"low":    4_000,
-	"medium": 10_000,
-	"high":   31_999,
-	"xhigh":  48_000,
-	"max":    63_999,
-}
+// efforts are the effort levels the driver sets, at the start (--effort)
+// and later (SetModel): those claude's initialize lists for a model (low,
+// medium, high, xhigh, max in 2.1.336). Claude takes another level on its
+// command line with a warning, and in apply_flag_settings with a success,
+// and goes on at the effort it had either way, so the driver refuses such
+// a level before claude sees it.
+var efforts = []string{"low", "medium", "high", "xhigh", "max"}
 
-// thinkingBudget returns the budget thinkingTokens gives effort, 0 for
-// "", and an error for an effort the table does not know: claude takes
-// such a level on its command line with only a warning and runs its
-// default, so the driver refuses it before claude sees it, at the start
-// as in SetModel.
-func thinkingBudget(effort string) (int, error) {
-	if effort == "" {
-		return 0, nil
+// checkEffort returns an error for an effort efforts does not list, nil
+// for one it does and for "".
+func checkEffort(effort string) error {
+	if effort != "" && !slices.Contains(efforts, effort) {
+		return fmt.Errorf("claude: no effort level %q", effort)
 	}
-	tokens, ok := thinkingTokens[effort]
-	if !ok {
-		return 0, fmt.Errorf("claude: no thinking budget for the effort %q", effort)
-	}
-	return tokens, nil
+	return nil
 }
 
 // SetModel switches the model with set_model, then the effort with
-// set_max_thinking_tokens{max_thinking_tokens} of the budget thinkingTokens
-// gives it, and reports each change in a Session event: one with the new
-// model once set_model is answered, one with the model and the effort once
-// set_max_thinking_tokens is. "" leaves the model or the effort alone and
-// sends nothing for it; an effort the table does not know is an error
-// before anything is sent. The second request goes only after claude has
-// taken the first, so a model claude refuses leaves the effort alone too.
-// Each value is taken in when the reader handles claude's answer, so that
-// switches apply in the order claude made them. set_max_thinking_tokens
-// takes an integer or null and an optional thinking_display (its
-// validation in the 2.1.336 bundle); a recording of 2.1.336 without a
-// model turn answered it with a success without a body. That the budget
-// changes the effort of later turns is not verified.
+// apply_flag_settings{settings:{effortLevel}}, and reports each change in
+// a Session event: one with the new model once set_model is answered, one
+// with the model and the effort once apply_flag_settings is. The new model
+// is the one set_model's answer names, which is the id claude resolves an
+// alias to (2.1.336 answers "sonnet" with {"model":"claude-sonnet-5-5"},
+// the id system/init then reports too), or the model asked for when the
+// answer names none. "" leaves the
+// model or the effort alone and sends nothing for it; an effort efforts
+// does not list is an error before anything is sent. The second request
+// goes only after claude has taken the first, so a model claude refuses
+// leaves the effort alone too. Each value is taken in when the reader
+// handles claude's answer, so that switches apply in the order claude made
+// them. Recorded with 2.1.336, apply_flag_settings answers with a success
+// without a body, and get_settings then reports the level as the applied
+// effort; set_max_thinking_tokens, which takes a thinking budget, leaves
+// the applied effort as it was, so it is not the request for the effort.
 //
 // Two SetModel calls at once, from two views of one session, run one
 // after the other (setting): the second writes its set_model only once
@@ -947,8 +944,7 @@ func thinkingBudget(effort string) (int, error) {
 // the model of one and the effort of the other. A caller that gives up
 // while it waits for its turn sends nothing.
 func (s *Session) SetModel(ctx context.Context, model, effort string) error {
-	tokens, err := thinkingBudget(effort)
-	if err != nil {
+	if err := checkEffort(effort); err != nil {
 		return err
 	}
 	select {
@@ -958,9 +954,16 @@ func (s *Session) SetModel(ctx context.Context, model, effort string) error {
 	}
 	defer func() { <-s.setting }()
 	if model != "" {
-		_, err = s.control(ctx, s.ids(), "set_model", map[string]any{"model": model}, func(json.RawMessage) {
-			if s.info.Model != model {
-				s.info.Model = model
+		_, err := s.control(ctx, s.ids(), "set_model", map[string]any{"model": model}, func(body json.RawMessage) {
+			got := model
+			var r struct {
+				Model string `json:"model"`
+			}
+			if json.Unmarshal(body, &r) == nil && r.Model != "" {
+				got = r.Model
+			}
+			if s.info.Model != got {
+				s.info.Model = got
 				info := s.info
 				s.emit(harness.Event{Session: &info})
 			}
@@ -972,7 +975,7 @@ func (s *Session) SetModel(ctx context.Context, model, effort string) error {
 	if effort == "" {
 		return nil
 	}
-	_, err = s.control(ctx, s.ids(), "set_max_thinking_tokens", map[string]any{"max_thinking_tokens": tokens}, func(json.RawMessage) {
+	_, err := s.control(ctx, s.ids(), "apply_flag_settings", map[string]any{"settings": map[string]any{"effortLevel": effort}}, func(json.RawMessage) {
 		if s.info.Effort != effort {
 			s.info.Effort = effort
 			info := s.info
@@ -1082,6 +1085,7 @@ func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
 		s.mu.Lock()
 		if !s.ended {
+			s.closing.Store(true)
 			s.enqueueWrite(write{closeWrite: true})
 		}
 		s.mu.Unlock()

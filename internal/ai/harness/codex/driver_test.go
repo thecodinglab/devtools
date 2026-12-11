@@ -116,10 +116,14 @@ func TestProbeRefusesAVersionBelowTheMinimumAndMarksANewerOneProvisional(t *test
 	}
 }
 
-func TestThreadStartAndEveryTurnStartPassNeverAndDangerFullAccess(t *testing.T) {
+// thread/start passes the sandbox read-only, never danger-full-access or
+// workspace-write: with either, Codex 0.174.0 writes the directory into
+// the user's ~/.codex/config.toml as a trusted project (sandboxReadOnly).
+// Every turn/start turns the sandbox off.
+func TestThreadStartPassesNeverAndReadOnlyAndEveryTurnStartDangerFullAccess(t *testing.T) {
 	s, thread := startWire(t, testDriver(), harness.Options{Cwd: "/w", Model: "gpt-6-luna", Effort: "low"})
-	if thread.Params["approvalPolicy"] != "never" || thread.Params["sandbox"] != "danger-full-access" {
-		t.Fatalf("thread/start = %s", thread.raw)
+	if thread.Params["approvalPolicy"] != "never" || thread.Params["sandbox"] != "read-only" {
+		t.Fatalf("thread/start = %s, want never and read-only, so that Codex records no project trust", thread.raw)
 	}
 	if thread.Params["cwd"] != "/w" || thread.Params["model"] != "gpt-6-luna" {
 		t.Fatalf("thread/start without the cwd and model: %s", thread.raw)
@@ -202,12 +206,39 @@ func TestACodexForkSendsThreadForkWithoutTurnsAndTheMCPKeys(t *testing.T) {
 		t.Fatalf("the fork's first turn/start = %s", m.raw)
 	}
 
-	// The scenario, provisional: the first Session event is the fork's
-	// thread, and its first turn runs there.
+	// The scenario, recorded with 0.174.0: as after thread/start, neither
+	// thread/started nor a thread/status/changed comes before the first
+	// turn/start, so the driver needs neither to begin the fork.
+	tr, err := aitest.Load("testdata/fork.ndjson")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range tr.Lines {
+		if l.Kind == aitest.Client && strings.Contains(l.Text, `"method":"`+methodTurnStart+`"`) {
+			break
+		}
+		if l.Kind == aitest.Harness && (strings.Contains(l.Text, `"method":"thread/started"`) || strings.Contains(l.Text, `"method":"thread/status/changed"`)) {
+			t.Fatalf("line %d of the fork comes before its first turn/start: %s", l.N, l.Text)
+		}
+	}
+	// The first Session event is the fork's thread, and its first turn
+	// runs there.
 	evs := playScenario(t, "testdata/fork.ndjson")
 	aitest.AssertEvents(t, "testdata/fork.events.golden", evs)
-	if len(evs) == 0 || evs[0].Session == nil || evs[0].Session.ID != "00000000-0000-4000-8000-000000000020" {
+	if len(evs) == 0 || evs[0].Session == nil || evs[0].Session.ID != "00000000-0000-4000-8000-000000000003" {
 		t.Fatalf("the fork's first event: %+v", evs)
+	}
+	// Codex reports no total after the thread/fork answer, so the first
+	// turn's base is its first update's total less that request: the
+	// turn's usage, not the parent's 15588 input and 5 output as well.
+	var usage *harness.Usage
+	for _, ev := range evs {
+		if ev.Usage != nil {
+			usage = ev.Usage
+		}
+	}
+	if usage == nil || usage.In != 16126 || usage.CachedIn != 14592 || usage.Out != 6 || usage.ContextUsed != 16132 {
+		t.Fatalf("the fork's first turn used %+v, want in 16126, cached 14592, out 6", usage)
 	}
 
 	if _, err := testDriver().Start(context.Background(), aitest.NewReplay(t), harness.Options{Fork: true}); !errors.Is(err, harness.ErrForkWithoutResume) {
@@ -228,7 +259,19 @@ func TestACodexReviewStartsWithReviewStartAndItsExitedReviewIsTheFinalMessage(t 
 		if ev.Turn != nil {
 			refs = append(refs, ev.Turn.Ref)
 		}
-		if it := ev.Item; it != nil && it.Type == harness.ItemAgent && it.Phase == harness.PhaseFinal && it.State == harness.ItemDone {
+		// The final message is the last final agent item that has ended,
+		// in any state, as the host takes it. Codex starts an empty
+		// final_answer agentMessage before the findings and never
+		// completes it: left running to the turn's end, it ended
+		// interrupted after the findings and took their place.
+		it := ev.Item
+		if it == nil {
+			continue
+		}
+		if it.State == harness.ItemInterrupted {
+			t.Errorf("the review that ended well has an interrupted item: %+v", it)
+		}
+		if it.Type == harness.ItemAgent && it.Phase == harness.PhaseFinal && it.State != harness.ItemRunning {
 			final = it
 		}
 	}

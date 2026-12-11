@@ -264,14 +264,18 @@ func probeInitialize(p harness.Pipe, id string) (initResponse, error) {
 //     and every resume, since a resume starts the servers again; the
 //     servers' env, the credential among it, is in that file only.
 //     MCP_TOOL_TIMEOUT in claude's environment is the longest ToolTimeout
-//     of the servers; when d.Env is nil it is added to this process's
-//     environment.
+//     of the servers.
+//
+//   - Claude's environment, d.Env or this process's when it is nil, gets
+//     CLAUDE_CODE_ENABLE_TODO_TOOLS=true unless it sets that variable
+//     (Env): without it claude 2.1.336 offers no checklist tool to a
+//     current model.
 //
 //   - o.CatchUp, rendered by harness.RenderCatchUp, goes before the text of
 //     the first message the session writes that is not a slash command.
 //
 //   - o.Effort goes on the command line as --effort (Argv). An effort
-//     thinkingTokens does not know fails before claude starts, as it does
+//     efforts does not list fails before claude starts, as it does
 //     in SetModel: claude would warn of it and run its default, while the
 //     session reported the effort it was given.
 //
@@ -287,7 +291,7 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 	if err := o.CheckFork(); err != nil {
 		return nil, err
 	}
-	if _, err := thinkingBudget(o.Effort); err != nil {
+	if err := checkEffort(o.Effort); err != nil {
 		return nil, err
 	}
 	paths, err := writeFiles(o)
@@ -295,12 +299,10 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 		return nil, err
 	}
 	env := d.Env
-	if hasTimeout(o.MCP) {
-		if env == nil {
-			env = os.Environ()
-		}
-		env = Env(env, o.MCP)
+	if env == nil {
+		env = os.Environ()
 	}
+	env = Env(env, o.MCP)
 	p, err := sp.Start(ctx, Argv(d.program(), o, paths), env, o.Cwd)
 	if err != nil {
 		return nil, err
@@ -320,14 +322,4 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 		return nil, verr
 	}
 	return s, nil
-}
-
-// hasTimeout reports whether an MCP server sets a tool timeout.
-func hasTimeout(servers []harness.MCPServer) bool {
-	for _, m := range servers {
-		if m.ToolTimeout > 0 {
-			return true
-		}
-	}
-	return false
 }

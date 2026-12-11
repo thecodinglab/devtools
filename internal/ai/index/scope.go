@@ -282,6 +282,27 @@ func (r Resolved) matches(path string) bool {
 	return false
 }
 
+// claudeNear tells the names of the directories under Claude's projects
+// directory where the sessions of r are likely to be: those Claude gives
+// to a cwd inside one of its prefixes, or of its spellings, by the name's
+// prefix (ProjectName). nil for the all scope, whose sessions are
+// everywhere. A session elsewhere, whose cwd changed after it started, is
+// still in r; the search only lists it later.
+func (r Resolved) claudeNear() func(project string) bool {
+	if r.Prefixes == nil {
+		return nil
+	}
+	var names []string
+	for _, p := range slices.Concat(r.Prefixes, r.Exact) {
+		if n := ProjectName(p); !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	return func(project string) bool {
+		return slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(project, n) })
+	}
+}
+
 // worktreeLabel is "<project>/<worktree>" of the worktree that holds cwd
 // under the roots (locate), "" outside every worktree.
 func worktreeLabel(roots []string, cwd string) string {

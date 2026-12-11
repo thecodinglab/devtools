@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -53,52 +55,25 @@ func TestResumeAddsTheSessionToTheArgv(t *testing.T) {
 	}
 }
 
-// forkArgv is the command line of a fork of the session ...0004 with the
-// model haiku: --fork-session right after --resume and its id.
-var forkArgv = []string{
-	"claude", "-p",
-	"--input-format", "stream-json",
-	"--output-format", "stream-json",
-	"--verbose",
-	"--include-partial-messages",
-	"--permission-prompt-tool", "stdio",
-	"--permission-mode", "bypassPermissions",
-	"--replay-user-messages",
-	"--resume", "00000000-0000-4000-8000-000000000004", "--fork-session",
-	"--model", "haiku",
-}
-
 // TestAForkedClaudeSessionResumesWithForkSessionAndReportsItsNewID plays
-// a fork that no recording has: claude 2.1.336 lists --fork-session in its
-// --help, but P0 forked nothing, so the frames after the user message are
-// provisional, shaped as the resume of p0/mcp-resumed.ndjson with the new
-// id in system/init's session_id and in the frames after it.
+// testdata/fork.ndjson, a fork recorded with claude 2.1.336: the driver
+// runs --fork-session right after --resume and its id, and the new id
+// comes in system/init's session_id, never the old one.
 func TestAForkedClaudeSessionResumesWithForkSessionAndReportsItsNewID(t *testing.T) {
-	const old, forked = "00000000-0000-4000-8000-000000000004", "00000000-0000-4000-8000-000000000020"
-	argv, _ := json.Marshal(forkArgv)
-	text := strings.Join([]string{
-		`# A fork of the session ` + old + `: provisional, not recorded (P0 forked nothing).`,
-		fmt.Sprintf(`# {"argv":%s,"cwd":"/w"}`, argv),
-		`> {"type":"control_request","request_id":"req_0001","request":{"subtype":"initialize"}}`,
-		`< ` + initFrame("req_0001", TestedVersion),
-		`> {"type":"user","message":{"role":"user","content":"Go on from here."},"parent_tool_use_id":null,"session_id":"","uuid":"00000000-0000-4000-8000-000000000010"}`,
-		`< {"type":"system","subtype":"init","cwd":"/w","session_id":"` + forked + `","model":"claude-haiku-5-5","mcp_servers":[],"claude_code_version":"2.1.336"}`,
-		`< {"type":"assistant","message":{"id":"msg_0011","type":"message","role":"assistant","content":[{"type":"text","text":"Going on."}]},"session_id":"` + forked + `","parent_tool_use_id":null,"uuid":"00000000-0000-4000-8000-000000000012"}`,
-		`< {"type":"result","subtype":"success","is_error":false,"result":"Going on.","duration_ms":5,"session_id":"` + forked + `","user_message_uuids":["00000000-0000-4000-8000-000000000010"],"uuid":"00000000-0000-4000-8000-000000000013"}`,
-		`# {"eof":true}`,
-		`# {"exit":0}`,
-	}, "\n")
-	tr, err := aitest.Parse("fork.ndjson", strings.NewReader(text))
+	const old, forked = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000004"
+	tr, err := aitest.Load(filepath.Join("testdata", "fork.ndjson"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := Argv("claude", harness.Options{Resume: old, Fork: true, Model: "haiku"}, Paths{}); !slices.Equal(got, forkArgv) {
-		t.Fatalf("argv\n got %q\nwant %q", got, forkArgv)
+	o := harness.Options{Cwd: tr.Cwd, Resume: old, Fork: true, Model: "haiku", StrictMCP: true}
+	i := slices.Index(tr.Argv, "--resume")
+	if i < 0 || i+2 >= len(tr.Argv) || tr.Argv[i+1] != old || tr.Argv[i+2] != "--fork-session" {
+		t.Fatalf("the recording's argv %q has no --fork-session right after --resume %s", tr.Argv, old)
 	}
 	r := aitest.NewReplay(t, tr)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	hs, err := testDriver().Start(ctx, r, harness.Options{Cwd: "/w", Resume: old, Fork: true, Model: "haiku"})
+	hs, err := testDriver().Start(ctx, r, o)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +86,9 @@ func TestAForkedClaudeSessionResumesWithForkSessionAndReportsItsNewID(t *testing
 	if _, ok := hs.(harness.Reviewer); ok {
 		t.Fatal("a claude session claims to review; claude has no review/start")
 	}
-	ref, err := hs.Send(ctx, harness.Input{Text: "Go on from here."})
+	// The message is the transcript's second client line, after the
+	// initialize Start wrote.
+	ref, err := hs.Send(ctx, harness.Input{Text: userText(t, nextClient(tr, firstClient(tr)).Text)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,26 +357,61 @@ func TestMCPToolTimeoutIsSetInClaudesEnvironmentInMilliseconds(t *testing.T) {
 	servers := []harness.MCPServer{devtoolsServer(20 * time.Second), {Name: "slow", Command: "srv", ToolTimeout: 15 * time.Minute}}
 	s := startWireWith(t, d, harness.Options{Cwd: "/w", MCP: servers, Files: &memFiles{}})
 	defer s.end()
-	want := []string{"HOME=/h", "PATH=/bin", "MCP_TOOL_TIMEOUT=900000"}
+	want := []string{"HOME=/h", "PATH=/bin", "CLAUDE_CODE_ENABLE_TODO_TOOLS=true", "MCP_TOOL_TIMEOUT=900000"}
 	if !slices.Equal(s.env, want) {
 		t.Fatalf("claude's environment is %q, want %q", s.env, want)
 	}
-	if d.Env[1] != "MCP_TOOL_TIMEOUT=5" {
+	if d.Env[1] != "MCP_TOOL_TIMEOUT=5" || len(d.Env) != 3 {
 		t.Error("the driver's own environment was changed")
 	}
 
-	// Without a timeout the environment is the driver's, nil included.
+	// Without a timeout the environment is the driver's, the todo tools
+	// aside.
 	s = startWireWith(t, d, harness.Options{Cwd: "/w", MCP: []harness.MCPServer{devtoolsServer(0)}, Files: &memFiles{}})
 	defer s.end()
-	if !slices.Equal(s.env, d.Env) {
-		t.Errorf("without a timeout claude's environment is %q", s.env)
+	if want := append(slices.Clone(d.Env), "CLAUDE_CODE_ENABLE_TODO_TOOLS=true"); !slices.Equal(s.env, want) {
+		t.Errorf("without a timeout claude's environment is %q, want %q", s.env, want)
 	}
-	s = startWireWith(t, testDriver(), harness.Options{Cwd: "/w"})
-	defer s.end()
-	if s.env != nil {
-		t.Errorf("a session without servers gets an environment of its own: %d variables", len(s.env))
-	}
-	if got := Env(nil, servers[:1]); !slices.Equal(got, []string{"MCP_TOOL_TIMEOUT=20000"}) {
+	if got := Env(nil, servers[:1]); !slices.Equal(got, []string{"CLAUDE_CODE_ENABLE_TODO_TOOLS=true", "MCP_TOOL_TIMEOUT=20000"}) {
 		t.Errorf("Env = %q", got)
 	}
+}
+
+// Claude 2.1.336 offers neither TodoWrite nor the task tools to a current
+// model (haiku 5.5) unless CLAUDE_CODE_ENABLE_TODO_TOOLS is true, so a
+// session started without it never shows a plan item. Recorded live
+// without it, system/init listed neither and the model said the tools were
+// unavailable; todo-write.ndjson and task-tools.ndjson were recorded with
+// it.
+func TestClaudeIsStartedWithTheTodoToolsOnUnlessTheEnvironmentSaysOtherwise(t *testing.T) {
+	// A nil Env is this process's environment, with the variable added.
+	t.Setenv("CLAUDE_CODE_ENABLE_TODO_TOOLS", "")
+	os.Unsetenv("CLAUDE_CODE_ENABLE_TODO_TOOLS")
+	s := startWireWith(t, testDriver(), harness.Options{Cwd: "/w"})
+	defer s.end()
+	if len(s.env) < 2 || !slices.Contains(s.env, "CLAUDE_CODE_ENABLE_TODO_TOOLS=true") || !slices.Contains(s.env, "PATH="+os.Getenv("PATH")) {
+		t.Fatalf("a session without servers starts claude with %d variables, no todo tools or not this process's: %q", len(s.env), s.env)
+	}
+
+	// A value the user set is kept, false included.
+	d := testDriver()
+	d.Env = []string{"PATH=/bin", "CLAUDE_CODE_ENABLE_TODO_TOOLS=false"}
+	s = startWireWith(t, d, harness.Options{Cwd: "/w"})
+	defer s.end()
+	if !slices.Equal(s.env, d.Env) {
+		t.Errorf("claude's environment is %q, want the user's %q", s.env, d.Env)
+	}
+	if got := Env([]string{"CLAUDE_CODE_ENABLE_TODO_TOOLS=1"}, nil); !slices.Equal(got, []string{"CLAUDE_CODE_ENABLE_TODO_TOOLS=1"}) {
+		t.Errorf("Env = %q", got)
+	}
+}
+
+// firstClient returns the number of the first client line of tr.
+func firstClient(tr *aitest.Transcript) int {
+	for _, l := range tr.Lines {
+		if l.Kind == aitest.Client {
+			return l.N
+		}
+	}
+	return 0
 }
