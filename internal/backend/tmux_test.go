@@ -1,9 +1,13 @@
 package backend
 
 import (
+	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"devtools/internal/hub"
 	"devtools/internal/mux"
@@ -325,4 +329,313 @@ func TestLeaveNamesTheSessionOfTheWorktree(t *testing.T) {
 			t.Errorf("sessionOfDir(%q) = %q, want %q", dir, got, want)
 		}
 	}
+}
+
+// fakeExecutable makes launchExecutable return a runnable file of the test
+// and returns its path.
+func fakeExecutable(t *testing.T) string {
+	t.Helper()
+	exe := filepath.Join(t.TempDir(), "devtools")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := launchExecutable
+	launchExecutable = func() (string, error) { return exe, nil }
+	t.Cleanup(func() { launchExecutable = old })
+	return exe
+}
+
+// spawnerEnv is the environment of the spawning process the tests give
+// the backend: a tmux pane, a PATH, and a variable that no launched window
+// gets.
+var spawnerEnv = []string{"TMUX_PANE=%4", "PATH=/spawner/bin:/usr/bin:/bin", "SPAWNER_SECRET=x"}
+
+func openTmuxWith(t *testing.T, c mux.Context, env []string) *TmuxMultiplexer {
+	t.Helper()
+	m, err := Open(mux.Tmux, c, Deps{Env: env})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m.(*TmuxMultiplexer)
+}
+
+// launchTail is the end of every command that opens a launched pane: the
+// variables of its environment, and the program after "--".
+func launchTail(exe string) string {
+	return "-e DEVTOOLS_AI_STATE=/state/ai -e PATH=/spawner/bin:/usr/bin:/bin -e DEVTOOLS_PANE= -- " + exe + " ai resume " + launchID
+}
+
+// wantLaunchPath fails the test unless the last call of the fake ran with
+// the spawner's PATH, which tmux gives the new pane.
+func wantLaunchPath(t *testing.T, log string) {
+	t.Helper()
+	paths := calls(t, log+".path")
+	if len(paths) == 0 || paths[len(paths)-1] != "/spawner/bin:/usr/bin:/bin" {
+		t.Errorf("the PATHs of the calls of the fake = %q, want the spawner's last", paths)
+	}
+}
+
+func TestTmuxLaunchOpensATabInTheCallersSessionWithTheStateAndPathAndNoPane(t *testing.T) {
+	log := installFakeTmux(t)
+	exe := fakeExecutable(t)
+	t.Setenv("TMUX_DISPLAY", "$3")
+	t.Setenv("TMUX_PANE", "%77") // the process's own; Deps.Env names the caller
+	pane, err := openTmuxWith(t, inTmux, spawnerEnv).Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementTab, "/state/ai")
+	if err != nil || pane != "%9" {
+		t.Fatalf("Launch = %q, %v; want %%9", pane, err)
+	}
+	wantCalls(t, log,
+		"-V",
+		"display-message -p -t %4 #{session_id}",
+		"new-window -d -P -F #{pane_id} -t $3: -c /work/proj/feat "+launchTail(exe),
+	)
+	wantLaunchPath(t, log)
+	wantNoCall(t, log, "switch-client", "select-window", "attach")
+	if strings.Contains(strings.Join(calls(t, log), "\n"), "SPAWNER_SECRET") {
+		t.Error("a variable of the spawner reached tmux")
+	}
+}
+
+func TestTmuxLaunchSplitsBesideTheCallersPane(t *testing.T) {
+	log := installFakeTmux(t)
+	exe := fakeExecutable(t)
+	pane, err := openTmuxWith(t, inTmux, spawnerEnv).Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementSplit, "/state/ai")
+	if err != nil || pane != "%9" {
+		t.Fatalf("Launch = %q, %v; want %%9", pane, err)
+	}
+	wantCalls(t, log,
+		"-V",
+		"split-window -d -P -F #{pane_id} -t %4 -c /work/proj/feat "+launchTail(exe),
+	)
+	wantLaunchPath(t, log)
+}
+
+func TestTmuxLaunchIntoAWorktreeCreatesItsSessionWhenMissing(t *testing.T) {
+	t.Run("a missing session is created detached, running the conversation", func(t *testing.T) {
+		log := installFakeTmux(t)
+		exe := fakeExecutable(t)
+		tmuxHas(t, "=proj-main", "proj-feat") // a prefix match is not the session
+		pane, err := openTmuxWith(t, inTmux, spawnerEnv).Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementWorktree, "/state/ai")
+		if err != nil || pane != "%9" {
+			t.Fatalf("Launch = %q, %v; want %%9", pane, err)
+		}
+		wantCalls(t, log,
+			"-V",
+			"has-session -t =proj-feat",
+			"new-session -d -E -s proj-feat -c /work/proj/feat -P -F #{pane_id} "+launchTail(exe),
+		)
+		wantLaunchPath(t, log)
+	})
+	t.Run("an existing session gets a new window", func(t *testing.T) {
+		log := installFakeTmux(t)
+		exe := fakeExecutable(t)
+		tmuxHas(t, "=proj-feat")
+		pane, err := openTmuxWith(t, inTmux, spawnerEnv).Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementWorktree, "/state/ai")
+		if err != nil || pane != "%9" {
+			t.Fatalf("Launch = %q, %v; want %%9", pane, err)
+		}
+		wantCalls(t, log,
+			"-V",
+			"has-session -t =proj-feat",
+			"new-window -d -P -F #{pane_id} -t =proj-feat: -c /work/proj/feat "+launchTail(exe),
+		)
+	})
+	t.Run("inside tmux without a pane (a popup) a tab goes there too", func(t *testing.T) {
+		log := installFakeTmux(t)
+		exe := fakeExecutable(t)
+		env := []string{"TMUX_PANE=", "PATH=/spawner/bin:/usr/bin:/bin"}
+		if _, err := openTmuxWith(t, inTmux, env).Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementSplit, "/state/ai"); err != nil {
+			t.Fatal(err)
+		}
+		wantCalls(t, log,
+			"-V",
+			"has-session -t =proj-feat",
+			"new-session -d -E -s proj-feat -c /work/proj/feat -P -F #{pane_id} "+launchTail(exe),
+		)
+	})
+}
+
+func TestTmuxLaunchOutsideTmuxOpensTheSessionOfTheDirectory(t *testing.T) {
+	for _, where := range []mux.Placement{mux.PlacementTab, mux.PlacementSplit, mux.PlacementWorktree} {
+		t.Run(string(where), func(t *testing.T) {
+			log := installFakeTmux(t)
+			exe := fakeExecutable(t)
+			tmuxHas(t, "=proj-feat")
+			// the context decides, not a TMUX_PANE of the environment
+			pane, err := openTmuxWith(t, inTerminal, spawnerEnv).Launch(t.Context(), "/work/proj/feat", launchID, where, "/state/ai")
+			if err != nil || pane != "%9" {
+				t.Fatalf("Launch = %q, %v; want %%9", pane, err)
+			}
+			wantCalls(t, log,
+				"-V",
+				"has-session -t =proj-feat",
+				"new-window -d -P -F #{pane_id} -t =proj-feat: -c /work/proj/feat "+launchTail(exe),
+			)
+			wantNoCall(t, log, "split-window", "display-message", "switch-client")
+		})
+	}
+}
+
+func TestTmuxLaunchRunsNothingForAnEndedContextOrAnInvalidID(t *testing.T) {
+	log := installFakeTmux(t)
+	fakeExecutable(t)
+	m := openTmuxWith(t, inTmux, spawnerEnv)
+
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	for _, where := range []mux.Placement{mux.PlacementTab, mux.PlacementSplit, mux.PlacementWorktree} {
+		if pane, err := m.Launch(ended, "/work/proj/feat", launchID, where, "/state/ai"); !errors.Is(err, context.Canceled) || pane != "" {
+			t.Errorf("Launch(%s) with an ended context = %q, %v; want context.Canceled", where, pane, err)
+		}
+	}
+	if err := m.CanLaunch(ended, "/state/ai"); !errors.Is(err, context.Canceled) {
+		t.Errorf("CanLaunch with an ended context = %v, want context.Canceled", err)
+	}
+	for _, id := range []string{"", "not-an-id", "../" + launchID, launchID + " x", "-x", "$(touch x)"} {
+		if pane, err := m.Launch(t.Context(), "/work/proj/feat", id, mux.PlacementTab, "/state/ai"); err == nil || pane != "" {
+			t.Errorf("Launch of the id %q = %q, %v; want an error", id, pane, err)
+		}
+	}
+	if _, err := m.Launch(t.Context(), "work/proj/feat", launchID, mux.PlacementTab, "/state/ai"); err == nil {
+		t.Error("Launch into a relative directory succeeded")
+	}
+	if _, err := m.Launch(t.Context(), "/work/proj/feat", launchID, mux.Placement("window"), "/state/ai"); err == nil {
+		t.Error("Launch with an unknown placement succeeded")
+	}
+	wantEmpty(t, log)
+}
+
+func TestTmuxCanLaunchRefusesATmuxOlderThan3_2AsUnsupported(t *testing.T) {
+	unsupported := func(t *testing.T, what string, err error) {
+		t.Helper()
+		var u *mux.ErrUnsupported
+		if !errors.As(err, &u) || u.Backend != mux.Tmux || u.Capability != mux.CapAILaunch {
+			t.Errorf("%s = %v, want *ErrUnsupported{tmux, ai-launch}", what, err)
+		}
+	}
+	for _, v := range []string{"tmux 3.1c", "tmux 3.0", "tmux 2.9"} {
+		t.Run(v, func(t *testing.T) {
+			log := installFakeTmux(t)
+			fakeExecutable(t)
+			t.Setenv("TMUX_VERSION", v)
+			m := openTmuxWith(t, inTmux, spawnerEnv)
+			unsupported(t, "CanLaunch", m.CanLaunch(t.Context(), "/state/ai"))
+			_, err := m.Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementTab, "/state/ai")
+			unsupported(t, "Launch", err)
+			wantCalls(t, log, "-V", "-V")
+		})
+	}
+	for _, v := range []string{"tmux 3.2", "tmux 3.2a", "tmux next-3.9"} {
+		t.Run(v, func(t *testing.T) {
+			log := installFakeTmux(t)
+			fakeExecutable(t)
+			t.Setenv("TMUX_VERSION", v)
+			if err := openTmuxWith(t, inTmux, spawnerEnv).CanLaunch(t.Context(), "/state/ai"); err != nil {
+				t.Errorf("CanLaunch with %s = %v, want nil", v, err)
+			}
+			wantCalls(t, log, "-V")
+		})
+	}
+	t.Run("a version that cannot be read is an error", func(t *testing.T) {
+		installFakeTmux(t)
+		fakeExecutable(t)
+		t.Setenv("TMUX_VERSION", "tmux master")
+		if err := openTmuxWith(t, inTmux, spawnerEnv).CanLaunch(t.Context(), "/state/ai"); err == nil {
+			t.Error("CanLaunch with an unreadable version succeeded")
+		}
+	})
+	t.Run("no tmux, a relative state or no runnable executable is unsupported, asking nothing", func(t *testing.T) {
+		fakeExecutable(t)
+		m := openTmuxWith(t, inTmux, spawnerEnv)
+		unsupported(t, "CanLaunch without tmux", m.CanLaunch(t.Context(), "/state/ai"))
+		log := installFakeTmux(t)
+		unsupported(t, "CanLaunch with a relative state", m.CanLaunch(t.Context(), "state/ai"))
+		launchExecutable = func() (string, error) { return filepath.Join(t.TempDir(), "gone"), nil }
+		unsupported(t, "CanLaunch with an executable that is gone", m.CanLaunch(t.Context(), "/state/ai"))
+		launchExecutable = func() (string, error) { return "devtools", nil }
+		unsupported(t, "CanLaunch with a relative executable", m.CanLaunch(t.Context(), "/state/ai"))
+		wantEmpty(t, log)
+	})
+}
+
+func TestTmuxLaunchOpensATabInTheSessionOfTheCallersTMUXWhileItHoldsThePane(t *testing.T) {
+	// The caller's pane %4 was opened in $1, whose id its TMUX names; its
+	// window was linked into $3 since, which tmux names for the pane.
+	env := append([]string{"TMUX=/tmp/tmux-1/default,123,1"}, spawnerEnv...)
+	t.Run("the session of TMUX holds the pane", func(t *testing.T) {
+		log := installFakeTmux(t)
+		exe := fakeExecutable(t)
+		t.Setenv("TMUX_DISPLAY", "$3")
+		t.Setenv("TMUX_PANES_OF", "$1")
+		t.Setenv("TMUX_PANES", "%2 %4")
+		if _, err := openTmuxWith(t, inTmux, env).Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementTab, "/state/ai"); err != nil {
+			t.Fatal(err)
+		}
+		wantCalls(t, log,
+			"-V",
+			"list-panes -s -t $1 -F #{pane_id}",
+			"new-window -d -P -F #{pane_id} -t $1: -c /work/proj/feat "+launchTail(exe),
+		)
+	})
+	t.Run("a session of TMUX that is gone or no longer holds the pane leaves it to tmux", func(t *testing.T) {
+		for name, panes := range map[string][2]string{"gone": {"$7", "%4"}, "moved": {"$1", "%2 %5"}} {
+			t.Run(name, func(t *testing.T) {
+				log := installFakeTmux(t)
+				exe := fakeExecutable(t)
+				t.Setenv("TMUX_DISPLAY", "$3")
+				t.Setenv("TMUX_PANES_OF", panes[0])
+				t.Setenv("TMUX_PANES", panes[1])
+				if _, err := openTmuxWith(t, inTmux, env).Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementTab, "/state/ai"); err != nil {
+					t.Fatal(err)
+				}
+				wantCalls(t, log,
+					"-V",
+					"list-panes -s -t $1 -F #{pane_id}",
+					"display-message -p -t %4 #{session_id}",
+					"new-window -d -P -F #{pane_id} -t $3: -c /work/proj/feat "+launchTail(exe),
+				)
+			})
+		}
+	})
+}
+
+func TestTmuxLaunchOpensAWindowInTheSessionAnotherLaunchCreatedMeanwhile(t *testing.T) {
+	t.Run("a duplicate session gets a window", func(t *testing.T) {
+		log := installFakeTmux(t)
+		exe := fakeExecutable(t)
+		t.Setenv("TMUX_NEWSESSION_ERR", "duplicate session: proj-feat")
+		pane, err := openTmuxWith(t, inTerminal, spawnerEnv).Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementTab, "/state/ai")
+		if err != nil || pane != "%9" {
+			t.Fatalf("Launch = %q, %v; want %%9", pane, err)
+		}
+		wantCalls(t, log,
+			"-V",
+			"has-session -t =proj-feat",
+			"new-session -d -E -s proj-feat -c /work/proj/feat -P -F #{pane_id} "+launchTail(exe),
+			"new-window -d -P -F #{pane_id} -t =proj-feat: -c /work/proj/feat "+launchTail(exe),
+		)
+	})
+	t.Run("any other failure of new-session is not tried again", func(t *testing.T) {
+		log := installFakeTmux(t)
+		fakeExecutable(t)
+		t.Setenv("TMUX_NEWSESSION_ERR", "server exited unexpectedly")
+		if _, err := openTmuxWith(t, inTerminal, spawnerEnv).Launch(t.Context(), "/work/proj/feat", launchID, mux.PlacementTab, "/state/ai"); err == nil {
+			t.Fatal("Launch with a failing new-session succeeded")
+		}
+		wantNoCall(t, log, "new-window")
+	})
+}
+
+func TestTmuxLaunchGivesUpOnAServerThatDoesNotAnswerWhenItsContextEnds(t *testing.T) {
+	log := installFakeTmux(t)
+	fakeExecutable(t)
+	t.Setenv("TMUX_HAS_SLEEP", "30")
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	pane, err := openTmuxWith(t, inTerminal, spawnerEnv).Launch(ctx, "/work/proj/feat", launchID, mux.PlacementTab, "/state/ai")
+	if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || pane != "" || took > 3*time.Second {
+		t.Fatalf("Launch against a tmux that does not answer = %q, %v after %s; want the context's deadline within 3s", pane, err, took)
+	}
+	wantNoCall(t, log, "new-session", "new-window")
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"io"
 	"os"
 	"regexp"
@@ -11,6 +12,7 @@ import (
 
 	"devtools/internal/proto"
 	"devtools/internal/proto/prototest"
+	"devtools/internal/testkit"
 )
 
 func TestSnapshotIsTheFirstMessageAfterWelcome(t *testing.T) {
@@ -142,6 +144,45 @@ func TestWelcomeCarriesBootHostPidAndClientCount(t *testing.T) {
 	}
 	if other := newTestServer(t).oneshot().Welcome().Boot; other == w1.Boot {
 		t.Fatal("two servers have the same boot id")
+	}
+}
+
+func TestTheWelcomeAnnouncesAiIndexOnlyWithAKnownImageAndStateDirectory(t *testing.T) {
+	ts := launchServer(t)
+	for _, c := range []*prototest.Client{ts.interactive(), ts.oneshot(), prototest.Dial(t, ts.socket, bridgeHello())} {
+		if n := countOf(c.Welcome().Caps, proto.CapAIIndex); n != 1 {
+			t.Fatalf("welcome.caps %v has %s %d times, want once", c.Welcome().Caps, proto.CapAIIndex, n)
+		}
+	}
+
+	// Without its running image the server neither announces nor runs a
+	// search.
+	self := selfExecutable
+	t.Cleanup(func() { selfExecutable = self })
+	selfExecutable = func() (string, error) { return "", errors.New("unknown") }
+	none := newTestServer(t)
+	c := none.oneshot()
+	if slices.Contains(c.Welcome().Caps, proto.CapAIIndex) {
+		t.Fatalf("welcome.caps %v has ai-index without a program", c.Welcome().Caps)
+	}
+	if r := c.Request(proto.AISearch{Text: "q"}); r.OK || r.Code != proto.CodeUnsupported {
+		t.Fatalf("ai.search without a program answered %s %s (%s), want unsupported", r.Msg.T, r.Code, r.Text)
+	}
+	selfExecutable = self
+
+	// Nor without a state directory of devtools ai: a relative
+	// DEVTOOLS_AI_STATE names none.
+	image := fakeImage(t, testkit.ShortTempDir(t))
+	stateless := newTestServer(t, func(o *Options) {
+		o.Self = image
+		o.Env = append(o.Env, proto.EnvAIState+"=relative/ai")
+	})
+	c = stateless.oneshot()
+	if slices.Contains(c.Welcome().Caps, proto.CapAIIndex) {
+		t.Fatalf("welcome.caps %v has ai-index without a state directory", c.Welcome().Caps)
+	}
+	if r := c.Request(proto.AISearch{Text: "q"}); r.OK || r.Code != proto.CodeUnsupported {
+		t.Fatalf("ai.search without a state directory answered %s %s (%s), want unsupported", r.Msg.T, r.Code, r.Text)
 	}
 }
 

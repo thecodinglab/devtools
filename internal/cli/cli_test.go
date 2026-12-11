@@ -2,18 +2,22 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"devtools/internal/ai/aitest"
 	"devtools/internal/hub"
 	"devtools/internal/mux"
+	"devtools/internal/proto"
 	"devtools/internal/testkit"
 	"devtools/internal/ui"
 )
@@ -1470,4 +1474,49 @@ func gitOut(t *testing.T, dir string, args ...string) string {
 		t.Fatalf("git %s failed: %v\n%s", strings.Join(args, " "), err, out)
 	}
 	return string(out)
+}
+
+// agents --json prints a conversation of devtools ai that runs outside
+// devtools, which the server keeps as a host record and sends only to a
+// hello that claims ai-hosts, as a line of kind ai without a pane and
+// with its conversation; the agents of panes say "conversation":"".
+func TestAgentsJSONPrintsTheHostsOutsideDevtoolsWithTheirConversation(t *testing.T) {
+	const id = "3d4a6f1c-8b2e-4c7a-9f10-2b5e6d7c8a90"
+	w := newWorld(t)
+	w.use(mux.Devtools)
+	w.server.set(func(f *fakeServer) {
+		f.snap.Hosts = []proto.AIHost{{
+			Conversation: id, Title: "fix the flaky test", Cwd: "/home/me/dev",
+			Harness: proto.AIHarnessCodex, Status: proto.StatusBlocked, Since: 1795000006000,
+		}}
+	})
+	r := runCommand("agents", "--json")
+	wantStatus(t, r, 0)
+	lines := strings.Split(strings.TrimSpace(r.stdout), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("agents --json printed %d lines, want the agent of p2 and the host:\n%s", len(lines), r.stdout)
+	}
+	var agent, host map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &agent); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &host); err != nil {
+		t.Fatal(err)
+	}
+	if agent["pane"] != "p2" || agent["conversation"] != "" {
+		t.Fatalf("the agent of the pane is %v, want pane p2 and conversation \"\"", agent)
+	}
+	want := map[string]any{
+		"pane": "", "tab": "", "session": "", "kind": "ai", "status": "blocked",
+		"title": "fix the flaky test", "cwd": "/home/me/dev", "since": float64(1795000006000),
+		"machine": "", "conversation": id,
+	}
+	if !reflect.DeepEqual(host, want) {
+		t.Fatalf("the host's line is\n  %v\nwant\n  %v", host, want)
+	}
+	for _, h := range w.server.Hellos() {
+		if h.Kind == proto.KindOneshot && !slices.Contains(h.Caps, proto.CapAIHosts) {
+			t.Fatalf("a hello of agents --json claims %v, without %s", h.Caps, proto.CapAIHosts)
+		}
+	}
 }

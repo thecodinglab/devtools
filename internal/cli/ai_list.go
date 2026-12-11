@@ -23,6 +23,18 @@ package cli
 // index.MaxReadBytes of text a read, its byte and time bounds per source),
 // and the whole command is bounded besides by aiListTimeout.
 //
+// With --machines, list and search also ask every machine of the config's
+// `machine` lines, through internal/ai/peers: this command dials each
+// machine's devtools server itself, as a window's fleet does, over the
+// shared ssh connections of the state directory, and may log in, as a
+// person runs it. Each machine answers with its devtools ai records and its
+// Claude Code sessions of every directory, never its Codex threads; the
+// pages are merged with this machine's, newest first, and every result
+// names its machine. A machine that cannot be asked is a notice on
+// standard error, and the others are still listed. Read and resume stay
+// with the machine that has the conversation: nothing here reads another
+// machine's conversation.
+//
 // SIGINT and SIGTERM end a query rather than the process (aiQueryContext):
 // the `codex app-server` runs in a session of its own, which neither the
 // terminal's signal nor, on macOS, its parent's death reaches, so the
@@ -45,8 +57,11 @@ import (
 
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/index"
+	"devtools/internal/ai/peers"
 	"devtools/internal/ai/proc"
 	"devtools/internal/ai/store"
+	"devtools/internal/proto"
+	"devtools/internal/remote"
 	"devtools/internal/ui"
 
 	"charm.land/lipgloss/v2"
@@ -66,11 +81,12 @@ const (
 	aiSnippetWidth = 100
 )
 
-// aiListFlags are the flags list and search share.
+// aiListFlags are the flags list and search share. dirSet says that
+// --dir was given, even as "", which a variable that is not set gives.
 type aiListFlags struct {
-	scope, dir, harness string
-	live, asJSON        bool
-	limit               int
+	scope, dir, harness            string
+	live, asJSON, machines, dirSet bool
+	limit                          int
 }
 
 func (f *aiListFlags) register(cmd *cobra.Command) {
@@ -80,20 +96,23 @@ func (f *aiListFlags) register(cmd *cobra.Command) {
 	cmd.Flags().StringVar(&f.harness, "harness", "", "only the conversations that ran on claude or codex")
 	cmd.Flags().IntVar(&f.limit, "limit", index.DefaultLimit, "the most conversations shown, at most "+strconv.Itoa(index.MaxLimit))
 	cmd.Flags().BoolVar(&f.asJSON, "json", false, "print one JSON document")
+	cmd.Flags().BoolVar(&f.machines, "machines", false, "also search the machines of the config's machine lines, in every directory (not their Codex threads)")
 }
 
-const aiListUsage = "devtools ai list [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--json]"
+const aiListUsage = "devtools ai list [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--json]"
 
 func aiListCommand(a *app) *cobra.Command {
 	var f aiListFlags
 	cmd := &cobra.Command{
-		Use:   "list [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--json]",
+		Use:   "list [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--json]",
 		Short: "List the conversations of Claude Code, Codex and devtools ai",
 		Long: "List the conversations of this machine, newest first: those of devtools ai and the\n" +
 			"sessions Claude Code and Codex keep themselves, each once. Inside a worktree the\n" +
-			"default scope is the worktree, elsewhere the current directory.",
+			"default scope is the worktree, elsewhere the current directory. --machines also asks\n" +
+			"the machines of the config's machine lines, in every directory.",
 		Args: usageNoArgs("usage: " + aiListUsage),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			f.dirSet = cmd.Flags().Changed("dir")
 			return a.aiList(f, "")
 		},
 	}
@@ -103,9 +122,9 @@ func aiListCommand(a *app) *cobra.Command {
 
 func aiSearchCommand(a *app) *cobra.Command {
 	var f aiListFlags
-	usage := "usage: devtools ai search <query> [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--json]"
+	usage := "usage: devtools ai search <query> [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--json]"
 	cmd := &cobra.Command{
-		Use:   "search <query> [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--json]",
+		Use:   "search <query> [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--json]",
 		Short: "Search the conversations of Claude Code, Codex and devtools ai by their text",
 		Long: "Search the conversations of this machine for the text, case-insensitively, in their\n" +
 			"titles and messages; the words of the query are searched as one text. The scopes\n" +
@@ -121,6 +140,7 @@ func aiSearchCommand(a *app) *cobra.Command {
 			if strings.TrimSpace(text) == "" {
 				return words(ui.AI("no-query"))
 			}
+			f.dirSet = cmd.Flags().Changed("dir")
 			return a.aiList(f, text)
 		},
 	}
@@ -236,8 +256,19 @@ func (f aiListFlags) query(text, cwd string, roots []string) (index.Query, index
 
 // aiList lists, or with a text searches, the conversations as the flags
 // say, and prints them as a table or as JSON; the notices of the sources
-// go to standard error.
+// go to standard error. With --machines it asks the machines of the
+// config as well (aiAskMachines), at the same time as this machine's
+// index, and merges their pages with this machine's.
 func (a *app) aiList(f aiListFlags, text string) error {
+	if f.machines {
+		// Another machine searches every directory: the scopes of this
+		// one mean nothing there, so this machine's is all too. --dir is
+		// refused even empty: it was asked for a directory all the same.
+		if kind := index.ScopeKind(f.scope); (kind != index.ScopeDefault && kind != index.ScopeAll) || f.dirSet || f.dir != "" {
+			return words(ui.AI("machines-scope"))
+		}
+		f.scope = string(index.ScopeAll)
+	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
@@ -250,8 +281,31 @@ func (a *app) aiList(f aiListFlags, text string) error {
 	if err != nil {
 		return err
 	}
+	var machines []string
+	ask := proto.AISearch{Text: text, Harness: f.harness, LiveOnly: f.live, Limit: f.limit}
+	if f.machines {
+		if err := ask.Check(); err != nil {
+			return words(ui.AI("bad-search", err.Error()))
+		}
+		cfg, err := loadConfig()
+		if err != nil {
+			return err
+		}
+		for _, m := range cfg.Machines {
+			machines = append(machines, m.Name)
+		}
+	}
 	ctx, done := aiQueryContext()
+	var answers []peers.Answer
+	asked := make(chan struct{})
+	go func() {
+		defer close(asked)
+		if len(machines) > 0 {
+			answers = a.aiAskMachines(ctx, machines, ask)
+		}
+	}()
 	res, err := ix.List(ctx, q)
+	<-asked
 	if sig := done(); sig != nil {
 		return aiInterrupted(sig)
 	}
@@ -261,20 +315,94 @@ func (a *app) aiList(f aiListFlags, text string) error {
 	for _, n := range res.Notices {
 		a.say(aiNoticeWords(n))
 	}
+	var (
+		searched []aiMachineJSON
+		notices  []aiNoticeJSON
+		more     = res.Next != ""
+	)
+	if f.machines {
+		res, more, searched, notices = a.aiMergeMachines(f.limit, ix, res, answers)
+		if len(machines) == 0 {
+			a.say(ui.AI("no-machines"))
+		}
+	}
 	if f.asJSON {
-		return writeAIJSON(a.stdout, aiListJSON(resolved.Kind, res))
+		doc := aiListJSON(resolved.Kind, res)
+		doc.More = more
+		doc.Notices = append(doc.Notices, notices...)
+		doc.Machines = searched
+		return writeAIJSON(a.stdout, doc)
 	}
 	if len(res.Items) == 0 {
 		a.say(ui.AI("none-found"))
 		return nil
 	}
-	if err := printAITable(a.stdout, res.Items, text != ""); err != nil {
+	table := aiTable{snippets: text != "", machines: f.machines}
+	if f.machines {
+		table.lines = machines
+	}
+	if err := printAITable(a.stdout, res.Items, table); err != nil {
 		return err
 	}
-	if res.Next != "" {
+	if more {
 		a.say(ui.AI("more-found", strconv.Itoa(len(res.Items)), strconv.Itoa(index.MaxLimit)))
 	}
 	return nil
+}
+
+// aiPeerDialer is the dialer of devtools ai list --machines: ssh to each
+// machine's devtools bridge with the one-shot hello of internal/ai/peers,
+// over the shared connections of <state>/ssh, where a window's fleet keeps
+// them (backend/devtools.go builds the same directory), so a search reuses
+// the connections a window has open. A variable for the tests, which
+// replace it.
+var aiPeerDialer = func() remote.Dialer {
+	controlDir := ""
+	if dir, err := proto.StateDir(); err == nil {
+		controlDir = filepath.Join(dir, "ssh")
+	}
+	return remote.NewDialer(remote.DialOptions{SSH: "ssh", Hello: peers.Hello(version), ControlDir: controlDir})
+}
+
+// aiAskMachines asks the machines for the page q, each within
+// peers.DefaultWait for its dial and its answer together, and may log in:
+// a person runs the command.
+func (a *app) aiAskMachines(ctx context.Context, machines []string, q proto.AISearch) []peers.Answer {
+	return peers.Search(ctx, peers.Options{Dialer: aiPeerDialer(), Machines: machines, Login: true}, q)
+}
+
+// aiMergeMachines merges this machine's page with the pages the machines
+// answered, newest first, cut at exactly limit (index.MergeFirst: the
+// command shows one page and asks for no other, so no cursor needs a
+// position kept whole), with this machine's notices; more says whether
+// more matched. The notices of another machine's sources are said with
+// its name and returned for the JSON document, and every machine skipped
+// is a notice of its own; the machines of the JSON document are this one
+// first, then those of the config in its order, each but this one
+// remote, as a machine line may have this machine's name.
+func (a *app) aiMergeMachines(limit int, ix *index.Index, local index.Results, answers []peers.Answer) (merged index.Results, more bool, machines []aiMachineJSON, notices []aiNoticeJSON) {
+	here := ix.Machine
+	if here == "" {
+		here, _ = os.Hostname()
+	}
+	pages := []index.Results{local}
+	machines = []aiMachineJSON{{Name: here, Searched: true}}
+	for _, ans := range answers {
+		m := aiMachineJSON{Name: ans.Machine, Searched: ans.Searched(), Remote: true}
+		if !ans.Searched() {
+			m.Reason, m.Detail = string(ans.Reason), ans.Skipped
+			a.say(ui.AI("machine-skipped", ans.Machine, string(ans.Reason), ans.Skipped))
+		}
+		machines = append(machines, m)
+		for _, n := range ans.Result.Notices {
+			a.say(ui.AI("machine-notice", ans.Machine, aiNoticeWords(n)))
+			notices = append(notices, aiNoticeJSON{Source: string(n.Source), Kind: string(n.Kind), Detail: n.Detail, Machine: ans.Machine})
+		}
+		pages = append(pages, ans.Result)
+	}
+	merged, more = index.MergeFirst(limit, pages...)
+	merged.Notices = local.Notices
+	return merged, more, machines, notices
 }
 
 // aiQueryContext returns the context of one list, search or read: it ends
@@ -320,8 +448,11 @@ func aiInterrupted(sig os.Signal) error {
 
 // aiNoticeWords is what a person reads for a notice of a source.
 func aiNoticeWords(n index.Notice) string {
-	if n.Kind == index.NoticeCut {
+	switch n.Kind {
+	case index.NoticeCut:
 		return ui.AI("notice-cut", string(n.Source), n.Detail)
+	case index.NoticeSkipped:
+		return ui.AI("notice-skipped", string(n.Source))
 	}
 	return ui.AI("notice-failed", string(n.Source), n.Detail)
 }
@@ -336,6 +467,23 @@ type aiListDoc struct {
 	// More is set when more conversations matched than --limit shows.
 	More    bool           `json:"more"`
 	Notices []aiNoticeJSON `json:"notices"`
+	// Machines, with --machines only, are the machines asked: this one
+	// first, then those of the config's machine lines.
+	Machines []aiMachineJSON `json:"machines,omitempty"`
+}
+
+// aiMachineJSON is one machine of aiListDoc: whether its conversations
+// were searched, and when not the reason (that of internal/ai/peers: login,
+// unreachable, no-devtools, no-server, incompatible, auth, host-key,
+// no-index, protocol, refused, timeout, cancelled) and its line. Remote is
+// set on every machine of the config's machine lines, which may have
+// this machine's name, and on none other.
+type aiMachineJSON struct {
+	Name     string `json:"name"`
+	Searched bool   `json:"searched"`
+	Reason   string `json:"reason,omitempty"`
+	Detail   string `json:"detail,omitempty"`
+	Remote   bool   `json:"remote"`
 }
 
 // aiConvJSON is one conversation of aiListDoc.
@@ -357,14 +505,21 @@ type aiConvJSON struct {
 	// absent for the sessions of Claude Code and Codex.
 	Status  string `json:"status,omitempty"`
 	Machine string `json:"machine"`
+	// Remote is set on a conversation of another machine's answer, with
+	// --machines: devtools ai read and resume do not find it here,
+	// whatever Machine says (a machine line may have this machine's name).
+	Remote bool `json:"remote,omitempty"`
 }
 
 // aiNoticeJSON is one notice of aiListDoc: kind failed (the source could
-// not be asked) or cut (a bound stopped it).
+// not be asked), cut (a bound stopped it) or skipped (it was not asked).
+// Machine names the machine of the source with --machines, when it is
+// another than this one.
 type aiNoticeJSON struct {
-	Source string `json:"source"`
-	Kind   string `json:"kind"`
-	Detail string `json:"detail"`
+	Source  string `json:"source"`
+	Kind    string `json:"kind"`
+	Detail  string `json:"detail"`
+	Machine string `json:"machine,omitempty"`
 }
 
 func aiListJSON(scope index.ScopeKind, res index.Results) aiListDoc {
@@ -381,6 +536,7 @@ func aiListJSON(scope index.ScopeKind, res index.Results) aiListDoc {
 			Live:      r.Live,
 			Status:    r.Status,
 			Machine:   r.Machine,
+			Remote:    r.Remote,
 		}
 		for _, h := range r.Harnesses {
 			c.Harnesses = append(c.Harnesses, string(h))
@@ -405,13 +561,27 @@ func writeAIJSON(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
+// aiTable says how printAITable prints: with the snippets of a search,
+// and with the machine of every row, lines the names of the config's
+// machine lines that were asked.
+type aiTable struct {
+	snippets, machines bool
+	lines              []string
+}
+
 // printAITable prints the conversations as a table with a heading: the
 // title, the harnesses, when it was last updated, where it worked (the
-// project and worktree, else the directory with the home written ~) and
-// the ref devtools ai read takes. With snippets, the snippet of a search
-// follows its row, indented.
-func printAITable(w io.Writer, items []index.Result, snippets bool) error {
+// project and worktree, else the directory with the home written ~), with
+// machines the machine it is on, and the ref devtools ai read takes. A
+// row of this machine whose machine is also the name of a machine line
+// asked says it is this one's (ui "machine-here"). With snippets, the
+// snippet of a search follows its row, indented.
+func printAITable(w io.Writer, items []index.Result, o aiTable) error {
+	snippets, machines := o.snippets, o.machines
 	head := []string{ui.AI("col-title"), ui.AI("col-harnesses"), ui.AI("col-updated"), ui.AI("col-place"), ui.AI("col-ref")}
+	if machines {
+		head = slices.Insert(head, 4, ui.AI("col-machine"))
+	}
 	rows := make([][]string, 0, len(items))
 	for _, r := range items {
 		title := aiLine(r.Title)
@@ -426,13 +596,21 @@ func printAITable(w io.Writer, items []index.Result, snippets bool) error {
 		if place == "" {
 			place = aiLine(homeShort(r.Cwd))
 		}
-		rows = append(rows, []string{
+		row := []string{
 			ansi.Truncate(title, aiTitleWidth, "…"),
 			strings.Join(names, ", "),
 			ui.AIUpdated(r.Updated),
 			place,
 			r.Ref.String(),
-		})
+		}
+		if machines {
+			name := aiLine(r.Machine)
+			if !r.Remote && slices.Contains(o.lines, r.Machine) {
+				name = ui.AI("machine-here", r.Machine)
+			}
+			row = slices.Insert(row, 4, name)
+		}
+		rows = append(rows, row)
 	}
 	widths := make([]int, len(head))
 	for _, row := range append([][]string{head}, rows...) {
@@ -672,4 +850,110 @@ func (a *app) printAITranscript(t index.Transcript) error {
 		a.say(ui.AI("read-no-turns"))
 	}
 	return nil
+}
+
+// devtools ai search-answer: the answer of this machine to the search of
+// another (capability ai-index of the server protocol, proto.AISearch).
+// The server of this machine runs it, its own image, with the query as the
+// JSON of one proto.AISearch in proto.AISearchEnv, and relays what it
+// prints: one proto.AISearchResult, as one line of JSON on standard
+// output. The query is in the environment, not the argument vector, so
+// that other users of the machine, who can read every process's
+// arguments, cannot read it; it is at most proto.MaxAISearchEnv bytes.
+//
+// It lists every directory of this machine (the scope all, from "/"):
+// the caller's scopes are of its own machine. It runs no codex
+// (index.Index.SkipCodex): Codex's threads are not searched for another
+// machine, and the result's notice of kind skipped says so. Everything
+// else is devtools ai search's index: the state directory, the home's
+// Claude Code sessions, and the workspace roots for the worktree labels.
+//
+// A query that is not JSON, that proto.AISearch.Check refuses or whose
+// cursor the index does not take exits with status 2 and prints nothing
+// on standard output. The command is hidden: it is for the server, not
+// for typing.
+
+func aiSearchAnswerCommand(a *app) *cobra.Command {
+	return &cobra.Command{
+		Use:    "search-answer",
+		Short:  "Answer the search of another machine with this machine's conversations",
+		Hidden: true,
+		Args:   usageNoArgs("usage: " + proto.AISearchEnv + "=<query> devtools ai search-answer"),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			q, err := aiSearchQuery(os.Getenv(proto.AISearchEnv))
+			if err != nil {
+				return &exit{code: 2, text: ui.AI("bad-search", err.Error())}
+			}
+			return a.aiSearchAnswer(q)
+		},
+	}
+}
+
+// aiSearchQuery reads the query of search-answer from the text of its
+// variable: one JSON object of proto.AISearch, within its bounds.
+func aiSearchQuery(text string) (proto.AISearch, error) {
+	var q proto.AISearch
+	if len(text) > proto.MaxAISearchEnv {
+		return q, errors.New("the query is longer than " + strconv.Itoa(proto.MaxAISearchEnv) + " bytes")
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return q, errors.New(proto.AISearchEnv + " is empty")
+	}
+	// json.Unmarshal takes null into a struct without a word and leaves
+	// it as it was, which would be a listing of everything: only an
+	// object is a query.
+	if !strings.HasPrefix(trimmed, "{") {
+		return q, errors.New(proto.AISearchEnv + " is not a JSON object")
+	}
+	if err := json.Unmarshal([]byte(text), &q); err != nil {
+		return q, err
+	}
+	return q, q.Check()
+}
+
+// aiSearchAnswer lists the conversations of this machine for the query
+// and prints the page as one proto.AISearchResult.
+func (a *app) aiSearchAnswer(q proto.AISearch) error {
+	dir, err := store.Resolve()
+	if err != nil {
+		return err
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	// The roots only label the worktrees of the results: a config that
+	// does not load leaves them out rather than the answer.
+	var roots []string
+	if g, err := a.globals(); err == nil {
+		roots = g.roots
+	}
+	machine, _ := os.Hostname()
+	ix := &index.Index{Dir: dir, Home: home, Roots: roots, Machine: machine, SkipCodex: true}
+	ctx, done := aiQueryContext()
+	res, err := ix.List(ctx, index.Query{
+		Text:     q.Text,
+		Scope:    index.Scope{Kind: index.ScopeAll},
+		Cwd:      "/",
+		Harness:  harness.Name(q.Harness),
+		LiveOnly: q.LiveOnly,
+		Limit:    q.PageLimit(),
+		Cursor:   q.Cursor,
+	})
+	if sig := done(); sig != nil {
+		return aiInterrupted(sig)
+	}
+	if errors.Is(err, index.ErrBadQuery) {
+		return &exit{code: 2, text: ui.AI("bad-search", err.Error())}
+	}
+	if err != nil {
+		return words(ui.AI("not-listed", err.Error()))
+	}
+	b, err := json.Marshal(index.ToWire(res, machine))
+	if err != nil {
+		return err
+	}
+	_, err = a.stdout.Write(append(b, '\n'))
+	return err
 }

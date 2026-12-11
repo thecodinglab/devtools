@@ -66,6 +66,8 @@ func (c *core) drop(cn *conn) {
 		return
 	}
 	cn.gone = true
+	c.searches.end(cn)
+	c.endAIHost(cn)
 	cn.viewp.Store(nil)
 	c.leave(cn)
 	cn.view = ""

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"devtools/internal/agent/resume"
 	"devtools/internal/hub"
 	"devtools/internal/proto"
 	"devtools/internal/session"
@@ -22,7 +23,11 @@ import (
 //     back. They are bounded and checked to be absolute, so a path that
 //     lost a character on screen still opens (TestAPathWithRemovedCharactersStillOpens);
 //   - lists are bounded: 2,000 catalog rows, 500 sessions, 1,000 panes per
-//     machine.
+//     machine, and 256 conversations of devtools ai outside devtools
+//     (proto.MaxAIHosts, the most a server keeps);
+//   - the record of such a conversation (a host, proto.AIHost) is dropped
+//     unless its key is a conversation id of devtools ai, and its cwd
+//     unless it is a path as above.
 
 const (
 	maxHost     = 64
@@ -33,6 +38,7 @@ const (
 	maxPanes    = 1000
 	maxTabs     = 1000 // every tab has a pane, so this bound is never the one that cuts
 	maxSignal   = 16
+	maxHosts    = proto.MaxAIHosts
 )
 
 // cleanText is a text of another machine as it may be shown.
@@ -131,6 +137,24 @@ func cleanAgent(a proto.Agent) (proto.Agent, bool) {
 	return a, true
 }
 
+// cleanAIHost is the record of a conversation outside devtools as the
+// fleet keeps it: its key must be the id of a conversation of devtools ai
+// (internal/agent/resume), its title is sanitised and its harness cut to
+// the length of one; a harness and a status this build does not know
+// were read as unknown already (proto).
+func cleanAIHost(h proto.AIHost) (proto.AIHost, bool) {
+	if !(resume.AI{}).Valid(h.Conversation) {
+		return h, false
+	}
+	if !validPath(h.Cwd) {
+		h.Cwd = ""
+	}
+	h.Title = cleanTitle(h.Title)
+	h.Harness = session.Sanitize(h.Harness, proto.MaxAIHostHarness)
+	h.Since = max(h.Since, 0)
+	return h, true
+}
+
 // cleanState cleans every object of st in place.
 func cleanState(st *proto.State) {
 	for id, o := range st.Sessions {
@@ -159,6 +183,13 @@ func cleanState(st *proto.State) {
 			st.Agents[id] = c
 		} else {
 			delete(st.Agents, id)
+		}
+	}
+	for id, o := range st.Hosts {
+		if c, ok := cleanAIHost(o); ok && c.Conversation == id {
+			st.Hosts[id] = c
+		} else {
+			delete(st.Hosts, id)
 		}
 	}
 }
@@ -202,25 +233,50 @@ func cleanChanged(st *proto.State, d proto.Delta) {
 					delete(st.Agents, c.ID)
 				}
 			}
+		case proto.KindAIHost:
+			if o, ok := st.Hosts[c.ID]; ok {
+				if o, ok = cleanAIHost(o); ok {
+					st.Hosts[c.ID] = o
+				} else {
+					delete(st.Hosts, c.ID)
+				}
+			}
 		}
+	}
+}
+
+// cutAt keeps the bound of the first list found cut: bound when *at is
+// still 0. The note of a cut names that bound (listCut), so a cut of the
+// hosts alone says 256 and not the 500 of the sessions.
+func cutAt(at *int, bound int) {
+	if *at == 0 {
+		*at = bound
 	}
 }
 
 // replaceState makes s the whole truth of mc (3.5.2: after a reconnect the
 // new snapshot is all there is), cleaned and bounded.
 func (f *Fleet) replaceState(mc *machine, s proto.Snapshot) {
-	cut := false
+	cut := 0 // the bound of the first list cut, 0 for none
 	if len(s.Sessions) > maxSessions {
-		s.Sessions, cut = s.Sessions[:maxSessions], true
+		s.Sessions = s.Sessions[:maxSessions]
+		cutAt(&cut, maxSessions)
 	}
 	if len(s.Tabs) > maxTabs {
-		s.Tabs, cut = s.Tabs[:maxTabs], true
+		s.Tabs = s.Tabs[:maxTabs]
+		cutAt(&cut, maxTabs)
 	}
 	if len(s.Panes) > maxPanes {
-		s.Panes, cut = s.Panes[:maxPanes], true
+		s.Panes = s.Panes[:maxPanes]
+		cutAt(&cut, maxPanes)
 	}
 	if len(s.Agents) > maxPanes {
-		s.Agents, cut = s.Agents[:maxPanes], true
+		s.Agents = s.Agents[:maxPanes]
+		cutAt(&cut, maxPanes)
+	}
+	if len(s.Hosts) > maxHosts {
+		s.Hosts = s.Hosts[:maxHosts]
+		cutAt(&cut, maxHosts)
 	}
 	st := proto.NewState(s)
 	cleanState(st)
@@ -233,8 +289,8 @@ func (f *Fleet) replaceState(mc *machine, s proto.Snapshot) {
 			mc.order = append(mc.order, o.ID)
 		}
 	}
-	if cut {
-		f.listCut(mc, maxSessions)
+	if cut > 0 {
+		f.listCut(mc, cut)
 	}
 }
 
@@ -258,6 +314,8 @@ func (f *Fleet) applyDelta(mc *machine, d proto.Delta) error {
 			_, exists = st.Panes[c.ID]
 		case proto.KindAgent:
 			_, exists = st.Agents[c.ID]
+		case proto.KindAIHost:
+			_, exists = st.Hosts[c.ID]
 		}
 		if !exists {
 			fresh = append(fresh, added{c.Kind, c.ID})
@@ -267,22 +325,25 @@ func (f *Fleet) applyDelta(mc *machine, d proto.Delta) error {
 		return err
 	}
 	cleanChanged(st, d)
-	cut := false
+	cut := 0 // the bound of the first list cut, 0 for none
 	for i := len(fresh) - 1; i >= 0; i-- {
 		a := fresh[i]
 		switch {
 		case a.kind == proto.KindSession && len(st.Sessions) > maxSessions:
 			delete(st.Sessions, a.id)
-			cut = true
+			cutAt(&cut, maxSessions)
 		case a.kind == proto.KindTab && len(st.Tabs) > maxTabs:
 			delete(st.Tabs, a.id)
-			cut = true
+			cutAt(&cut, maxTabs)
 		case a.kind == proto.KindPane && len(st.Panes) > maxPanes:
 			delete(st.Panes, a.id)
-			cut = true
+			cutAt(&cut, maxPanes)
 		case a.kind == proto.KindAgent && len(st.Agents) > maxPanes:
 			delete(st.Agents, a.id)
-			cut = true
+			cutAt(&cut, maxPanes)
+		case a.kind == proto.KindAIHost && len(st.Hosts) > maxHosts:
+			delete(st.Hosts, a.id)
+			cutAt(&cut, maxHosts)
 		}
 	}
 	// the order of sessions: kept ones in their place, new ones at the end
@@ -302,8 +363,8 @@ func (f *Fleet) applyDelta(mc *machine, d proto.Delta) error {
 		}
 	}
 	f.deltaBells(mc, d)
-	if cut {
-		f.listCut(mc, maxSessions)
+	if cut > 0 {
+		f.listCut(mc, cut)
 	}
 	return nil
 }

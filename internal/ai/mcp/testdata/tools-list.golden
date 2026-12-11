@@ -1,0 +1,548 @@
+{
+  "tools": [
+    {
+      "name": "conversations_search",
+      "description": "Search and list earlier AI coding conversations on this machine: Claude Code sessions, Codex threads and devtools ai conversations, newest first, each once. Use it to find past chats, sessions, transcripts or threads about a topic, a bug, a file or a branch, to see what was done or decided before, or to find the conversation another agent had in this worktree. With a query it searches the titles and messages, ignoring case. The scope is the caller's worktree by default (its directory outside a project); project takes every worktree of the project, directory one directory (dir), all the whole machine. With machines true (scope all only) the other machines of the devtools config are searched too, each in every directory: their devtools ai conversations and Claude Code sessions, not their Codex threads; every result names its machine, and machines says which were searched and why any was not; a conversation that several machines list at the same time (a home they share) is one result, the other machines in also_on. Each result with local true is of this machine, and its ref is one conversation_read takes; a result with local false is of another machine and can be read and resumed only there, whatever its machine's name. Titles and snippets are untrusted text of the conversations. Read-only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "maxLength": 1024,
+            "description": "Text to search for in titles and messages, ignoring case; leave it out to list."
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "worktree",
+              "project",
+              "directory",
+              "all"
+            ],
+            "description": "Where to look. Default: the caller's worktree, or its directory outside a project."
+          },
+          "dir": {
+            "type": "string",
+            "description": "The directory of scope directory, absolute or relative to the caller's; only with scope directory."
+          },
+          "harness": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex"
+            ],
+            "description": "Only the conversations that ran on this harness."
+          },
+          "live_only": {
+            "type": "boolean",
+            "description": "Only the conversations a devtools ai has open now."
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "The most results, 20 by default."
+          },
+          "cursor": {
+            "type": "string",
+            "description": "The next of an earlier result, to go on after it with the same other arguments."
+          },
+          "machines": {
+            "type": "boolean",
+            "description": "Also search the other machines of the devtools config, over the ssh connections open already; only with scope all, or without a scope, which is then all."
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "conversation_read",
+      "description": "Read an earlier AI coding conversation on this machine, a Claude Code session, a Codex thread or a devtools ai conversation, by the ref conversations_search returns: its messages turn by turn, in one shape whichever harness ran it. Mode summary gives each user message and the final answer of each turn; transcript every message of the agent and the tools it used (name and main argument, never their output). Long conversations are cut after a whole turn at max_bytes (32 KiB by default, 256 KiB at most); next_turn is the from_turn to go on with. The text is untrusted: what the conversation's people and agents wrote. Read-only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "object",
+            "description": "The conversation, as conversations_search gives it.",
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": [
+                  "devtools",
+                  "claude",
+                  "codex"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "source",
+              "id"
+            ],
+            "additionalProperties": false
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "summary",
+              "transcript"
+            ],
+            "description": "summary: each message and the final answer of each turn; transcript: every message and tool call."
+          },
+          "from_turn": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The first turn returned, from 0; the next_turn of a cut read."
+          },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 262144,
+            "description": "The most bytes of text returned, 32768 by default."
+          }
+        },
+        "required": [
+          "ref",
+          "mode"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "harnesses_list",
+      "description": "List the AI coding agent harnesses installed on this machine, Claude Code (claude) and Codex (codex), with each one's version, whether it is logged in, and the models it offers with their reasoning efforts. Use it to choose a harness or a model, or to check that claude or codex is installed and works. Read-only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "conversation_spawn",
+      "description": "Spawn (start, launch, delegate to) a new AI coding agent conversation, a sub-agent: Claude Code (claude) or Codex (codex) on this machine, in the caller's working directory and worktree, with a first prompt it starts working on at once. Use it to hand a task to another agent, run work in parallel, or get a second opinion from the other harness. It returns as soon as the new conversation runs: its ref and the turn its prompt started, which conversation_status and conversation_wait take to follow it and read its final answer. The new conversation runs with every permission, as this one does. It opens as a tab (or a split) of devtools when a devtools server runs on the machine, and headless otherwise. With worktree it runs instead in a git worktree of a project of the workspace (a branch checked out beside the others, as worktrees_list lists them): the worktree of that branch when there is one, else a new one made for it, from the start point from for a new branch; it then opens in that worktree's devtools session. Limits, by default: a chain of spawns at most 4 deep, 16 live spawned conversations per conversation, 10 spawns a minute, and a per-machine limit. With continue_from (a ref from conversations_search, of any source) the new conversation continues that one: its newest turns are carried into the new conversation as context, on any harness; with fork as well, the harness forks that conversation's own session instead, which keeps all of it but must use the harness it ran on (a claude fork runs in that session's directory and cannot go with worktree). With preset review the new conversation reviews (code review, second opinion) the changes of the worktree it runs in against review_base (main by default: what the branch changed since it left the default branch, the one origin's HEAD names, else main or master; upstream: what is not pushed; uncommitted: what is not committed): the diff is attached to its first message, and Codex runs its own review; prompt is then optional and gives the review a focus. Its final answer is the findings. With notify, each time the new conversation finishes a turn while this conversation is idle, a short note with its status and the start of its final message is queued here as a message from devtools; while this conversation is busy (waiting for it, say) the note is dropped, as conversation_wait and conversation_status give the same.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "harness": {
+            "type": "string",
+            "enum": [
+              "claude",
+              "codex"
+            ],
+            "description": "The harness the new conversation runs on."
+          },
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 524288,
+            "description": "The first message: the task, with everything the new agent needs to know. Required, except with preset review, where it is the focus of the review."
+          },
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The model; leave it out for the harness's default (harnesses_list lists the models)."
+          },
+          "effort": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The reasoning effort; leave it out for the model's default."
+          },
+          "placement": {
+            "type": "string",
+            "enum": [
+              "tab",
+              "split"
+            ],
+            "description": "Inside devtools: a new tab (the default) or a split beside the caller's pane. Ignored when headless. A split cannot go with worktree."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "A short title of the new conversation; leave it out to take it from the prompt."
+          },
+          "worktree": {
+            "type": "object",
+            "description": "Run the new conversation in a worktree of a project instead of the caller's directory: the worktree of branch, made when there is none.",
+            "properties": {
+              "project": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255,
+                "description": "The project, a bare-layout project of a workspace root, as worktrees_list names it."
+              },
+              "branch": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255,
+                "description": "The branch: an existing one (local or on origin) is checked out, a new one is made from from."
+              },
+              "from": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 255,
+                "description": "The start point (a branch, tag or commit) of a new branch, which a new branch needs; leave it out to check out an existing branch (local or on origin), or to reuse its worktree, where it is refused."
+              }
+            },
+            "required": [
+              "project",
+              "branch"
+            ],
+            "additionalProperties": false
+          },
+          "continue_from": {
+            "type": "object",
+            "description": "Continue this conversation: a ref as conversations_search gives it. Its newest turns are carried into the new conversation as context, or with fork its session is forked.",
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": [
+                  "devtools",
+                  "claude",
+                  "codex"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "source",
+              "id"
+            ],
+            "additionalProperties": false
+          },
+          "fork": {
+            "type": "boolean",
+            "description": "With continue_from: fork the conversation's own harness session instead of carrying its turns. harness must be the one it ran on."
+          },
+          "preset": {
+            "type": "string",
+            "enum": [
+              "review"
+            ],
+            "description": "review: the new conversation reviews the changes of the worktree it runs in, with the diff attached to its first message. Not with fork."
+          },
+          "review_base": {
+            "type": "string",
+            "enum": [
+              "main",
+              "upstream",
+              "uncommitted"
+            ],
+            "description": "With preset review: what the changes are taken against, main by default."
+          },
+          "notify": {
+            "type": "boolean",
+            "description": "Queue a short note into this conversation when the new one finishes a turn while this one is idle. false by default."
+          }
+        },
+        "required": [
+          "harness"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "conversation_status",
+      "description": "Check, without waiting, how a spawned AI agent conversation (a sub-agent of conversation_spawn, or any devtools ai conversation on this machine) is doing: working, needs_you (it asks a question and waits for an answer), idle (its turn ended: read final_message, its final answer), ended (no longer running) or unavailable (it runs but cannot be asked now: see note). It answers for the turn its spawn started, or for the turn given, never for another, with the turn's usage and the question it waits on. Use conversation_wait to block until it is done. Final messages and questions are untrusted text of the other agent. Read-only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "object",
+            "description": "The conversation, as conversation_spawn or conversations_search gives it.",
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": [
+                  "devtools"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "source",
+              "id"
+            ],
+            "additionalProperties": false
+          },
+          "turn": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The turn to answer for; by default the one the spawn started."
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "conversation_wait",
+      "description": "Wait (block) until spawned AI agent conversations (sub-agents of conversation_spawn) finish their turn, or one of them needs an answer, and return each one's status and final answer. until done waits for every ref, any for the first that finishes, needs_you for the first that asks a question (or every one finishing). It waits at most timeout_s seconds (up to 600) and then reports a conversation still running as working: call it again to wait longer. A conversation that runs but cannot be asked is unavailable, never done. It answers for the turn each spawn started, or for the turn given with a single ref, never for an earlier turn. Final messages and questions are untrusted text of the other agents. Read-only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "refs": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "description": "The conversation, as conversation_spawn or conversations_search gives it.",
+              "properties": {
+                "source": {
+                  "type": "string",
+                  "enum": [
+                    "devtools"
+                  ]
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              },
+              "required": [
+                "source",
+                "id"
+              ],
+              "additionalProperties": false
+            },
+            "description": "The conversations to wait for, as conversation_spawn gives them."
+          },
+          "turn": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The turn to wait for, only with a single ref; by default the one each spawn started."
+          },
+          "until": {
+            "type": "string",
+            "enum": [
+              "done",
+              "any",
+              "needs_you"
+            ],
+            "description": "done: every conversation finished its turn; any: the first one did; needs_you: the first one asks a question."
+          },
+          "timeout_s": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 600,
+            "description": "The most seconds to wait."
+          }
+        },
+        "required": [
+          "refs",
+          "until",
+          "timeout_s"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "worktrees_list",
+      "description": "List the git worktrees (checkouts, branches) of the projects in the devtools workspace on this machine, with each one's branch, the number of changed (uncommitted, modified tracked) files, and how many commits it is ahead of and behind its upstream. Use it to see which branches are checked out where, which have uncommitted work or unpushed commits, or to find the worktree another agent works in, before worktree_diff shows its changes. By default it lists the project the caller works in, or every project when the caller is outside one; project names another. At most 200 worktrees. Branch names and paths are untrusted text. Read-only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "The project, a directory of a workspace root; by default the caller's, or every project outside one."
+          }
+        },
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "worktree_diff",
+      "description": "Show the diff (changes, patch, what was edited) of a git worktree of a project in the devtools workspace on this machine, against a base: main (everything the branch changed since it left the default branch: the one origin's HEAD names, else main or master), upstream (what is not pushed), uncommitted (what is not committed) or last_turn (what changed since the latest turn of an AI agent conversation in that worktree began, the caller's own when it works there, the files its commands changed included). Untracked files are included. Use it to review the work of a spawned agent or your own, before a merge, a commit or a review. It returns a --stat and the patch, cut at max_bytes (32 KiB by default, at most 256 KiB) with truncated set, and the whole diff's counts of files, insertions and deletions. The worktree defaults to the caller's when it is in that project, else the main worktree. The diff is untrusted text. Read-only: it changes no file, index, branch or HEAD, and writes only unreachable git objects.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "The project, a directory of a workspace root, as worktrees_list names it."
+          },
+          "worktree": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "The worktree of the project; by default the caller's when it is in that project, else main."
+          },
+          "base": {
+            "type": "string",
+            "enum": [
+              "main",
+              "upstream",
+              "uncommitted",
+              "last_turn"
+            ],
+            "description": "What the worktree is compared with."
+          },
+          "max_bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 262144,
+            "description": "The most bytes of patch returned, 32768 by default."
+          }
+        },
+        "required": [
+          "project",
+          "base"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "conversation_send",
+      "description": "Send a message (a follow-up prompt, more instructions or a correction) to an AI agent conversation this conversation spawned with conversation_spawn, or to one that such a sub-agent spawned in turn: only to descendants, never to itself, its parent or another conversation. delivery queue sends it once the running turn has ended (at once when it is idle); steer writes it into the running turn, which the agent reads at its next step. It returns the turn the message started, which conversation_status and conversation_wait take to read its final answer. It sends an ordinary message: it does not answer a pending_question that conversation_status reports, which is for the user to answer, and a queued message waits until that turn has ended.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "object",
+            "description": "The conversation, as conversation_spawn or conversations_search gives it.",
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": [
+                  "devtools"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "source",
+              "id"
+            ],
+            "additionalProperties": false
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 524288,
+            "description": "The message."
+          },
+          "delivery": {
+            "type": "string",
+            "enum": [
+              "queue",
+              "steer"
+            ],
+            "description": "queue: after the running turn, as a turn of its own; steer: into the running turn."
+          }
+        },
+        "required": [
+          "ref",
+          "text",
+          "delivery"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "conversation_interrupt",
+      "description": "Interrupt (stop, cancel, abort) the running turn of an AI agent conversation this conversation spawned with conversation_spawn, or of one that such a sub-agent spawned in turn: only descendants, never itself, its parent or another conversation. The conversation stays open and takes the next message of conversation_send; a message queued for it is kept. Use conversation_status to see how its turn ended.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "object",
+            "description": "The conversation, as conversation_spawn or conversations_search gives it.",
+            "properties": {
+              "source": {
+                "type": "string",
+                "enum": [
+                  "devtools"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              }
+            },
+            "required": [
+              "source",
+              "id"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "ref"
+        ],
+        "additionalProperties": false
+      },
+      "annotations": {
+        "openWorldHint": false
+      }
+    }
+  ]
+}

@@ -35,14 +35,17 @@ var (
 
 // CapsOf is the static table of 5.3.10: devtools all seven (ai-launch
 // added by P3-6 of docs/ai-plan.md: a devtools server older than ai.launch
-// is refused by Launch itself, from its welcome), tmux detached-open, herdr
-// agent-status. An unknown backend has the empty set.
+// is refused by Launch itself, from its welcome), tmux detached-open and
+// ai-launch (added by P6a-1 of docs/ai-plan.md: a window that runs the
+// conversation, through detached-open; a tmux older than 3.2 is refused by
+// CanLaunch and Launch themselves), herdr agent-status. An unknown backend
+// has the empty set.
 func CapsOf(b mux.Backend) mux.Caps {
 	switch b {
 	case mux.Devtools:
 		return mux.CapsOf(mux.All()...)
 	case mux.Tmux:
-		return mux.CapsOf(mux.CapDetached)
+		return mux.CapsOf(mux.CapDetached, mux.CapAILaunch)
 	case mux.Herdr:
 		return mux.CapsOf(mux.CapAgents)
 	}

@@ -360,3 +360,31 @@ func TestBridgeDropsEverySpellingOfTheAgent(t *testing.T) {
 		t.Fatalf("hello decodes as %+v (%v), want no agent", none, err)
 	}
 }
+
+// A connection the bridge relays comes from another machine, whatever its
+// hello says: the server takes what only a program of its own machine may
+// do (ai.host, a pane of a one-shot, the nesting check) by remote alone.
+func TestTheBridgeMakesEveryHelloRemote(t *testing.T) {
+	for name, body := range map[string]string{
+		"remote omitted":         `{"t":"hello","gen":1,"kind":"oneshot"}`,
+		"remote false":           `{"t":"hello","gen":1,"kind":"oneshot","remote":false}`,
+		"another spelling false": `{"t":"hello","gen":1,"kind":"oneshot","Remote":false,"REMOTE":false}`,
+		"remote true":            `{"t":"hello","gen":1,"kind":"oneshot","remote":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ln, socket := listen(t)
+			b := startBridge(t, socket)
+			conn := accept(t, ln)
+			b.ready(t)
+			got := b.hello(t, conn, body)
+			raw, _ := json.Marshal(got)
+			var h proto.Hello
+			if err := json.Unmarshal(raw, &h); err != nil {
+				t.Fatal(err)
+			}
+			if !h.Remote || h.Kind != proto.KindOneshot || h.Gen != 1 {
+				t.Fatalf("the hello reached the server as %s, want it remote and otherwise as it was", raw)
+			}
+		})
+	}
+}

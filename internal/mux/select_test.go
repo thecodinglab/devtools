@@ -353,3 +353,16 @@ func TestSelectTheFourCasesTodaysSelectorDecidedOtherwise(t *testing.T) {
 		}
 	})
 }
+
+func TestTheDevtoolsServerIsAskedToLaunchFirstAndTheSelectedBackendSecond(t *testing.T) {
+	for selected, want := range map[Backend][]Backend{
+		"":       {Devtools},
+		Devtools: {Devtools},
+		Tmux:     {Devtools, Tmux},
+		Herdr:    {Devtools, Herdr},
+	} {
+		if got := AILaunchOrder(selected); !slices.Equal(got, want) {
+			t.Errorf("AILaunchOrder(%q) = %v, want %v", selected, got, want)
+		}
+	}
+}

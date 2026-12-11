@@ -9,7 +9,7 @@
 
 It also gives the model a set of devtools tools (section 7). With them the model can find earlier conversations of either harness, start new conversations on another harness, and follow what they do.
 
-Items marked **(U)** depend on harness behaviour that has not been verified yet. P0 resolved every one it checked; the one left belongs to P6. The versions verified are Claude Code 2.1.336 and Codex 0.174.0.
+Items marked **(U)** depend on harness behaviour that has not been verified yet. P0 resolved every one it checked; the one left belongs to P6b. The versions verified are Claude Code 2.1.336 and Codex 0.174.0.
 
 How this plan was made:
 1. Three agents investigated in parallel: the devtools code, Claude Code's stream-json and control protocol, and Codex's app-server protocol.
@@ -143,9 +143,9 @@ Nothing requires the devtools server. Where there is no server, a feature either
 | Chat, harness switching, search, read, all MCP tools | yes | yes | yes |
 | Survives its terminal closing | the pane stays | the host goes headless; `ai resume` re-attaches | the same |
 | Keep-awake while working | the server's lock (unchanged) | the host holds its own lock: `caffeinate -i` or `systemd-inhibit`, through `platform` | the same |
-| Spawned children open as | a tab in the worktree's session | a detached session of the server | headless hosts |
+| Spawned children open as | a tab in the worktree's session | a detached session of the server | under tmux, a tmux window (P6a); otherwise headless hosts |
 | Children visible in | the hub, the parent's sidebar | the hub, the parent's sidebar | the parent's sidebar, `ai list --live` |
-| Status in the hub | yes | children only | no |
+| Status in the hub | yes | yes: the host registers with the server (P6a) | no |
 | Resume after reboot or server restart | automatic | `ai resume <id>`, or the picker | the same |
 
 ### The harness process
@@ -232,7 +232,10 @@ The spawn tool tries the launchers in order. Each launcher is capability-checked
    - A spawn into a worktree (P5) sends no pane and `placement: tab`, even from a pane, so the child opens as a tab of the session of its worktree, which the server opens when there is none.
    - The server validates the id and builds the argv itself. It starts the pane at once, never via the dormant path or the fallback to the configured shell (`server/model/ops.go:14-20`, `server/resume.go:119-135`).
    - It answers once the pane is allocated.
-2. **tmux** (P6). A new tmux window, through `detached-open`.
+2. **tmux** (P6a). Inside tmux, or with tmux as the backend, the child opens in a new tmux window running `<devtools> ai resume <id>` of the spawner's running image, with no shell.
+   - Inside tmux a tab is a new window of the caller's session and a split a `split-window` beside the caller's pane; a spawn into another worktree, or from outside tmux, gets a new window of the tmux session of its directory, made detached when there is none. Every command passes `-d`, so no focus moves.
+   - The window gets `DEVTOOLS_AI_STATE`, the spawner's `PATH` and an empty `DEVTOOLS_PANE`, nothing else. A tmux older than 3.2 (`new-session -e`) cannot launch, and the spawn goes headless.
+   - The child runs outside devtools: closing its window makes it go headless, and it registers with the server when one runs (section 6, "Status").
 3. **Otherwise, headless.** `devtools ai host <id>`, detached.
 
 With every launcher, the spawn tool waits up to 10 s for the child's `ai.hello` on its endpoint. Only then does it report the spawn.
@@ -253,9 +256,11 @@ A parent's TUI lists its live children in a sidebar, with each child's harness, 
 
 ### Machines
 
-- v1 is local to one machine, and every result names its machine.
+- A conversation runs on one machine, and every result names its machine.
 - The bridge relays the server protocol, not the AI sockets (`remote/bridge.go:25`).
-- Search across machines is later and opt-in.
+- Search across machines is opt-in, per query (P6a): `ai list`/`ai search --machines`, the picker's `machines` scope and `conversations_search` with `machines: true`. Each machine of the config is asked over its bridge with `ai.search` (capability `ai-index`), which its server answers with its own image: its `devtools ai` records and its Claude Code sessions, not its Codex threads. A machine that cannot be asked is skipped with its reason.
+- Reading and resuming stay on the machine that has the conversation; a row of another machine says where to resume it.
+- The hub lists the conversations outside devtools of every machine, as their hosts register with their own server (section 6, "Status").
 
 ### Rejected alternatives
 
@@ -317,7 +322,7 @@ There is one MCP implementation, in `internal/ai/mcp`.
   - one package allowed to import `net/http`
   - a symbol-resolving srccheck rule
   - a test of the bound address
-- Codex `dynamicTools` (verified) and Claude SDK MCP (**(U)**, not checked in P0) are possible in-process optimizations later (P6).
+- Codex `dynamicTools` (verified) and Claude SDK MCP (**(U)**, not checked in P0) are possible in-process optimizations later (P6b).
 
 ## 4. Harness abstraction
 
@@ -600,6 +605,12 @@ The scopes follow the hub's scope bar:
 - The host writes OSC 7501 `state=working`, `state=blocked` (a question is waiting) and `state=idle`.
 - It sets the title with OSC 2.
 - Outside devtools these sequences are harmless. Terminals ignore 7501 and show the title.
+- Outside a devtools pane the host registers with the server of its machine instead (P6a, `internal/ai/host/register.go`), when one runs and `DEVTOOLS_AI_REGISTER` is not `0`:
+  - a one-shot connection with no pane, claiming `ai-hosts`, made only when the process at the other end of the socket is of this user (`PeerUID == getuid()`, as for the host's endpoint): a peer of another uid is told nothing, logged once and not dialled again, and a peer whose uid cannot be read is logged once and dialled again later; a server whose welcome lacks `ai-hosts` is left alone after the welcome;
+  - `ai.host {conversation, title, cwd, harness, status, since, pid}` at once and again on each change of status, title or harness, coalesced to the newest; a ping every 2.5 s, half the server's ping interval;
+  - the server keeps one record per conversation (`proto.AIHost`, at most 256, each at most 8 KiB as JSON so that all of them take at most half of the wire's 4 MiB) as long as the connection lasts, never saves it, and sends it only to clients that claim `ai-hosts`; a connection whose conversation another connection registered after it is refused every later report, and the bridge marks every hello it relays remote, so a host of another machine is never taken for one of this machine;
+  - the host dials again after 1 s, doubling to 30 s, when the connection ends while it runs (a restart, a live upgrade), and closes it when it stops, which removes the record. A headless host keeps its registration; a host in a pane never registers.
+- The hub lists each record in the agents scope as an agent of the kind `ai` with no pane, and `agents --json` prints it with its `conversation`. Picking it jumps nowhere: the hub says `Runs outside devtools: devtools ai resume <id>.`, and a footer too narrow for the words cuts the words before the command first, then all but the command, and at last the command at its start, so that the id stays whole. A record without a title is named by the base of its directory with its control characters taken out.
 
 ### Resume
 
@@ -616,12 +627,12 @@ The host resumes the last segment's harness session.
 
 ### Unchanged
 
-The hub, `agents --json` and the server's keep-awake follow from the tracker. Outside a devtools pane the host holds its own keep-awake lock, through the code `platform` already has for the server.
+The hub, `agents --json` and the server's keep-awake follow from the tracker. Outside a devtools pane the host holds its own keep-awake lock, through the code `platform` already has for the server, and the hub and `agents --json` learn of it from its registration (see "Status"), which the tracker takes no part in.
 
 ### mux
 
-- Capability `CapAILaunch = "ai-launch"`, devtools only.
-- tmux may get a `Launch` through `detached-open` in P6.
+- Capability `CapAILaunch = "ai-launch"`: devtools, and tmux 3.2 or later since P6a.
+- tmux's `Launch` opens a window with `new-window`, `split-window` or `new-session`, all with `-d` (section 2, "Launchers"); herdr has none.
 - `Launch(ctx, dir, id string, where Placement, state string) (pane string, err error)` is passed into the host as `ai.Launcher`.
 - When no backend can launch, the host uses its own headless launcher (section 2). Spawning therefore never depends on a multiplexer.
 
@@ -683,7 +694,7 @@ The tools come from the stdio MCP server, under the name `devtools`.
 
 | Tool | Input | Output |
 | --- | --- | --- |
-| `conversations_search` | `{query?, scope?: worktree\|project\|directory\|all, dir?, harness?: claude\|codex, live_only?, limit? ≤ 50, cursor?}` | `{scope, conversations: [{ref, harnesses, title, snippet?, cwd, worktree, updated, parent?, live, status?, machine}], next?, notices, untrusted}`. Snippets are untrusted. |
+| `conversations_search` | `{query?, scope?: worktree\|project\|directory\|all, dir?, harness?: claude\|codex, live_only?, limit? ≤ 50, cursor?, machines?}` | `{scope, conversations: [{ref, harnesses, title, snippet?, cwd, worktree, updated, parent?, live, status?, machine, local, also_on?}], next?, notices, untrusted, machines?}`. Snippets are untrusted. |
 | `conversation_read` | `{ref, mode: summary\|transcript, from_turn?, max_bytes? ≤ 262144}` | `{ref, title, cwd, segments: [{harness, session?, model?}], turns: [{turn, role, harness, text, tools: [{name, brief}]}], truncated, next_turn?, untrusted: true}` |
 | `harnesses_list` | `{}` | `{harnesses: [{harness, available, version?, logged_in, provisional?, models: [{id, efforts}], error?}]}` |
 
@@ -1077,11 +1088,32 @@ These move to later phases:
 - The e2e of a spawn into a worktree inside a devtools pane and outside one with a server, which needs a real server pane: the placement is covered only by the backend test.
 - P3's e2e tests on Linux are still to run.
 
-### P6: later
+### P6a: across machines, tmux and the hub
 
-- Search across machines, opt-in.
-- tmux `Launch`.
-- Hub status for conversations outside devtools, with the host registering with the server.
+**Done on 2026-12-11, on Darwin, against the fakes.**
+- tmux `Launch` (`internal/backend/tmux.go`, `internal/tmux`): a spawned conversation opens in a tmux window of its own, or a split, without moving the focus (section 2, "Launchers").
+- Search across machines, opt-in: `ai.search` on the wire with `CapAIIndex`, answered by each server with its own image (`internal/server/aisearch.go`); `internal/ai/peers` dials the machines of the config at once, each bounded to 20 s; `ai list`/`ai search --machines`, the picker's `machines` scope and `conversations_search` with `machines: true` (section 2, "Machines").
+- Hub status for conversations outside devtools: `ai.host` with `CapAIHosts` and the records `proto.AIHost` in the server's state (`internal/server/aihost.go`); the host's registration (`internal/ai/host/register.go`); `agents --json` and the agents scope of the hub list them (`internal/fleet/feed.go`), and picking one says how to attach (section 6, "Status").
+
+**Tested**
+- tmux: the backend against a fake tmux and a real one (`internal/backend/tmux_test.go`, `internal/tmux/real_test.go`), and e2e inside a private real tmux server (`internal/e2e/ai_tmux_test.go`): a parent spawns a child into a new window and waits for its answer, the window closed leaves the child headless and attachable, and a tmux that reports 2.9 spawns headless.
+- Search: the wire goldens and the merge (`internal/ai/index`), the server's answer (`internal/server/aisearch_test.go`), every reason a machine is skipped (`internal/ai/peers`), the CLI, picker and tool (`internal/cli`, `internal/ai/tui`, `internal/ai/tools`), and e2e two machines over the fake ssh, where `ai search --machines` finds a session only the other one has (`internal/e2e/ai_machines_test.go`).
+- Registration: the server's records, refusals, bounds and capability gate (`internal/server/aihost_test.go`); the host against a fake server, registering and reporting each status change, registering again after a restart, never dialling from a pane or without a socket, leaving an older server alone and ending with the host (`internal/ai/host/register_test.go`); the feed and the hub (`internal/fleet/feed_test.go`, `internal/hub/view_test.go`); and e2e, `devtools ai` outside devtools with a real server and the fake Claude, which `agents --json` lists working during its turn, idle after it, and no more within moments of its end (`internal/e2e/ai_test.go`).
+
+**Not built, deliberately**
+- Permission modes: both harnesses still run with every permission (section 11, decision 1).
+- Loopback HTTP: stdio covers everything.
+- `dynamicTools` and SDK MCP as in-process tools: an optimization nothing has needed yet.
+- Passing graphics through the multiplexer, so real images work inside devtools panes: its own project, P6b.
+
+**Followups found**
+- The Codex threads of other machines are not searched: a server does not start a `codex app-server` to answer `ai.search`.
+- Reading and resuming across machines: `ai read`, `ai resume` and `conversation_read` find only this machine's conversations, and a row of another machine says where to resume it.
+- Jumping to a conversation outside devtools from the hub: it has no pane, so the hub only says how to attach. A window could open a pane that attaches with `ai resume`, on the conversation's machine.
+- The hub's roll-up and agent bell count only the agents of panes, not the conversations outside devtools.
+
+### P6b: later
+
 - Passing graphics through the multiplexer, so real images work inside devtools panes. This is its own project.
 - Permission modes, if they are wanted after all.
 - `dynamicTools` and SDK MCP as in-process optimizations.
@@ -1091,7 +1123,7 @@ These move to later phases:
 
 ### Decided by the user
 
-1. **No modes for now.** Both harnesses run with every permission, passed explicitly. Modes may come later (P6).
+1. **No modes for now.** Both harnesses run with every permission, passed explicitly. Modes may come later (P6b).
 2. **Start from any shell.** `devtools ai` works from any shell, inside devtools or outside it. Nothing needs the server. Without a pane, a conversation survives its terminal as a headless host, and spawned children run headless and appear in the parent's sidebar (the table in section 2). Text reflows and redraws whenever the size changes.
 3. **Search scopes.** Search works per worktree, per project, per directory (the default outside a project) or across the whole machine, cycled like the hub's scope bar.
 4. **Switching harness midway is supported.** The conversation becomes a chain of segments with carried context. Switching back resumes the earlier session.

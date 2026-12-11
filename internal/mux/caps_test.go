@@ -13,7 +13,7 @@ import (
 // internal/backend/backend_test.go.
 var (
 	devtoolsSet = CapsOf(CapMachines, CapAgents, CapWindow, CapPaneFocus, CapLayout, CapDetached, CapAILaunch)
-	tmuxSet     = CapsOf(CapDetached)
+	tmuxSet     = CapsOf(CapDetached, CapAILaunch)
 	herdrSet    = CapsOf(CapAgents)
 )
 
@@ -24,7 +24,7 @@ func TestCapsValue(t *testing.T) {
 		want []Capability
 	}{
 		{"devtools", devtoolsSet, All()},
-		{"tmux", tmuxSet, []Capability{CapDetached}},
+		{"tmux", tmuxSet, []Capability{CapDetached, CapAILaunch}},
 		{"herdr", herdrSet, []Capability{CapAgents}},
 		{"zero", Caps{}, nil},
 	}
@@ -120,7 +120,7 @@ func TestCapsTableHasSevenCapabilities(t *testing.T) {
 		name string
 		caps Caps
 		n    int
-	}{{"devtools", devtoolsSet, 7}, {"tmux", tmuxSet, 1}, {"herdr", herdrSet, 1}} {
+	}{{"devtools", devtoolsSet, 7}, {"tmux", tmuxSet, 2}, {"herdr", herdrSet, 1}} {
 		if n := len(s.caps.List()); n != s.n {
 			t.Errorf("the set of %s has %d capabilities, want %d", s.name, n, s.n)
 		}

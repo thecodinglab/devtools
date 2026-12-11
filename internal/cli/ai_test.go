@@ -30,6 +30,9 @@ import (
 	"devtools/internal/ai/tui"
 	"devtools/internal/ai/wire"
 	"devtools/internal/platform"
+	"devtools/internal/proto"
+	"devtools/internal/remote"
+	"devtools/internal/session"
 	"devtools/internal/testkit"
 	"devtools/internal/testkit/golden"
 	"devtools/internal/ui"
@@ -699,6 +702,123 @@ func TestAiSearchFindsAClaudeSessionByItsText(t *testing.T) {
 	}
 	if len(doc.Notices) != 1 || doc.Notices[0].Source != "codex" || doc.Notices[0].Kind != "failed" {
 		t.Errorf("the notices are %+v", doc.Notices)
+	}
+}
+
+// noCodexStarts links the fakes into the world's bin with no transcript
+// for fake-codex: a codex started fails at once and writes so to the log
+// it returns, which stays empty while no codex starts.
+func (w *aiWorld) noCodexStarts() string {
+	w.t.Helper()
+	aitest.Link(w.t, w.bin)
+	log := filepath.Join(w.base, "codex-starts.log")
+	w.t.Setenv(aitest.TranscriptVar(harness.Codex), "")
+	w.t.Setenv(aitest.LogVar, log)
+	return log
+}
+
+// searchAnswer runs ai search-answer in dir with the query as its
+// variable's text.
+func (w *aiWorld) searchAnswer(dir, query string) result {
+	w.t.Helper()
+	w.t.Setenv(proto.AISearchEnv, query)
+	return w.in(dir, "ai", "search-answer")
+}
+
+func TestAiSearchAnswerPrintsTheClaudeSessionsOfHomeAndRunsNoCodex(t *testing.T) {
+	w := newAIWorld(t)
+	starts := w.noCodexStarts()
+	inMain := w.claude("", w.main, "Why does the quokka test fail?", "The fixture.")
+	inPlain := w.claude("", w.plain, "Quokka notes", "Tidied.")
+	w.claude("", w.feat, "Rename the flag", "Renamed.")
+	own := w.record(w.feat, "The quokka plan")
+
+	r := w.searchAnswer(w.feat, `{"text":"quokka","limit":2}`)
+	if r.code != 0 || r.stderr != "" || strings.Count(r.stdout, "\n") != 1 || !strings.HasSuffix(r.stdout, "\n") {
+		t.Fatalf("ai search-answer = %d, stdout %q, stderr %q; want one line of JSON", r.code, r.stdout, r.stderr)
+	}
+	var res proto.AISearchResult
+	dec := json.NewDecoder(strings.NewReader(r.stdout))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&res); err != nil {
+		t.Fatalf("the answer %q: %v", r.stdout, err)
+	}
+	host, _ := os.Hostname()
+	var got []string
+	for _, c := range res.Conversations {
+		got = append(got, c.Ref)
+	}
+	// Every directory, newest first, cut at the limit.
+	if want := []string{"devtools:" + own, "claude:" + inPlain}; res.Machine != host || !slices.Equal(got, want) || res.Next == "" {
+		t.Fatalf("the answer is %s %v next %q, want %s %v and a next", res.Machine, got, res.Next, host, want)
+	}
+	if n := res.Notices; len(n) != 1 || n[0] != (proto.AINotice{Source: "codex", Kind: "skipped"}) {
+		t.Errorf("the notices are %+v, want that codex was skipped", n)
+	}
+	if c := res.Conversations[1]; c.Title != "Quokka notes" || c.Cwd != w.plain || !strings.Contains(c.Snippet, "Quokka") ||
+		!slices.Equal(c.Harnesses, []string{"claude"}) || c.Live || c.Status != "" {
+		t.Errorf("the session is %+v", c)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, res.Conversations[1].Updated); err != nil {
+		t.Errorf("the time of the session: %v", err)
+	}
+
+	// The next page, with the cursor sent back unchanged.
+	q, _ := json.Marshal(proto.AISearch{Text: "quokka", Limit: 2, Cursor: res.Next})
+	r = w.searchAnswer(w.plain, string(q))
+	res = proto.AISearchResult{}
+	if err := json.Unmarshal([]byte(r.stdout), &res); err != nil || r.code != 0 {
+		t.Fatalf("the next page = %d, %v; stdout %q, stderr %q", r.code, err, r.stdout, r.stderr)
+	}
+	if len(res.Conversations) != 1 || res.Conversations[0].Ref != "claude:"+inMain || res.Next != "" ||
+		res.Conversations[0].Worktree != "proj/main" {
+		t.Errorf("the next page is %+v", res)
+	}
+	if got := aitest.FakeLog(t, starts); got != "" {
+		t.Fatalf("ai search-answer started codex:\n%s", got)
+	}
+
+	// The recorder records: devtools ai search starts the codex of PATH.
+	w.in(w.main, "ai", "search", "quokka")
+	if got := aitest.FakeLog(t, starts); got == "" {
+		t.Fatal("ai search started no codex: the recorder records nothing")
+	}
+}
+
+func TestAiSearchAnswerRefusesAQueryOverItsBounds(t *testing.T) {
+	w := newAIWorld(t)
+	starts := w.noCodexStarts()
+	w.claude("", w.main, "Quokka", "Yes.")
+	for _, c := range []struct{ name, query string }{
+		{"no query", ""},
+		{"a query that is not JSON", "quokka"},
+		{"a query of another shape", `["quokka"]`},
+		{"a null query", `null`},
+		{"a null query among spaces", " null\n"},
+		{"a query longer than 8 KiB", `{"text":"quokka"}` + strings.Repeat(" ", proto.MaxAISearchEnv)},
+		{"a text longer than 1 KiB", `{"text":"` + strings.Repeat("q", proto.MaxAISearchText+1) + `"}`},
+		{"a limit of 51", `{"limit":51}`},
+		{"a negative limit", `{"limit":-1}`},
+		{"a cursor longer than 1 KiB", `{"cursor":"` + strings.Repeat("c", proto.MaxAISearchCursor+1) + `"}`},
+		{"a cursor the index never gave", `{"cursor":"bm90IGEgY3Vyc29y"}`},
+		{"a harness of another name", `{"harness":"gemini"}`},
+		{"a text with a NUL", `{"text":"quo\u0000kka"}`},
+	} {
+		r := w.searchAnswer(w.main, c.query)
+		if r.code != 2 || r.stdout != "" || !strings.HasPrefix(r.stderr, ui.AI("bad-search", "")) {
+			t.Errorf("%s: ai search-answer = %d, stdout %q, stderr %q; want 2 and the refusal", c.name, r.code, r.stdout, r.stderr)
+		}
+	}
+	// At the bounds the query is answered.
+	at := `{"text":"` + strings.Repeat("q", proto.MaxAISearchText) + `","limit":50}`
+	if r := w.searchAnswer(w.main, at+strings.Repeat(" ", proto.MaxAISearchEnv-len(at))); r.code != 0 {
+		t.Errorf("a query at its bounds = %d, stderr %q", r.code, r.stderr)
+	}
+	if r := runCommand("ai", "search-answer", "extra"); r.code == 0 || r.stdout != "" {
+		t.Errorf("ai search-answer with an argument = %d, stdout %q", r.code, r.stdout)
+	}
+	if got := aitest.FakeLog(t, starts); got != "" {
+		t.Fatalf("ai search-answer started codex:\n%s", got)
 	}
 }
 
@@ -2146,5 +2266,636 @@ func TestTheViewOfAConversationThisCommandRunsHasTheSidebarToo(t *testing.T) {
 	}
 	if attach == nil || listErr != nil || len(kids) != 0 || snapID != id {
 		t.Fatalf("the local view's sidebar: attach %v, children of %s %+v, %v", attach != nil, snapID, kids, listErr)
+	}
+}
+
+// aiMachine is how one machine of aiMachines answers devtools ai list
+// --machines: a failure of its dial, a welcome without ai-index, or the
+// conversations and notices of its page.
+type aiMachine struct {
+	fail    *remote.Failure
+	noIndex bool
+	convs   []proto.AIConversation
+	notices []proto.AINotice
+	// answer, when set, answers each query in place of convs and notices,
+	// as a server that pages does.
+	answer func(q proto.AISearch) proto.AISearchResult
+}
+
+// aiMachines stands for the dialer of devtools ai list --machines: each
+// link answers ai.search as its machine says and records the query.
+type aiMachines struct {
+	t        *testing.T
+	machines map[string]aiMachine
+	// noLogin says that no dial may log in: the dials of the picker under
+	// a view and of the tools of a conversation. Without it every dial
+	// must be allowed to, as a person runs devtools ai list.
+	noLogin bool
+
+	mu      sync.Mutex
+	dials   []string
+	queries []proto.AISearch
+	links   []*aiMachineLink
+}
+
+// fakeMachines replaces the command's dialer with one of the machines for
+// the test, and points the config at one whose machine lines are names.
+func fakeMachines(t *testing.T, machines map[string]aiMachine, names ...string) *aiMachines {
+	t.Helper()
+	d := &aiMachines{t: t, machines: machines}
+	saved := aiPeerDialer
+	t.Cleanup(func() { aiPeerDialer = saved })
+	aiPeerDialer = func() remote.Dialer { return d }
+	var cfg strings.Builder
+	for _, n := range names {
+		cfg.WriteString("machine " + n + "\n")
+	}
+	path := filepath.Join(t.TempDir(), "config")
+	aiWrite(t, path, cfg.String())
+	t.Setenv("DEVTOOLS_CONFIG", path)
+	return d
+}
+
+func (d *aiMachines) Dial(ctx context.Context, machine string, login bool) (remote.Link, *remote.Failure) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.dials = append(d.dials, machine)
+	switch {
+	case d.noLogin && login:
+		d.t.Errorf("the dial to %s may log in, though nobody may be there to answer ssh", machine)
+	case !d.noLogin && !login:
+		d.t.Errorf("the dial to %s may not log in, though a person runs the command", machine)
+	}
+	m, ok := d.machines[machine]
+	switch {
+	case !ok:
+		d.t.Errorf("a dial to %s, which the test does not know", machine)
+		return nil, &remote.Failure{Reason: remote.Unreachable}
+	case m.fail != nil:
+		return nil, m.fail
+	}
+	l := &aiMachineLink{d: d, m: m, recv: make(chan proto.Msg, 4)}
+	if !m.noIndex {
+		l.caps = []string{proto.CapAIIndex}
+	}
+	d.links = append(d.links, l)
+	return l, nil
+}
+
+// closedAll fails the test unless every link was closed.
+func (d *aiMachines) closedAll() {
+	d.t.Helper()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, l := range d.links {
+		if !l.closed {
+			d.t.Errorf("a link of devtools ai list --machines was left open")
+		}
+	}
+}
+
+type aiMachineLink struct {
+	d      *aiMachines
+	m      aiMachine
+	caps   []string
+	recv   chan proto.Msg
+	closed bool
+}
+
+func (l *aiMachineLink) Send(m proto.Msg) error {
+	var q proto.AISearch
+	if err := m.Decode(&q); m.T != proto.TypeAISearch || err != nil {
+		l.d.t.Errorf("a machine was sent %s (%v)", m.T, err)
+	}
+	l.d.mu.Lock()
+	l.d.queries = append(l.d.queries, q)
+	l.d.mu.Unlock()
+	// The list is there even when nothing matched, as a server sends it.
+	res := proto.AISearchResult{Machine: "self-named", Conversations: append([]proto.AIConversation{}, l.m.convs...), Notices: l.m.notices}
+	if l.m.answer != nil {
+		res = l.m.answer(q)
+	}
+	l.recv <- proto.OKReply(m.ID, res)
+	return nil
+}
+
+func (l *aiMachineLink) Recv() <-chan proto.Msg { return l.recv }
+func (l *aiMachineLink) Welcome() proto.Welcome { return proto.Welcome{Gen: proto.Gen, Caps: l.caps} }
+func (l *aiMachineLink) Err() *remote.Failure   { return nil }
+
+func (l *aiMachineLink) Close() {
+	l.d.mu.Lock()
+	defer l.d.mu.Unlock()
+	if !l.closed {
+		l.closed = true
+		close(l.recv)
+	}
+}
+
+// aiRemoteConv is a Claude Code session of another machine, updated at.
+func aiRemoteConv(at time.Time, title string) proto.AIConversation {
+	return proto.AIConversation{
+		Ref: "claude:" + store.NewID(), Harnesses: []string{"claude"}, Title: title,
+		Cwd: "/Users/other/dev/proj/main", Updated: at.UTC().Format(time.RFC3339Nano),
+	}
+}
+
+func TestAiSearchMachinesMergesTheMachinesNewestFirstAndNamesEach(t *testing.T) {
+	w := newAIWorld(t)
+	host, _ := os.Hostname()
+	older := w.claude("", w.main, "The quokka fixture", "Fixed.")
+	miniOld := aiRemoteConv(w.tick(), "Quokka on the mini")
+	newer := w.claude("", w.plain, "Quokka notes", "Tidied.")
+	bookNew := aiRemoteConv(w.tick(), "Quokka on the book")
+	miniNew := aiRemoteConv(w.tick(), "Quokka again on the mini")
+	d := fakeMachines(t, map[string]aiMachine{
+		"macmini": {convs: []proto.AIConversation{miniNew, miniOld},
+			notices: []proto.AINotice{{Source: "codex", Kind: "skipped"}}},
+		"macbook": {convs: []proto.AIConversation{bookNew}, notices: []proto.AINotice{{Source: "codex", Kind: "skipped"}}},
+	}, "macmini", "macbook")
+
+	r := w.in(w.main, "ai", "search", "quokka", "--machines", "--json", "--harness", "claude", "--limit", "4")
+	if r.code != 0 {
+		t.Fatalf("ai search --machines --json = %d, stderr %q", r.code, r.stderr)
+	}
+	var doc aiListDoc
+	if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil {
+		t.Fatalf("the document %q: %v", r.stdout, err)
+	}
+	var got []string
+	for _, c := range doc.Conversations {
+		got = append(got, c.Machine+" "+c.Ref)
+	}
+	want := []string{"macmini " + miniNew.Ref, "macbook " + bookNew.Ref, host + " claude:" + newer, "macmini " + miniOld.Ref}
+	if !slices.Equal(got, want) || !doc.More || doc.Scope != "all" {
+		t.Errorf("the merged search is %v (more %v, scope %s), want %v, more and the scope all", got, doc.More, doc.Scope, want)
+	}
+	wantMachines := []aiMachineJSON{{Name: host, Searched: true}, {Name: "macmini", Searched: true, Remote: true}, {Name: "macbook", Searched: true, Remote: true}}
+	if !slices.Equal(doc.Machines, wantMachines) {
+		t.Errorf("the machines are %+v, want %+v", doc.Machines, wantMachines)
+	}
+	// --harness claude asks no codex here; the machines say they asked
+	// none either.
+	wantNotices := []aiNoticeJSON{
+		{Source: "codex", Kind: "skipped", Machine: "macmini"},
+		{Source: "codex", Kind: "skipped", Machine: "macbook"},
+	}
+	if !slices.Equal(doc.Notices, wantNotices) {
+		t.Errorf("the notices are %+v, want %+v", doc.Notices, wantNotices)
+	}
+	if !strings.Contains(r.stderr, "macmini: "+ui.AI("notice-skipped", "codex")) {
+		t.Errorf("the notice of macmini's Codex is not named after it: %q", r.stderr)
+	}
+	for _, q := range d.queries {
+		if q != (proto.AISearch{Text: "quokka", Harness: "claude", Limit: 4}) {
+			t.Errorf("a machine was asked %+v", q)
+		}
+	}
+	if len(d.dials) != 2 {
+		t.Errorf("the dials are %v, want one to each machine", d.dials)
+	}
+	d.closedAll()
+
+	// The table names the machine of every row, before its ref.
+	r = w.in(w.main, "ai", "list", "--machines")
+	if r.code != 0 {
+		t.Fatalf("ai list --machines = %d, stderr %q", r.code, r.stderr)
+	}
+	refs := listed(t, r.stdout)
+	if want := []string{miniNew.Ref, bookNew.Ref, "claude:" + newer, miniOld.Ref, "claude:" + older}; !slices.Equal(refs, want) {
+		t.Errorf("the table lists %v, want %v", refs, want)
+	}
+	lines := strings.Split(r.stdout, "\n")
+	if f := strings.Fields(lines[0]); len(f) < 2 || f[len(f)-2] != ui.AI("col-machine") {
+		t.Errorf("the heading %q has no machine column before the ref", lines[0])
+	}
+	for i, m := range []string{"macmini", "macbook", host, "macmini", host} {
+		if f := strings.Fields(lines[i+1]); len(f) < 2 || f[len(f)-2] != m {
+			t.Errorf("row %d is %q, want the machine %s", i, lines[i+1], m)
+		}
+	}
+
+	// Without --machines nothing is dialed, and the table has no machine.
+	n := len(d.dials)
+	r = w.in(w.main, "ai", "list", "--scope", "all")
+	if len(d.dials) != n || strings.Contains(strings.Split(r.stdout, "\n")[0], ui.AI("col-machine")) {
+		t.Errorf("ai list without --machines dialed or shows machines: %q", r.stdout)
+	}
+	var plain aiListDoc
+	r = w.in(w.main, "ai", "list", "--json")
+	if err := json.Unmarshal([]byte(r.stdout), &plain); err != nil || plain.Machines != nil || strings.Contains(r.stdout, `"machines"`) {
+		t.Errorf("ai list --json without --machines names machines: %v, %q", err, r.stdout)
+	}
+}
+
+func TestAiSearchMachinesNamesTheSkippedMachinesInNotices(t *testing.T) {
+	w := newAIWorld(t)
+	host, _ := os.Hostname()
+	local := w.claude("", w.main, "The quokka fixture", "Fixed.")
+	d := fakeMachines(t, map[string]aiMachine{
+		"stopped": {fail: &remote.Failure{Reason: remote.NoServer, Text: "no server"}},
+		"old":     {noIndex: true, convs: []proto.AIConversation{aiRemoteConv(w.tick(), "Never asked")}},
+		"keyless": {fail: &remote.Failure{Reason: remote.HostKey, Text: "Host key verification failed."}},
+		"answers": {convs: []proto.AIConversation{aiRemoteConv(w.tick(), "Quokka over there")}},
+	}, "stopped", "old", "keyless", "answers")
+
+	r := w.in(w.main, "ai", "search", "quokka", "--machines", "--json")
+	if r.code != 0 {
+		t.Fatalf("ai search --machines = %d, stderr %q", r.code, r.stderr)
+	}
+	for _, s := range []string{
+		ui.AI("machine-skipped", "stopped", "no-server", "no server"),
+		ui.AI("machine-skipped", "old", "no-index", ""),
+		ui.AI("machine-skipped", "keyless", "host-key", ""),
+	} {
+		if !strings.Contains(r.stderr, s+"\n") {
+			t.Errorf("the notices %q do not say %q", r.stderr, s)
+		}
+	}
+	if strings.Contains(r.stderr, "answers skipped") {
+		t.Errorf("the machine that answered is said to be skipped: %q", r.stderr)
+	}
+	var doc aiListDoc
+	if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil {
+		t.Fatalf("the document %q: %v", r.stdout, err)
+	}
+	var reasons []string
+	for _, m := range doc.Machines {
+		reasons = append(reasons, fmt.Sprintf("%s %v %s", m.Name, m.Searched, m.Reason))
+	}
+	if want := []string{host + " true ", "stopped false no-server", "old false no-index", "keyless false host-key", "answers true "}; !slices.Equal(reasons, want) {
+		t.Errorf("the machines are %v, want %v", reasons, want)
+	}
+	if len(doc.Conversations) != 2 || doc.Conversations[0].Machine != "answers" || doc.Conversations[1].Ref != "claude:"+local {
+		t.Errorf("the conversations are %+v", doc.Conversations)
+	}
+	if len(d.queries) != 1 {
+		t.Errorf("%d machines were asked, want only the one with ai-index that answered", len(d.queries))
+	}
+	d.closedAll()
+
+	// With no machine lines this machine alone is searched, and the
+	// command says so.
+	d = fakeMachines(t, nil)
+	r = w.in(w.main, "ai", "search", "quokka", "--machines")
+	if got := listed(t, r.stdout); r.code != 0 || !slices.Equal(got, []string{"claude:" + local}) || !strings.Contains(r.stderr, ui.AI("no-machines")+"\n") {
+		t.Errorf("ai search --machines without machines = %d, %v, stderr %q", r.code, got, r.stderr)
+	}
+	if len(d.dials) != 0 {
+		t.Errorf("without machine lines %v were dialed", d.dials)
+	}
+}
+
+func TestAiSearchMachinesRefusesAnyScopeButAll(t *testing.T) {
+	w := newAIWorld(t)
+	w.claude("", w.main, "The quokka fixture", "Fixed.")
+	d := fakeMachines(t, map[string]aiMachine{"macmini": {}}, "macmini")
+	for _, args := range [][]string{
+		{"--scope", "worktree"}, {"--scope", "project"}, {"--scope", "directory"}, {"--dir", w.plain},
+		{"--scope", "all", "--dir", w.plain}, {"--scope", "nowhere"},
+		// --dir given empty, as an unset variable gives it, is --dir all
+		// the same.
+		{"--dir="}, {"--dir", ""}, {"--scope", "all", "--dir="},
+	} {
+		for _, cmd := range [][]string{{"ai", "search", "quokka"}, {"ai", "list"}} {
+			full := append(append(append([]string(nil), cmd...), "--machines"), args...)
+			r := w.in(w.main, full...)
+			if r.code == 0 || r.stdout != "" || !strings.Contains(r.stderr, ui.AI("machines-scope")) {
+				t.Errorf("%v = %d, stdout %q, stderr %q; want the refusal", full, r.code, r.stdout, r.stderr)
+			}
+		}
+	}
+	if len(d.dials) != 0 {
+		t.Errorf("a refused command dialed %v", d.dials)
+	}
+	if r := w.in(w.main, "ai", "search", "quokka", "--machines", "--scope", "all"); r.code != 0 || len(d.dials) != 1 {
+		t.Errorf("--scope all with --machines = %d, %d dials; stderr %q", r.code, len(d.dials), r.stderr)
+	}
+}
+
+func TestThePickerOffersTheMachinesScopeWithMachineLines(t *testing.T) {
+	w := newAIWorld(t)
+	mine := w.record(w.main, "Fix the lexer")
+	fakeMachines(t, map[string]aiMachine{"macmini": {}}, "macmini")
+	scopes, def := scriptPicker(t, mine, []index.Result{{Ref: index.Ref{Source: index.SourceDevtools, ID: mine}, Title: "Anything"}}, "\x1b")
+	if r := w.in(w.main, "ai", "resume"); r.code != 0 {
+		t.Fatalf("ai resume = %d, stderr %q", r.code, r.stderr)
+	}
+	if want := []index.ScopeKind{index.ScopeWorktree, index.ScopeProject, index.ScopeAll, index.ScopeMachines}; !slices.Equal(*scopes, want) || *def != index.ScopeWorktree {
+		t.Fatalf("with a machine line the picker offers %q from %q", *scopes, *def)
+	}
+	// Without machine lines it offers no machines scope.
+	fakeMachines(t, nil)
+	scopes, _ = scriptPicker(t, mine, []index.Result{{Ref: index.Ref{Source: index.SourceDevtools, ID: mine}, Title: "Anything"}}, "\x1b")
+	if r := w.in(w.main, "ai", "resume"); r.code != 0 || slices.Contains(*scopes, index.ScopeMachines) {
+		t.Fatalf("without machine lines ai resume = %d and offers %q", r.code, *scopes)
+	}
+}
+
+func TestThePickersMachinesScopeAsksTheMachinesWithoutLoginAndMergesThem(t *testing.T) {
+	w := newAIWorld(t)
+	host, _ := os.Hostname()
+	local := w.claude("", w.plain, "Quokka notes", "Noted.")
+	there := aiRemoteConv(w.tick(), "Quokka over there")
+	d := fakeMachines(t, map[string]aiMachine{
+		"macmini": {convs: []proto.AIConversation{there}, notices: []proto.AINotice{{Source: "codex", Kind: "skipped"}}},
+		"macbook": {fail: &remote.Failure{Reason: remote.NoServer, Text: "no server"}},
+	}, "macmini", "macbook")
+	d.noLogin = true
+	ix, err := (&app{stdout: io.Discard, stderr: io.Discard}).aiIndex()
+	if err != nil {
+		t.Fatal(err)
+	}
+	search := aiSearch(ix, w.main)
+
+	res, err := search(context.Background(), "quokka", index.ScopeMachines, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range res.Items {
+		got = append(got, fmt.Sprintf("%s %s %v", r.Machine, r.Ref, r.Remote))
+	}
+	// Every directory of this machine is searched, not the worktree.
+	if want := []string{"macmini " + there.Ref + " true", host + " claude:" + local + " false"}; !slices.Equal(got, want) {
+		t.Errorf("the machines scope lists %v, want %v", got, want)
+	}
+	// The machine skipped comes first, then this machine's notices (Codex
+	// is not on PATH), then those of the macmini's sources.
+	var notices []string
+	for _, n := range res.Notices {
+		notices = append(notices, fmt.Sprintf("%s/%s/%s/%s", n.Machine, n.Source, n.Kind, n.Reason))
+	}
+	if want := []string{"macbook//skipped/no-server", "/codex/failed/", "macmini/codex/skipped/"}; !slices.Equal(notices, want) {
+		t.Errorf("the notices are %v, want %v", notices, want)
+	}
+	if len(d.queries) != 1 || d.queries[0] != (proto.AISearch{Text: "quokka", Limit: index.MaxLimit}) {
+		t.Errorf("the machines were asked %+v", d.queries)
+	}
+	d.closedAll()
+
+	// The other scopes ask no machine.
+	n := len(d.dials)
+	for _, scope := range []index.ScopeKind{index.ScopeWorktree, index.ScopeProject, index.ScopeAll} {
+		if _, err := search(context.Background(), "quokka", scope, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(d.dials) != n {
+		t.Errorf("a scope other than machines dialed %v", d.dials[n:])
+	}
+}
+
+func TestTheToolsOfTheHostAndOfAiMcpAskTheMachinesWithoutLogin(t *testing.T) {
+	w := newAIWorld(t)
+	w.claude("", w.plain, "Quokka notes", "Noted.")
+	there := aiRemoteConv(w.tick(), "Quokka over there")
+	d := fakeMachines(t, map[string]aiMachine{"macmini": {convs: []proto.AIConversation{there}}}, "macmini")
+	d.noLogin = true
+	a := &app{stdout: io.Discard, stderr: io.Discard}
+
+	var o host.Options
+	closeTools := a.aiTools(&o)
+	defer closeTools()
+	hostTools, ok := o.Tools.(*tools.Tools)
+	if !ok {
+		t.Fatalf("the host's tools are a %T", o.Tools)
+	}
+	local := &aiLocalTools{index: a.aiIndex}
+	defer local.close()
+	mcpTools, err := local.tools()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, ts := range map[string]*tools.Tools{"the host": hostTools, "devtools ai mcp": mcpTools} {
+		res, err := ts.Run(context.Background(), tools.Caller{Cwd: w.main}, tools.NameSearch, json.RawMessage(`{"query":"quokka","machines":true}`))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		b, _ := json.Marshal(res.Value)
+		var out struct {
+			Conversations []struct{ Machine string } `json:"conversations"`
+			Machines      []struct {
+				Name     string `json:"name"`
+				Searched bool   `json:"searched"`
+			} `json:"machines"`
+		}
+		if err := json.Unmarshal(b, &out); err != nil || len(out.Conversations) != 2 || out.Conversations[0].Machine != "macmini" ||
+			len(out.Machines) != 2 || out.Machines[1].Name != "macmini" || !out.Machines[1].Searched {
+			t.Errorf("%s searched the machines with %s", name, b)
+		}
+	}
+	if len(d.dials) != 2 {
+		t.Errorf("the dials were %v, want one of each tools", d.dials)
+	}
+	d.closedAll()
+}
+
+func TestAHostRegistersWithTheServerOfItsSocketOnlyOutsideAPane(t *testing.T) {
+	t.Setenv(proto.EnvSocket, "/tmp/dt-test/server.sock")
+	t.Setenv(host.EnvRegister, "")
+	if got := aiRegister(false); got != "/tmp/dt-test/server.sock" {
+		t.Fatalf("outside a pane the host registers with %q, want the socket", got)
+	}
+	if got := aiRegister(true); got != "" {
+		t.Fatalf("inside a pane the host registers with %q, want nothing", got)
+	}
+	t.Setenv(host.EnvRegister, "0")
+	if got := aiRegister(false); got != "" {
+		t.Fatalf("with %s=0 the host registers with %q, want nothing", host.EnvRegister, got)
+	}
+	t.Setenv(host.EnvRegister, "")
+	t.Setenv(proto.EnvSocket, "relative.sock")
+	if got := aiRegister(false); got != "" {
+		t.Fatalf("with a socket path that is not absolute the host registers with %q", got)
+	}
+}
+
+func TestAiSearchMachinesShowsAtMostItsLimitWhenTwoMachinesShareASession(t *testing.T) {
+	// The newest session of a home this machine and macmini share, the
+	// same ref at the same time on both, and an older one here.
+	w := newAIWorld(t)
+	host, _ := os.Hostname()
+	older := w.claude("", w.main, "The quokka fixture", "Fixed.")
+	shared := w.claude("", w.main, "Quokka notes", "Tidied.")
+	copied := aiRemoteConv(w.clock, "Quokka notes")
+	copied.Ref = "claude:" + shared
+	fakeMachines(t, map[string]aiMachine{"macmini": {convs: []proto.AIConversation{copied}}}, "macmini")
+
+	for _, c := range []struct {
+		limit string
+		want  []string
+	}{
+		{"1", []string{host + " claude:" + shared}},
+		{"2", []string{host + " claude:" + shared, "macmini claude:" + shared}},
+		{"3", []string{host + " claude:" + shared, "macmini claude:" + shared, host + " claude:" + older}},
+	} {
+		r := w.in(w.main, "ai", "search", "quokka", "--machines", "--json", "--limit", c.limit)
+		var doc aiListDoc
+		if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil {
+			t.Fatalf("the document %q: %v (stderr %q)", r.stdout, err, r.stderr)
+		}
+		var got []string
+		for _, conv := range doc.Conversations {
+			got = append(got, conv.Machine+" "+conv.Ref)
+		}
+		if host > "macmini" && len(c.want) > 1 {
+			c.want[0], c.want[1] = c.want[1], c.want[0] // the copies in the order of their machines
+			if c.limit == "1" {
+				c.want = []string{"macmini claude:" + shared}
+			}
+		}
+		if !slices.Equal(got, c.want) || doc.More != (c.limit != "3") {
+			t.Errorf("--limit %s lists %v, more %v; want %v", c.limit, got, doc.More, c.want)
+		}
+	}
+}
+
+func TestAiSearchMachinesFillsAPageAMachineCutShort(t *testing.T) {
+	// macmini's server left all but its newest conversation out of its
+	// first page, which the bound of the wire allowed no more of; this
+	// machine's older one must not take the place of the others.
+	w := newAIWorld(t)
+	local := w.claude("", w.main, "The quokka fixture", "Fixed.")
+	var convs []proto.AIConversation
+	for i := range 3 {
+		convs = append(convs, aiRemoteConv(w.tick(), "Quokka "+strconv.Itoa(i)))
+	}
+	slices.Reverse(convs)
+	var asked []proto.AISearch
+	fakeMachines(t, map[string]aiMachine{"macmini": {answer: func(q proto.AISearch) proto.AISearchResult {
+		asked = append(asked, q)
+		if q.Cursor == "" {
+			return proto.AISearchResult{Conversations: convs[:1], Next: "after-the-first"}
+		}
+		return proto.AISearchResult{Conversations: convs[1:]}
+	}}}, "macmini")
+
+	r := w.in(w.main, "ai", "search", "quokka", "--machines", "--limit", "3")
+	if got, want := listed(t, r.stdout), []string{convs[0].Ref, convs[1].Ref, convs[2].Ref}; r.code != 0 || !slices.Equal(got, want) {
+		t.Errorf("ai search --machines --limit 3 = %d, %v; want %v, not this machine's older %s", r.code, got, want, local)
+	}
+	if len(asked) != 2 || asked[1].Cursor != "after-the-first" || asked[1].Limit != 2 {
+		t.Errorf("macmini was asked %+v, want its first page, then two more after its next", asked)
+	}
+}
+
+func TestAiSearchMachinesTellsThisMachineFromAMachineLineOfItsName(t *testing.T) {
+	// A machine line names another machine as this one is named, and
+	// both have a copy of the same session.
+	w := newAIWorld(t)
+	host, _ := os.Hostname()
+	if !session.ValidMachine(host) {
+		t.Skipf("the host name %q cannot be a machine line", host)
+	}
+	shared := w.claude("", w.main, "Quokka notes", "Tidied.")
+	copied := aiRemoteConv(w.clock, "Quokka notes")
+	copied.Ref = "claude:" + shared
+	fakeMachines(t, map[string]aiMachine{host: {convs: []proto.AIConversation{copied}}}, host)
+
+	r := w.in(w.main, "ai", "search", "quokka", "--machines", "--json")
+	var doc aiListDoc
+	if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil {
+		t.Fatalf("the document %q: %v (stderr %q)", r.stdout, err, r.stderr)
+	}
+	var got []string
+	for _, c := range doc.Conversations {
+		got = append(got, fmt.Sprintf("%s %s %v", c.Machine, c.Ref, c.Remote))
+	}
+	if want := []string{host + " claude:" + shared + " false", host + " claude:" + shared + " true"}; !slices.Equal(got, want) {
+		t.Errorf("the conversations are %v, want this machine's copy and the other's, told apart by remote", got)
+	}
+	if want := []aiMachineJSON{{Name: host, Searched: true}, {Name: host, Searched: true, Remote: true}}; !slices.Equal(doc.Machines, want) {
+		t.Errorf("the machines are %+v, want %+v", doc.Machines, want)
+	}
+
+	// The table says which row is this machine's.
+	r = w.in(w.main, "ai", "search", "quokka", "--machines")
+	lines := strings.Split(strings.TrimRight(r.stdout, "\n"), "\n")
+	var rows []string
+	for _, l := range lines[1:] {
+		if !strings.HasPrefix(l, "  ") {
+			rows = append(rows, l)
+		}
+	}
+	here := ui.AI("machine-here", host)
+	if len(rows) != 2 || !strings.Contains(rows[0], here) || strings.Contains(rows[1], here) || !strings.Contains(rows[1], host) {
+		t.Errorf("the table is %q, want this machine's row marked %q and the other's not", r.stdout, here)
+	}
+}
+
+// aiStalledSSH is the helper that plays an ssh that never gets as far as
+// the bridge, as one that waits for a login does: it writes its pid to
+// the file of aiSSHPidVar and waits, whatever happens to its stdin.
+const (
+	aiStalledSSH = "ai-stalled-ssh"
+	aiSSHPidVar  = "DEVTOOLS_TEST_SSH_PID"
+)
+
+func init() {
+	testkit.RegisterHelper(aiStalledSSH, func(args []string) int {
+		if err := os.WriteFile(os.Getenv(aiSSHPidVar), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+			return 1
+		}
+		time.Sleep(time.Hour)
+		return 0
+	})
+}
+
+func TestAnInterruptedSearchOfTheMachinesLeavesNoSSH(t *testing.T) {
+	w := newAIWorld(t)
+	w.claude("", w.main, "The quokka fixture", "Fixed.")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"devtools", "ssh"} {
+		if err := os.Symlink(exe, filepath.Join(w.bin, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := filepath.Join(w.base, "config")
+	aiWrite(t, cfg, "machine faraway\n")
+	pidFile := filepath.Join(w.base, "ssh.pid")
+	_, helper := testkit.HelperCommand(aiStalledSSH)
+	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
+		os.Remove(pidFile)
+		cmd := exec.Command(filepath.Join(w.bin, "devtools"), "ai", "search", "quokka", "--machines")
+		cmd.Dir = w.plain
+		cmd.Env = append(append(os.Environ(), helper...), "DEVTOOLS_CONFIG="+cfg, aiSSHPidVar+"="+pidFile)
+		var stdout, stderr strings.Builder
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		exited := make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
+		var ssh int
+		testkit.Eventually(t, 10*time.Second, "the ssh of the search", func() bool {
+			b, err := os.ReadFile(pidFile)
+			ssh, _ = strconv.Atoi(string(b))
+			return err == nil && ssh > 0
+		})
+		// The signal reaches the command alone, not its ssh, as kill
+		// <pid> does.
+		if err := cmd.Process.Signal(sig); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-exited:
+		case <-time.After(15 * time.Second):
+			cmd.Process.Kill()
+			syscall.Kill(ssh, syscall.SIGKILL)
+			t.Fatalf("the search went on for 15 s after %v", sig)
+		}
+		if got, want := cmd.ProcessState.ExitCode(), 128+int(sig); got != want || stdout.Len() != 0 {
+			t.Errorf("after %v the search exited %d, want %d; stdout %q, stderr %q", sig, got, want, stdout.String(), stderr.String())
+		}
+		// The command waited for its ssh to be killed and reaped before it
+		// went: the pid is free, not an orphan's.
+		if err := syscall.Kill(ssh, 0); err == nil {
+			syscall.Kill(ssh, syscall.SIGKILL)
+			t.Errorf("after %v the search left its ssh %d running", sig, ssh)
+		}
 	}
 }

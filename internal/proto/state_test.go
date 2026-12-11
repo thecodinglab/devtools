@@ -182,3 +182,52 @@ func TestAnAiAgentSurvivesNormalizeInTheState(t *testing.T) {
 		t.Fatalf("the ai agent of the delta became %+v", a)
 	}
 }
+
+func TestAnAiHostChangeAppliesAndDeletes(t *testing.T) {
+	const id, other = "3d4a6f1c-8b2e-4c7a-9f10-2b5e6d7c8a90", "7c1e2d3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f"
+	snap := sampleSnapshot()
+	snap.Hosts = []AIHost{{Conversation: other, Cwd: "/d/other", Harness: AIHarnessCodex, Status: StatusIdle}}
+	s := NewState(snap)
+	if h, ok := s.Hosts[other]; !ok || h.Status != StatusIdle {
+		t.Fatalf("the host of the snapshot is %+v, %t", h, ok)
+	}
+	put := AIHost{Conversation: id, Title: "fix it", Cwd: "/d/main", Harness: AIHarnessClaude, Status: StatusWorking, Since: 1795000006000}
+	if err := s.Apply(Delta{Rev: snap.Rev + 1, Changes: []Change{Put(put)}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Hosts[id]; !reflect.DeepEqual(got, put) {
+		t.Fatalf("the put host is %+v, want %+v", got, put)
+	}
+	if len(s.Agents) != len(snap.Agents) {
+		t.Fatalf("a host became an agent: %d agents", len(s.Agents))
+	}
+
+	// A value of a harness or status this build does not know is read as
+	// unknown; a value without its key takes the change's id.
+	odd := Change{Op: OpPut, Kind: KindAIHost, ID: id, Value: []byte(`{"cwd":"/d/main","harness":"gemini","status":"done"}`)}
+	if err := s.Apply(Delta{Rev: snap.Rev + 2, Changes: []Change{odd}}); err != nil {
+		t.Fatal(err)
+	}
+	if h := s.Hosts[id]; h.Conversation != id || h.Harness != Unknown || h.Status != Unknown {
+		t.Fatalf("the host of unknown values is %+v", h)
+	}
+
+	// A value that names another conversation refuses the delta.
+	wrong := Change{Op: OpPut, Kind: KindAIHost, ID: id, Value: []byte(`{"conversation":"` + other + `"}`)}
+	if err := s.Apply(Delta{Rev: snap.Rev + 3, Changes: []Change{wrong}}); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("a host that names another conversation: err = %v, want ErrMalformed", err)
+	}
+
+	if err := s.Apply(Delta{Rev: snap.Rev + 3, Changes: []Change{Del(KindAIHost, id), Del(KindAIHost, other)}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Hosts) != 0 {
+		t.Fatalf("hosts left after their deletes: %+v", s.Hosts)
+	}
+
+	// A zero state takes a host too.
+	var z State
+	if err := z.Apply(Delta{Rev: 1, Changes: []Change{Put(put)}}); err != nil || z.Hosts[id].Status != StatusWorking {
+		t.Fatalf("a zero state: %v, %+v", err, z.Hosts)
+	}
+}

@@ -554,6 +554,19 @@ func (s *Server) prepare(ctx context.Context, req upgradeReq, id string, target 
 				}
 			}
 		}
+		// The program of an ai.search (aisearch.go) is a child that only
+		// the goroutine of its search waits for and kills at its deadline,
+		// and the new image adopts the programs of panes alone: across the
+		// exec it would run past its deadline and stay a zombie after it
+		// ended. A search stays in c.searches from its start until its
+		// reply is on the loop, and held, the loop starts none, so none
+		// runs from here to the rollback or the exec. A search ends within
+		// aiSearchTimeout; the automatic upgrade tries again after its
+		// interval, as after input that came meanwhile.
+		if len(c.searches.running) > 0 {
+			holdErr = upgradeErr(proto.CodeBusy, "a search of conversations (ai.search) runs")
+			return
+		}
 		// The windows that are connected now are the ones that must come
 		// back: held, the loop admits no other until the rollback or the
 		// exec.

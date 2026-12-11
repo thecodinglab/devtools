@@ -93,7 +93,10 @@
 // Options.IdleExit in which no turn ran, no request waited and nothing was
 // attached (idle.go). Outside a pane the host also holds its own keep-awake
 // lock while its conversation is working (awake.go); inside one the
-// server's lock covers it.
+// server's lock covers it. Outside a pane the host also registers its
+// conversation with the devtools server of the machine, when one runs, so
+// that the hub lists it (register.go); inside one the pane's tracker
+// reports it.
 package host
 
 import (
@@ -208,6 +211,13 @@ type Options struct {
 	// IdleExit is how long a headless host goes on with nothing to do
 	// before it ends; zero is DefaultIdleExit.
 	IdleExit time.Duration
+	// Register is the socket of the devtools server a host outside a pane
+	// registers its conversation with, so that the hub lists it
+	// (register.go); "" registers nothing, and a host with InPane never
+	// registers. The CLI sets it to proto.SocketPath() outside a pane
+	// unless DEVTOOLS_AI_REGISTER is 0; tests leave it empty, so that no
+	// host of theirs reaches a real server.
+	Register string
 	// Inhibit takes a hold on the machine's sleep, held outside a pane
 	// while the conversation is working; nil is platform.InhibitSleep.
 	// DEVTOOLS_INHIBIT_SLEEP=0 in the host's environment turns the hold
@@ -233,7 +243,8 @@ type Options struct {
 
 	// Sockets overrides where the endpoint goes; nil is Dir.Sockets().
 	Sockets *store.Sockets
-	// OwnUID and PeerUID check a peer of the endpoint; nil is getuid and
+	// OwnUID and PeerUID check a peer of the endpoint, and the server the
+	// host registers with (register.go); nil is getuid and
 	// platform.PeerUID.
 	OwnUID  func() uint32
 	PeerUID func(*net.UnixConn) (uint32, error)
@@ -469,6 +480,8 @@ type Host struct {
 	logShut      bool                    // under logMu: closeLog ran, and a detach from then on does nothing
 	idleExit     time.Duration           // Options.IdleExit or DefaultIdleExit
 	awake        *awake                  // the keep-awake lock outside a pane; nil inside one or when turned off
+	reg          *register               // the registration with the server outside a pane; nil inside one or without Options.Register
+	since        time.Time               // owned by the owner goroutine: when the status last changed, for the registration
 	headless     bool                    // owned by the owner goroutine: the host is headless
 	idleT        *time.Timer             // owned by the owner goroutine: runs while the headless host has nothing to do
 
@@ -709,6 +722,7 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	h.st.ID = h.id
 	h.st.Title = h.rec.Title
 	h.st.Status = conv.Idle
+	h.since = h.now()
 	for i, sg := range h.rec.Segments {
 		at := 0
 		for at < len(entries) && entries[at].Segment < i {
@@ -765,6 +779,10 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	h.install(l, last)
 	if !o.InPane && os.Getenv(EnvInhibit) != "0" {
 		h.awake = newAwake(o.Inhibit, h.logf)
+	}
+	if !o.InPane && o.Register != "" {
+		h.reg = newRegister(o.Register, h.logf, o.OwnUID, o.PeerUID)
+		h.report()
 	}
 	h.checkIdle() // a host headless from the start has nothing to do yet
 	go h.own()
@@ -1133,6 +1151,7 @@ func (h *Host) stop() {
 	close(h.quit)
 	<-h.ownerDone
 	h.awake.close()
+	h.reg.close() // the server deletes the record as the connection ends
 	if h.ep != nil {
 		h.ep.close()
 	}
@@ -1372,6 +1391,7 @@ func (h *Host) sent(ref harness.TurnRef, in harness.Input, wasIdle bool) {
 			h.rec.Title, h.st.Title = t, t
 			h.emit(conv.Event{Kind: conv.KindTitle, Title: t})
 			h.writeRecord()
+			h.report()
 		}
 	}
 	if slices.Contains(h.recent, ref) {
@@ -1451,10 +1471,49 @@ func (h *Host) updateStatus() {
 		return
 	}
 	h.st.Status = s
+	h.since = h.now()
 	h.keepAwake()
+	h.report()
 	h.emit(conv.Event{Kind: conv.KindStatus, Status: s})
 	h.rec.StatusLast = string(s)
 	h.writeRecord()
+}
+
+// report hands the registration with the server (register.go) the
+// conversation as it stands: its title, directory, harness and status. It
+// runs on the owner goroutine, after any of them changes, and never
+// blocks. An ended conversation reports nothing: the stop sequence closes
+// the registration, which removes the record. A title longer than the
+// server takes is cut at a rune, to at most proto.MaxAIHostTitle bytes.
+func (h *Host) report() {
+	if h.reg == nil {
+		return
+	}
+	switch h.st.Status {
+	case conv.Idle, conv.Working, conv.Blocked:
+	default:
+		return
+	}
+	h.reg.set(proto.AIHostReport{
+		ID:      h.id,
+		Title:   cutBytes(h.st.Title, proto.MaxAIHostTitle),
+		Cwd:     h.rec.Cwd,
+		Harness: string(h.st.Harness),
+		Status:  string(h.st.Status),
+		Since:   h.since.UnixMilli(),
+		Pid:     h.pid,
+	})
+}
+
+// cutBytes is s cut to at most n bytes, at the start of a rune.
+func cutBytes(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // keepAwake makes the keep-awake lock follow the work of the
@@ -1645,4 +1704,5 @@ func (h *Host) install(l *live, seg int) {
 	h.harness, h.curLive = l.name, l
 	h.mu.Unlock()
 	h.noteSession(l, info)
+	h.report() // the harness may have changed
 }

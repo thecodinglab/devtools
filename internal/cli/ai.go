@@ -36,6 +36,8 @@ package cli
 // devtools ai list, search and read (ai_list.go) find and print the
 // conversations of this machine, devtools's own and those Claude Code and
 // Codex keep themselves, through internal/ai/index; they need no terminal.
+// devtools ai search-answer, hidden (ai_list.go), is the answer of this
+// machine to the search of another, which the server runs.
 //
 // Both harnesses run with every permission (claude --permission-mode
 // bypassPermissions, codex with approval never and the danger-full-access
@@ -60,6 +62,7 @@ import (
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/host"
 	"devtools/internal/ai/index"
+	"devtools/internal/ai/peers"
 	"devtools/internal/ai/spawn"
 	"devtools/internal/ai/store"
 	"devtools/internal/ai/tools"
@@ -69,6 +72,7 @@ import (
 	"devtools/internal/devgit"
 	"devtools/internal/mux"
 	"devtools/internal/platform"
+	"devtools/internal/proto"
 	"devtools/internal/ui"
 
 	"github.com/spf13/cobra"
@@ -118,7 +122,7 @@ func aiCommand(a *app) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&name, "harness", string(harness.Claude), "the harness: claude or codex")
 	cmd.Flags().StringVar(&model, "model", "", "the model (default: the harness's own)")
-	cmd.AddCommand(aiResumeCommand(a), aiListCommand(a), aiSearchCommand(a), aiReadCommand(a), aiMCPCommand(a), aiHostCommand(a))
+	cmd.AddCommand(aiResumeCommand(a), aiListCommand(a), aiSearchCommand(a), aiReadCommand(a), aiMCPCommand(a), aiHostCommand(a), aiSearchAnswerCommand(a))
 	return cmd
 }
 
@@ -200,11 +204,14 @@ func (a *app) aiResumePicked() error {
 
 // aiPickScopes are the picker's scopes for a caller in cwd under the
 // workspace roots: worktree, project and all inside a worktree, directory
-// and all outside every project (tui.PickScopes).
+// and all outside every project, and machines after all when the config
+// has machine lines (tui.PickScopes). A config that does not read has
+// none: the commands that need it say why themselves.
 func aiPickScopes(roots []string, cwd string) ([]index.ScopeKind, index.ScopeKind) {
 	_, inWorktree := index.ResolveScope(roots, cwd, index.ScopeWorktree, "")
 	_, inProject := index.ResolveScope(roots, cwd, index.ScopeProject, "")
-	return tui.PickScopes(inWorktree == nil, inProject == nil)
+	cfg, err := loadConfig()
+	return tui.PickScopes(inWorktree == nil, inProject == nil, err == nil && len(cfg.Machines) > 0)
 }
 
 // aiSearch is the picker's search: the page of index.MaxLimit
@@ -212,12 +219,96 @@ func aiPickScopes(roots []string, cwd string) ([]index.ScopeKind, index.ScopeKin
 // cwd, that hold the query when it is not blank. Each search is bounded by
 // aiListTimeout, besides the index's bounds of each source, and ends when
 // the picker cancels it; it returns once the index has ended and reaped
-// the `codex app-server` it started.
+// the `codex app-server` it started. The machines scope asks the machines
+// of the config too (aiSearchMachines).
 func aiSearch(ix *index.Index, cwd string) tui.SearchFunc {
 	return func(ctx context.Context, query string, scope index.ScopeKind, cursor string) (index.Results, error) {
 		ctx, cancel := context.WithTimeout(ctx, aiListTimeout)
 		defer cancel()
-		return ix.List(ctx, index.Query{Text: query, Scope: index.Scope{Kind: scope}, Cwd: cwd, Limit: index.MaxLimit, Cursor: cursor})
+		q := index.Query{Text: query, Scope: index.Scope{Kind: scope}, Cwd: cwd, Limit: index.MaxLimit, Cursor: cursor}
+		if scope == index.ScopeMachines {
+			return aiSearchMachines(ctx, ix, q)
+		}
+		return ix.List(ctx, q)
+	}
+}
+
+// aiSearchMachines is the search of the picker's machines scope: this
+// machine's index in the all scope and, at the same time, the machines of
+// the config's machine lines, read at each search, each with the same
+// query and cursor, merged into one page (index.Merge). The picker runs
+// under a view, so no dial logs in (aiPeers with login false): a machine
+// without an open shared connection is skipped as login, and nothing of
+// ssh ever prompts over the view. The notices are those of every machine
+// skipped first, then this machine's, then those of the sources of the
+// others, each named by its machine (index.Notice.Machine).
+func aiSearchMachines(ctx context.Context, ix *index.Index, q index.Query) (index.Results, error) {
+	ask := proto.AISearch{Text: q.Text, Limit: q.Limit, Cursor: q.Cursor}
+	if err := ask.Check(); err != nil {
+		return index.Results{}, errors.New(ui.AI("bad-search", err.Error()))
+	}
+	var (
+		answers []peers.Answer
+		peerErr error
+		asked   = make(chan struct{})
+	)
+	go func() {
+		defer close(asked)
+		answers, peerErr = aiPeers(false)(ctx, ask)
+	}()
+	res, err := ix.List(ctx, q)
+	<-asked
+	switch {
+	case err != nil:
+		return index.Results{}, err
+	case peerErr != nil:
+		return index.Results{}, peerErr
+	}
+	return aiMachinesPage(q.Limit, q.Cursor, res, answers), nil
+}
+
+// aiMachinesPage merges this machine's page local with the pages the
+// machines answered after cursor, at limit, with the notices of
+// aiSearchMachines.
+func aiMachinesPage(limit int, cursor string, local index.Results, answers []peers.Answer) index.Results {
+	pages := []index.Results{local}
+	var skipped, remote []index.Notice
+	for _, a := range answers {
+		if !a.Searched() {
+			skipped = append(skipped, index.Notice{Machine: a.Machine, Kind: index.NoticeSkipped, Reason: string(a.Reason), Detail: a.Skipped})
+			continue
+		}
+		for _, n := range a.Result.Notices {
+			n.Machine = a.Machine
+			remote = append(remote, n)
+		}
+		pages = append(pages, a.Result)
+	}
+	merged := index.Merge(limit, cursor, pages...)
+	merged.Notices = append(append(skipped, local.Notices...), remote...)
+	return merged
+}
+
+// aiPeers returns the asking of the machines of the config's machine
+// lines for one page, read from the config at each call so that a line
+// added since is asked: none without machine lines, and the config's
+// error when it does not read. login says whether a dial may start a new
+// ssh login, which may prompt: only when a person runs a command in the
+// foreground, never under a view or for a tool of a conversation.
+func aiPeers(login bool) func(ctx context.Context, q proto.AISearch) ([]peers.Answer, error) {
+	return func(ctx context.Context, q proto.AISearch) ([]peers.Answer, error) {
+		cfg, err := loadConfig()
+		if err != nil {
+			return nil, err
+		}
+		var machines []string
+		for _, m := range cfg.Machines {
+			machines = append(machines, m.Name)
+		}
+		if len(machines) == 0 {
+			return nil, nil
+		}
+		return peers.Search(ctx, peers.Options{Dialer: aiPeerDialer(), Machines: machines, Login: login}, q), nil
 	}
 }
 
@@ -372,7 +463,8 @@ func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
 	logs := &aiLog{}
 	o.Log = logs.add
 	o.InPane = host.InPane()
-	o.Launchers = []spawn.Launcher{a.aiLauncher()}
+	o.Register = aiRegister(o.InPane)
+	o.Launchers = a.aiLaunchers()
 	// Each turn begun from idle starts from a snapshot of the worktree,
 	// the base of the diff of what the turn changed.
 	o.Snapshot = devgit.SnapshotTop
@@ -563,6 +655,9 @@ func (a *app) aiTools(o *host.Options) (closeTools func()) {
 	ts := &tools.Tools{
 		Index: ix, Env: o.Env, Dir: o.Dir, Limits: o.Limits,
 		Launchers: func() []spawn.Launcher { return launchers },
+		// conversations_search with machines: no login, as nobody may be
+		// at the terminal to answer ssh while the model calls it.
+		Peers: aiPeers(false),
 	}
 	o.Tools = ts
 	return ts.Close
@@ -731,47 +826,105 @@ func (l *aiLog) lines() []string {
 	return append([]string(nil), l.l...)
 }
 
-// aiMuxLauncher is the multiplexer as a launcher of spawned conversations
+// aiMuxLauncher is a multiplexer as a launcher of spawned conversations
 // (spawn.Launcher; section 6 of docs/ai-plan.md, "mux" and "CLI"): the
 // adapter of mux.Multiplexer.Launch, here because internal/ai may not
-// import mux or backend (import rule 14). It chooses the backend late, as
+// import mux or backend (import rule 14). It opens its backend late, as
 // cmd.work does: when a conversation spawns, with the environment and
-// config of that moment (selectMultiplexer), never when devtools ai
-// starts, so that devtools ai itself needs no multiplexer. A backend
-// without ai-launch, a devtools server that does not announce it or whose
+// config of that moment, never when devtools ai starts, so that devtools
+// ai itself needs no multiplexer. A backend without ai-launch (herdr), a
+// devtools server that is not running, does not announce it or whose
 // panes keep their conversations in another state directory than the
-// spawner's, and a multiplexer that cannot be selected at all are not
-// ready, and the spawn
-// goes on to the headless launcher before anything is written;
-// *mux.ErrUnsupported becomes spawn.ErrUnsupported.
+// spawner's, a tmux older than 3.2, and a multiplexer that cannot be
+// selected at all are not ready, and the spawn goes on to the next
+// launcher (aiLaunchers) before anything is written; *mux.ErrUnsupported
+// becomes spawn.ErrUnsupported.
 type aiMuxLauncher struct {
-	open func() (mux.Multiplexer, error)
+	open  func() (mux.Multiplexer, error)
+	label string // the Name before Ready has found a backend ready
 
 	mu sync.Mutex
 	m  mux.Multiplexer // the backend Ready found ready, which Launch uses
 }
 
-// aiLauncher returns the multiplexer launcher of this command.
-func (a *app) aiLauncher() *aiMuxLauncher {
-	return &aiMuxLauncher{open: func() (mux.Multiplexer, error) {
+// aiRegister is the socket of the devtools server a host registers its
+// conversation with (host.Options.Register): the server of this machine,
+// for a host outside a devtools pane, unless DEVTOOLS_AI_REGISTER is 0.
+// Inside a pane, or when the socket's path cannot be made, it is "" and
+// nothing registers. Whether a server runs there is the host's to find
+// out, again and again: one may start after the conversation.
+func aiRegister(inPane bool) string {
+	if inPane || os.Getenv(host.EnvRegister) == "0" {
+		return ""
+	}
+	path, err := proto.SocketPath()
+	if err != nil {
+		return ""
+	}
+	return path
+}
+
+// aiLaunchers are the launchers of this command's spawned conversations
+// before the headless one, in the order of mux.AILaunchOrder (section 2
+// of docs/ai-plan.md, "Launchers"), which spawn.Choose tries them in:
+//
+//  1. the backend asked first wherever the spawner runs, the devtools
+//     server of the machine: from a devtools pane it opens a tab of that
+//     pane's session or a split beside it, from anywhere else (a tmux or
+//     herdr pane included) a tab of a session of the directory;
+//  2. the multiplexer the command would select now (selectMultiplexer),
+//     when that is another one: tmux inside tmux, or with tmux as the
+//     backend, opens a window of its own (P6a-1), and herdr has no
+//     ai-launch.
+//
+// So a devtools server too old for ai-launch, one of another state
+// directory, or none running leaves the spawn to tmux, and either one not
+// ready to the headless launcher. The selection of ordinary commands is
+// not changed by any of it.
+func (a *app) aiLaunchers() []spawn.Launcher {
+	return []spawn.Launcher{a.aiFirstLauncher(), a.aiSelectedLauncher()}
+}
+
+// aiFirstLauncher is the first of aiLaunchers, its backend opened without
+// selecting it (openBackendNow).
+func (a *app) aiFirstLauncher() *aiMuxLauncher {
+	first := mux.AILaunchOrder("")[0]
+	return &aiMuxLauncher{label: string(first), open: func() (mux.Multiplexer, error) {
+		return a.openBackendNow(first)
+	}}
+}
+
+// aiSelectedLauncher is the second of aiLaunchers: the backend that
+// selectMultiplexer chooses now, unless mux.AILaunchOrder has it first,
+// which the first launcher has asked already; then it is not ready, as
+// spawn.ErrUnsupported, and asks nothing more.
+func (a *app) aiSelectedLauncher() *aiMuxLauncher {
+	return &aiMuxLauncher{label: "multiplexer", open: func() (mux.Multiplexer, error) {
 		m, _, err := a.selectMultiplexer()
-		return m, err
+		if err != nil {
+			return nil, err
+		}
+		if order := mux.AILaunchOrder(m.Name()); len(order) < 2 {
+			return nil, fmt.Errorf("%w: %s is the launcher before this one", spawn.ErrUnsupported, m.Name())
+		}
+		return m, nil
 	}}
 }
 
 var _ spawn.Launcher = (*aiMuxLauncher)(nil)
 
-// Name is the backend's name once Ready has chosen one, else multiplexer.
+// Name is the backend's name once Ready has found it ready (devtools or
+// tmux), else the launcher's label.
 func (l *aiMuxLauncher) Name() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.m != nil {
 		return string(l.m.Name())
 	}
-	return "multiplexer"
+	return l.label
 }
 
-// Ready selects and opens the backend, and is nil when it has ai-launch
+// Ready opens the backend, and is nil when it has ai-launch
 // and its server announces it now for the state directory d (CanLaunch, a
 // hello and nothing more).
 func (l *aiMuxLauncher) Ready(ctx context.Context, d store.Dir) error {
@@ -791,8 +944,8 @@ func (l *aiMuxLauncher) Ready(ctx context.Context, d store.Dir) error {
 	return nil
 }
 
-// Launch opens the conversation's pane through the backend Ready chose,
-// or one selected now when Ready was not asked, placed where says
+// Launch opens the conversation's pane through the backend Ready found
+// ready, or one opened now when Ready was not asked, placed where says
 // (aiMuxPlacement).
 func (l *aiMuxLauncher) Launch(ctx context.Context, d store.Dir, dir, id string, where spawn.Placement) (string, error) {
 	if err := ctx.Err(); err != nil {

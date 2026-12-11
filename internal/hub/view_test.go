@@ -897,3 +897,103 @@ func TestHubHeadingNamesTheBuildOfAnotherMachine(t *testing.T) {
 		t.Fatalf("after the restart macmini holds %q %q", mm.version, mm.installed)
 	}
 }
+
+// outsideOf is the row of a conversation of devtools ai outside devtools,
+// as the fleet's feed makes it.
+func outsideOf(id, label, path, status string) Item {
+	return Item{
+		Kind: KindAgent, Label: label, Path: path, Agent: "ai", Status: status,
+		State: ui.Session{Open: true, Agent: status}, Conversation: id,
+	}
+}
+
+func TestPickingAHostOutsideDevtoolsJumpsNowhereAndSaysHowToAttach(t *testing.T) {
+	const fix, notes, mini = "3d4a6f1c-8b2e-4c7a-9f10-2b5e6d7c8a90", "7c1e2d3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f", "11111111-2222-4333-8444-555555555555"
+	events := concat(localEvents(), miniEvents(true), []Event{
+		{Kind: Agents, Items: []Item{
+			agentOf(dtMain, "s1", "t2", "p2", 2, "claude", "blocked", "Fix the hub footer"),
+			outsideOf(fix, "Fix the login bug", "/home/florian/dev/web", "working"),
+			outsideOf(notes, "notes", "/home/florian/notes", "idle"),
+		}},
+		{Machine: "macmini", Kind: Agents, Items: []Item{outsideOf(mini, "Draft the post", "/Users/florian/blog", "blocked")}},
+	})
+	m := exampleHub(ui.Theme{}, every, ModeAgents, events...)
+	rows := plainRows(m, 100, 23)
+	for _, name := range []string{"Fix the login bug", "notes", "Draft the post"} {
+		if columnOf(t, rows, name) != columnOf(t, rows, dtMain.Session) {
+			t.Fatalf("the host %q is not in the column of the sessions:\n%s", name, strings.Join(rows, "\n"))
+		}
+	}
+	footer := func() string { return ansi.Strip(m.footer(100)) }
+
+	// The two hosts of this machine are two rows, though neither has a
+	// pane; each says how to attach to it, and nothing is picked.
+	for _, c := range []struct{ id, machine string }{{fix, ""}, {notes, ""}, {mini, "macmini"}} {
+		press(t, m, down) // a key clears the words of the row before
+		selectWhere(t, m, func(i Item) bool { return i.Conversation == c.id })
+		if strings.Contains(footer(), ui.HubJump) {
+			t.Fatalf("the footer offers to jump to the pane of %s: %q", c.id, footer())
+		}
+		cmd, out := press(t, m, enter)
+		if cmd != nil || out != nil || m.picked != nil {
+			t.Fatalf("picking %s: cmd %v, outcome %+v, picked %+v; want nothing", c.id, cmd, out, m.picked)
+		}
+		want := ui.OutsideDevtools(c.machine, c.id)
+		if m.message != want || !strings.Contains(footer(), want) {
+			t.Fatalf("picking %s says %q, footer %q; want %q", c.id, m.message, footer(), want)
+		}
+		if !strings.Contains(want, "devtools ai resume "+c.id) {
+			t.Fatalf("the words %q do not name the command", want)
+		}
+	}
+	if !strings.Contains(ui.OutsideDevtools("macmini", mini), "macmini") {
+		t.Fatal("the words of a host of another machine do not name it")
+	}
+
+	// The agent of a pane is still jumped to.
+	press(t, m, down)
+	selectWhere(t, m, func(i Item) bool { return i.Pane == "p2" })
+	if !strings.Contains(footer(), ui.HubJump) {
+		t.Fatalf("the footer of a pane's agent is %q", footer())
+	}
+	if _, out := press(t, m, enter); out == nil || out.Switch == nil || out.Switch.Pane != "p2" {
+		t.Fatalf("picking the pane's agent gave %+v", out)
+	}
+}
+
+func TestTheWordsOfAHostOutsideDevtoolsKeepItsWholeIdInANarrowHub(t *testing.T) {
+	const fix, far = "3d4a6f1c-8b2e-4c7a-9f10-2b5e6d7c8a90", "11111111-2222-4333-8444-555555555555"
+	const alias = "build-server-in-the-basement-of-the-office"
+	events := concat(localEvents(), []Event{
+		{Kind: Agents, Items: []Item{outsideOf(fix, "Fix the login bug", "/home/florian/dev/web", "working")}},
+		{Machine: alias, Kind: Connecting},
+		{Machine: alias, Kind: Online},
+		{Machine: alias, Kind: Agents, Items: []Item{outsideOf(far, "Draft the post", "/Users/florian/blog", "blocked")}},
+	})
+	for _, c := range []struct {
+		id, machine string
+		width       int
+	}{
+		{fix, "", 80}, {fix, "", 60}, {fix, "", 40},
+		{far, alias, 100}, {far, alias, 80}, {far, alias, 60}, {far, alias, 40},
+	} {
+		m := exampleHub(ui.Theme{}, every, ModeAgents, events...)
+		selectWhere(t, m, func(i Item) bool { return i.Conversation == c.id })
+		press(t, m, enter)
+		if m.message != ui.OutsideDevtools(c.machine, c.id) {
+			t.Fatalf("picking %s says %q", c.id, m.message)
+		}
+		footer := ansi.Strip(m.footer(ui.Measure(c.width)))
+		if ui.Width(footer) > c.width {
+			t.Fatalf("at %d cells the footer %q is wider than the hub", c.width, footer)
+		}
+		// The command is whole while it fits, else at least its id is.
+		want := ui.ResumeCommand(c.id)
+		if ui.Width(want)+gutter > ui.Measure(c.width) {
+			want = c.id
+		}
+		if !strings.Contains(footer, want) {
+			t.Fatalf("at %d cells the footer %q lost part of %q", c.width, footer, want)
+		}
+	}
+}

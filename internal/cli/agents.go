@@ -54,8 +54,10 @@ func agentsCommand(a *app, stdout io.Writer) *cobra.Command {
 		Short: "Open the hub on the agents, the ones needing attention first",
 		Long: "Open the hub on the agents, the ones needing attention first.\n\n" +
 			"With --json, print the agents of this machine only, one JSON object per\n" +
-			"line with the field names of the wire protocol and \"machine\":\"\"; it asks\n" +
-			"no other machine.",
+			"line with the field names of the wire protocol, \"machine\":\"\" and\n" +
+			"\"conversation\": the id of a conversation of devtools ai that runs outside\n" +
+			"devtools, which has no pane, and \"\" for an agent of a pane. It asks no\n" +
+			"other machine.",
 		Args: usageNoArgs("usage: devtools agents [--json]"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if asJSON {
@@ -69,15 +71,21 @@ func agentsCommand(a *app, stdout io.Writer) *cobra.Command {
 }
 
 // agentJSON is one line of agents --json: the agent record of the wire
-// (4.2.2) and the machine, always "" (F34).
+// (4.2.2), the machine, always "" (F34), and the conversation: for a
+// conversation of devtools ai outside devtools (a host record of the
+// wire, proto.AIHost), its id, with kind ai and no pane, tab or session;
+// "" for the agent of a pane.
 type agentJSON struct {
 	proto.Agent
-	Machine string `json:"machine"`
+	Machine      string `json:"machine"`
+	Conversation string `json:"conversation"`
 }
 
-// agentsJSON prints the agents of this machine. A backend with the layout
-// capability has the agent records of the wire; another one has what its
-// Agents reports.
+// agentsJSON prints the agents of this machine: the agents of its panes,
+// then the conversations of devtools ai outside devtools. A backend with
+// the layout capability has the agent and host records of the wire
+// (state.get, whose hello claims ai-hosts); another one has what its
+// Agents reports, and no hosts.
 func (a *app) agentsJSON(stdout io.Writer) error {
 	m, _, err := a.multiplexer()
 	if err != nil {
@@ -86,12 +94,13 @@ func (a *app) agentsJSON(stdout io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var agents []proto.Agent
+	var hosts []proto.AIHost
 	if m.Caps().Has(mux.CapLayout) {
 		snap, err := m.Snapshot(ctx)
 		if err != nil {
 			return err
 		}
-		agents = snap.Agents
+		agents, hosts = snap.Agents, snap.Hosts
 	} else {
 		items, err := m.Agents(ctx)
 		if err != nil {
@@ -107,6 +116,15 @@ func (a *app) agentsJSON(stdout io.Writer) error {
 	enc := json.NewEncoder(stdout)
 	for _, ag := range agents {
 		if err := enc.Encode(agentJSON{Agent: ag}); err != nil {
+			return err
+		}
+	}
+	for _, h := range hosts {
+		line := agentJSON{
+			Agent:        proto.Agent{Kind: proto.AgentAI, Status: h.Status, Title: h.Title, Cwd: h.Cwd, Since: h.Since},
+			Conversation: h.Conversation,
+		}
+		if err := enc.Encode(line); err != nil {
 			return err
 		}
 	}

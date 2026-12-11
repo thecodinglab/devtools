@@ -19,8 +19,10 @@ package e2e
 // palette, an image attached and drawn with kitty graphics or in half
 // blocks, and quitting ends the harness; a terminal closed mid-turn leaves the conversation
 // running headless, and devtools ai resume in a new terminal attaches to
-// it. Nothing here depends on the platform: the lifecycle checks run the
-// same on Linux.
+// it. Outside devtools with a server running on the machine, the server
+// lists the conversation among its agents (devtools agents --json) while
+// it runs, and no more once it has ended. Nothing here depends on the
+// platform: the lifecycle checks run the same on Linux.
 //
 // Every expected text comes from internal/ui or from the scenario files.
 
@@ -153,10 +155,14 @@ func realDir(t *testing.T, dir string) string {
 }
 
 // aiRun is what the run file of a host says, read as the server's resumer
-// reads it: <state>/ai/run/<pid>.json of the host's pid.
+// reads it: <state>/ai/run/<pid>.json of the host's pid. HostStart and
+// HarnessStart are platform.StartTime of the host and of its harness, 0
+// when the host could not read them (store.RunFile).
 type aiRun struct {
-	ID         string `json:"id"`
-	HarnessPid int    `json:"harness_pid"`
+	ID           string `json:"id"`
+	HostStart    int64  `json:"host_start"`
+	HarnessPid   int    `json:"harness_pid"`
+	HarnessStart int64  `json:"harness_start"`
 }
 
 // maxRunFile bounds the read of a run file, as the host's own reader does.
@@ -947,10 +953,14 @@ func hangup(x *Term) {
 func TestAiOutsideDevtoolsSurvivesItsTerminalClosingMidTurnAndResumeAttaches(t *testing.T) {
 	m := newMachine(t, "desktop")
 	aiFake(t, m, harness.Claude, "claude-long-turn.ndjson", realDir(t, m.Home))
+	// A server runs, so that the registration is seen to outlive the
+	// terminal too: a conversation gone headless stays in the hub.
+	m.Start()
 	x := Attach(t, m, plain(m, 100, 30), "ai", longPrompt)
 	host := x.Pid()
 	rf := runFile(t, m, host)
 	waitText(t, x, 15*time.Second, longBefore)
+	waitHostLine(t, m, rf.ID, proto.StatusWorking)
 
 	// The terminal closes while the turn runs: its hangup reaches the
 	// host, the session leader of the terminal. Outside a pane the host
@@ -972,6 +982,9 @@ func TestAiOutsideDevtoolsSurvivesItsTerminalClosingMidTurnAndResumeAttaches(t *
 		t.Fatalf("the terminal closed after the turn (%q, %v after the hangup)", recordStatus(m, rf.ID), time.Since(began))
 	}
 	eventually(t, 15*time.Second, "the turn to end headless", func() bool { return recordStatus(m, rf.ID) == proto.StatusIdle })
+	// The server still lists it, on the connection it had before the
+	// hangup or on a new one, and has seen the turn end.
+	waitHostLine(t, m, rf.ID, proto.StatusIdle)
 
 	// devtools ai resume in a new terminal attaches to the running host:
 	// it shows the finished turn, and no second harness starts.
@@ -1005,4 +1018,94 @@ func TestAiOutsideDevtoolsSurvivesItsTerminalClosingMidTurnAndResumeAttaches(t *
 		t.Fatalf("the headless host exited %d", code)
 	}
 	eventually(t, 5*time.Second, "the fake Claude has ended", func() bool { return gone(rf.HarnessPid) })
+	eventually(t, 5*time.Second, "devtools agents no longer lists "+rf.ID, func() bool {
+		_, ok := hostLine(t, m, rf.ID)
+		return !ok
+	})
+}
+
+// agentLine is a line of devtools agents --json, as far as the test of a
+// conversation outside devtools reads it.
+type agentLine struct {
+	Pane         string `json:"pane"`
+	Session      string `json:"session"`
+	Kind         string `json:"kind"`
+	Status       string `json:"status"`
+	Title        string `json:"title"`
+	Cwd          string `json:"cwd"`
+	Machine      string `json:"machine"`
+	Conversation string `json:"conversation"`
+}
+
+// hostLine runs devtools agents --json on m and returns its line of the
+// conversation id, ok false when it has none.
+func hostLine(t *testing.T, m *Machine, id string) (agentLine, bool) {
+	t.Helper()
+	r := m.RunWith(RunOptions{}, "agents", "--json")
+	if r.Exit != 0 {
+		t.Fatalf("devtools agents --json exited %d:\n%s%s", r.Exit, r.Stdout, r.Stderr)
+	}
+	for _, l := range strings.Split(strings.TrimSpace(r.Stdout), "\n") {
+		if l == "" {
+			continue
+		}
+		var a agentLine
+		if err := json.Unmarshal([]byte(l), &a); err != nil {
+			t.Fatalf("a line of devtools agents --json is not JSON: %q", l)
+		}
+		if a.Conversation == id {
+			return a, true
+		}
+	}
+	return agentLine{}, false
+}
+
+// waitHostLine waits until devtools agents --json on m lists the
+// conversation id with status.
+func waitHostLine(t *testing.T, m *Machine, id, status string) agentLine {
+	t.Helper()
+	var got agentLine
+	eventually(t, 10*time.Second, "devtools agents lists "+id+" "+status, func() bool {
+		a, ok := hostLine(t, m, id)
+		got = a
+		return ok && a.Status == status
+	})
+	return got
+}
+
+func TestAiOutsideDevtoolsShowsInTheAgentsOfTheServerUntilItEnds(t *testing.T) {
+	m := newMachine(t, "desktop")
+	home := realDir(t, m.Home)
+	aiFake(t, m, harness.Claude, "claude-long-turn.ndjson", home)
+	m.Start()
+	x := Attach(t, m, plain(m, 100, 30), "ai", longPrompt)
+	rf := runFile(t, m, x.Pid())
+
+	// The turn pauses for four seconds after its fifth word: the server
+	// has the conversation, working, though no pane runs it.
+	waitText(t, x, 15*time.Second, longBefore)
+	a := waitHostLine(t, m, rf.ID, proto.StatusWorking)
+	want := agentLine{Kind: proto.AgentAI, Status: proto.StatusWorking, Title: longPrompt, Cwd: home, Conversation: rf.ID}
+	if a != want {
+		t.Fatalf("devtools agents lists the conversation as %+v, want %+v", a, want)
+	}
+	if n := len(snapshot(t, m).Panes); n != 0 {
+		t.Fatalf("the server has %d panes, want none", n)
+	}
+
+	// Idle after the turn.
+	waitText(t, x, 15*time.Second, longAnswer)
+	waitHostLine(t, m, rf.ID, proto.StatusIdle)
+
+	// Quitting ends the conversation, and its line goes with it.
+	x.Key("ctrl+d")
+	if code, out := x.Exit(); code != 0 {
+		t.Fatalf("devtools ai exited %d:\n%s", code, out)
+	}
+	ended := time.Now()
+	eventually(t, 5*time.Second, "devtools agents no longer lists "+rf.ID, func() bool {
+		_, ok := hostLine(t, m, rf.ID)
+		return !ok
+	})
+	t.Logf("the line went %v after the view ended", time.Since(ended).Round(time.Millisecond))
 }

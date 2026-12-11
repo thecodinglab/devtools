@@ -57,6 +57,12 @@ type Index struct {
 	// Codex opens the lister of Codex's threads for one List or Read;
 	// nil is CodexApp over proc, a `codex app-server` of the index's own.
 	Codex CodexOpener
+	// SkipCodex keeps Codex out entirely: Codex is never opened, a List
+	// that would have asked it lists the other sources and a Notice of
+	// kind NoticeSkipped says so, and a Read or a Carry that needs it
+	// fails. It is how a machine answers the search of another
+	// (`devtools ai search-answer`), which starts no codex.
+	SkipCodex bool
 	// Roots are the workspace roots of the config, absolute, under which
 	// the worktree and project scopes find their projects.
 	Roots []string
@@ -135,6 +141,12 @@ type Result struct {
 	Status string
 	// Machine is the machine the conversation ran on.
 	Machine string
+	// Remote is set on a result of another machine's answer (FromWire):
+	// its conversation is on that machine, Machine, and can be neither
+	// read nor resumed here. A result of this machine's index never has
+	// it, whatever its Machine says (a record keeps the host name of its
+	// day, which may have changed since).
+	Remote bool
 }
 
 // Results is one page of a listing.
@@ -160,15 +172,28 @@ const (
 	// NoticeCut: a bound of the source stopped it before it had given
 	// everything; older or larger conversations may be missing.
 	NoticeCut NoticeKind = "cut"
+	// NoticeSkipped: the source was not asked, by the index's choice
+	// (Index.SkipCodex); none of its conversations are listed.
+	NoticeSkipped NoticeKind = "skipped"
 )
 
 // Notice is what one source reports besides its conversations. Detail is
 // the error or the bound, in the source's own words; the tool layer
 // words the notice for the user.
+//
+// The notices of a search across machines carry Machine, the name the
+// config gives another machine, which the caller that merged the pages
+// sets (the index of this machine never does): a notice of a source of
+// that machine has its Source; one without a Source says that the
+// machine itself was not searched, of kind NoticeSkipped, with Reason
+// why (a reason of internal/ai/peers: no-server, login, timeout and the
+// like) and Detail the one line the reason came with.
 type Notice struct {
-	Source Source
-	Kind   NoticeKind
-	Detail string
+	Source  Source
+	Kind    NoticeKind
+	Detail  string
+	Machine string
+	Reason  string
 }
 
 // ErrBadQuery is the error of a query that cannot be asked: a limit over
@@ -196,7 +221,25 @@ func (ix *Index) machine() string {
 	return h
 }
 
+// ErrCodexSkipped is the error of a Read or a Carry that needs Codex of
+// an index with SkipCodex set.
+var ErrCodexSkipped = errors.New("index: codex is not asked here")
+
+// skippedCodex is the opener of an index with SkipCodex: it opens
+// nothing.
+type skippedCodex struct{}
+
+func (skippedCodex) Open(context.Context, string) (CodexThreads, error) {
+	return nil, ErrCodexSkipped
+}
+
+// codex is the opener of Codex's listers: Codex, CodexApp when it is nil,
+// and one that opens nothing under SkipCodex, so that no path of the
+// index can start a codex then.
 func (ix *Index) codex() CodexOpener {
+	if ix.SkipCodex {
+		return skippedCodex{}
+	}
 	if ix.Codex != nil {
 		return ix.Codex
 	}
@@ -274,7 +317,11 @@ func (ix *Index) List(ctx context.Context, q Query) (Results, error) {
 		foreign = append(foreign, l.claudeSessions(ctx)...)
 	}
 	if standalone(harness.Codex) || linked(harness.Codex) {
-		foreign = append(foreign, l.codexThreads(ctx)...)
+		if ix.SkipCodex {
+			l.notice(SourceCodex, NoticeSkipped, "")
+		} else {
+			foreign = append(foreign, l.codexThreads(ctx)...)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return Results{}, err

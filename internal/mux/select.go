@@ -126,3 +126,19 @@ func parseFrom(value, source string) (Backend, error) {
 	}
 	return b, nil
 }
+
+// AILaunchOrder is the order in which the backends are asked to open a
+// conversation of devtools ai that another one spawns, before the
+// headless launcher takes it (section 2 of docs/ai-plan.md, "Launchers"):
+// the devtools server of the machine first, wherever the spawner runs, a
+// tmux or herdr pane included, then selected, the backend Select chooses
+// for the spawner now, when it is another one. selected "" (none could be
+// selected) leaves the devtools server alone. Unlike Select it tries a
+// second backend, as a launcher that is not ready only passes the spawn
+// on; which backends have ai-launch at all is their Caps' to say.
+func AILaunchOrder(selected Backend) []Backend {
+	if selected == "" || selected == Devtools {
+		return []Backend{Devtools}
+	}
+	return []Backend{Devtools, selected}
+}

@@ -354,11 +354,12 @@ type scored struct {
 
 // matchText is what the query is matched against: the label, after the
 // machine's name for a row of another machine, so typing the machine lists
-// what is on it. An agent is matched by its session.
+// what is on it. An agent is matched by the name its row shows
+// (agentName): its session's, or a conversation's outside devtools.
 func matchText(item Item) (string, int) {
 	text := item.Label
 	if item.Kind == KindAgent {
-		text = item.Session
+		text = agentName(item)
 	}
 	if item.remote() {
 		return item.Machine + "/" + text, len([]rune(item.Machine)) + 1

@@ -146,7 +146,7 @@ func (c *core) admit(nc net.Conn, h proto.Hello) (*conn, string, string) {
 		Upgraded:  c.s.lastUpgrade(),
 	}))
 	if cn.kind == proto.KindInteractive {
-		c.send(cn, proto.Encode(c.snapshot()))
+		c.send(cn, proto.Encode(c.snapshotFor(cn)))
 	}
 	return cn, "", ""
 }
@@ -180,15 +180,16 @@ func (c *core) paneOfProcess(id string, ancestors []int) bool {
 	return info.Pid > 0 && contains(ancestors, info.Pid)
 }
 
-// caps are welcome.caps: stateget, tree, update and zoom, which the core
-// implements, ai-launch when the server knows its running image and its
-// state directory of devtools ai (ailaunch.go), drop when it has a paste directory, upgrade when the
-// server can upgrade itself live, activity when it hands out the ssh agent
-// (sshagent.go), and what the extensions add.
+// caps are welcome.caps: stateget, tree, update, zoom and ai-hosts, which
+// the core implements, ai-launch and ai-index when the server knows its running
+// image and its state directory of devtools ai (ailaunch.go, aisearch.go),
+// drop when it has a paste directory, upgrade when the server can upgrade
+// itself live, activity when it hands out the ssh agent (sshagent.go),
+// and what the extensions add.
 func (c *core) caps() []string {
-	caps := []string{proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom}
+	caps := []string{proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom, proto.CapAIHosts}
 	if c.canLaunch() {
-		caps = append(caps, proto.CapAILaunch)
+		caps = append(caps, proto.CapAILaunch, proto.CapAIIndex)
 	}
 	if c.s.o.PasteDir != "" {
 		caps = append(caps, proto.CapDrop)

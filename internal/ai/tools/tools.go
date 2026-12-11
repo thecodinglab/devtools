@@ -60,6 +60,7 @@ import (
 
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/index"
+	"devtools/internal/ai/peers"
 	"devtools/internal/ai/spawn"
 	"devtools/internal/ai/store"
 	"devtools/internal/proto"
@@ -170,6 +171,15 @@ type Tools struct {
 	// ReadyWait bounds the wait for a spawned conversation's hello; zero
 	// is spawn.ReadyWait.
 	ReadyWait time.Duration
+	// Peers asks the other machines of the config's machine lines for the
+	// page q, for conversations_search with machines: one Answer per
+	// machine, in the config's order (peers.Search), none without machine
+	// lines; an error when the machines cannot be known (a config that
+	// does not read). It must not log in, as nobody may be there to answer
+	// a prompt of ssh, and it is bounded per machine by its own wait. The
+	// CLI reads the config at each call, so a machine line added since is
+	// asked. nil is no other machine: only this one is searched.
+	Peers func(ctx context.Context, q proto.AISearch) ([]peers.Answer, error)
 
 	// mu guards probed, the probe running or the last one, closed, set by
 	// Close, external, the spawn rate of the external caller (rate),

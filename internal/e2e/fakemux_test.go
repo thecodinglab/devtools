@@ -6,6 +6,9 @@ package e2e
 // and answers the calls a backend makes, from a state file of the machine.
 // Neither starts a process: a fake tmux asked to attach and a fake herdr
 // asked to run a server or a client record the call and return at once.
+// The one exception is the fake tmux as the proxy of a private real tmux
+// server (tmuxProxy, placed by tmux_test.go), which logs and then becomes
+// that real tmux.
 //
 // The calls answered are the ones internal/tmux/tmux.go and
 // internal/herdr/{herdr,agents,server}.go make in the tree, and the ones
@@ -15,6 +18,7 @@ package e2e
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -22,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/creack/pty"
@@ -349,6 +354,12 @@ func runFakeTmux(args []string) int {
 		fmt.Fprintf(os.Stderr, "e2e fake tmux: the log: %v\n", err)
 		return 1
 	}
+	if px, ok, err := readTmuxProxy(filepath.Join(root, "f", fakeTmuxName, tmuxProxyFile)); err != nil {
+		fmt.Fprintf(os.Stderr, "e2e fake tmux: %v\n", err)
+		return 1
+	} else if ok {
+		return runTmuxProxy(px, args)
+	}
 	// Global options before the command.
 	socket := ""
 	i := 0
@@ -389,6 +400,61 @@ func runFakeTmux(args []string) int {
 		return 1
 	}
 	return code
+}
+
+// tmuxProxyFile is the file, in the directory of the fake tmux of a
+// machine, that turns the fake into a proxy of a real tmux server
+// (tmuxServer.InstallTmux of tmux_test.go).
+const tmuxProxyFile = "proxy.json"
+
+// maxTmuxProxy bounds the read of tmuxProxyFile, a few hundred bytes.
+const maxTmuxProxy = 64 << 10
+
+// tmuxProxy is what tmuxProxyFile holds: the fake, after logging its
+// arguments, runs Real with Args, then its own arguments, in its own
+// environment with Env added, answering only tmux -V itself when Version
+// is not empty.
+type tmuxProxy struct {
+	Real    string   `json:"real"`    // the real tmux, an absolute path
+	Args    []string `json:"args"`    // its words before the command
+	Env     []string `json:"env"`     // added to the environment
+	Version string   `json:"version"` // what tmux -V answers after "tmux ", "" for the real answer
+}
+
+// readTmuxProxy reads tmuxProxyFile at path, to at most maxTmuxProxy
+// bytes; ok is false when there is none.
+func readTmuxProxy(path string) (px tmuxProxy, ok bool, err error) {
+	f, err := os.Open(path)
+	if os.IsNotExist(err) {
+		return tmuxProxy{}, false, nil
+	}
+	if err != nil {
+		return tmuxProxy{}, false, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxTmuxProxy))
+	if err != nil {
+		return tmuxProxy{}, false, err
+	}
+	if err := json.Unmarshal(b, &px); err != nil || px.Real == "" {
+		return tmuxProxy{}, false, fmt.Errorf("the proxy file %s: %q (%v)", path, b, err)
+	}
+	return px, true, nil
+}
+
+// runTmuxProxy is the fake tmux as the proxy px: it answers tmux -V with
+// px.Version, when that is set, and otherwise becomes the real tmux, so
+// that a program of the machine waits for and reads the real tmux as it
+// would without the fake.
+func runTmuxProxy(px tmuxProxy, args []string) int {
+	if px.Version != "" && len(args) == 1 && args[0] == "-V" {
+		fmt.Println("tmux " + px.Version)
+		return 0
+	}
+	argv := append(append([]string{px.Real}, px.Args...), args...)
+	err := syscall.Exec(px.Real, argv, append(os.Environ(), px.Env...))
+	fmt.Fprintf(os.Stderr, "e2e fake tmux: run %s: %v\n", px.Real, err)
+	return 1
 }
 
 // tmuxAnswer answers one command against the state.

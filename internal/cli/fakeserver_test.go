@@ -14,6 +14,7 @@ import (
 	"errors"
 	"net"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -157,17 +158,23 @@ func (f *fakeServer) handle(conn net.Conn) {
 		if hang {
 			return
 		}
-		proto.WriteMsg(conn, f.answer(msg))
+		proto.WriteMsg(conn, f.answer(msg, hello))
 	}
 }
 
-// answer is the reply to one request.
-func (f *fakeServer) answer(msg proto.Msg) proto.Msg {
+// answer is the reply to one request on the connection of hello. As the
+// server does, a state.get of a hello that does not claim ai-hosts is
+// answered without the hosts.
+func (f *fakeServer) answer(msg proto.Msg, hello proto.Hello) proto.Msg {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch msg.T {
 	case proto.TypeStateGet:
-		return proto.Request(msg.ID, f.snap)
+		snap := f.snap
+		if !slices.Contains(hello.Caps, proto.CapAIHosts) {
+			snap.Hosts = nil
+		}
+		return proto.Request(msg.ID, snap)
 	case proto.TypeUIHub, proto.TypeUISwitch:
 		if f.noClient {
 			return proto.ErrReply(msg.ID, proto.CodeNoClient, "no window displays the pane")

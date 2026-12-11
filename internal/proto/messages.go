@@ -138,7 +138,9 @@ type Hello struct {
 	Version string   `json:"version"`
 	Caps    []string `json:"caps,omitempty"`
 	Kind    string   `json:"kind"` // KindInteractive, KindOneshot
-	Remote  bool     `json:"remote"`
+	// Remote: the client is on another machine. devtools bridge sets it
+	// to true in every hello it relays, whatever the client wrote.
+	Remote bool `json:"remote"`
 	// TTY and Ancestors: the terminal and the parent chain of the client,
 	// for the nesting check of 3.4 d. A one-shot with a pane carries
 	// Ancestors too, its own pid first.

@@ -16,12 +16,14 @@ const (
 	CapLayout    Capability = "layout"
 	CapDetached  Capability = "detached-open"
 	// CapAILaunch opens a conversation of devtools ai in a pane of its own
-	// (Multiplexer.Launch; section 6 of docs/ai-plan.md, "mux"). Only the
-	// devtools server has it, and only a server that announces the wire
-	// capability of the same name (proto.CapAILaunch): a backend's set
-	// says what it can do with a current server, Launch asks the one that
-	// answers. Without it a spawned conversation runs headless, so
-	// spawning never depends on a multiplexer.
+	// (Multiplexer.Launch; section 6 of docs/ai-plan.md, "mux"). devtools
+	// has it, for a server that announces the wire capability of the same
+	// name (proto.CapAILaunch), and tmux has it since P6a-1, as a window
+	// of its own through detached-open, for a tmux of 3.2 or later. A
+	// backend's set says what it can do with a current server or program;
+	// Launch and CanLaunch ask the one that answers. herdr does not have
+	// it. Without it a spawned conversation runs headless, so spawning
+	// never depends on a multiplexer.
 	CapAILaunch Capability = "ai-launch"
 )
 

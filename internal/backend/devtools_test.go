@@ -462,6 +462,30 @@ func TestDevtoolsListsSessionsAgentsAndTheSnapshot(t *testing.T) {
 	wantRequests(t, f, `state.get {}`, `state.get {}`, `state.get {}`)
 }
 
+// The window's link and every command claim ai-hosts, so the server
+// sends them the conversations of devtools ai outside devtools, which the
+// fleet cleans and agents --json prints; a hello that does not claim it
+// would get them stripped (server/aihost.go).
+func TestTheHelloOfTheWindowAndOfACommandClaimAiHosts(t *testing.T) {
+	f := newFakeServer(t, paneSnapshot)
+	m := openDevtools(t, f, inTerminal, "", Deps{})
+	if h := m.interactiveHello("v"); !slices.Contains(h.Caps, proto.CapAIHosts) || !slices.Contains(h.Caps, proto.CapAgents) {
+		t.Fatalf("the interactive hello claims %v, want %s among them", h.Caps, proto.CapAIHosts)
+	}
+	if _, err := m.Snapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	hellos := f.Hellos()
+	if len(hellos) == 0 {
+		t.Fatal("the snapshot sent no hello")
+	}
+	for _, h := range hellos {
+		if h.Kind != proto.KindOneshot || !slices.Contains(h.Caps, proto.CapAIHosts) {
+			t.Fatalf("a hello of a command is %s claiming %v, want a one-shot with %s", h.Kind, h.Caps, proto.CapAIHosts)
+		}
+	}
+}
+
 func TestDevtoolsFocusPaneMovesFromThePane(t *testing.T) {
 	f := newFakeServer(t, paneSnapshot)
 	f.set(func(f *fakeServer) { f.moved = true })

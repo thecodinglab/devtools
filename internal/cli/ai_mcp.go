@@ -121,7 +121,7 @@ func (a *app) aiMCP() error {
 	}
 	local := &aiLocalTools{
 		index: a.aiIndex, caller: tools.Caller{Cwd: cwd},
-		launchers: func() []spawn.Launcher { return []spawn.Launcher{a.aiLauncher()} },
+		launchers: a.aiLaunchers,
 	}
 	// Once Serve has returned, a harnesses_list probe a cancelled call left
 	// running is cancelled and joined, so that the harness it started, in a
@@ -178,7 +178,9 @@ func (l *aiLocalTools) tools() (*tools.Tools, error) {
 			l.err = err
 			return
 		}
-		l.ts = &tools.Tools{Index: ix, Dir: ix.Dir, Limits: aiLimits(), Launchers: l.launchers}
+		// conversations_search with machines never logs in: the harness
+		// that runs this server owns no terminal to prompt on.
+		l.ts = &tools.Tools{Index: ix, Dir: ix.Dir, Limits: aiLimits(), Launchers: l.launchers, Peers: aiPeers(false)}
 	})
 	return l.ts, l.err
 }

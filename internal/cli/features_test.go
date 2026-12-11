@@ -388,15 +388,23 @@ var featureCells = map[string]func(t *testing.T, w *world, b mux.Backend, want s
 		}
 	},
 	"ai.spawn.pane": func(t *testing.T, w *world, b mux.Backend, want string) {
-		// The server of the world announces ai-launch; the backend is
-		// chosen when the conversation spawns, from inside b's pane.
+		// The launchers are chosen when the conversation spawns, from
+		// inside b's pane. The devtools server comes first wherever the
+		// spawner runs, so the row's server announces ai-launch only on
+		// devtools; on the others it is one too old for it, which leaves
+		// the spawn to b. On tmux the fake answers what a launch asks: its
+		// version, and the pane the split opened.
 		d := store.At(filepath.Join(t.TempDir(), "ai"))
-		w.server.set(func(f *fakeServer) { f.caps, f.aiState = []string{proto.CapAILaunch}, d.Root() })
+		if b == mux.Devtools {
+			w.server.set(func(f *fakeServer) { f.caps, f.aiState = []string{proto.CapAILaunch}, d.Root() })
+		}
+		if b == mux.Tmux {
+			w.tmuxLog = installFakeTmuxScript(t, fakeTmuxScript(launchingTmux))
+		}
 		w.inside(b)
 		a := &app{stdout: io.Discard, stderr: io.Discard}
-		pane := a.aiLauncher()
 		fallback := &headlessRecorder{}
-		chosen, err := spawn.Choose(t.Context(), d, []spawn.Launcher{pane}, fallback)
+		chosen, err := spawn.Choose(t.Context(), d, a.aiLaunchers(), fallback)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -415,18 +423,35 @@ var featureCells = map[string]func(t *testing.T, w *world, b mux.Backend, want s
 			}
 			return
 		}
-		if chosen != spawn.Launcher(pane) || chosen.Name() != string(b) {
+		if chosen == spawn.Launcher(fallback) || chosen.Name() != string(b) {
 			t.Fatalf("Choose on %s took %s, want the multiplexer", b, chosen.Name())
 		}
 		got, err := chosen.Launch(t.Context(), d, w.project, launchedID, spawn.PlacementSplit)
-		if err != nil || got != "p9" {
-			t.Fatalf("Launch = %q, %v; want p9", got, err)
-		}
 		if fallback.ready != 0 {
 			t.Errorf("the headless launcher was asked %d times", fallback.ready)
 		}
-		wantContains(t, "requests", strings.Join(w.serverWrites(), "\n"),
-			`ai.launch {"conversation":"`+launchedID+`","dir":"`+w.project+`","pane":"p1","path":"`+os.Getenv("PATH")+`","placement":"split"}`)
+		switch b {
+		case mux.Tmux:
+			// a split beside the caller's pane %1, running the
+			// conversation with the spawner's state directory and PATH,
+			// and nothing asked of the devtools server
+			if err != nil || got != "%9" {
+				t.Fatalf("Launch = %q, %v; want %%9", got, err)
+			}
+			calls := strings.Join(w.tmux(), "\n")
+			wantContains(t, "tmux calls", calls, "-V\nsplit-window -d -P -F #{pane_id} -t %1 -c "+w.project+
+				" -e DEVTOOLS_AI_STATE="+d.Root()+" -e PATH="+os.Getenv("PATH")+" -e DEVTOOLS_PANE= -- /")
+			wantContains(t, "tmux calls", calls, " ai resume "+launchedID)
+			if got := w.serverWrites(); len(got) != 0 {
+				t.Errorf("the server was asked %q", got)
+			}
+		default:
+			if err != nil || got != "p9" {
+				t.Fatalf("Launch = %q, %v; want p9", got, err)
+			}
+			wantContains(t, "requests", strings.Join(w.serverWrites(), "\n"),
+				`ai.launch {"conversation":"`+launchedID+`","dir":"`+w.project+`","pane":"p1","path":"`+os.Getenv("PATH")+`","placement":"split"}`)
+		}
 	},
 	"cfg.bind": func(t *testing.T, w *world, b mux.Backend, want string) {
 		w.config("bind prefix+y tab-new")
@@ -442,6 +467,11 @@ var featureCells = map[string]func(t *testing.T, w *world, b mux.Backend, want s
 
 // launchedID is the conversation the row ai.spawn.pane launches.
 const launchedID = "0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"
+
+// launchingTmux is the code the fake tmux of the row ai.spawn.pane runs
+// after it recorded a call: it is tmux 3.8, and a command that opens a
+// pane prints the pane %9.
+const launchingTmux = "case \"$1\" in\n-V) echo 'tmux 3.8';;\nnew-window|split-window|new-session) echo '%9';;\nesac\n"
 
 // headlessRecorder stands for the headless launcher of internal/ai/spawn:
 // always ready, it counts the times it was asked and starts nothing.
@@ -519,10 +549,17 @@ var noMultiplexer = [][]string{
 	// forms refuse their flags or ref before they would read anything
 	{"ai", "list", "--scope", "nowhere"},
 	{"ai", "search", "parser", "--scope", "nowhere"},
+	// with --machines a search also dials the machines of the config;
+	// this form refuses its scope before it would dial or read anything
+	{"ai", "search", "parser", "--machines", "--scope", "worktree"},
 	{"ai", "read", "not-a-ref"},
 	// the MCP server serves the tools on its standard input and output;
 	// this form refuses its argument before it would read anything
 	{"ai", "mcp", "extra"},
+	// the answer to another machine's search reads the files of this
+	// one; without its query in the environment it refuses before it
+	// would read anything
+	{"ai", "search-answer"},
 }
 
 // directiveRows maps each directive of internal/config to its row.
@@ -626,13 +663,13 @@ func TestAnOlderServerMakesThePaneLauncherNotReadyBeforeAnythingIsSent(t *testin
 	w := newWorld(t) // its server announces no ai-launch
 	w.inside(mux.Devtools)
 	a := &app{stdout: io.Discard, stderr: io.Discard}
-	l := a.aiLauncher()
+	l := a.aiFirstLauncher()
 	d := store.At(filepath.Join(t.TempDir(), "ai"))
 	if err := l.Ready(t.Context(), d); !errors.Is(err, spawn.ErrUnsupported) {
 		t.Fatalf("Ready against an older server = %v, want spawn.ErrUnsupported", err)
 	}
 	fallback := &headlessRecorder{}
-	if chosen, err := spawn.Choose(t.Context(), d, []spawn.Launcher{l}, fallback); err != nil || chosen != fallback {
+	if chosen, err := spawn.Choose(t.Context(), d, a.aiLaunchers(), fallback); err != nil || chosen != fallback {
 		t.Fatalf("Choose = %v, %v; want the headless launcher", chosen, err)
 	}
 	if got := w.serverWrites(); len(got) != 0 {
@@ -658,13 +695,13 @@ func TestAServerOfAnotherStateDirectoryMakesThePaneLauncherNotReady(t *testing.T
 	})
 	w.inside(mux.Devtools)
 	a := &app{stdout: io.Discard, stderr: io.Discard}
-	l := a.aiLauncher()
+	l := a.aiFirstLauncher()
 	d := store.At(filepath.Join(t.TempDir(), "override", "ai"))
 	if err := l.Ready(t.Context(), d); !errors.Is(err, spawn.ErrUnsupported) {
 		t.Fatalf("Ready against a server of another state directory = %v, want spawn.ErrUnsupported", err)
 	}
 	fallback := &headlessRecorder{}
-	if chosen, err := spawn.Choose(t.Context(), d, []spawn.Launcher{l}, fallback); err != nil || chosen != fallback {
+	if chosen, err := spawn.Choose(t.Context(), d, a.aiLaunchers(), fallback); err != nil || chosen != fallback {
 		t.Fatalf("Choose = %v, %v; want the headless launcher", chosen, err)
 	}
 	if _, err := l.Launch(t.Context(), d, w.project, launchedID, spawn.PlacementTab); !errors.Is(err, spawn.ErrUnsupported) {
@@ -672,6 +709,62 @@ func TestAServerOfAnotherStateDirectoryMakesThePaneLauncherNotReady(t *testing.T
 	}
 	if got := w.serverWrites(); len(got) != 0 {
 		t.Fatalf("the server was asked %q", got)
+	}
+}
+
+func TestInsideTmuxACurrentDevtoolsServerOpensASpawnedConversationBeforeTmux(t *testing.T) {
+	// Section 2 of docs/ai-plan.md, "Launchers": the devtools server of
+	// the machine comes first, tmux second. From a tmux pane the server
+	// gets no pane of the caller, so it opens a tab of a session of the
+	// directory even for a split, and tmux opens nothing.
+	d := store.At(filepath.Join(t.TempDir(), "ai"))
+	w := newWorld(t)
+	w.server.set(func(f *fakeServer) { f.caps, f.aiState = []string{proto.CapAILaunch}, d.Root() })
+	w.tmuxLog = installFakeTmuxScript(t, fakeTmuxScript(launchingTmux))
+	w.inside(mux.Tmux)
+	a := &app{stdout: io.Discard, stderr: io.Discard}
+	fallback := &headlessRecorder{}
+	chosen, err := spawn.Choose(t.Context(), d, a.aiLaunchers(), fallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chosen.Name() != string(mux.Devtools) {
+		t.Fatalf("Choose inside tmux with a current server took %s, want devtools", chosen.Name())
+	}
+	if got, err := chosen.Launch(t.Context(), d, w.project, launchedID, spawn.PlacementSplit); err != nil || got != "p9" {
+		t.Fatalf("Launch = %q, %v; want p9", got, err)
+	}
+	wantContains(t, "requests", strings.Join(w.serverWrites(), "\n"),
+		`ai.launch {"conversation":"`+launchedID+`","dir":"`+w.project+`","path":"`+os.Getenv("PATH")+`","placement":"tab"}`)
+	if got := w.tmux(); len(got) != 0 {
+		t.Errorf("the fake tmux ran %q", got)
+	}
+	if fallback.ready != 0 {
+		t.Errorf("the headless launcher was asked %d times", fallback.ready)
+	}
+}
+
+func TestInsideTmuxAServerOfAnotherStateDirectoryLeavesASpawnedConversationToTmux(t *testing.T) {
+	// The first launcher is not ready, and the second, tmux, is asked
+	// next, not the headless one.
+	d := store.At(filepath.Join(t.TempDir(), "ai"))
+	w := newWorld(t)
+	w.server.set(func(f *fakeServer) {
+		f.caps, f.aiState = []string{proto.CapAILaunch}, filepath.Join(t.TempDir(), "service", "ai")
+	})
+	w.tmuxLog = installFakeTmuxScript(t, fakeTmuxScript(launchingTmux))
+	w.inside(mux.Tmux)
+	a := &app{stdout: io.Discard, stderr: io.Discard}
+	fallback := &headlessRecorder{}
+	chosen, err := spawn.Choose(t.Context(), d, a.aiLaunchers(), fallback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chosen.Name() != string(mux.Tmux) {
+		t.Fatalf("Choose took %s, want tmux", chosen.Name())
+	}
+	if got := w.serverWrites(); len(got) != 0 {
+		t.Errorf("the server was asked %q", got)
 	}
 }
 
@@ -685,7 +778,7 @@ func TestThePaneLauncherOpensASpawnIntoAWorktreeInThatWorktreesSession(t *testin
 	w.server.set(func(f *fakeServer) { f.caps, f.aiState = []string{proto.CapAILaunch}, d.Root() })
 	w.inside(mux.Devtools)
 	a := &app{stdout: io.Discard, stderr: io.Discard}
-	l := a.aiLauncher()
+	l := a.aiFirstLauncher()
 	if err := l.Ready(t.Context(), d); err != nil {
 		t.Fatal(err)
 	}

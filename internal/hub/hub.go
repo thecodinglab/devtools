@@ -64,7 +64,18 @@ type Item struct {
 	Agent     string // KindAgent: "claude", "codex"
 	Status    string // KindAgent: the agent's status
 	Stale     bool   // the row's machine is not online; the row cannot be picked
+
+	// Conversation is the id of a conversation of devtools ai that runs
+	// outside devtools (KindAgent, Agent "ai", no session, tab or pane):
+	// its host registered with the server of Machine (proto.AIHost). It
+	// has no pane to jump to; picking it says how to attach to it. ""
+	// for every other row.
+	Conversation string
 }
+
+// outside reports whether the item is a conversation of devtools ai that
+// runs outside devtools, which has no pane.
+func (i Item) outside() bool { return i.Kind == KindAgent && i.Conversation != "" }
 
 func (i Item) grouped() bool { return i.Kind == KindWorktree }
 
@@ -160,6 +171,7 @@ type Model struct {
 	confirm *Item  // a merge waiting for its confirmation
 	busy    string // what is running
 	message string
+	keep    string // a part of message the footer keeps whole when it cuts it
 	failed  bool
 
 	picked *Picked
@@ -334,7 +346,7 @@ func (m *Model) key(msg tea.KeyPressMsg) (tea.Cmd, *chrome.Outcome) {
 		}
 		return nil, nil
 	}
-	m.message, m.failed = "", false
+	m.message, m.keep, m.failed = "", "", false
 	switch key {
 	case "esc":
 		if m.input.Value() != "" {
@@ -442,6 +454,13 @@ func (m *Model) activate() (tea.Cmd, *chrome.Outcome) {
 	if !ok {
 		return nil, nil
 	}
+	if item.outside() {
+		// No pane shows it: the hub stays open and says how to attach,
+		// the command whole even in a narrow hub.
+		m.message = ui.OutsideDevtools(item.Machine, item.Conversation)
+		m.keep = ui.ResumeCommand(item.Conversation)
+		return nil, nil
+	}
 	return m.pick(item, target(item))
 }
 
@@ -538,8 +557,12 @@ func (m *Model) move(delta int) {
 }
 
 // identity is what makes a row the same row when the rows are built anew
-// (H7): its machine and path, or its machine and pane.
+// (H7): its machine and path, its machine and pane, or for a conversation
+// outside devtools, which has no pane, its machine and conversation.
 func identity(i Item) string {
+	if i.outside() {
+		return "o\x00" + i.Machine + "\x00" + i.Conversation
+	}
 	switch i.Kind {
 	case KindAgent:
 		return "a\x00" + i.Machine + "\x00" + i.Pane

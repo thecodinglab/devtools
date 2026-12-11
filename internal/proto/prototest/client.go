@@ -547,6 +547,7 @@ func copyState(s *proto.State) proto.State {
 		Tabs:     make(map[string]proto.Tab, len(s.Tabs)),
 		Panes:    make(map[string]proto.Pane, len(s.Panes)),
 		Agents:   make(map[string]proto.Agent, len(s.Agents)),
+		Hosts:    make(map[string]proto.AIHost, len(s.Hosts)),
 	}
 	for k, v := range s.Sessions {
 		out.Sessions[k] = v
@@ -559,6 +560,9 @@ func copyState(s *proto.State) proto.State {
 	}
 	for k, v := range s.Agents {
 		out.Agents[k] = v
+	}
+	for k, v := range s.Hosts {
+		out.Hosts[k] = v
 	}
 	return out
 }

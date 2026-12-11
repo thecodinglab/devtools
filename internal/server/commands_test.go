@@ -286,6 +286,20 @@ func TestEveryRequestOfTheTable(t *testing.T) {
 			return proto.AILaunch{Dir: f.dir + "/missing", ID: aiConv, Placement: proto.PlacementTab}
 		}, code: proto.CodeNoDir, check: unchanged},
 
+		{name: "ai.search", req: func(f *fixture) proto.Typed { return proto.AISearch{Text: "quokka"} },
+			check: func(t *testing.T, f *fixture, r proto.Reply, st proto.State) {
+				// The test binary is the image; as devtools ai it answers an
+				// empty page (TestMain).
+				var res proto.AISearchResult
+				r.Msg.Decode(&res)
+				if res.Machine != "testhost" || res.Conversations == nil || len(res.Conversations) != 0 {
+					t.Fatalf("result %+v", res)
+				}
+				unchanged(t, f, r, st)
+			}},
+		{name: "ai.search with a limit over 50", req: func(f *fixture) proto.Typed { return proto.AISearch{Limit: 51} }, code: proto.CodeInvalid, check: unchanged},
+		{name: "ai.search of another harness", req: func(f *fixture) proto.Typed { return proto.AISearch{Harness: "gemini"} }, code: proto.CodeInvalid, check: unchanged},
+
 		{name: "state.get", req: func(f *fixture) proto.Typed { return proto.StateGet{} },
 			check: func(t *testing.T, f *fixture, r proto.Reply, st proto.State) {
 				var snap proto.Snapshot

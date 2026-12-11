@@ -43,8 +43,8 @@ size 160x48 cursor 0,0 hidden
 │                                                                                                                                                              │|
 │                                                                                                                                                              │|
 │                                                                                                                                                              │|
-│                                                                                                                                                              │|
-│ 4 conversations  Some conversations of Codex may be missing: more than 500 threads in one directory                                                          │|
+│ 4 conversations                                                                                                                                              │|
+│ Some conversations of Codex may be missing: more than 500 threads in one directory                                                                           │|
 │ tab changes the scope, up and down choose, enter resumes, esc cancels                                                                                        │|
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
 styles
@@ -166,7 +166,7 @@ styles
 44 0 1 p4
 44 159 1 p4
 45 0 1 p4
-45 19 82 p3
+45 2 82 p3
 45 159 1 p4
 46 0 1 p4
 46 159 1 p4

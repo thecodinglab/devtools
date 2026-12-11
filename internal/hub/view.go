@@ -416,7 +416,7 @@ func (m *Model) columns(w int) columns {
 			if machines {
 				c.machine = max(c.machine, ui.Width(m.machineName(item)))
 			}
-			c.session = max(c.session, ui.Width(item.Session))
+			c.session = max(c.session, ui.Width(agentName(item)))
 			c.tab = max(c.tab, ui.Width(agentTab(item)))
 			continue
 		}
@@ -499,6 +499,16 @@ func (m *Model) machineName(item Item) string {
 		return m.thisMachine()
 	}
 	return item.Machine
+}
+
+// agentName is the name of an agent's row: the label of its session, or
+// for a conversation outside devtools, which has none, its label (its
+// title, else the base of its directory).
+func agentName(item Item) string {
+	if item.outside() {
+		return item.Label
+	}
+	return item.Session
 }
 
 func agentTab(item Item) string {
@@ -809,9 +819,10 @@ func (m *Model) agentSegs(r row, item Item, cols columns, selected bool, w int) 
 		segs = append(segs, cellSegs(m.theme.CutEnd(m.machineName(item), cols.machine), cols.machine, role)...)
 	}
 	base := nameBase(r.item == m.hereAgent, selected)
-	label := m.theme.CutMiddle(item.Session, cols.session)
+	name := agentName(item)
+	label := m.theme.CutMiddle(name, cols.session)
 	hits := r.nameHits
-	if label != item.Session {
+	if label != name {
 		hits = nil
 	}
 	labelSegs := highlight(label, hits, base)
@@ -878,7 +889,7 @@ func (m *Model) footerLines(w int) []line {
 		mark := m.theme.Glyph(ui.GlyphFailed)
 		return []line{{}, {segs: []seg{spaces(gutter), {text: mark, role: ui.RoleError}, spaces(1), {text: m.theme.CutEnd(f.Message, room-ui.Width(mark)-1)}}}}
 	case f.Message != "":
-		return []line{{}, {segs: []seg{spaces(gutter), {text: m.theme.CutEnd(f.Message, room), role: ui.RoleComment}}}}
+		return []line{{}, {segs: []seg{spaces(gutter), {text: m.cutKeeping(f.Message, f.Keep, room), role: ui.RoleComment}}}}
 	}
 
 	enter := m.theme.Glyph(ui.GlyphEnter)
@@ -890,7 +901,10 @@ func (m *Model) footerLines(w int) []line {
 	case creating:
 		hints = append(hints, hint{key: enter, label: ui.HubCreate, leaves: 4})
 	case rows && m.scope == scopeAgents:
-		hints = append(hints, hint{key: enter, label: ui.HubJump, leaves: 4})
+		// a conversation outside devtools has no pane to jump to
+		if item, ok := m.selected(); !ok || !item.outside() {
+			hints = append(hints, hint{key: enter, label: ui.HubJump, leaves: 4})
+		}
 	case rows:
 		hints = append(hints, hint{key: enter, label: ui.HubSwitch, leaves: 4})
 	}
@@ -912,6 +926,29 @@ func (m *Model) footerLines(w int) []line {
 		hints = append(hints, hint{key: "esc", label: ui.HubClose})
 	}
 	return []line{{}, m.hintLine(hints, w)}
+}
+
+// cutKeeping is msg in at most w cells with keep, a part of it, left
+// whole while keep fits: the text before keep is cut at its end and a
+// space keeps it apart from keep, or left out when not even a cell of it
+// and its mark fit; when keep and the text after it are wider than w,
+// keep alone is shown. keep wider than w is cut at its start, which keeps
+// its end (the id of a command). Without keep in msg it is msg cut at its
+// end.
+func (m *Model) cutKeeping(msg, keep string, w int) string {
+	i := strings.Index(msg, keep)
+	if keep == "" || i < 0 || ui.Width(msg) <= w {
+		return m.theme.CutEnd(msg, w)
+	}
+	head, tail := msg[:i], msg[i+len(keep):]
+	rest := w - ui.Width(keep) - ui.Width(tail)
+	switch {
+	case rest < 0:
+		return m.theme.CutStart(keep, w)
+	case rest-1 > ui.Width(m.theme.Glyph(ui.GlyphEllipsis)):
+		return m.theme.CutEnd(strings.TrimRight(head, " "), rest-1) + " " + keep + tail
+	}
+	return keep + tail
 }
 
 // hasLocalProject reports whether a managed worktree of this machine is in

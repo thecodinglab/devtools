@@ -261,7 +261,7 @@ func TestTheDirectoryScopeAppearsOnlyOutsideAProject(t *testing.T) {
 		{false, true, []index.ScopeKind{index.ScopeProject, index.ScopeAll}},
 		{false, false, []index.ScopeKind{index.ScopeDirectory, index.ScopeAll}},
 	} {
-		scopes, def := PickScopes(c.inWorktree, c.inProject)
+		scopes, def := PickScopes(c.inWorktree, c.inProject, false)
 		if !slices.Equal(scopes, c.want) || def != c.want[0] {
 			t.Errorf("PickScopes(%v, %v) = %q, %q; want %q, %q", c.inWorktree, c.inProject, scopes, def, c.want, c.want[0])
 		}
@@ -274,6 +274,252 @@ func TestTheDirectoryScopeAppearsOnlyOutsideAProject(t *testing.T) {
 		}
 		if calls := s.called(); len(calls) != 1 || calls[0].scope != def {
 			t.Errorf("the first search was %+v, want one in %s", calls, def)
+		}
+	}
+}
+
+func TestThePickerCyclesToTheMachinesScopeOnlyWithMachinesConfigured(t *testing.T) {
+	for _, c := range []struct {
+		inWorktree, inProject bool
+		want                  []index.ScopeKind
+	}{
+		{true, true, []index.ScopeKind{index.ScopeWorktree, index.ScopeProject, index.ScopeAll, index.ScopeMachines}},
+		{false, true, []index.ScopeKind{index.ScopeProject, index.ScopeAll, index.ScopeMachines}},
+		{false, false, []index.ScopeKind{index.ScopeDirectory, index.ScopeAll, index.ScopeMachines}},
+	} {
+		scopes, def := PickScopes(c.inWorktree, c.inProject, true)
+		if !slices.Equal(scopes, c.want) || def != c.want[0] {
+			t.Errorf("PickScopes(%v, %v, true) = %q, %q; want %q, %q", c.inWorktree, c.inProject, scopes, def, c.want, c.want[0])
+		}
+		// Without machine lines the machines scope is never there.
+		if scopes, _ := PickScopes(c.inWorktree, c.inProject, false); slices.Contains(scopes, index.ScopeMachines) {
+			t.Errorf("PickScopes(%v, %v, false) = %q, with the machines scope", c.inWorktree, c.inProject, scopes)
+		}
+	}
+
+	// Tab comes to machines after all, keeps the query, and wraps.
+	scopes, def := PickScopes(true, true, true)
+	s := newScripted(canned())
+	m := newPick(t, PickOptions{Search: s.search, Scopes: scopes, Default: def}, 160, 48, nil)
+	runPick(t, m, m.picker.start())
+	pickType(t, m, "lex")
+	for _, k := range []tea.KeyPressMsg{keyTab, keyTab, keyTab, keyTab, keyShiftTab} {
+		runPick(t, m, pickKey(t, m, k))
+	}
+	var got []string
+	for _, c := range s.called()[4:] {
+		got = append(got, string(c.scope)+":"+c.query)
+	}
+	if want := []string{"project:lex", "all:lex", "machines:lex", "worktree:lex", "machines:lex"}; !slices.Equal(got, want) {
+		t.Fatalf("the searches were %q, want %q", got, want)
+	}
+	if m.picker.current() != index.ScopeMachines || m.picker.query.Text() != "lex" {
+		t.Fatalf("after the tabs the query is %q in %s", m.picker.query.Text(), m.picker.current())
+	}
+	if screen := pickScreen(m); !strings.Contains(screen, "worktree  project  all  machines") {
+		t.Fatalf("the scope bar does not end with machines:\n%s", screen)
+	}
+
+	// Without machine lines tab goes from all back to the worktree.
+	scopes, def = PickScopes(true, true, false)
+	s = newScripted(canned())
+	m = newPick(t, PickOptions{Search: s.search, Scopes: scopes, Default: def}, 160, 48, nil)
+	runPick(t, m, m.picker.start())
+	for range 3 {
+		runPick(t, m, pickKey(t, m, keyTab))
+	}
+	for _, c := range s.called() {
+		if c.scope == index.ScopeMachines {
+			t.Fatalf("a picker without machines searched the machines scope: %+v", s.called())
+		}
+	}
+	if m.picker.current() != index.ScopeWorktree || strings.Contains(pickScreen(m), "machines") {
+		t.Fatalf("three tabs without machines end in %s:\n%s", m.picker.current(), pickScreen(m))
+	}
+}
+
+// acrossMachines are the results of the machines scope: those of this
+// machine, of the macmini and of the macbook, newest first, as the
+// cli merges them, with the notices of a machine that was skipped and of
+// a source of another machine.
+func acrossMachines() map[index.ScopeKind]index.Results {
+	now := newClock().now()
+	all := canned()[index.ScopeAll]
+	claude := []harness.Name{harness.Claude}
+	items := []index.Result{
+		all.Items[0],
+		{Ref: index.Ref{Source: index.SourceClaude, ID: "2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a"}, Harnesses: claude, Title: "Tune the lexer on the mini",
+			Cwd: "/Users/other/dev/parser/main", Updated: now.Add(-10 * time.Minute), Machine: "macmini", Remote: true},
+		all.Items[1],
+		{Ref: index.Ref{Source: index.SourceDevtools, ID: "3e4f5a6b-7c8d-4e9f-8a1b-2c3d4e5f6a7b"}, Harnesses: claude, Title: "Lexer benchmarks",
+			Worktree: "parser/bench", Updated: now.Add(-3 * time.Hour), Machine: "a-machine-with-a-very-long-name", Remote: true},
+		all.Items[2],
+	}
+	return map[index.ScopeKind]index.Results{index.ScopeMachines: {Items: items, Notices: []index.Notice{
+		{Machine: "macbook", Kind: index.NoticeSkipped, Reason: "no-server", Detail: "no server"},
+		{Machine: "macmini", Source: index.SourceCodex, Kind: index.NoticeSkipped},
+	}}}
+}
+
+func TestARowOfAnotherMachineShowsItsMachine(t *testing.T) {
+	scopes, _ := PickScopes(true, true, true)
+	for _, size := range sizes {
+		t.Run(sizeName(size), func(t *testing.T) {
+			s := newScripted(acrossMachines())
+			m := newPick(t, PickOptions{Search: s.search, Scopes: scopes, Default: index.ScopeMachines, Home: home}, size[0], size[1], nil)
+			runPick(t, m, m.picker.start())
+			screen := pickScreen(m)
+			rows := strings.Split(screen, "\n")
+			for _, c := range []struct{ title, machine string }{
+				// A name past pickMachineW is cut.
+				{"Tune the lexer", "macmini"}, {"Lexer bench", "a-machine-with-…"},
+			} {
+				i := slices.IndexFunc(rows, func(r string) bool { return strings.Contains(r, c.title) })
+				if i < 0 || !strings.Contains(rows[i], c.machine+" "+c.title) {
+					t.Errorf("the row of %q does not name %s before it:\n%s", c.title, c.machine, screen)
+				}
+			}
+			if i := slices.IndexFunc(rows, func(r string) bool { return strings.Contains(r, "Fix the lexer") }); i < 0 || strings.Contains(rows[i], "macmini") {
+				t.Errorf("a row of this machine names a machine:\n%s", screen)
+			}
+			// The first notice is the machine that was skipped.
+			if want := ui.AI("machine-skipped", "macbook", "no-server", "no server"); !strings.Contains(screen, want[:min(len(want), size[0]/2)]) {
+				t.Errorf("the status line does not say %q:\n%s", want, screen)
+			}
+			assertPickScreen(t, "picker-machines-"+sizeName(size), m)
+		})
+	}
+}
+
+func TestPickingARowOfAnotherMachineResumesNothingAndSaysWhere(t *testing.T) {
+	scopes, _ := PickScopes(true, true, true)
+	devtoolsWords := ui.AI("remote-pick-run", "3e4f5a6b-7c8d-4e9f-8a1b-2c3d4e5f6a7b")
+	claudeWords := ui.AI("remote-pick-on", "macmini")
+
+	// Pick: enter on a row of another machine keeps the picker open and
+	// says where in its status line; a row of this machine is picked.
+	s := newScripted(acrossMachines())
+	m := newPick(t, PickOptions{Search: s.search, Scopes: scopes, Default: index.ScopeMachines}, 160, 48, nil)
+	runPick(t, m, m.picker.start())
+	runPick(t, m, pickKey(t, m, keyDown))
+	if _, cmd := m.Update(keyEnter); cmd != nil || m.picked != nil || m.quitting {
+		t.Fatalf("enter on a session of the macmini picked %+v", m.picked)
+	}
+	if screen := pickScreen(m); !strings.Contains(screen, claudeWords) {
+		t.Fatalf("the picker does not say %q:\n%s", claudeWords, screen)
+	}
+	// A click too, on the devtools conversation of the other machine.
+	if _, out := m.picker.click(keyResumeRow + "3"); out != pickChosen {
+		t.Fatal("a click on a row of another machine did not choose it")
+	}
+	m.outcome(nil, pickChosen)
+	if m.picked != nil || m.quitting || !strings.Contains(pickScreen(m), devtoolsWords) {
+		t.Fatalf("a click on a conversation of another machine picked %+v:\n%s", m.picked, pickScreen(m))
+	}
+	// The next search says what it found again.
+	runPick(t, m, pickKey(t, m, keyTab))
+	runPick(t, m, pickKey(t, m, keyShiftTab))
+	if screen := pickScreen(m); strings.Contains(screen, devtoolsWords) || !strings.Contains(screen, ui.AI("found", "5")) {
+		t.Fatalf("after a new search the picker shows:\n%s", screen)
+	}
+	runPick(t, m, pickKey(t, m, keyUp))
+	if _, cmd := m.Update(keyEnter); cmd == nil || m.picked == nil || m.picked.Remote || !strings.Contains(m.picked.Title, "Fix the lexer") {
+		t.Fatalf("enter on a row of this machine picked %+v", m.picked)
+	}
+
+	// /resume: the view stays, its picker too, and a toast says where.
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	v := newModel(t, c, 160, 48, nil)
+	v.o.Search, v.o.Scopes, v.o.DefaultScope = newScripted(acrossMachines()).search, scopes, index.ScopeMachines
+	typeText(t, v, "/resume")
+	_, cmd := v.Update(keyEnter)
+	runPick(t, v, cmd)
+	if v.resume == nil || len(v.resume.res.Items) != 5 {
+		t.Fatal("/resume did not open the picker with the results of the machines")
+	}
+	press(t, v, keyDown)
+	press(t, v, keyEnter)
+	if v.resume == nil || v.picked != nil || v.quitting || !strings.Contains(screenText(v), claudeWords) {
+		t.Fatalf("enter on a session of the macmini in /resume picked %+v, shows:\n%s", v.picked, screenText(v))
+	}
+	if sent := convCalls(c, "Send"); len(sent) != 0 {
+		t.Fatalf("the pick was sent to the harness: %+v", sent)
+	}
+}
+
+func TestEveryMachineSkippedIsNamedWithItsReason(t *testing.T) {
+	scopes, _ := PickScopes(true, true, true)
+	twoSkipped := func() map[index.ScopeKind]index.Results {
+		by := acrossMachines()
+		res := by[index.ScopeMachines]
+		res.Notices = append([]index.Notice{{Machine: "macstudio", Kind: index.NoticeSkipped, Reason: "login"}}, res.Notices...)
+		by[index.ScopeMachines] = res
+		return by
+	}
+	login := ui.AI("machine-skipped", "macstudio", "login", "")
+	noServer := ui.AI("machine-skipped", "macbook", "no-server", "no server")
+	codex := noticeWords(index.Notice{Machine: "macmini", Source: index.SourceCodex, Kind: index.NoticeSkipped})
+	for _, size := range sizes {
+		t.Run(sizeName(size), func(t *testing.T) {
+			m := newPick(t, PickOptions{Search: newScripted(twoSkipped()).search, Scopes: scopes, Default: index.ScopeMachines}, size[0], size[1], nil)
+			runPick(t, m, m.picker.start())
+			screen := pickScreen(m)
+			for _, want := range []string{login, noServer, codex, ui.AI("found", "5"), "Notes on lexer state machines"} {
+				if !strings.Contains(screen, want) {
+					t.Errorf("the picker does not say %q:\n%s", want, screen)
+				}
+			}
+		})
+	}
+
+	// A page after the first, which asks every machine again, adds no
+	// notice twice.
+	m := newPick(t, PickOptions{Search: newScripted(twoSkipped()).search, Scopes: scopes, Default: index.ScopeMachines}, 80, 24, nil)
+	runPick(t, m, m.picker.start())
+	page := twoSkipped()[index.ScopeMachines]
+	page.Items = nil
+	m.picker.results(pickResultsMsg{p: m.picker, gen: m.picker.gen, more: true, res: page})
+	if n := len(m.picker.res.Notices); n != 3 || strings.Count(pickScreen(m), "macstudio skipped") != 1 {
+		t.Errorf("after a second page the picker holds %d notices:\n%s", n, pickScreen(m))
+	}
+
+	// A window too short for every notice says how many it leaves out,
+	// and the highlighted result stays in sight as the footer grows.
+	m = newPick(t, PickOptions{Search: newScripted(twoSkipped()).search, Scopes: scopes, Default: index.ScopeMachines}, 80, 11, nil)
+	runPick(t, m, m.picker.start())
+	for range 4 {
+		runPick(t, m, pickKey(t, m, keyDown))
+	}
+	screen := pickScreen(m)
+	if !strings.Contains(screen, ui.AI("more-notices", "3")) || !strings.Contains(screen, "Notes on lexer state machines") {
+		t.Errorf("an 80x11 picker on its last result shows:\n%s", screen)
+	}
+	if got, want := m.picker.rowsFit(m.w, m.h), 11-2-2-maxFootLines(11); got != want || len(m.picker.footer(m.w-4, m.h)) != maxFootLines(11) {
+		t.Errorf("an 80x11 picker fits %d rows and %d footer lines, want %d and %d", got, len(m.picker.footer(m.w-4, m.h)), want, maxFootLines(11))
+	}
+}
+
+func TestTheWhereOfAPickOfAnotherMachineIsReadWholeInANarrowPicker(t *testing.T) {
+	scopes, _ := PickScopes(true, true, true)
+	const machine, id = "a-machine-with-a-very-long-name", "3e4f5a6b-7c8d-4e9f-8a1b-2c3d4e5f6a7b"
+	for _, w := range []int{80, 60, 40} {
+		m := newPick(t, PickOptions{Search: newScripted(acrossMachines()).search, Scopes: scopes, Default: index.ScopeMachines}, w, 24, nil)
+		runPick(t, m, m.picker.start())
+		if _, out := m.picker.click(keyResumeRow + "3"); out != pickChosen {
+			t.Fatal("a click on a row of another machine did not choose it")
+		}
+		m.outcome(nil, pickChosen)
+		screen := pickScreen(m)
+		// From 60 columns each part is a line; below, the machine's name
+		// and the id are each still on one line.
+		wants := []string{machine, id}
+		if w >= 60 {
+			wants = []string{ui.AI("remote-pick-on", machine), ui.AI("remote-pick-run", id)}
+		}
+		for _, want := range wants {
+			if !strings.Contains(screen, want) {
+				t.Errorf("a %d-column picker does not show %q whole:\n%s", w, want, screen)
+			}
 		}
 	}
 }

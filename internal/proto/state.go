@@ -232,6 +232,9 @@ type Snapshot struct {
 	Tabs     []Tab     `json:"tabs"`
 	Panes    []Pane    `json:"panes"`
 	Agents   []Agent   `json:"agents"`
+	// Hosts are the conversations of devtools ai outside devtools
+	// (aihost.go), only for a connection that claims ai-hosts.
+	Hosts []AIHost `json:"hosts,omitempty"`
 }
 
 // Delta is state.delta: the changes from revision Rev-1 to Rev.
@@ -241,10 +244,11 @@ type Delta struct {
 }
 
 // Change is one change of a delta. A put carries the whole object in Value;
-// a del has no Value. For an agent, ID is the pane id.
+// a del has no Value. For an agent, ID is the pane id; for a host
+// (KindAIHost), the conversation's id.
 type Change struct {
 	Op    string          `json:"op"`   // OpPut, OpDel
-	Kind  string          `json:"kind"` // KindSession, KindTab, KindPane, KindAgent
+	Kind  string          `json:"kind"` // KindSession, KindTab, KindPane, KindAgent, KindAIHost
 	ID    string          `json:"id"`
 	Value json.RawMessage `json:"value,omitempty"`
 }
@@ -257,7 +261,8 @@ func (Snapshot) Type() string { return TypeStateSnapshot }
 func (Delta) Type() string    { return TypeStateDelta }
 func (StateGet) Type() string { return TypeStateGet }
 
-// Put returns the change that puts v (a Session, Tab, Pane or Agent).
+// Put returns the change that puts v (a Session, Tab, Pane, Agent or
+// AIHost).
 func Put(v any) Change {
 	var kind, id string
 	switch o := v.(type) {
@@ -269,6 +274,8 @@ func Put(v any) Change {
 		kind, id = KindPane, o.ID
 	case Agent:
 		kind, id = KindAgent, o.Pane
+	case AIHost:
+		kind, id = KindAIHost, o.Conversation
 	default:
 		panic(fmt.Sprintf("proto: Put of %T", v))
 	}
@@ -310,16 +317,21 @@ func (s *Snapshot) normalize() {
 	for i := range s.Agents {
 		s.Agents[i].normalize()
 	}
+	for i := range s.Hosts {
+		s.Hosts[i].normalize()
+	}
 }
 
 // State is a snapshot with deltas applied; used by the fleet, prototest and
-// the command line. The maps are keyed by id (agents by pane id).
+// the command line. The maps are keyed by id (agents by pane id, hosts by
+// conversation id).
 type State struct {
 	Rev      uint64
 	Sessions map[string]Session
 	Tabs     map[string]Tab
 	Panes    map[string]Pane
 	Agents   map[string]Agent
+	Hosts    map[string]AIHost
 }
 
 // NewState builds the state of a snapshot.
@@ -330,6 +342,7 @@ func NewState(s Snapshot) *State {
 		Tabs:     make(map[string]Tab, len(s.Tabs)),
 		Panes:    make(map[string]Pane, len(s.Panes)),
 		Agents:   make(map[string]Agent, len(s.Agents)),
+		Hosts:    make(map[string]AIHost, len(s.Hosts)),
 	}
 	for _, o := range s.Sessions {
 		st.Sessions[o.ID] = o
@@ -344,6 +357,10 @@ func NewState(s Snapshot) *State {
 	for _, o := range s.Agents {
 		o.normalize()
 		st.Agents[o.Pane] = o
+	}
+	for _, o := range s.Hosts {
+		o.normalize()
+		st.Hosts[o.Conversation] = o
 	}
 	return st
 }
@@ -381,6 +398,8 @@ func (s *State) Apply(d Delta) error {
 				delete(s.Panes, t.c.ID)
 			case KindAgent:
 				delete(s.Agents, t.c.ID)
+			case KindAIHost:
+				delete(s.Hosts, t.c.ID)
 			}
 			continue
 		}
@@ -393,6 +412,8 @@ func (s *State) Apply(d Delta) error {
 			s.Panes[o.ID] = o
 		case Agent:
 			s.Agents[o.Pane] = o
+		case AIHost:
+			s.Hosts[o.Conversation] = o
 		}
 	}
 	s.Rev = d.Rev
@@ -412,12 +433,15 @@ func (s *State) ensure() {
 	if s.Agents == nil {
 		s.Agents = map[string]Agent{}
 	}
+	if s.Hosts == nil {
+		s.Hosts = map[string]AIHost{}
+	}
 }
 
 // decodeChange checks one change and decodes the value of a put.
 func decodeChange(c Change) (any, error) {
 	switch c.Kind {
-	case KindSession, KindTab, KindPane, KindAgent:
+	case KindSession, KindTab, KindPane, KindAgent, KindAIHost:
 	default:
 		return nil, errors.New("unknown kind")
 	}
@@ -475,6 +499,16 @@ func decodeChange(c Change) (any, error) {
 		}
 		o.normalize()
 		id, v = o.Pane, o
+	case KindAIHost:
+		var o AIHost
+		if err := json.Unmarshal(c.Value, &o); err != nil {
+			return nil, err
+		}
+		if o.Conversation == "" {
+			o.Conversation = c.ID
+		}
+		o.normalize()
+		id, v = o.Conversation, o
 	}
 	if id != c.ID {
 		return nil, fmt.Errorf("value names %q", id)

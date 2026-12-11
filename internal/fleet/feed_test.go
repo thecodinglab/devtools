@@ -522,3 +522,63 @@ func TestAMachineThatFloodsAnUnreadHubIsSentInFullWhenTheHubReads(t *testing.T) 
 		t.Fatalf("the last Online of M lost the builds: version %q, installed %q", last.Version, last.Installed)
 	}
 }
+
+func TestTheAgentsFeedListsHostsOutsideDevtoolsWithTheirStatusAndMachine(t *testing.T) {
+	const fix, bare = "3d4a6f1c-8b2e-4c7a-9f10-2b5e6d7c8a90", "7c1e2d3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f"
+	r := start(t, "M connect")
+	snap := fleettest.Snapshot(fleettest.Sess{N: 2, Dir: "/home/florian/dev/m", Label: "m", Agent: proto.StatusIdle})
+	snap.Hosts = []proto.AIHost{
+		{Conversation: fix, Title: "Fix the login bug", Cwd: "/home/florian/dev/web", Harness: proto.AIHarnessClaude, Status: proto.StatusBlocked, Since: 1795000006000},
+		{Conversation: bare, Cwd: "/home/florian/notes", Harness: proto.AIHarnessCodex, Status: proto.StatusWorking, Since: 1795000007000},
+	}
+	online(t, r, "M", snap)
+	feed := r.OpenHub()
+
+	// M: the agent of its pane and its two hosts, by urgency; a host is
+	// named by its title, else by its directory's base.
+	ev := feed.Next("M", hub.Agents)
+	if len(ev.Items) != 3 {
+		t.Fatalf("M's agents %+v, want the pane's and two hosts", ev.Items)
+	}
+	blocked, working, pane := ev.Items[0], ev.Items[1], ev.Items[2]
+	want := hub.Item{
+		Kind: hub.KindAgent, Label: "Fix the login bug", Path: "/home/florian/dev/web", Machine: "M",
+		Agent: proto.AgentAI, Status: proto.StatusBlocked, State: blocked.State, Conversation: fix,
+	}
+	if !reflect.DeepEqual(blocked, want) || !blocked.State.Open || blocked.State.Agent != proto.StatusBlocked {
+		t.Fatalf("the blocked host is %+v, want %+v", blocked, want)
+	}
+	if working.Conversation != bare || working.Label != "notes" || working.Status != proto.StatusWorking ||
+		working.Pane != "" || working.Session != "" || working.SessionID != "" || working.Machine != "M" {
+		t.Fatalf("the working host is %+v", working)
+	}
+	if pane.Pane != "p2" || pane.Conversation != "" {
+		t.Fatalf("the pane's agent is %+v", pane)
+	}
+
+	// This machine: a host that registers shows at once, with a status of
+	// its own, and goes when its record does.
+	const local = "11111111-2222-4333-8444-555555555555"
+	r.M("").Push(proto.Encode(proto.Delta{Rev: 2, Changes: []proto.Change{proto.Put(proto.AIHost{
+		Conversation: local, Title: "Plan part 6", Cwd: "/home/florian/dev/devtools/main", Harness: proto.AIHarnessClaude, Status: proto.StatusIdle,
+	})}}))
+	ev = nextAgents(t, feed, "", func(ev hub.Event) bool { return len(ev.Items) == 1 })
+	if it := ev.Items[0]; it.Conversation != local || it.Machine != "" || it.Label != "Plan part 6" || it.Status != proto.StatusIdle || it.Agent != proto.AgentAI {
+		t.Fatalf("this machine's host is %+v", it)
+	}
+	r.M("").Push(proto.Encode(proto.Delta{Rev: 3, Changes: []proto.Change{proto.Del(proto.KindAIHost, local)}}))
+	nextAgents(t, feed, "", func(ev hub.Event) bool { return len(ev.Items) == 0 })
+}
+
+// nextAgents takes the agents events of machine until one that ok takes,
+// failing the test after ten that it does not.
+func nextAgents(t *testing.T, feed *fleettest.Feed, machine string, ok func(hub.Event) bool) hub.Event {
+	t.Helper()
+	for range 10 {
+		if ev := feed.Next(machine, hub.Agents); ok(ev) {
+			return ev
+		}
+	}
+	t.Fatalf("no agents event of %q as the test wants among ten", machine)
+	return hub.Event{}
+}

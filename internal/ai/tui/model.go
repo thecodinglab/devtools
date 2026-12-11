@@ -1036,6 +1036,12 @@ func (m *Model) resumeOutcome(cmd tea.Cmd, out pickOutcome) tea.Cmd {
 		if !ok {
 			return nil
 		}
+		if words, _, remote := remotePick(r); remote {
+			// A conversation of another machine is resumed there, not
+			// here: the picker stays open, and a toast says where.
+			m.toast(words, toastNotice)
+			return nil
+		}
 		m.picked = &r
 		m.closeResume()
 		return m.quit()
@@ -1222,7 +1228,7 @@ func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	switch {
 	case m.resume != nil:
-		return m.resumeOutcome(m.resume.key(act, msg, rowsFit(m.h-2)))
+		return m.resumeOutcome(m.resume.key(act, msg, m.resume.rowsFit(max(m.w-4, 1), max(m.h-2, 1))))
 	case m.picker != nil:
 		return m.pickerKey(act)
 	case m.models != nil:

@@ -12,7 +12,8 @@ import (
 )
 
 // ScopeKind is one of the four search scopes of section 5 of the plan
-// ("Search scopes"), as the hub's scope bar has them.
+// ("Search scopes"), as the hub's scope bar has them, or the machines
+// scope of the picker.
 type ScopeKind string
 
 const (
@@ -23,6 +24,12 @@ const (
 	ScopeProject   ScopeKind = "project"
 	ScopeDirectory ScopeKind = "directory"
 	ScopeAll       ScopeKind = "all"
+	// ScopeMachines is all of this machine and of every machine of the
+	// config's machine lines (section 2, "Machines"). The other machines
+	// are the caller's to ask (internal/ai/peers): another machine
+	// searches every directory of its own, so this one's part of the
+	// search is the all scope, and ResolveScope resolves it as all.
+	ScopeMachines ScopeKind = "machines"
 )
 
 // Scope is the scope a query asks for. Dir is the directory of the
@@ -69,7 +76,9 @@ type Resolved struct {
 //     directory when the scan lists none;
 //   - directory: dir, made absolute against cwd, or cwd itself when dir is
 //     "";
-//   - all: no prefix at all.
+//   - all: no prefix at all;
+//   - machines: this machine's part of a search across machines, which
+//     is all, and is resolved with the kind all.
 //
 // ScopeDefault is worktree when cwd is inside a worktree and directory
 // (at dir, else cwd) otherwise. A worktree or project scope outside every
@@ -104,10 +113,10 @@ func ResolveScope(roots []string, cwd string, kind ScopeKind, dir string) (Resol
 			dir = filepath.Join(cwd, dir)
 		}
 		return exactScope(ScopeDirectory, pathKey(filepath.Clean(dir)), filepath.Clean(dir)), nil
-	case ScopeAll:
+	case ScopeAll, ScopeMachines:
 		return Resolved{Kind: ScopeAll}, nil
 	}
-	return Resolved{}, fmt.Errorf("index: no scope %q: use worktree, project, directory or all", kind)
+	return Resolved{}, fmt.Errorf("index: no scope %q: use worktree, project, directory, all or machines", kind)
 }
 
 // exactScope is the scope of one directory, key in pathKey's spelling,

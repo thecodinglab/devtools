@@ -2,7 +2,8 @@ package mux
 
 // The feature table (5.3.10 of the plan). The types are a contract (6.2,
 // P2-12); the first 28 rows of Features are written by P2-13, the 29th,
-// ai.spawn.pane, and the behaviour Headless by P3-6 of docs/ai-plan.md.
+// ai.spawn.pane, and the behaviour Headless by P3-6 of docs/ai-plan.md;
+// P6a-1 gave tmux the capability of that row.
 
 type Behaviour string
 
@@ -32,10 +33,12 @@ type Feature struct {
 // three hub scopes, four hub rows, one hub key, the host of the hub, the
 // key table, the status row and four config directives, and then the
 // launcher of devtools ai: a conversation spawned by another opens in a
-// pane of the multiplexer only with ai-launch, else headless. The launcher
-// is chosen when the spawn happens, not when devtools ai starts, so no
-// command is refused for want of it. cmd.work is the one Late row: its
-// need arises only inside Show, after the git part of the command is done. cmd.server needs nothing and is not gated: it
+// pane of the multiplexer only with ai-launch (a devtools pane, or since
+// P6a-1 of docs/ai-plan.md a tmux window), else headless, as on herdr.
+// The launcher is chosen when the spawn happens, not when devtools ai
+// starts, so no command is refused for want of it. cmd.work is the one
+// Late row: its need arises only inside Show, after the git part of the
+// command is done. cmd.server needs nothing and is not gated: it
 // addresses the devtools server whatever multiplexer the caller sits in.
 var Features = []Feature{
 	{ID: "cmd.attach", Kind: "command"},

@@ -20,7 +20,8 @@ type footerState struct {
 	Confirm *Item  // a merge waiting for enter
 	Busy    string // what is running
 	Message string
-	Failed  bool // Message is a failure
+	Keep    string // a part of Message a cut leaves whole, "" for none
+	Failed  bool   // Message is a failure
 }
 
 // hasAgents reports whether the agents scope and agent rows exist.
@@ -75,5 +76,5 @@ func (m *Model) queryText() string { return m.input.Value() }
 
 // footerNow is the footer's state.
 func (m *Model) footerNow() footerState {
-	return footerState{Confirm: m.confirm, Busy: m.busy, Message: m.message, Failed: m.failed}
+	return footerState{Confirm: m.confirm, Busy: m.busy, Message: m.message, Keep: m.keep, Failed: m.failed}
 }

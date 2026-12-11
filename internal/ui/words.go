@@ -217,6 +217,41 @@ func WithBuild(build, phrase string) string {
 	return build + ", " + phrase
 }
 
+// skipPhrase is why devtools ai list --machines skipped a machine, by
+// the reason of internal/ai/peers, with the one line of detail the
+// reason came with; the phrase continues "<machine> skipped: ".
+func skipPhrase(machine, reason, detail string) string {
+	detail = oneLine(detail)
+	switch reason {
+	case "no-index":
+		return "its devtools cannot search conversations. Update devtools on " + oneLine(machine) + "."
+	case "login":
+		return "it needs a new ssh login."
+	case "unreachable":
+		return "not reachable: " + detail
+	case "no-devtools":
+		return "devtools is not installed there."
+	case "no-server":
+		return "the devtools server is not running there."
+	case "incompatible":
+		return "incompatible. Update devtools on " + oneLine(machine) + "."
+	case "auth":
+		return "ssh could not log in: " + detail
+	case "host-key":
+		return "host key not accepted. Run ssh " + oneLine(machine) + " once and check it."
+	case "protocol":
+		return "unexpected answer: " + detail
+	case "refused":
+		return "the search was refused: " + detail
+	case "timeout":
+		return detail + "."
+	case "cancelled":
+		return "the search was stopped."
+	}
+	// a reason this table does not know yet: said in its own words
+	return ReasonWord(oneLine(reason)) + ": " + detail
+}
+
 // unreachable is the phrase of a machine that did not answer.
 func unreachable(state, retry string) string {
 	if retry == "next-open" || (retry == "" && state == "off") {
@@ -336,6 +371,23 @@ func CreateRow(branch, project, base string) [3]string {
 func MergeQuestion(worktree string) string {
 	return "Merge " + worktree + " into main, then remove its worktree and branch?"
 }
+
+// OutsideDevtools is the footer of the hub when a conversation of devtools
+// ai that runs outside devtools is picked: it has no pane to jump to, so
+// the words say how to attach to it, "Runs outside devtools: devtools ai
+// resume {id}." on this machine (machine ""), and "Runs outside devtools
+// on {machine}: devtools ai resume {id} there." on another one.
+func OutsideDevtools(machine, id string) string {
+	if machine == "" {
+		return "Runs outside devtools: " + ResumeCommand(id) + "."
+	}
+	return "Runs outside devtools on " + oneLine(machine) + ": " + ResumeCommand(id) + " there."
+}
+
+// ResumeCommand is the command that resumes the conversation id,
+// "devtools ai resume {id}": the part of OutsideDevtools that the hub keeps
+// whole when the words are too wide for its footer.
+func ResumeCommand(id string) string { return "devtools ai resume " + oneLine(id) }
 
 // Empty is the text of an empty or loading list (5a.14.3). Kinds:
 // projects, sessions, agents, machine (arg: the machine), query (arg: the
@@ -738,10 +790,14 @@ func Message(kind string, args ...string) string {
 //	same-harness   the harness's name: the notice of a switch to the harness that runs
 //	switching-already, harness-usage                    notices
 //	resume-title, resume-placeholder, hint-resume, searching   the conversation picker
-//	scope          the scope's kind: worktree, project, directory or all
+//	scope          the scope's kind: worktree, project, directory, all or machines
+//	remote-pick    the machine, the conversation's devtools id ("" for a session of Claude Code or Codex): the notice of a conversation of another machine chosen in the picker
+//	remote-pick-on the machine: the first part of remote-pick, where
+//	remote-pick-run the conversation's devtools id or "": the second part of remote-pick, the command
 //	badge          the harness's name: its badge in the picker
 //	found          the number of conversations the picker lists
 //	found-more     the number shown when more matched
+//	more-notices   the number of notices the picker has no room for
 //	resume-usage, no-search                             notices of /resume
 //	children-title, hint-children, hint-children-focused, hint-children-hide   the children sidebar
 //	children-more  the number of children the sidebar has no room for
@@ -992,10 +1048,24 @@ func AI(kind string, args ...string) string {
 		return "Searching…"
 	case "scope":
 		switch arg(0) {
-		case "worktree", "project", "directory", "all":
+		case "worktree", "project", "directory", "all", "machines":
 			return arg(0)
 		}
 		panic("ui.AI: unknown scope " + strconv.Quote(arg(0)))
+	case "remote-pick":
+		// Read and resume stay on the machine that has the conversation:
+		// devtools ai resume takes the id of a devtools conversation
+		// there, and a session of Claude Code or Codex is chosen in its
+		// picker. The picker of devtools ai resume shows the two parts
+		// on lines of their own, so that a wrap keeps the command whole.
+		return AI("remote-pick-on", arg(0)) + " " + AI("remote-pick-run", arg(1))
+	case "remote-pick-on":
+		return "On " + oneLine(arg(0)) + ", run there:"
+	case "remote-pick-run":
+		if id := arg(0); id != "" {
+			return "devtools ai resume " + oneLine(id)
+		}
+		return "devtools ai resume, and choose it in its picker"
 	case "badge":
 		switch arg(0) {
 		case "claude", "codex":
@@ -1071,6 +1141,8 @@ func AI(kind string, args ...string) string {
 		return "place"
 	case "col-ref":
 		return "ref"
+	case "col-machine":
+		return "machine"
 	case "untitled":
 		return "(untitled)"
 	case "none-found":
@@ -1086,6 +1158,27 @@ func AI(kind string, args ...string) string {
 		return "The conversations of " + AI("source", arg(0)) + " could not be listed: " + oneLine(arg(1))
 	case "notice-cut":
 		return "Some conversations of " + AI("source", arg(0)) + " may be missing: " + oneLine(arg(1))
+	case "notice-skipped":
+		return "The conversations of " + AI("source", arg(0)) + " were not searched."
+	case "machine-skipped":
+		return oneLine(arg(0)) + " skipped: " + skipPhrase(arg(0), arg(1), arg(2))
+	case "more-notices":
+		if arg(0) == "1" {
+			return "1 more notice; a taller window shows it."
+		}
+		return arg(0) + " more notices; a taller window shows them."
+	case "machine-notice":
+		return oneLine(arg(0)) + ": " + arg(1)
+	case "machine-here":
+		// this machine's name in a table that also has a machine line of
+		// that name
+		return oneLine(arg(0)) + " (this one)"
+	case "no-machines":
+		return "The config has no machine lines: only this machine was searched."
+	case "machines-scope":
+		return "--machines searches every directory of every machine: it goes with --scope all only."
+	case "bad-search":
+		return "The search is not one devtools ai can answer: " + oneLine(arg(0))
 	case "not-listed":
 		return "The conversations could not be listed: " + oneLine(arg(0))
 	case "no-scope":

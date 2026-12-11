@@ -1,6 +1,7 @@
 package fleet
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -373,8 +374,9 @@ func sessionItems(mc *machine) []hub.Item {
 	return items
 }
 
-// agentItems is the agents of mc as hub rows: by urgency, then session
-// label, then pane id (3.6.4).
+// agentItems is the agents of mc as hub rows, and the conversations of
+// devtools ai outside devtools that registered with its server: by
+// urgency, then session label, then pane id, then conversation (3.6.4).
 func agentItems(mc *machine) []hub.Item {
 	st := mc.st
 	if st == nil {
@@ -404,6 +406,9 @@ func agentItems(mc *machine) []hub.Item {
 		}
 		items = append(items, it)
 	}
+	for _, h := range st.Hosts {
+		items = append(items, hostItem(mc.name, h))
+	}
 	slices.SortFunc(items, func(a, b hub.Item) int {
 		if ra, rb := rank(a.Status), rank(b.Status); ra != rb {
 			return rb - ra
@@ -411,7 +416,37 @@ func agentItems(mc *machine) []hub.Item {
 		if c := strings.Compare(a.Session, b.Session); c != 0 {
 			return c
 		}
-		return strings.Compare(a.Pane, b.Pane)
+		if c := strings.Compare(a.Pane, b.Pane); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Conversation, b.Conversation)
 	})
 	return items
+}
+
+// hostItem is the row of a conversation of devtools ai that runs outside
+// devtools on machine, whose host registered with its server (the record
+// h, cleaned by clean.go): an agent of the kind ai with no session, tab or
+// pane, named by its title, else by the base of its directory, which is
+// "" when the record's was not an absolute path. A path is valid with any
+// character but NUL, so the base is cleaned as a label is (a newline in it
+// would add a row to the hub); the path itself stays as it is, the key of
+// the row. Picking it jumps nowhere
+// (the hub says how to attach), so nothing of it is ever sent back to a
+// server.
+func hostItem(machine string, h proto.AIHost) hub.Item {
+	label := h.Title
+	if label == "" && h.Cwd != "" {
+		label = cleanLabel(filepath.Base(h.Cwd))
+	}
+	return hub.Item{
+		Kind:         hub.KindAgent,
+		Label:        label,
+		Path:         h.Cwd,
+		Machine:      machine,
+		Agent:        proto.AgentAI,
+		Status:       h.Status,
+		State:        ui.Session{Open: true, Agent: h.Status},
+		Conversation: h.Conversation,
+	}
 }

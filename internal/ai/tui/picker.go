@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,7 +30,18 @@ import (
 // the hub: tab and shift+tab step through them, wrapping, and the query is
 // kept across a change of scope. Inside a worktree they are worktree,
 // project and all; outside a project, where neither worktree nor project
-// can be resolved, directory and all (PickScopes).
+// can be resolved, directory and all; with machine lines in the config,
+// machines after all (PickScopes).
+//
+// In the machines scope the Search asks the other machines too, and a
+// result of one of them is marked index.Result.Remote: its row names its
+// machine, and choosing it resumes nothing, since read and resume stay on
+// the machine that has the conversation; the picker stays open and says
+// where to resume it instead (remotePick). A machine that could not be
+// searched is a notice of the results (index.Notice.Machine), shown as
+// the notices of the sources are: each on a line of its own under the
+// results (footer), so that every machine skipped is named with its
+// reason, a page after the first adding only the notices not held yet.
 //
 // The picker never reads a file: it searches through the Search function
 // it is given, on a goroutine of a command, so the index's I/O stays the
@@ -135,8 +147,10 @@ func (g *searchGroup) wait(d time.Duration) bool {
 // worktree, inside a project, or outside both, and the default: worktree,
 // project and all inside a worktree (worktree the default); project and
 // all at a project's top, outside its worktrees; directory and all outside
-// every project (directory the default), as section 5 has them.
-func PickScopes(inWorktree, inProject bool) ([]index.ScopeKind, index.ScopeKind) {
+// every project (directory the default), as section 5 has them. machines
+// says that the config has machine lines: the machines scope comes after
+// all then, never the default, as a search across machines is opt-in.
+func PickScopes(inWorktree, inProject, machines bool) ([]index.ScopeKind, index.ScopeKind) {
 	var scopes []index.ScopeKind
 	if inWorktree {
 		scopes = append(scopes, index.ScopeWorktree)
@@ -147,6 +161,9 @@ func PickScopes(inWorktree, inProject bool) ([]index.ScopeKind, index.ScopeKind)
 		scopes = append(scopes, index.ScopeDirectory)
 	}
 	scopes = append(scopes, index.ScopeAll)
+	if machines {
+		scopes = append(scopes, index.ScopeMachines)
+	}
 	return scopes, scopes[0]
 }
 
@@ -195,6 +212,11 @@ type convPicker struct {
 	err     error
 	sel     int // the highlighted result
 	top     int // the first result shown when not all fit
+	// said is what the footer says in place of the count until the
+	// next search, a line each, each wrapped on its own: where a result
+	// of another machine chosen is resumed, in the picker of Pick, which
+	// has no toasts (remotePick). nil when nothing.
+	said []string
 }
 
 // newConvPicker returns a picker that searches with search in the scopes,
@@ -240,6 +262,7 @@ func (p *convPicker) close() {
 // answer will be dropped.
 func (p *convPicker) bump() {
 	p.gen++
+	p.said = nil
 	p.close()
 }
 
@@ -332,7 +355,13 @@ func (p *convPicker) results(msg pickResultsMsg) bool {
 		items := msg.res.Items[:min(len(msg.res.Items), max(room, 0))]
 		p.res.Items = append(p.res.Items, items...)
 		p.res.Next = msg.res.Next
-		p.res.Notices = append(p.res.Notices, msg.res.Notices...)
+		// A page of the machines scope asks every machine again, and a
+		// machine skipped is skipped again: a notice is held once.
+		for _, nt := range msg.res.Notices {
+			if !slices.Contains(p.res.Notices, nt) {
+				p.res.Notices = append(p.res.Notices, nt)
+			}
+		}
 		return true
 	}
 	p.shown, p.res, p.err = msg.gen, msg.res, msg.err
@@ -351,6 +380,23 @@ func (p *convPicker) chosen() (index.Result, bool) {
 		return index.Result{}, false
 	}
 	return p.res.Items[p.sel], true
+}
+
+// remotePick returns the words of a result of another machine chosen,
+// which resumes nothing here: where to resume it, and how, as one
+// sentence for a toast and as two lines for the footer of Pick, where and
+// then the command, so that a narrow picker wraps the machine's name and
+// the conversation's id each whole. ok is false for a result of this
+// machine, which is resumed.
+func remotePick(r index.Result) (words string, lines []string, ok bool) {
+	if !r.Remote {
+		return "", nil, false
+	}
+	id := ""
+	if r.Ref.Source == index.SourceDevtools {
+		id = r.Ref.ID
+	}
+	return ui.AI("remote-pick", r.Machine, id), []string{ui.AI("remote-pick-on", r.Machine), ui.AI("remote-pick-run", id)}, true
 }
 
 // step goes to the next scope (d 1) or the one before (-1), wrapping, and
@@ -436,11 +482,15 @@ func (p *convPicker) key(act action, msg tea.KeyPressMsg, page int) (tea.Cmd, pi
 const (
 	pickBadgesW = 13 // "claude codex" and a space
 	pickAgoW    = 9  // "59m ago", "11mo ago" and a space before
+	// pickMachineW bounds the name of another machine before a title;
+	// a longer one is cut.
+	pickMachineW = 16
 )
 
-// rowsFit is the number of result rows a picker h high shows: what the
-// border, the query line, the status line and the hint leave.
-func rowsFit(h int) int { return max(h-2-3, 1) }
+// rowsFit is the number of result rows the picker w wide and h high
+// shows: what the border, the query line, the footer (footer) and the
+// hint leave, at least one.
+func (p *convPicker) rowsFit(w, h int) int { return max(h-2-2-len(p.footer(max(w-4, 1), h)), 1) }
 
 // element builds the picker w wide and h high.
 func (p *convPicker) element(w, h int, st *styles) *widget.Element {
@@ -459,7 +509,8 @@ func (p *convPicker) element(w, h int, st *styles) *widget.Element {
 	rows := widget.Col()
 	rows.H = widget.Fill(1)
 	items := p.res.Items
-	fit := rowsFit(h)
+	foot := p.footer(inner, h)
+	fit := max(h-2-2-len(foot), 1)
 	first := 0
 	if len(items) > fit {
 		p.top = max(min(p.top, p.sel, len(items)-fit), p.sel-fit+1, 0)
@@ -470,7 +521,11 @@ func (p *convPicker) element(w, h int, st *styles) *widget.Element {
 	for k, r := range items {
 		rows.Children = append(rows.Children, line(p.rowElement(first+k, r, inner, st)))
 	}
-	col.Children = append(col.Children, rows, line(p.statusLine(st)), line(widget.Label(ui.AI("hint-resume"), st.muted)))
+	col.Children = append(col.Children, rows)
+	for _, f := range foot {
+		col.Children = append(col.Children, line(widget.Label(f.text, f.style(st))))
+	}
+	col.Children = append(col.Children, line(widget.Label(ui.AI("hint-resume"), st.muted)))
 	return col
 }
 
@@ -545,7 +600,17 @@ func (p *convPicker) rowElement(i int, r index.Result, w int, st *styles) *widge
 	}
 	t := widget.Label(text, title)
 	t.W = widget.Fill(1)
-	kids := []*widget.Element{lead, gutter(mark, st.accent), badges, t}
+	kids := []*widget.Element{lead, gutter(mark, st.accent), badges}
+	if r.Remote {
+		// The machine of a conversation of another machine, before its
+		// title, at every width: it cannot be resumed here.
+		name := oneLine(r.Machine)
+		m := widget.Label(name, st.warning)
+		m.W = widget.Fixed(min(ui.Width(name), pickMachineW) + 1)
+		m.Pad = widget.Insets{Right: 1}
+		kids = append(kids, m)
+	}
+	kids = append(kids, t)
 	if w >= 60 {
 		pl := widget.Label(p.place(r), st.comment)
 		pl.W = widget.Fixed(min(max(w/4, 12), 32))
@@ -579,41 +644,113 @@ func (p *convPicker) place(r index.Result) string {
 	return oneLine(cwd)
 }
 
-// statusLine says what the list shows: that a search runs, or a page
-// after it, why it failed, that nothing matched, or how many matched, with
-// the first notice of a source that failed or was cut.
-func (p *convPicker) statusLine(st *styles) *widget.Element {
+// footTone is the style of a line of the footer.
+type footTone int
+
+const (
+	toneMuted footTone = iota
+	toneAccent
+	toneWarning
+	toneErr
+)
+
+// footLine is one line of the footer, drawn cut at the end of the line.
+type footLine struct {
+	text string
+	tone footTone
+}
+
+func (f footLine) style(st *styles) screen.Style {
+	switch f.tone {
+	case toneAccent:
+		return st.accent
+	case toneWarning:
+		return st.warning
+	case toneErr:
+		return st.err
+	}
+	return st.muted
+}
+
+// footer is what the lines under the results say, w wide in a picker h
+// high: that a search runs, or a page after it, why it failed, or else
+// the count (nothing matched, how many did) or, in its place, what said
+// holds, wrapped so that a machine's name and a conversation's id are
+// read whole; then every notice of a source that failed or was cut or of
+// a machine that was skipped, one line each. It takes at most
+// maxFootLines(h) lines, what said holds first: when the notices do not
+// all fit, the last line says how many more there are.
+func (p *convPicker) footer(w, h int) []footLine {
 	switch {
 	case p.searching():
-		return widget.Label(ui.AI("searching"), st.muted)
+		return []footLine{{ui.AI("searching"), toneMuted}}
 	case p.loading:
-		return widget.Label(ui.AI("loading-more"), st.muted)
+		return []footLine{{ui.AI("loading-more"), toneMuted}}
 	case p.err != nil:
-		return widget.Label(ui.AI("not-listed", p.err.Error()), st.err)
+		return []footLine{{ui.AI("not-listed", p.err.Error()), toneErr}}
 	}
-	var spans []widget.Span
+	room := maxFootLines(h)
+	var out []footLine
 	n := len(p.res.Items)
 	switch {
-	case n == 0:
-		spans = append(spans, widget.Span{Text: ui.AI("none-found"), Style: st.muted})
-	case p.res.Next != "" && n < maxPickRows:
-		spans = append(spans, widget.Span{Text: ui.AI("found-next", strconv.Itoa(n)), Style: st.muted})
-	case p.res.Next != "":
-		spans = append(spans, widget.Span{Text: ui.AI("found-more", strconv.Itoa(n)), Style: st.muted})
-	default:
-		spans = append(spans, widget.Span{Text: ui.AI("found", strconv.Itoa(n)), Style: st.muted})
-	}
-	if len(p.res.Notices) > 0 {
-		nt := p.res.Notices[0]
-		word := ui.AI("notice-failed", string(nt.Source), nt.Detail)
-		if nt.Kind == index.NoticeCut {
-			word = ui.AI("notice-cut", string(nt.Source), nt.Detail)
+	case len(p.said) > 0:
+		for _, said := range p.said {
+			for _, l := range ui.Wrap(said, w) {
+				out = append(out, footLine{l, toneAccent})
+			}
 		}
-		spans = append(spans, widget.Span{Text: "  ", Style: st.muted}, widget.Span{Text: word, Style: st.warning})
+		out = out[:min(len(out), room)]
+	case n == 0:
+		out = append(out, footLine{ui.AI("none-found"), toneMuted})
+	case p.res.Next != "" && n < maxPickRows:
+		out = append(out, footLine{ui.AI("found-next", strconv.Itoa(n)), toneMuted})
+	case p.res.Next != "":
+		out = append(out, footLine{ui.AI("found-more", strconv.Itoa(n)), toneMuted})
+	default:
+		out = append(out, footLine{ui.AI("found", strconv.Itoa(n)), toneMuted})
 	}
-	e := widget.Text(spans...)
-	e.Truncate = true
-	return e
+	notices := p.res.Notices
+	left := room - len(out)
+	if left <= 0 {
+		return out
+	}
+	if len(notices) > left {
+		for _, nt := range notices[:left-1] {
+			out = append(out, footLine{noticeWords(nt), toneWarning})
+		}
+		return append(out, footLine{ui.AI("more-notices", strconv.Itoa(len(notices)-(left-1))), toneWarning})
+	}
+	for _, nt := range notices {
+		out = append(out, footLine{noticeWords(nt), toneWarning})
+	}
+	return out
+}
+
+// maxFootLines bounds the footer of a picker h high: a third of what the
+// border, the query line and the hint leave, at least one line, so that
+// the results keep two thirds.
+func maxFootLines(h int) int { return max((h-4)/3, 1) }
+
+// noticeWords is what the footer says of a notice: a source that
+// failed, was cut or was not asked, of this machine or, named, of another;
+// or another machine that could not be searched, and why.
+func noticeWords(nt index.Notice) string {
+	if nt.Machine != "" && nt.Source == "" {
+		return ui.AI("machine-skipped", nt.Machine, nt.Reason, nt.Detail)
+	}
+	var word string
+	switch nt.Kind {
+	case index.NoticeCut:
+		word = ui.AI("notice-cut", string(nt.Source), nt.Detail)
+	case index.NoticeSkipped:
+		word = ui.AI("notice-skipped", string(nt.Source))
+	default:
+		word = ui.AI("notice-failed", string(nt.Source), nt.Detail)
+	}
+	if nt.Machine != "" {
+		return ui.AI("machine-notice", nt.Machine, word)
+	}
+	return word
 }
 
 // oneLine is foreign text on one line: its control characters and line
@@ -765,7 +902,7 @@ func (m *pickModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.dirty = true
 		}
 	case tea.KeyPressMsg:
-		cmd, out := m.picker.key(bindings[msg.String()], msg, rowsFit(m.h))
+		cmd, out := m.picker.key(bindings[msg.String()], msg, m.picker.rowsFit(m.w, m.h))
 		m.dirty = true
 		return m, m.outcome(cmd, out)
 	case tea.PasteMsg:
@@ -793,7 +930,13 @@ func (m *pickModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *pickModel) outcome(cmd tea.Cmd, out pickOutcome) tea.Cmd {
 	switch out {
 	case pickChosen:
-		if r, ok := m.picker.chosen(); ok {
+		r, ok := m.picker.chosen()
+		if _, lines, remote := remotePick(r); ok && remote {
+			// Nothing is resumed: the picker stays, and says where.
+			m.picker.said = lines
+			return cmd
+		}
+		if ok {
 			m.picked = &r
 		}
 		fallthrough

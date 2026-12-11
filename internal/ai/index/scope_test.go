@@ -109,6 +109,20 @@ func TestTheAllScopeMatchesEverywhere(t *testing.T) {
 	}
 }
 
+func TestTheMachinesScopeResolvesLocallyAsAll(t *testing.T) {
+	f := newScopeFixture(t)
+	// This machine's part of a search across machines is all of it, from
+	// inside a worktree as from outside every project.
+	for _, cwd := range []string{f.workspace.main, f.workspace.plain} {
+		f.expect(Query{Cwd: cwd, Scope: Scope{Kind: ScopeMachines}}, f.main, f.sub, f.feat, f.plain, f.plainx)
+		r, err := ResolveScope([]string{f.root}, cwd, ScopeMachines, "")
+		if err != nil || r.Kind != ScopeAll || r.Prefixes != nil || r.Exact != nil {
+			t.Fatalf("the machines scope in %s = %+v, %v; want the all scope", cwd, r, err)
+		}
+	}
+	f.expect(Query{Cwd: f.workspace.plain, Scope: Scope{Kind: ScopeMachines}, Text: "IN FEAT"}, f.feat)
+}
+
 func TestASymlinkedCwdMatchesItsCanonicalScope(t *testing.T) {
 	w := newWorkspace(t)
 	link := filepath.Join(w.base, "link")

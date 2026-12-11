@@ -58,8 +58,10 @@ const requestLimit = 5 * time.Second
 const unknownVersion = "devtools"
 
 // oneshotCaps are the wire capabilities a command implements (4.1): the
-// routed requests, state.get and the agent records it reads.
-var oneshotCaps = []string{proto.CapAgents, proto.CapRoute, proto.CapStateGet}
+// routed requests, state.get and the agent records it reads, and the
+// records of the conversations of devtools ai outside devtools
+// (ai-hosts), which agents --json prints.
+var oneshotCaps = []string{proto.CapAgents, proto.CapRoute, proto.CapStateGet, proto.CapAIHosts}
 
 // DevtoolsMultiplexer is the commands' view of the devtools server.
 type DevtoolsMultiplexer struct {
@@ -431,12 +433,14 @@ func (m *DevtoolsMultiplexer) openHub() func(req fleet.HubRequest, events <-chan
 // interactiveHello is the hello of the client's local link (4.2.1): the
 // terminal and the parent chain for the nesting check of the server, and
 // the display variables of the allow-list (3.2.1), and the ssh agent of
-// the window, its SSH_AUTH_SOCK (server/sshagent.go).
+// the window, its SSH_AUTH_SOCK (server/sshagent.go). It claims ai-hosts:
+// the fleet reads the records of hosts outside devtools and cleans them
+// (fleet/clean.go).
 func (m *DevtoolsMultiplexer) interactiveHello(version string) proto.Hello {
 	h := proto.Hello{
 		Gen:       proto.Gen,
 		Version:   version,
-		Caps:      []string{proto.CapCatalog, proto.CapAgents, proto.CapRoute, proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom, proto.CapActivity},
+		Caps:      []string{proto.CapCatalog, proto.CapAgents, proto.CapRoute, proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom, proto.CapActivity, proto.CapAIHosts},
 		Kind:      proto.KindInteractive,
 		Ancestors: ancestors(),
 		Agent:     m.env["SSH_AUTH_SOCK"],

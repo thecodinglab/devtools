@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"devtools/internal/testkit/golden"
 )
 
 // crossTypes are the message types whose structs live in cross.go (P2-00).
@@ -199,6 +201,8 @@ func kindStruct(t *testing.T, kind string) any {
 		return &Pane{}
 	case KindAgent:
 		return &Agent{}
+	case KindAIHost:
+		return &AIHost{}
 	}
 	t.Fatalf("unknown kind %q", kind)
 	return nil
@@ -288,6 +292,7 @@ func TestResultStructsDecodeFromOK(t *testing.T) {
 		&PaneFocusResult{Moved: true, Pane: "p4"},
 		&PaneTextResult{Text: "a\nb", Cut: true},
 		&AILaunchResult{Session: "s3", Tab: "t9", Pane: "p57"},
+		aiSearchResultExample(),
 	}
 	for _, want := range cases {
 		m := OKReply(9, want)
@@ -484,6 +489,205 @@ func TestAnAiLaunchIsCheckedBeforeAnythingIsLookedUp(t *testing.T) {
 		{"a search path of 64 KiB", AILaunch{Dir: "/d", ID: conv, Placement: PlacementTab, Path: strings.Repeat("/", MaxLaunchPath)}, true},
 		{"a search path longer than 64 KiB", AILaunch{Dir: "/d", ID: conv, Placement: PlacementTab, Path: strings.Repeat("/", MaxLaunchPath+1)}, false},
 		{"a search path with a NUL", AILaunch{Dir: "/d", ID: conv, Placement: PlacementTab, Path: "/usr/bin\x00/bin"}, false},
+	}
+	for _, tc := range cases {
+		err := tc.q.Check()
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: Check() = %v, want ok %t", tc.name, err, tc.ok)
+		}
+	}
+}
+
+// aiSearchResultExample is the result of ok-ai.search: a devtools
+// conversation that ran on both harnesses and was spawned by another, and
+// a Claude Code session found by its text, the page cut with a next, and
+// the notice that Codex was not asked.
+func aiSearchResultExample() *AISearchResult {
+	return &AISearchResult{
+		Machine: "desktop",
+		Conversations: []AIConversation{
+			{
+				Ref: "devtools:6f1c2b9e-3d4a-4f5b-8c6d-7e8f9a0b1c2d", Harnesses: []string{"claude", "codex"},
+				Title: "Fix the parser", Snippet: "the quokka fixture is missing a field",
+				Cwd: "/home/me/dev/shop/main", Worktree: "shop/main", Updated: "2026-12-01T09:04:00.123456789Z",
+				Parent: "devtools:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b", Live: true, Status: "working",
+			},
+			{
+				Ref: "claude:3d4a6f1c-2b9e-4f5b-8c6d-7e8f9a0b1c2d", Harnesses: []string{"claude"},
+				Title: "Why does the test fail?", Snippet: "The quokka fixture",
+				Cwd: "/home/me/notes", Updated: "2026-12-01T09:01:00Z",
+			},
+		},
+		Next:    "eyJ1IjoxNzk2MTE1NjYwMDAwMDAwMDAwLCJyIjoiY2xhdWRlOjNkNGE2ZjFjIn0",
+		Notices: []AINotice{{Source: "codex", Kind: "skipped"}},
+	}
+}
+
+// aiSearchExamples are the wire examples of ai.search, written from their
+// structs: the request, its ok, and a welcome that offers it.
+func aiSearchExamples() map[string]Msg {
+	return map[string]Msg{
+		"ai.search.json": Request(22, AISearch{
+			Text: "quokka fixture", Harness: AIHarnessClaude, Limit: 20,
+			Cursor: "eyJ1IjoxNzk2MTE1NjYwMDAwMDAwMDAwLCJyIjoiY2xhdWRlOjNkNGE2ZjFjIn0",
+		}),
+		"ok-ai.search.json": OKReply(22, aiSearchResultExample()),
+		"welcome-ai-index.json": Request(0, Welcome{
+			Gen: 1, Version: "0.1.0+6ee3170", Caps: []string{"stateget", "tree", "update", "zoom", "ai-launch", "ai-index"},
+			Boot: "b3f1c2", Host: "desktop", Pid: 4242, Client: "c8", Clients: 1, AIState: "/home/me/.local/state/devtools/ai",
+		}),
+	}
+}
+
+// TestTheAISearchExamplesAreWrittenFromTheirStructs: the wire examples of
+// ai.search are the structs' encodings, one line each, and go test -update
+// writes them; TestWireExamplesDecode round-trips them as every example.
+func TestTheAISearchExamplesAreWrittenFromTheirStructs(t *testing.T) {
+	for name, m := range aiSearchExamples() {
+		path := filepath.Join("testdata", "wire", name)
+		got := string(m.Body) + "\n"
+		if golden.Updating() {
+			if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		want, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%v (run go test -update to write it); got:\n%s", err, got)
+		}
+		if string(want) != got {
+			t.Errorf("%s holds\n  %s\nthe struct encodes as\n  %s", path, want, got)
+		}
+	}
+}
+
+func TestAISearchCheckRefusesEachBadField(t *testing.T) {
+	cases := []struct {
+		name string
+		q    AISearch
+		ok   bool
+	}{
+		{"the first page of everything", AISearch{}, true},
+		{"a text search of one harness", AISearch{Text: "quokka", Harness: AIHarnessClaude, Limit: 20}, true},
+		{"live conversations of codex", AISearch{Harness: AIHarnessCodex, LiveOnly: true}, true},
+		{"a text of 1 KiB", AISearch{Text: strings.Repeat("a", MaxAISearchText)}, true},
+		{"a text longer than 1 KiB", AISearch{Text: strings.Repeat("a", MaxAISearchText+1)}, false},
+		{"a text with a NUL", AISearch{Text: "a\x00b"}, false},
+		{"a limit of 1", AISearch{Limit: 1}, true},
+		{"a limit of 50", AISearch{Limit: MaxAISearchLimit}, true},
+		{"a limit of 51", AISearch{Limit: MaxAISearchLimit + 1}, false},
+		{"a negative limit", AISearch{Limit: -1}, false},
+		{"a cursor of 1 KiB", AISearch{Cursor: strings.Repeat("c", MaxAISearchCursor)}, true},
+		{"a cursor longer than 1 KiB", AISearch{Cursor: strings.Repeat("c", MaxAISearchCursor+1)}, false},
+		{"a cursor with a NUL", AISearch{Cursor: "c\x00"}, false},
+		{"a harness of another name", AISearch{Harness: "gemini"}, false},
+		{"a harness in capitals", AISearch{Harness: "Claude"}, false},
+		{"a harness with a NUL", AISearch{Harness: "claude\x00"}, false},
+	}
+	for _, tc := range cases {
+		err := tc.q.Check()
+		if (err == nil) != tc.ok {
+			t.Errorf("%s: Check() = %v, want ok %t", tc.name, err, tc.ok)
+		}
+	}
+	if got := (AISearch{}).PageLimit(); got != DefaultAISearchLimit {
+		t.Errorf("a limit of 0 pages by %d, want %d", got, DefaultAISearchLimit)
+	}
+	if got := (AISearch{Limit: 7}).PageLimit(); got != 7 {
+		t.Errorf("a limit of 7 pages by %d", got)
+	}
+}
+
+// aiHostConversation is the conversation of the examples of ai.host.
+const aiHostConversation = "3d4a6f1c-8b2e-4c7a-9f10-2b5e6d7c8a90"
+
+// aiHostExamples are the wire examples of ai.host, written from their
+// structs: the request, a snapshot that carries a host, and a delta that
+// puts one host and deletes another.
+func aiHostExamples() map[string]Msg {
+	host := AIHost{
+		Conversation: aiHostConversation, Title: "fix the flaky test", Cwd: "/home/me/dev/devtools/main",
+		Harness: AIHarnessClaude, Status: StatusWorking, Since: 1795000006000,
+	}
+	return map[string]Msg{
+		"ai.host.json": Request(23, AIHostReport{
+			ID: host.Conversation, Title: host.Title, Cwd: host.Cwd,
+			Harness: host.Harness, Status: host.Status, Since: host.Since, Pid: 48213,
+		}),
+		"state.snapshot-hosts.json": Request(0, Snapshot{
+			Rev:      44,
+			Sessions: []Session{{ID: "s4", Dir: "/home/me/dev/devtools/main", Label: "devtools-main", Tabs: []string{"t17"}, Current: "t17"}},
+			Tabs:     []Tab{{ID: "t17", Session: "s4", Index: 1, Panes: []string{"p52"}, Focused: "p52", Layout: Node{Pane: "p52"}}},
+			Panes:    []Pane{{ID: "p52", Tab: "t17", Session: "s4", State: PaneRunning, Cwd: "/home/me/dev/devtools/main", Program: "zsh"}},
+			Agents:   []Agent{},
+			Hosts:    []AIHost{host},
+		}),
+		"state.delta-aihost.json": Request(0, Delta{Rev: 45, Changes: []Change{
+			Put(AIHost{
+				Conversation: aiHostConversation, Title: "fix the flaky test", Cwd: "/home/me/dev/devtools/main",
+				Harness: AIHarnessCodex, Status: StatusBlocked, Since: 1795000007000,
+			}),
+			Del(KindAIHost, "7c1e2d3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f"),
+		}}),
+	}
+}
+
+// TestTheAIHostExamplesAreWrittenFromTheirStructs: the wire examples of
+// ai.host and of the hosts in the state are the structs' encodings, one
+// line each, and go test -update writes them; TestWireExamplesDecode
+// round-trips them as every example.
+func TestTheAIHostExamplesAreWrittenFromTheirStructs(t *testing.T) {
+	for name, m := range aiHostExamples() {
+		path := filepath.Join("testdata", "wire", name)
+		got := string(m.Body) + "\n"
+		if golden.Updating() {
+			if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		want, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("%v (run go test -update to write it); got:\n%s", err, got)
+		}
+		if string(want) != got {
+			t.Errorf("%s holds\n  %s\nthe struct encodes as\n  %s", path, want, got)
+		}
+	}
+}
+
+func TestAiHostCheckRefusesEachBadField(t *testing.T) {
+	good := AIHostReport{ID: aiHostConversation, Title: "t", Cwd: "/home/me", Harness: AIHarnessClaude, Status: StatusIdle, Since: 1, Pid: 7}
+	with := func(f func(*AIHostReport)) AIHostReport {
+		q := good
+		f(&q)
+		return q
+	}
+	cases := []struct {
+		name string
+		q    AIHostReport
+		ok   bool
+	}{
+		{"a host that is idle", good, true},
+		{"a host that works", with(func(q *AIHostReport) { q.Status = StatusWorking }), true},
+		{"a host whose question waits", with(func(q *AIHostReport) { q.Status = StatusBlocked }), true},
+		{"a host without a title, a since or a pid", with(func(q *AIHostReport) { q.Title, q.Since, q.Pid = "", 0, 0 }), true},
+		{"a title of 256 bytes", with(func(q *AIHostReport) { q.Title = strings.Repeat("t", MaxAIHostTitle) }), true},
+		{"a cwd of 4 KiB", with(func(q *AIHostReport) { q.Cwd = "/" + strings.Repeat("d", MaxAIPath-1) }), true},
+		{"no conversation", with(func(q *AIHostReport) { q.ID = "" }), false},
+		{"no cwd", with(func(q *AIHostReport) { q.Cwd = "" }), false},
+		{"a relative cwd", with(func(q *AIHostReport) { q.Cwd = "dev/devtools" }), false},
+		{"a cwd longer than 4 KiB", with(func(q *AIHostReport) { q.Cwd = "/" + strings.Repeat("d", MaxAIPath) }), false},
+		{"a cwd with a NUL", with(func(q *AIHostReport) { q.Cwd = "/home/\x00me" }), false},
+		{"a title longer than 256 bytes", with(func(q *AIHostReport) { q.Title = strings.Repeat("t", MaxAIHostTitle+1) }), false},
+		{"a harness longer than 32 bytes", with(func(q *AIHostReport) { q.Harness = strings.Repeat("h", MaxAIHostHarness+1) }), false},
+		{"a harness with a NUL", with(func(q *AIHostReport) { q.Harness = "claude\x00" }), false},
+		{"a status of done", with(func(q *AIHostReport) { q.Status = StatusDone }), false},
+		{"no status", with(func(q *AIHostReport) { q.Status = "" }), false},
+		{"a status in capitals", with(func(q *AIHostReport) { q.Status = "Working" }), false},
+		{"a negative since", with(func(q *AIHostReport) { q.Since = -1 }), false},
+		{"a negative pid", with(func(q *AIHostReport) { q.Pid = -1 }), false},
 	}
 	for _, tc := range cases {
 		err := tc.q.Check()

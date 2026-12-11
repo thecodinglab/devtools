@@ -23,7 +23,22 @@ import (
 // of the developer's environment that names a socket, a state directory or a
 // multiplexer reaches the server, panes are fakes whose environment is not
 // built by pane.Env, and the process table is the fake of the tests.
+//
+// The test binary is also the running image of every server of the tests
+// that was not given one (selfExecutable), which ai.search runs as
+// `<image> ai search-answer`: a fake of the tests is a helper of testkit
+// (aisearch_test.go), and any other run as devtools ai answers an empty
+// page or exits 127 rather than running every test again.
 func TestMain(m *testing.M) {
+	testkit.RunHelper()
+	if len(os.Args) > 1 && os.Args[1] == "ai" {
+		if len(os.Args) == 3 && os.Args[2] == "search-answer" {
+			os.Stdout.WriteString(`{"machine":"","conversations":[]}` + "\n")
+			os.Exit(0)
+		}
+		os.Stderr.WriteString("the server's test binary is not devtools ai\n")
+		os.Exit(127)
+	}
 	home, err := os.MkdirTemp("", "devtools-server-test")
 	if err != nil {
 		panic(err)

@@ -25,6 +25,7 @@ import (
 	"devtools/internal/ai/store"
 	"devtools/internal/cli"
 	"devtools/internal/testkit"
+	"devtools/internal/testkit/golden"
 )
 
 // The test binary is devtools too, and fake-claude and fake-codex: the
@@ -713,6 +714,35 @@ func TestTheClaudeClientOfP0IsServed(t *testing.T) {
 	// Claude Code ends its servers with SIGINT, not EOF.
 	p.cmd.Process.Signal(syscall.SIGINT)
 	waitExit(t, p, "SIGINT")
+}
+
+// TestTheToolsListIsItsGolden compares the tools of devtools ai mcp, as
+// tools/list gives them to Claude Code, with testdata/tools-list.golden:
+// every name, description and input schema the model reads. Run
+// go test ./internal/ai/mcp -update to write it anew, and read the diff.
+func TestTheToolsListIsItsGolden(t *testing.T) {
+	p := newWorld(t).start(t)
+	answers, _ := replayClient(t, p, "claude-client.ndjson")
+	var b bytes.Buffer
+	if err := json.Indent(&b, answers["1"].Result, "", "  "); err != nil {
+		t.Fatalf("tools/list: %v: %s", err, answers["1"].Result)
+	}
+	b.WriteByte('\n')
+	got := b.String()
+	path := filepath.Join("testdata", "tools-list.golden")
+	if golden.Updating() {
+		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("%v (run go test ./internal/ai/mcp -update); got:\n%s", err, got)
+	}
+	if msg, ok := golden.Diff(string(want), got); !ok {
+		t.Errorf("golden %s: %s", path, msg)
+	}
 }
 
 func TestTheCodexClientOfP0IsServed(t *testing.T) {

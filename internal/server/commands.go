@@ -12,10 +12,12 @@ import (
 // Requests (4.2.7) and the dispatch of everything the reader posts to the
 // loop. The core answers session.open, session.close, tab.*, pane.split,
 // pane.focus, pane.resize, pane.close, pane.zoom and state.get here,
-// ai.launch in ailaunch.go and the view messages in
-// view.go; input, pane.scroll and pane.text never reach the loop (input.go);
-// a registered extension answers its own types; any other request is
-// answered unsupported and any other notification is ignored (4.1).
+// ai.launch in ailaunch.go, ai.host in aihost.go, ai.search in aisearch.go (its answer comes
+// later, from a program the loop does not wait for, as server.upgrade's
+// does) and the view messages in view.go; input, pane.scroll and
+// pane.text never reach the loop (input.go); a registered extension
+// answers its own types; any other request is answered unsupported and
+// any other notification is ignored (4.1).
 
 // request is the handler of one request type of the core, on the loop. It
 // returns the ok result (nil for none) or an error.
@@ -35,18 +37,23 @@ var requests = map[string]request{
 	proto.TypePaneClose:    (*core).paneClose,
 	proto.TypePaneZoom:     (*core).paneZoom,
 	proto.TypeAILaunch:     (*core).aiLaunch,
+	proto.TypeAIHost:       (*core).aiHost,
 }
 
 // handle runs one message of a connection on the loop.
 func (c *core) handle(cn *conn, m proto.Msg) {
 	if m.T == proto.TypeStateGet {
 		if m.ID != 0 {
-			c.send(cn, proto.Request(m.ID, c.snapshot()))
+			c.send(cn, proto.Request(m.ID, c.snapshotFor(cn)))
 		}
 		return
 	}
 	if m.T == proto.TypeServerUpgrade {
 		c.serverUpgrade(cn, m)
+		return
+	}
+	if m.T == proto.TypeAISearch {
+		c.aiSearch(cn, m) // answered off the loop, not through requests
 		return
 	}
 	if c.viewMsg(cn, m) {

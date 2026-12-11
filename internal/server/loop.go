@@ -57,6 +57,10 @@ type core struct {
 	held bool // a live upgrade holds the model (upgrade.go)
 
 	launchPath launchPath // the caller's PATH while ai.launch starts its pane (ailaunch.go)
+	searches   aiSearches // the searches of ai.search that run (aisearch.go)
+	// hosts are the conversations of devtools ai outside devtools, by id,
+	// at most proto.MaxAIHosts (aihost.go); never saved.
+	hosts map[string]*aiHost
 }
 
 // paneRef is one pane object with the cancel of its watch and the number
@@ -370,9 +374,13 @@ func (c *core) closePanes() {
 
 var _ Core = (*core)(nil)
 
+// State is the model at the revision of the last delta queued, with the
+// hosts of ai.host (aihost.go); what a connection is sent of it is
+// snapshotFor.
 func (c *core) State() proto.Snapshot {
 	snap := c.model.Snapshot()
 	snap.Rev = c.out.rev
+	snap.Hosts = c.hostList()
 	return snap
 }
 

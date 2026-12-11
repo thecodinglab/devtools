@@ -597,6 +597,9 @@ var aiKinds = map[string][]string{
 	"ask-interrupt": nil, "hint-ask": nil, "switching": {"codex"}, "not-switched": {"timeout"},
 	"no-models": {"codex: not logged in"}, "same-harness": {"claude"}, "switching-already": nil, "harness-usage": nil,
 	"col-title": nil, "col-harnesses": nil, "col-updated": nil, "col-place": nil, "col-ref": nil,
+	"col-machine": nil, "machine-skipped": {"macmini", "no-server", ""}, "machine-notice": {"macmini", "The conversations of Codex were not searched."},
+	"machine-here": {"macmini"},
+	"no-machines":  nil, "machines-scope": nil,
 	"untitled": nil, "none-found": nil, "more-found": {"20", "50"}, "source": {"devtools"},
 	"notice-failed": {"codex", "executable file not found"}, "notice-cut": {"claude", "more than 5000 sessions"},
 	"not-listed": {"context deadline exceeded"}, "no-scope": {"nowhere"}, "dir-scope": nil,
@@ -606,7 +609,7 @@ var aiKinds = map[string][]string{
 	"read-more": {"claude:x", "3", "transcript", "50", "json"}, "read-turn-cut": {"262144"}, "read-turn-cut-max": {"262144"}, "read-cut": nil,
 	"mcp-local": {"it has no endpoint"}, "mcp-no-endpoint": nil, "mcp-no-local": {"it has no endpoint", "bad config"}, "mcp-no-write": {"conversation_send", "it has no endpoint"}, "mcp-failed": {"codex", "failed to start"},
 	"resume-title": nil, "resume-placeholder": nil, "hint-resume": nil, "searching": nil,
-	"scope": {"worktree"}, "badge": {"codex"}, "found": {"12"}, "found-more": {"1000"}, "found-next": {"50"}, "loading-more": nil,
+	"scope": {"worktree"}, "remote-pick": {"macmini", "0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "remote-pick-on": {"macmini"}, "remote-pick-run": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "more-notices": {"3"}, "badge": {"codex"}, "found": {"12"}, "found-more": {"1000"}, "found-next": {"50"}, "loading-more": nil,
 	"resume-usage": nil, "no-search": nil,
 	"children-title": nil, "hint-children": nil, "hint-children-focused": nil, "hint-children-hide": nil, "children-more": {"3"},
 	"children-failed": {"permission denied"}, "not-attached": {"connection refused"}, "no-attach": nil,
@@ -626,6 +629,21 @@ var aiKinds = map[string][]string{
 	"retrying":   {"claude", "2", "10", "overloaded"},
 	"image-chip": {"screenshot.png"}, "image-limit": {"8"}, "image-too-large": {"20"},
 	"no-clipboard": nil, "clipboard-empty": nil, "clipboard-no-image": nil, "clipboard-failed": {"osascript: timed out"},
+}
+
+func TestEverySkipReasonOfAMachineHasItsOwnWords(t *testing.T) {
+	seen := map[string]string{}
+	for _, reason := range []string{"no-index", "login", "unreachable", "no-devtools", "no-server", "incompatible",
+		"auth", "host-key", "protocol", "refused", "timeout", "cancelled", "a-reason-of-later"} {
+		got := AI("machine-skipped", "macmini", reason, "the \x1b[2Jline\nof "+reason)
+		if !strings.HasPrefix(got, "macmini skipped: ") || strings.ContainsAny(got, "\n\x1b") {
+			t.Errorf("the words of %s are %q", reason, got)
+		}
+		if other, dup := seen[got]; dup {
+			t.Errorf("%s and %s have the same words %q", reason, other, got)
+		}
+		seen[got] = reason
+	}
 }
 
 func TestEveryAIKindHasWords(t *testing.T) {
@@ -688,13 +706,19 @@ func TestAIAgoSaysHowLongAgoInOneShortWord(t *testing.T) {
 	if got := AIAgo(time.Hour, false); got != "-" {
 		t.Errorf("AIAgo of a time not known = %q", got)
 	}
-	for _, s := range []string{"worktree", "project", "directory", "all"} {
+	for _, s := range []string{"worktree", "project", "directory", "all", "machines"} {
 		if got := AI("scope", s); got != s {
 			t.Errorf("AI(scope, %s) = %q", s, got)
 		}
 	}
 	if !panics(func() { AI("scope", "nowhere") }) {
 		t.Error("an unknown scope does not panic")
+	}
+	if got, want := AI("remote-pick", "macmini", "0b1e5a8c"), "On macmini, run there: devtools ai resume 0b1e5a8c"; got != want {
+		t.Errorf("a conversation of another machine chosen says %q, want %q", got, want)
+	}
+	if got := AI("remote-pick", "mac\x1b[2Jmini", ""); !strings.HasPrefix(got, "On mac") || strings.Contains(got, "\x1b") || strings.Contains(got, "resume  ") {
+		t.Errorf("a session of another machine chosen says %q", got)
 	}
 	if got := AI("found", "1") + ", " + AI("found", "3"); got != "1 conversation, 3 conversations" {
 		t.Errorf("the counts of the picker are %q", got)

@@ -361,10 +361,10 @@ func jsonKeys(t *testing.T, v any) []string {
 }
 
 // AG4: the JSON lists use the wire field names; agents --json adds
-// "machine":"".
+// "machine":"" and "conversation".
 func TestJSONListsUseTheWireFieldNames(t *testing.T) {
 	snap := worldSnapshot("/work/small")
-	agentKeys := append(jsonKeys(t, snap.Agents[0]), "machine")
+	agentKeys := append(jsonKeys(t, snap.Agents[0]), "machine", "conversation")
 	sort.Strings(agentKeys)
 	for _, c := range []struct {
 		args []string

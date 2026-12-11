@@ -34,6 +34,10 @@ type conn struct {
 	interact uint64 // the order of the last interaction, for the size owner
 	focused  bool   // the window has focus: from the hello until input.focus says otherwise
 	gone     bool   // dropped from the registry
+	// aiHost is the conversation this connection registered with ai.host,
+	// "" for none; it owns the record unless another connection
+	// registered the same conversation later (aihost.go).
+	aiHost string
 
 	pending    bool               // view.set is between its steps 3 and 4 (view.go)
 	shownTab   string             // the tab of the lane's displayed set

@@ -54,21 +54,35 @@ func executable(path string) bool {
 // records its arguments, one call per line of $TMUX_LOG, and answers from
 // the environment of the test:
 //
-//	has-session -t <s>   exit 0 when <s> is one of the words of $TMUX_HAS
+//	has-session -t <s>   sleeps $TMUX_HAS_SLEEP seconds when set, then
+//	                     exits 0 when <s> is one of the words of $TMUX_HAS
 //	list-sessions        prints $TMUX_SESSIONS
+//	list-panes -s -t <s> prints the words of $TMUX_PANES when <s> is
+//	                     $TMUX_PANES_OF, else fails as for a missing session
 //	display-message      sleeps $TMUX_SLEEP seconds when set, then prints
 //	                     $TMUX_ERR on stderr and fails when set, else
 //	                     prints $TMUX_DISPLAY
+//	-V                   prints $TMUX_VERSION ("tmux 3.8" unless a test
+//	                     sets another)
+//	new-window, split-window, new-session
+//	                     print $TMUX_NEWPANE ("%9" unless a test sets
+//	                     another), the pane a launch opened; NewDetached
+//	                     reads nothing of it. new-session instead prints
+//	                     $TMUX_NEWSESSION_ERR on stderr and fails when set
 //
-// An -S <socket> in front of the command is recorded and skipped.
+// An -S <socket> in front of the command is recorded and skipped. The
+// PATH the fake ran with is recorded too, in $TMUX_LOG.path, one line per
+// call (tmux takes the PATH of a launched pane from it).
 // installFakeTmux and installFakeTmuxWithSessions are copies of today's
 // helpers of internal/cli/cli_test.go:1176 and :1264, extended by the three
 // answers above; the originals stay with the tests of internal/cli.
 const fakeTmuxScript = `#!/bin/sh
 printf '%s\n' "$*" >> "$TMUX_LOG"
+printf '%s\n' "$PATH" >> "$TMUX_LOG.path"
 if [ "$1" = -S ]; then shift 2; fi
 case "$1" in
 has-session)
+	if [ -n "$TMUX_HAS_SLEEP" ]; then sleep "$TMUX_HAS_SLEEP"; fi
 	for s in $TMUX_HAS; do
 		if [ "$s" = "$3" ]; then exit 0; fi
 	done
@@ -76,10 +90,21 @@ has-session)
 	exit 1;;
 list-sessions)
 	printf '%s\n' "$TMUX_SESSIONS";;
+list-panes)
+	if [ "$4" = "$TMUX_PANES_OF" ]; then printf '%s\n' $TMUX_PANES; exit 0; fi
+	echo "can't find session: $4" >&2
+	exit 1;;
 display-message)
 	if [ -n "$TMUX_SLEEP" ]; then sleep "$TMUX_SLEEP"; fi
 	if [ -n "$TMUX_ERR" ]; then echo "$TMUX_ERR" >&2; exit 1; fi
 	printf '%s\n' "$TMUX_DISPLAY";;
+-V)
+	printf '%s\n' "$TMUX_VERSION";;
+new-session)
+	if [ -n "$TMUX_NEWSESSION_ERR" ]; then echo "$TMUX_NEWSESSION_ERR" >&2; exit 1; fi
+	printf '%s\n' "$TMUX_NEWPANE";;
+new-window|split-window)
+	printf '%s\n' "$TMUX_NEWPANE";;
 esac
 exit 0
 `
@@ -98,9 +123,11 @@ func installFakeTmux(t *testing.T) string {
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("TMUX_LOG", log)
 	t.Setenv("TMUX", "")
-	for _, name := range []string{"TMUX_HAS", "TMUX_SESSIONS", "TMUX_SLEEP", "TMUX_ERR", "TMUX_DISPLAY"} {
+	for _, name := range []string{"TMUX_HAS", "TMUX_HAS_SLEEP", "TMUX_SESSIONS", "TMUX_PANES", "TMUX_PANES_OF", "TMUX_SLEEP", "TMUX_ERR", "TMUX_DISPLAY", "TMUX_NEWSESSION_ERR"} {
 		t.Setenv(name, "")
 	}
+	t.Setenv("TMUX_VERSION", "tmux 3.8")
+	t.Setenv("TMUX_NEWPANE", "%9")
 	if p, err := exec.LookPath("tmux"); err != nil || p != fakeTmux {
 		t.Fatalf("the fake tmux is not the tmux on PATH: %q, %v", p, err)
 	}

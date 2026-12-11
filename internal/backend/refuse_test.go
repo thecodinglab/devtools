@@ -163,10 +163,10 @@ func TestBackendsRefuseWhatTheyLack(t *testing.T) {
 			}
 		}
 	}
-	// tmux lacks all of them, herdr Snapshot, FocusPane, CanLaunch and
-	// Launch: ten per context.
-	if refused != 3*10 {
-		t.Errorf("%d refusals were tested, want 30", refused)
+	// tmux lacks all of them but CanLaunch and Launch (P6a-1), herdr
+	// Snapshot, FocusPane, CanLaunch and Launch: eight per context.
+	if refused != 3*8 {
+		t.Errorf("%d refusals were tested, want 24", refused)
 	}
 
 	// The devtools rows (P2-08b): devtools has every capability, so no

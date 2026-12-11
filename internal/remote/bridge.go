@@ -25,7 +25,8 @@ var (
 // Bridge is the body of "devtools bridge" (3.5.2, 4.4) and returns its exit
 // status. It connects to socket, the state socket of this machine and
 // nothing else: no byte it reads ever names where it connects (SEC2). Then
-// it writes the ready line and copies bytes both ways untouched.
+// it writes the ready line and copies bytes both ways untouched, but for
+// the hello, whose agent and remote it sets (withAgent).
 //
 //   - stdin is a terminal: a line on stderr, 2;
 //   - socket cannot be reached: "devtools-bridge-error no-server <text>", 1;
@@ -54,7 +55,8 @@ func Bridge(stdin io.Reader, stdout io.Writer, socket string, stdinIsTerminal bo
 	result := make(chan int, 2)
 
 	go func() { // the client to the server
-		// The first message is the hello: its agent becomes this login's.
+		// The first message is the hello: its agent becomes this login's,
+		// and it says remote.
 		hello, err := proto.ReadMsg(stdin)
 		if err != nil {
 			result <- 0 // the client is gone, or sent no hello the server would take
@@ -117,10 +119,13 @@ func bridgeError(stdout io.Writer, text string) int {
 	return 1
 }
 
-// withAgent is the hello m with agent as its agent, or without one for "";
-// every other field stays as the client wrote it, also one this build does
-// not know. A message that is not a hello, or not an object, stays as it
-// is: the server refuses it.
+// withAgent is the hello m with agent as its agent, or without one for "",
+// and with remote true: whatever the client wrote there, a connection the
+// bridge relays comes from another machine, and the server takes what
+// only a program of its own machine may do (the nesting check, a pane of
+// a one-shot, ai.host) by that flag alone. Every other field stays as the
+// client wrote it, also one this build does not know. A message that is
+// not a hello, or not an object, stays as it is: the server refuses it.
 func withAgent(m proto.Msg, agent string) proto.Msg {
 	if m.T != proto.TypeHello {
 		return m
@@ -132,10 +137,11 @@ func withAgent(m proto.Msg, agent string) proto.Msg {
 	// every spelling the decoder would take for it (encoding/json matches
 	// field names regardless of case)
 	for k := range fields {
-		if strings.EqualFold(k, "agent") {
+		if strings.EqualFold(k, "agent") || strings.EqualFold(k, "remote") {
 			delete(fields, k)
 		}
 	}
+	fields["remote"] = json.RawMessage("true")
 	if agent != "" {
 		v, err := json.Marshal(agent)
 		if err != nil {

@@ -13,13 +13,13 @@ const (
 	combined = "é"                               // e and a combining acute: one cell
 )
 
-func TestCutEndAndCutMiddle(t *testing.T) {
+func TestCutEndCutStartAndCutMiddle(t *testing.T) {
 	utf8 := mustTheme(t, ThemeOptions{UTF8: true})
 	ascii := mustTheme(t, ThemeOptions{UTF8: false})
 	cases := []struct {
 		name string
 		th   Theme
-		cut  string // "end" or "middle"
+		cut  string // "end", "start" or "middle"
 		s    string
 		w    int
 		want string
@@ -54,12 +54,24 @@ func TestCutEndAndCutMiddle(t *testing.T) {
 		{"combining mark kept with its letter", utf8, "end", "caf" + combined + "-main", 5, "caf" + combined + "…"},
 		{"combining mark in the middle", utf8, "middle", "ab" + combined + "cdefg" + combined, 5, "ab…g" + combined},
 		{"styled text keeps its escapes", utf8, "end", "\x1b[1mmacmini\x1b[m", 4, "\x1b[1mmac…\x1b[m"},
+		{"start fits", utf8, "start", "macmini", 7, "macmini"},
+		{"ASCII start", utf8, "start", "devtools-main", 8, "…ls-main"},
+		{"ASCII set start", ascii, "start", "devtools-main", 8, "...-main"},
+		{"ASCII set start, no room for the mark", ascii, "start", "devtools", 3, "ols"},
+		{"start at width 0", utf8, "start", "macmini", 0, ""},
+		{"start at width 1", utf8, "start", "macmini", 1, "i"},
+		{"start at width 2", utf8, "start", "macmini", 2, "…i"},
+		{"wide start, boundary inside a character", utf8, "start", "中文字符", 4, "…符"},
+		{"wide start, boundary between characters", utf8, "start", "中文字符", 5, "…字符"},
 	}
 	for _, c := range cases {
 		var got string
-		if c.cut == "end" {
+		switch c.cut {
+		case "end":
 			got = c.th.CutEnd(c.s, c.w)
-		} else {
+		case "start":
+			got = c.th.CutStart(c.s, c.w)
+		default:
 			got = c.th.CutMiddle(c.s, c.w)
 		}
 		if got != c.want {
@@ -80,7 +92,7 @@ func TestCutsNeverExceedTheWidthNorSplitACluster(t *testing.T) {
 				parts[c.s] = true
 			}
 			for w := 0; w <= Width(s)+1; w++ {
-				for name, got := range map[string]string{"CutEnd": th.CutEnd(s, w), "CutMiddle": th.CutMiddle(s, w)} {
+				for name, got := range map[string]string{"CutEnd": th.CutEnd(s, w), "CutStart": th.CutStart(s, w), "CutMiddle": th.CutMiddle(s, w)} {
 					if Width(got) > w {
 						t.Errorf("%s(%q, %d) = %q, %d cells", name, s, w, got, Width(got))
 					}
@@ -163,6 +175,37 @@ func TestMeasureAndCentre(t *testing.T) {
 		}
 		if x := Centre(c.width, Measure(c.width)); x != c.x0 {
 			t.Errorf("Centre(%d, %d) = %d, want %d", c.width, Measure(c.width), x, c.x0)
+		}
+	}
+}
+
+func TestWrapBreaksAtSpacesAndCutsOnlyAWordWiderThanTheLine(t *testing.T) {
+	cases := []struct {
+		s    string
+		w    int
+		want []string
+	}{
+		{"", 10, []string{""}},
+		{"  ", 10, []string{""}},
+		{"one two three", 20, []string{"one two three"}},
+		{"one two three", 7, []string{"one two", "three"}},
+		// A hyphen is no break: the alias stays whole when it fits.
+		{"On a-machine-with-a-long-name: run it", 30, []string{"On a-machine-with-a-long-name:", "run it"}},
+		{"ab abcdefghij cd", 4, []string{"ab", "abcd", "efgh", "ij", "cd"}},
+		{"ab abcdefgh", 4, []string{"ab", "abcd", "efgh"}},
+		{"x " + family + family + " y", 3, []string{"x", family, family, "y"}},
+		{"x " + family + family + " y", 4, []string{"x", family + family, "y"}},
+		{"abc", 0, []string{"a", "b", "c"}},
+	}
+	for _, c := range cases {
+		got := Wrap(c.s, c.w)
+		if strings.Join(got, "|") != strings.Join(c.want, "|") {
+			t.Errorf("Wrap(%q, %d) = %q, want %q", c.s, c.w, got, c.want)
+		}
+		for _, l := range got {
+			if Width(l) > max(c.w, 1) && Width(l) > 2 {
+				t.Errorf("Wrap(%q, %d) has the line %q of %d cells", c.s, c.w, l, Width(l))
+			}
 		}
 	}
 }

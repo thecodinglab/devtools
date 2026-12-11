@@ -20,7 +20,6 @@ import (
 	"fmt"
 
 	"devtools/internal/ai/host"
-	"devtools/internal/ai/spawn"
 	"devtools/internal/ai/store"
 	"devtools/internal/devgit"
 	"devtools/internal/ui"
@@ -56,9 +55,12 @@ func (a *app) runAIHost(id string) error {
 		// lock while it works, wherever it was started, since no view
 		// reports its status to a server.
 		InPane: false,
+		// And so it registers with the server of the machine, when one
+		// runs, so that the hub lists it.
+		Register: aiRegister(false),
 		// A conversation spawned headless may itself spawn into a pane:
 		// the launcher asks the multiplexer only then.
-		Launchers: []spawn.Launcher{a.aiLauncher()},
+		Launchers: a.aiLaunchers(),
 		// As in a view: each turn begun from idle starts from a snapshot
 		// of the worktree.
 		Snapshot: devgit.SnapshotTop,

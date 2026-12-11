@@ -1,0 +1,1 @@
+{"t":"state.delta","rev":45,"changes":[{"op":"put","kind":"aihost","id":"3d4a6f1c-8b2e-4c7a-9f10-2b5e6d7c8a90","value":{"conversation":"3d4a6f1c-8b2e-4c7a-9f10-2b5e6d7c8a90","title":"fix the flaky test","cwd":"/home/me/dev/devtools/main","harness":"codex","status":"blocked","since":1795000007000}},{"op":"del","kind":"aihost","id":"7c1e2d3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f"}]}

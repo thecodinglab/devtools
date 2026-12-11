@@ -732,3 +732,54 @@ func TestASessionIDInTwoClaudeProjectsIsTheOneCopyReadWouldRead(t *testing.T) {
 		t.Fatalf("copies of one time list as %+v and read from %s, want one, the one read", res.Items, tr.Cwd)
 	}
 }
+
+// forbiddenCodex is a CodexOpener that fails the test when it is opened.
+type forbiddenCodex struct{ t *testing.T }
+
+func (f forbiddenCodex) Open(ctx context.Context, cwd string) (CodexThreads, error) {
+	f.t.Errorf("codex was opened in %s", cwd)
+	return nil, errors.New("forbidden codex opened")
+}
+
+func TestAListThatSkipsCodexNeverOpensItAndSaysSo(t *testing.T) {
+	w := newWorkspace(t)
+	own := w.record(w.plain, "the quokka plan")
+	session := w.claudeSession(w.plain, "a quokka session")
+	thread := w.codexThread(w.plain, "a quokka thread")
+	ix := w.index()
+	ix.Codex, ix.SkipCodex = forbiddenCodex{t}, true
+
+	skipped := []Notice{{Source: SourceCodex, Kind: NoticeSkipped}}
+	for _, q := range []Query{
+		{Cwd: w.plain},
+		{Cwd: "/", Scope: Scope{Kind: ScopeAll}},
+		{Cwd: w.plain, Text: "quokka"},
+		{Cwd: w.plain, Harness: harness.Codex},
+	} {
+		res := list(t, ix, q)
+		want := refStrings([]Ref{{SourceDevtools, own}, {SourceClaude, session}})
+		if q.Harness == harness.Codex {
+			want = nil
+		}
+		if got := refs(res.Items); !slices.Equal(got, want) {
+			t.Errorf("List(%+v) = %v, want %v", q, got, want)
+		}
+		if !slices.Equal(res.Notices, skipped) {
+			t.Errorf("List(%+v) notices %+v, want %+v", q, res.Notices, skipped)
+		}
+	}
+	// A listing that would not ask Codex anyway says nothing of it.
+	if res := list(t, ix, Query{Cwd: w.plain, Harness: harness.Claude}); len(res.Notices) != 0 {
+		t.Errorf("a claude listing gives the notices %+v", res.Notices)
+	}
+	// Reading or carrying a thread needs Codex: it fails, and opens none.
+	if _, err := ix.Read(testCtx(t), Ref{SourceCodex, thread}, ReadOptions{}); !errors.Is(err, ErrCodexSkipped) {
+		t.Errorf("reading a thread without codex = %v, want ErrCodexSkipped", err)
+	}
+	if _, _, err := ix.Carry(testCtx(t), Ref{SourceCodex, thread}, 1<<10); err == nil {
+		t.Error("carrying a thread without codex succeeded")
+	}
+	if w.codex.opens != 0 {
+		t.Errorf("the workspace's codex was opened %d times", w.codex.opens)
+	}
+}
