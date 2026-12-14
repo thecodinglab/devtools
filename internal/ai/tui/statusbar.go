@@ -13,8 +13,8 @@ import (
 
 // The status bar, the last line of the screen: on the left the mode of
 // the keys (insert, normal, transcript or visual; vim.go), the status of
-// the conversation (working, needs you, idle), while a turn works on for
-// how long and what it does now (progress.go), "compacting" while a
+// the conversation (working, needs you, idle; what works, and for how
+// long, is on the working line over the composer, progress.go), "compacting" while a
 // compaction was asked for or runs, the harness, the model and its
 // effort, which follow a switch of harness at once (sessionLook) and a
 // /model once the session reports it; on the right the context meter, the
@@ -22,13 +22,9 @@ import (
 // messages queued (listed above the composer, queue.go), and the worktree
 // or directory. When the line is too narrow for all of them the least
 // important part goes first (the place, the word of insert mode, the effort,
-// the tokens, the activity of the turn, the cost, the model, the gauge,
-// the harness, compacting), so any other mode, the status, with the time of
-// the turn, and the count of queued messages stay as long as anything
-// does; what still does not fit is cut with the ellipsis. The activity is
-// the first of the parts that tell the conversation rather than its
-// setting to go: the reading column of a wide screen still has room for
-// it, a narrow one does not.
+// the tokens, the cost, the model, the gauge, the harness, compacting), so
+// any other mode, the status and the count of queued messages stay as long
+// as anything does; what still does not fit is cut with the ellipsis.
 
 // gaugeCells is the width of the context gauge.
 const gaugeCells = 8
@@ -45,19 +41,11 @@ type barPart struct {
 	keep  int
 }
 
-// barProgress is what the status bar shows of the turn that runs: for how
-// long, and what it does; "" for what it does not show.
-type barProgress struct {
-	elapsed, activity string
-}
-
 // statusBar builds the status bar of s at width w; mode is the word of
 // the mode of the keys, in bold strong but for insert; place names the
 // worktree or the directory, compacting says that a compaction was asked
-// for or runs (compactState), which the bar says after the status, and
-// prog is the progress of the turn that runs, whose time goes with the
-// status and whose activity right after it.
-func statusBar(s *conv.State, place, mode string, w int, compacting bool, prog barProgress, st *styles) *widget.Element {
+// for or runs (compactState), which the bar says after the status.
+func statusBar(s *conv.State, place, mode string, w int, compacting bool, st *styles) *widget.Element {
 	var parts []barPart
 	add := func(right bool, keep int, spans ...widget.Span) {
 		if len(spans) == 0 || spans[0].Text == "" {
@@ -74,12 +62,7 @@ func statusBar(s *conv.State, place, mode string, w int, compacting bool, prog b
 	}
 	add(false, keep, widget.Span{Text: mode, Style: ms})
 	glyph, word, style := statusLook(s.Status, st)
-	status := []widget.Span{{Text: glyph + " " + word, Style: style}}
-	if prog.elapsed != "" {
-		status = append(status, widget.Span{Text: " " + prog.elapsed, Style: st.muted})
-	}
-	add(false, 9, status...)
-	add(false, 4, widget.Span{Text: prog.activity, Style: st.muted})
+	add(false, 9, widget.Span{Text: glyph + " " + word, Style: style})
 	if compacting {
 		add(false, 8, widget.Span{Text: ui.AI("status-compacting"), Style: st.accent})
 	}

@@ -1,12 +1,12 @@
 size 80x24 cursor 0,0 hidden
 |
  › Refactor the lexer.|
+ │|
  ▸ 1 step|
  │|
  ● Starting with the token types.|
 |
  ── Claude Code exited unexpectedly: exit status 2 ────────────────────────────|
-|
 |
 |
 |
@@ -27,12 +27,13 @@ styles
 1 1 1 p4 on #30323a
 1 2 77 on #30323a
 2 1 1 p8
-2 3 6 p8
 3 1 1 p8
-4 1 1 p4
-6 1 2 p8
-6 3 48 p1
-6 51 28 p8
+3 3 6 p8
+4 1 1 p8
+5 1 1 p4
+7 1 2 p8
+7 3 48 p1
+7 51 28 p8
 21 1 1 p8 on #30323a
 21 2 1 on #30323a
 21 3 27 p8 on #30323a

@@ -1,6 +1,7 @@
 size 160x48 cursor 0,0 hidden
 |
  › Run the tests of the parser.|
+ │|
  ▸ ● Run go test ./parser/...|
  │|
  ● Running them now.|
@@ -41,20 +42,23 @@ size 160x48 cursor 0,0 hidden
 |
 |
 |
-|
-|
+ ● Run go test ./parser/...  2m 14s|
 |
  › Queue a message for after this turn|
 |
- insert  ● working 2m 14s  Run go test ./parser/...  Claude Code  claude-opus-5-5  high effort   ━━────── 21% context  12.3k tokens  $0.42  devtools/feature-ai|
+ insert  ● working  Claude Code  claude-opus-5-5  high effort                                    ━━────── 21% context  12.3k tokens  $0.42  devtools/feature-ai|
 styles
 1 1 1 p4 on #30323a
 1 2 157 on #30323a
 2 1 1 p8
-2 3 2 p4
-2 5 24 p8
 3 1 1 p8
-4 1 1 p4
+3 3 2 p4
+3 5 24 p8
+4 1 1 p8
+5 1 1 p4
+43 1 2 p4
+43 27 2 p8
+43 29 6 #a6a8b0
 45 1 1 p4 on #30323a
 45 2 1 on #30323a
 45 3 35 p8 on #30323a
@@ -62,14 +66,11 @@ styles
 47 1 6 #a6a8b0
 47 7 2 p8
 47 9 9 p4
-47 18 7 #a6a8b0
-47 25 2 p8
-47 27 24 #a6a8b0
-47 51 2 p8
-47 53 11 bold #e6e7eb
-47 64 2 p8
-47 66 15 #a6a8b0
-47 81 13 p8
+47 18 2 p8
+47 20 11 bold #e6e7eb
+47 31 2 p8
+47 33 15 #a6a8b0
+47 48 13 p8
 47 97 2 p4
 47 99 6 p8
 47 105 12 #a6a8b0

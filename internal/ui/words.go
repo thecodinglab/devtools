@@ -757,6 +757,7 @@ func Message(kind string, args ...string) string {
 //	status-ended   none: the status of an ended conversation
 //	activity-thinking, activity-writing   none: what a running turn does, in the status bar, while no tool of it runs
 //	new-below      the number of rows that came below the part of the transcript in view: the pill over the composer
+//	background-agents  the number of agents and workflows that run outside the turn: the working line over the composer
 //	ended-crash    the harness's name, the reason ("" when the harness gave none): the last row of a conversation whose harness ended unexpectedly
 //	ended-clean, ended-lost   none: the last row of a conversation that ended, and of a view whose connection to it was lost
 //	thinking, compacted, plan                           transcript labels
@@ -909,6 +910,8 @@ func AI(kind string, args ...string) string {
 		return "writing"
 	case "new-below":
 		return count(arg(0)) + " new"
+	case "background-agents":
+		return plural(arg(0), "agent", "agents") + " in the background"
 	case "ended-crash":
 		if r := strings.TrimSpace(oneLine(arg(1))); r != "" {
 			return harnessName(arg(0)) + " exited unexpectedly: " + r

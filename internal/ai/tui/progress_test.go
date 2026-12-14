@@ -28,81 +28,141 @@ func statusLine(m *Model) string {
 	return rows[len(rows)-1]
 }
 
+// workingLine is the row of the working line over the composer, "" while
+// the frame has none.
+func workingLine(m *Model) string {
+	rows := strings.Split(screenText(m), "\n")
+	r, ok := m.p.Rect(keyWorking)
+	if !ok || r.H == 0 || r.Y >= len(rows) {
+		return ""
+	}
+	return rows[r.Y]
+}
+
 // tickBy moves the clock on by d and hands the model a tick.
 func tickBy(m *Model, clk *clock, d time.Duration) {
 	clk.advance(d)
 	m.Update(tickMsg{})
 }
 
-func TestTheStatusBarCountsTheTurnAndSaysWhatItDoesNow(t *testing.T) {
+func TestTheWorkingLineCountsTheTurnAndSaysWhatItDoesNow(t *testing.T) {
 	clk := newClock()
 	c := aitest.NewConversation(fakeState(harness.Claude))
 	m := newModel(t, c, 160, 30, clk)
 	userSaid(c, "u1", "Run the tests.")
 	runTurn(t, c, m)
-	if got := statusLine(m); !strings.Contains(got, ui.AgentWord("working")+" 0s") || !strings.Contains(got, ui.AI("activity-thinking")) {
+	if got := workingLine(m); !strings.Contains(got, ui.AI("activity-thinking")+"  0s") {
+		t.Fatalf("the working line of a turn that just began: %q", got)
+	}
+	// The status bar says only the status.
+	if got := statusLine(m); !strings.Contains(got, ui.AgentWord("working")) || strings.Contains(got, "0s") || strings.Contains(got, ui.AI("activity-thinking")) {
 		t.Fatalf("the bar of a turn that just began: %q", got)
 	}
 
-	// The bar counts on its own, with nothing of the transcript running.
+	// The line counts on its own, with nothing of the transcript running.
 	if !m.animating() {
 		t.Fatal("a turn that only thinks does not keep the tick running")
 	}
+	// Its mark blinks: a tick repaints the line when the mark changes, and
+	// one within the same second that leaves the mark as it was does not.
 	m.View()
-	tickBy(m, clk, 900*time.Millisecond)
-	if m.dirty {
-		t.Fatal("a tick within the same second repaints the bar")
+	var blinked, still bool
+	for range len(spinner) {
+		tickBy(m, clk, time.Millisecond)
+		blinked = blinked || m.dirty
+		still = still || !m.dirty
+		m.View()
 	}
-	tickBy(m, clk, 2*time.Minute+13*time.Second+100*time.Millisecond)
-	if !m.dirty || !strings.Contains(statusLine(m), ui.AgentWord("working")+" 2m 14s") {
-		t.Fatalf("the bar after 2m14s: dirty %v, %q", m.dirty, statusLine(m))
+	if !blinked || !still {
+		t.Fatalf("over a round of the mark the line repainted %v, kept %v", blinked, still)
+	}
+	tickBy(m, clk, 2*time.Minute+14*time.Second)
+	if !m.dirty || !strings.Contains(workingLine(m), "2m 14s") {
+		t.Fatalf("the line after 2m14s: dirty %v, %q", m.dirty, workingLine(m))
 	}
 
 	// What runs: the newest card of the turn, a message that streams,
 	// reasoning.
 	item(c, harness.Item{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "go test ./...\ngo vet ./..."})
 	feed(m)
-	if got := statusLine(m); !strings.Contains(got, ui.AI("tool-command")+" go test ./...") {
-		t.Fatalf("the bar of a running command: %q", got)
+	if got := workingLine(m); !strings.Contains(got, ui.AI("tool-command")+" go test ./...") {
+		t.Fatalf("the line of a running command: %q", got)
 	}
 	item(c, harness.Item{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemDone, Command: "go test ./..."})
 	item(c, harness.Item{ID: "a1", Turn: "t1", Type: harness.ItemAgent, State: harness.ItemRunning, Text: "All"})
 	feed(m)
-	if got := statusLine(m); !strings.Contains(got, ui.AI("activity-writing")) {
-		t.Fatalf("the bar of a message that streams: %q", got)
+	if got := workingLine(m); !strings.Contains(got, ui.AI("activity-writing")) {
+		t.Fatalf("the line of a message that streams: %q", got)
 	}
 	item(c, harness.Item{ID: "a1", Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone, Text: "All pass."})
 	item(c, harness.Item{ID: "r1", Turn: "t1", Type: harness.ItemReasoning, State: harness.ItemRunning})
 	feed(m)
-	if got := statusLine(m); !strings.Contains(got, ui.AI("activity-thinking")) {
-		t.Fatalf("the bar of running reasoning: %q", got)
+	if got := workingLine(m); !strings.Contains(got, ui.AI("activity-thinking")) {
+		t.Fatalf("the line of running reasoning: %q", got)
 	}
 
-	// The turn's end takes it all away, and the tick stops.
+	// The turn's end takes the line away, and the tick stops.
 	item(c, harness.Item{ID: "r1", Turn: "t1", Type: harness.ItemReasoning, State: harness.ItemDone})
 	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnOK}})
 	c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Idle})
 	feed(m)
-	if got := statusLine(m); strings.Contains(got, "2m") || strings.Contains(got, ui.AI("activity-thinking")) {
-		t.Fatalf("the bar after the turn: %q", got)
+	if got := workingLine(m); got != "" {
+		t.Fatalf("the line after the turn: %q", got)
 	}
 	if m.animating() {
 		t.Fatal("the tick runs on after the turn")
 	}
 }
 
-func TestAnAgentInTheBackgroundOfAnEarlierTurnIsNotTheActivity(t *testing.T) {
-	c := aitest.NewConversation(fakeState(harness.Claude))
-	m := newModel(t, c, 160, 30, nil)
-	item(c, harness.Item{ID: "s1", Turn: "t0", Type: harness.ItemSubagent, State: harness.ItemRunning, Agent: "Explore", Text: "Map the lexer",
-		Run: harness.AgentRun{Kind: harness.AgentTask, ID: "a1", Background: true}})
+func TestTheWorkingLineStaysAtTheBottomWhileTheReaderIsScrolledUp(t *testing.T) {
+	c, m := scrolledUp(t, 100, 30, nil)
 	runTurn(t, c, m)
-	if got := statusLine(m); strings.Contains(got, "Map the lexer") || !strings.Contains(got, ui.AI("activity-thinking")) {
-		t.Fatalf("the bar names the agent of the earlier turn: %q", got)
+	if got := workingLine(m); !strings.Contains(got, ui.AI("activity-thinking")) {
+		t.Fatalf("the working line of a reader scrolled up: %q", got)
 	}
 }
 
-func TestTheActivityGoesEarlyOnANarrowBar(t *testing.T) {
+func TestAnAgentInTheBackgroundOfAnEarlierTurnIsNotTheActivityButStaysOnTheLine(t *testing.T) {
+	clk := newClock()
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 160, 30, clk)
+	item(c, harness.Item{ID: "s1", Turn: "t0", Type: harness.ItemSubagent, State: harness.ItemRunning, Agent: "Explore", Text: "Map the lexer",
+		Started: clk.now().Add(-43 * time.Second), Run: harness.AgentRun{Kind: harness.AgentTask, ID: "a1", Background: true}})
+	feed(m)
+	// No turn runs: the agent alone works, by its title and its time.
+	got := workingLine(m)
+	if !strings.Contains(got, "Map the lexer") || !strings.Contains(got, "43s") || strings.Contains(got, ui.AI("activity-thinking")) {
+		t.Fatalf("the line of an agent in the background: %q", got)
+	}
+	if !m.animating() {
+		t.Fatal("an agent in the background does not keep the tick running")
+	}
+	runTurn(t, c, m)
+	got = workingLine(m)
+	if i, j := strings.Index(got, ui.AI("activity-thinking")), strings.Index(got, "Map the lexer"); i < 0 || j < i {
+		t.Fatalf("the line of a turn with an agent of an earlier one: %q", got)
+	}
+	// More agents go by their count.
+	item(c, harness.Item{ID: "s2", Turn: "t0", Type: harness.ItemSubagent, State: harness.ItemRunning, Text: "release-notes",
+		Run: harness.AgentRun{Kind: harness.AgentWorkflow, ID: "w1"}})
+	feed(m)
+	if got := workingLine(m); !strings.Contains(got, ui.AI("background-agents", "2")) || strings.Contains(got, "Map the lexer") {
+		t.Fatalf("the line of two agents: %q", got)
+	}
+	// The line goes once the turn and both agents have ended.
+	item(c, harness.Item{ID: "s1", Turn: "t0", Type: harness.ItemSubagent, State: harness.ItemDone, Agent: "Explore", Text: "Map the lexer",
+		Run: harness.AgentRun{Kind: harness.AgentTask, ID: "a1", Background: true}})
+	item(c, harness.Item{ID: "s2", Turn: "t0", Type: harness.ItemSubagent, State: harness.ItemDone, Text: "release-notes",
+		Run: harness.AgentRun{Kind: harness.AgentWorkflow, ID: "w1"}})
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Idle})
+	feed(m)
+	if got := workingLine(m); got != "" {
+		t.Fatalf("the line once all ended: %q", got)
+	}
+}
+
+func TestTheStatusBarKeepsTheHarnessOnANarrowScreen(t *testing.T) {
 	clk := newClock()
 	c := aitest.NewConversation(fakeState(harness.Claude))
 	m := newModel(t, c, 80, 24, clk)
@@ -110,8 +170,10 @@ func TestTheActivityGoesEarlyOnANarrowBar(t *testing.T) {
 	item(c, harness.Item{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "go test ./..."})
 	feed(m)
 	tickBy(m, clk, 42*time.Second)
-	got := statusLine(m)
-	if strings.Contains(got, "go test") || !strings.Contains(got, ui.AgentWord("working")+" 42s") || !strings.Contains(got, ui.AI("harness", "claude")) {
+	if got := workingLine(m); !strings.Contains(got, "go test") || !strings.Contains(got, "42s") {
+		t.Fatalf("the narrow working line: %q", got)
+	}
+	if got := statusLine(m); strings.Contains(got, "go test") || !strings.Contains(got, ui.AgentWord("working")) || !strings.Contains(got, ui.AI("harness", "claude")) {
 		t.Fatalf("the narrow bar: %q", got)
 	}
 }
@@ -128,28 +190,25 @@ func TestAViewThatAttachedDuringATurnCountsFromItsItemsEarliestStart(t *testing.
 	m := newModel(t, c, 160, 30, clk)
 	// No item of the turn says when it started: no time rather than one
 	// counted from the attach.
-	if got := statusLine(m); !strings.Contains(got, ui.AgentWord("working")+"  ") || strings.Contains(got, "0s") {
-		t.Fatalf("the bar without a start: %q", got)
-	}
-	if m.animating() {
-		t.Fatal("a bar without a time ticks")
+	if got := workingLine(m); !strings.Contains(got, ui.AI("activity-thinking")) || strings.Contains(got, "0s") {
+		t.Fatalf("the line without a start: %q", got)
 	}
 	item(c, harness.Item{ID: "c2", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "make test", Started: clk.now().Add(-95 * time.Second)})
 	feed(m)
-	if got := statusLine(m); !strings.Contains(got, ui.AgentWord("working")+" 1m 35s") {
-		t.Fatalf("the bar of an item started 95s ago: %q", got)
+	if got := workingLine(m); !strings.Contains(got, "1m 35s") {
+		t.Fatalf("the line of an item started 95s ago: %q", got)
 	}
 	// An item of an earlier start moves it back; one ahead of the clock
 	// never makes it negative.
 	item(c, harness.Item{ID: "c3", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "make lint", Started: clk.now().Add(-3 * time.Minute)})
 	feed(m)
-	if got := statusLine(m); !strings.Contains(got, ui.AgentWord("working")+" 3m 00s") {
-		t.Fatalf("the bar after an earlier start: %q", got)
+	if got := workingLine(m); !strings.Contains(got, "3m 00s") {
+		t.Fatalf("the line after an earlier start: %q", got)
 	}
 	st.Items = []harness.Item{{ID: "c9", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "make", Started: clk.now().Add(time.Hour)}}
 	ahead := newModel(t, aitest.NewConversation(st), 160, 30, clk)
-	if got := statusLine(ahead); !strings.Contains(got, ui.AgentWord("working")+" 0s") {
-		t.Fatalf("the bar of a start ahead of the clock: %q", got)
+	if got := workingLine(ahead); !strings.Contains(got, "  0s") {
+		t.Fatalf("the line of a start ahead of the clock: %q", got)
 	}
 }
 
@@ -501,5 +560,99 @@ func TestThePillCountsTheRowsThatCameWhenAsManyWentFromTheFront(t *testing.T) {
 	feed(m)
 	if m.newRows() != 20 {
 		t.Fatalf("the pill counts %d new rows, want 20", m.newRows())
+	}
+}
+
+func TestAMessageOfTheUserHasOneBlankLineUnderIt(t *testing.T) {
+	// under reports the rows from the message to the first that holds
+	// what follows it, the rail's marks aside.
+	under := func(m *Model, text string) []string {
+		rows := strings.Split(screenText(m), "\n")
+		for i, r := range rows {
+			if strings.Contains(r, text) {
+				var out []string
+				for _, n := range rows[i+1:] {
+					n = strings.TrimSpace(n)
+					out = append(out, n)
+					if n != "" && n != "│" {
+						break
+					}
+				}
+				return out
+			}
+		}
+		t.Fatalf("no row holds %q", text)
+		return nil
+	}
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 100, 30, nil)
+	userSaid(c, "u1", "Run the tests.")
+	runTurn(t, c, m)
+	item(c, harness.Item{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "go test ./..."})
+	feed(m)
+	// A card has no blank line of its own: the message's goes over it.
+	if got := under(m, "Run the tests."); len(got) != 2 || got[0] != "│" {
+		t.Fatalf("under the message before a card: %q", got)
+	}
+	// A message of the agent has its own: no second one.
+	c2 := aitest.NewConversation(fakeState(harness.Claude))
+	m2 := newModel(t, c2, 100, 30, nil)
+	userSaid(c2, "u1", "Say hello.")
+	runTurn(t, c2, m2)
+	item(c2, harness.Item{ID: "a1", Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Hello."})
+	feed(m2)
+	if got := under(m2, "Say hello."); len(got) != 2 || got[0] != "│" {
+		t.Fatalf("under the message before the agent's: %q", got)
+	}
+}
+
+func TestTheWorkingLineKeepsItsTimesWhenItIsNarrow(t *testing.T) {
+	clk := newClock()
+	c, m := scrolledUp(t, 52, 30, clk)
+	runTurn(t, c, m)
+	item(c, harness.Item{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "go test -run TestEveryParserCaseThatThereIs ./internal/parser/..."})
+	feed(m)
+	tickBy(m, clk, 42*time.Second)
+	got := workingLine(m)
+	if !strings.Contains(got, "42s") || !strings.Contains(got, " new") {
+		t.Fatalf("the narrow line with the pill: %q", got)
+	}
+}
+
+func TestAnAgentTheTurnSentToTheBackgroundIsNotItsActivity(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 160, 30, nil)
+	runTurn(t, c, m)
+	item(c, harness.Item{ID: "s1", Turn: "t1", Type: harness.ItemSubagent, State: harness.ItemRunning, Agent: "Explore", Text: "Map the lexer",
+		Run: harness.AgentRun{Kind: harness.AgentTask, ID: "a1", Background: true}})
+	feed(m)
+	got := workingLine(m)
+	if strings.Count(got, "Map the lexer") != 1 || !strings.Contains(got, ui.AI("activity-thinking")) {
+		t.Fatalf("the line of a turn with its agent in the background: %q", got)
+	}
+}
+
+func TestNothingTicksOnceTheConversationEnded(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 100, 30, nil)
+	runTurn(t, c, m)
+	item(c, harness.Item{ID: "s1", Turn: "t1", Type: harness.ItemSubagent, State: harness.ItemRunning, Agent: "Explore", Text: "Map the lexer",
+		Run: harness.AgentRun{Kind: harness.AgentTask, ID: "a1", Background: true}})
+	feed(m)
+	hostEnds(c)
+	feed(m)
+	m.toasts = nil
+	if workingLine(m) != "" || m.animating() {
+		t.Fatalf("an ended conversation shows %q, animating %v", workingLine(m), m.animating())
+	}
+}
+
+func TestAThinkingTurnWithoutAStartStillBlinks(t *testing.T) {
+	st := fakeState(harness.Claude)
+	st.Status, st.Turn = conv.Working, "t1"
+	st.Items = []harness.Item{{ID: "u1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: "Build it."}}
+	m := newModel(t, aitest.NewConversation(st), 100, 30, nil)
+	if workingLine(m) == "" || !m.animating() {
+		t.Fatalf("the line %q of a turn without a start, animating %v", workingLine(m), m.animating())
 	}
 }

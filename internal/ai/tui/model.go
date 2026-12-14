@@ -284,7 +284,7 @@ type Model struct {
 	turnID    string
 	turnSince time.Time
 	turnSeen  bool
-	barSecs   int64
+	lineSecs  int64
 	// seenRows is the reach of the transcript (transcript.reach) at the
 	// last frame that followed its bottom: the rows past it came while the
 	// reader was scrolled up, and the pill over the composer counts them,
@@ -904,16 +904,20 @@ func (m *Model) syncCard() {
 }
 
 // tick moves the animation on: the spinners and elapsed times of running
-// cards, the toasts whose time is up, and the time of the running turn in
-// the status bar, which repaints when its second changed.
+// cards, the toasts whose time is up, and the working line, which repaints
+// when its blinking mark or the second of the turn's time changed.
 func (m *Model) tick() {
 	if m.expireToasts(m.now()) {
 		m.dirty = true
 	}
+	mark := spinner[m.tr.frame%len(spinner)]
 	if m.tr.tick() || m.agentRuns() {
 		m.dirty = true
 	}
-	if m.elapsedSecs() != m.barSecs {
+	if m.working() && spinner[m.tr.frame%len(spinner)] != mark {
+		m.dirty = true
+	}
+	if m.elapsedSecs() != m.lineSecs {
 		m.dirty = true
 	}
 }
@@ -1858,7 +1862,7 @@ func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 		}
 	}
 	kids := []*widget.Element{tr}
-	if j := m.jumpElement(); j != nil && tr.Scroll != nil {
+	if j := m.workingElement(); j != nil && tr.Scroll != nil {
 		kids = append(kids, j)
 	}
 	if m.card != nil {
@@ -1875,7 +1879,7 @@ func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 		// composer and the status bar.
 		kids = append(kids, m.agentBar())
 	} else {
-		kids = append(kids, m.composerElement(), statusBar(&m.st, m.o.Place, m.modeWord(), m.mainWidth(), m.compacting || m.compactItem != "", m.progress(), st))
+		kids = append(kids, m.composerElement(), statusBar(&m.st, m.o.Place, m.modeWord(), m.mainWidth(), m.compacting || m.compactItem != "", st))
 	}
 	// The reading column, the status bar under it, across the area beside the sidebar.
 	col := widget.Col(kids...)

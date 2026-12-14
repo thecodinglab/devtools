@@ -1,18 +1,18 @@
 size 160x48 cursor 0,0 hidden
                                                                                                                         │ Agents|
  › Find who calls lex, update the tokens and draft the notes.                                                           │|
- ▸ ● thinking                                                                                                           │  ● release-notes|
- ● Agent  Explore: find the callers of lex ▸                                                   14 tools  1m 12s  › open │    running  3m 10s|
- │        Grep "lex(" internal/                                                                                         │ ▌● Explore: watch the benchmarks|
- ✓ Agent  general-purpose: update the token table ▸                                            31 tools  2m 03s  › open │    running  40s  Bash go test -bench…|
- ✗ Agent  Plan: plan the parser rewrite ▸                                                            failed 12s  › open │  ● Explore: find the callers of lex|
- │   the agent stopped: the model refused the request                                                                   │    running  1m 12s  Grep "lex(" inte…|
- ● Agent  Explore: watch the benchmarks ▸                                              3 tools  background  40s  › open │  ✗ Plan: plan the parser rewrite|
- │        Bash go test -bench . ./internal/lex                                                                          │    failed  12s|
- ● Workflow release-notes ▸                                                                              3m 10s  › open │  ✓ general-purpose: update the token…|
- │                                                                                                                      │    done  2m 03s  31 tools|
- ● Two agents are still at work; the benchmarks run in the background.                                                  │|
-                                                                                                                        │ Spawned|
+ │                                                                                                                      │  ● release-notes|
+ ▸ ● thinking                                                                                                           │    running  3m 10s|
+ ● Agent  Explore: find the callers of lex ▸                                                   14 tools  1m 12s  › open │ ▌● Explore: watch the benchmarks|
+ │        Grep "lex(" internal/                                                                                         │    running  40s  Bash go test -bench…|
+ ✓ Agent  general-purpose: update the token table ▸                                            31 tools  2m 03s  › open │  ● Explore: find the callers of lex|
+ ✗ Agent  Plan: plan the parser rewrite ▸                                                            failed 12s  › open │    running  1m 12s  Grep "lex(" inte…|
+ │   the agent stopped: the model refused the request                                                                   │  ✗ Plan: plan the parser rewrite|
+ ● Agent  Explore: watch the benchmarks ▸                                              3 tools  background  40s  › open │    failed  12s|
+ │        Bash go test -bench . ./internal/lex                                                                          │  ✓ general-purpose: update the token…|
+ ● Workflow release-notes ▸                                                                              3m 10s  › open │    done  2m 03s  31 tools|
+ │                                                                                                                      │|
+ ● Two agents are still at work; the benchmarks run in the background.                                                  │ Spawned|
                                                                                                                         │|
                                                                                                                         │  ● Port the lexer to the new tokens|
                                                                                                                         │    working  Claude Code|
@@ -42,7 +42,7 @@ size 160x48 cursor 0,0 hidden
                                                                                                                         │|
                                                                                                                         │|
                                                                                                                         │|
-                                                                                                                        │|
+ ● 3 agents in the background                                                                                           │|
                                                                                                                         │|
  › Queue a message for after this turn                                                                                  │|
                                                                                                                         │|
@@ -54,80 +54,81 @@ styles
 1 2 117 on #30323a
 1 120 1 p4
 2 1 1 p8
-2 3 2 p4
-2 5 8 p8
 2 120 1 p4
 2 122 2 p4
-3 1 1 p4
-3 3 5 bold #e6e7eb
-3 43 1 p8
-3 95 8 p8
-3 105 6 p8
-3 113 6 p4
+3 1 1 p8
+3 3 2 p4
+3 5 8 p8
 3 120 1 p4
 3 122 1 #a6a8b0
 3 125 7 p4
 3 132 8 p8
-4 1 1 p8
-4 10 21 p8
+4 1 1 p4
+4 3 5 bold #e6e7eb
+4 43 1 p8
+4 95 8 p8
+4 105 6 p8
+4 113 6 p4
 4 120 1 p4
 4 122 2 p4 on #30323a
 4 124 1 on #30323a
 4 125 29 bold #e6e7eb on #30323a
 4 154 5 on #30323a
-5 1 1 p4
-5 3 5 bold #e6e7eb
-5 50 1 p8
-5 95 8 p8
-5 105 6 p8
-5 113 6 p4
+5 1 1 p8
+5 10 21 p8
 5 120 1 p4
 5 122 1 #a6a8b0 on #30323a
 5 123 2 on #30323a
 5 125 7 p4 on #30323a
 5 132 27 p8 on #30323a
-6 1 1 p1
+6 1 1 p4
 6 3 5 bold #e6e7eb
-6 40 1 p8
-6 101 10 p1
+6 50 1 p8
+6 95 8 p8
+6 105 6 p8
 6 113 6 p4
 6 120 1 p4
 6 122 2 p4
-7 1 1 p8
-7 5 48 p1
+7 1 1 p1
+7 3 5 bold #e6e7eb
+7 40 1 p8
+7 101 10 p1
+7 113 6 p4
 7 120 1 p4
 7 122 1 #a6a8b0
 7 125 7 p4
 7 132 27 p8
-8 1 1 p4
-8 3 5 bold #e6e7eb
-8 40 1 p8
-8 87 19 p8
-8 108 3 p8
-8 113 6 p4
+8 1 1 p8
+8 5 48 p1
 8 120 1 p4
 8 122 1 p4
 8 123 1 p1
-9 1 1 p8
-9 10 36 p8
+9 1 1 p4
+9 3 5 bold #e6e7eb
+9 40 1 p8
+9 87 19 p8
+9 108 3 p8
+9 113 6 p4
 9 120 1 p4
 9 122 1 #a6a8b0
 9 125 6 p1
 9 131 5 p8
-10 1 1 p4
-10 3 8 bold #e6e7eb
-10 26 1 p8
-10 105 6 p8
-10 113 6 p4
+10 1 1 p8
+10 10 36 p8
 10 120 1 p4
 10 122 2 p4
-11 1 1 p8
+11 1 1 p4
+11 3 8 bold #e6e7eb
+11 26 1 p8
+11 105 6 p8
+11 113 6 p4
 11 120 1 p4
 11 122 1 #a6a8b0
 11 125 4 p4
 11 129 18 p8
-12 1 1 p4
+12 1 1 p8
 12 120 1 p4
+13 1 1 p4
 13 120 1 p4
 13 122 7 bold #e6e7eb
 14 120 1 p4
@@ -163,6 +164,8 @@ styles
 40 120 1 p4
 41 120 1 p4
 42 120 1 p4
+43 1 2 p4
+43 3 26 #a6a8b0
 43 120 1 p4
 44 120 1 p4
 45 1 1 p4 on #30323a

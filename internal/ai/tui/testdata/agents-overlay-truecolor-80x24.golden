@@ -1,9 +1,9 @@
 size 80x24 cursor 0,0 hidden
 |
  › Find who calls lex, update the tokens and draft the notes.|
+ │|
  ▸ ● thinking|
  ● Agent  Explore: find the callers of lex ▸           14 tools  1m 12s  › open|
- │        Grep "lex(" internal/|
 ╭──────────────────────────────────────────────────────────────────────────────╮|
 │ Agents                                                                       │|
 │                                                                              │|
@@ -18,7 +18,7 @@ size 80x24 cursor 0,0 hidden
 │  ✓ general-purpose: update the token table                                   │|
 │    done  2m 03s  31 tools                                                    │|
 ╰──────────────────────────────────────────────────────────────────────────────╯|
-|
+ ● 3 agents in the background|
 |
  › Queue a message for after this turn|
 |
@@ -27,16 +27,15 @@ styles
 1 1 1 p4 on #30323a
 1 2 77 on #30323a
 2 1 1 p8
-2 3 2 p4
-2 5 8 p8
-3 1 1 p4
-3 3 5 bold #e6e7eb
-3 43 1 p8
-3 55 8 p8
-3 65 6 p8
-3 73 6 p4
-4 1 1 p8
-4 10 21 p8
+3 1 1 p8
+3 3 2 p4
+3 5 8 p8
+4 1 1 p4
+4 3 5 bold #e6e7eb
+4 43 1 p8
+4 55 8 p8
+4 65 6 p8
+4 73 6 p4
 5 0 80 p8
 6 0 1 p8
 6 2 6 bold #e6e7eb
@@ -90,6 +89,8 @@ styles
 17 9 18 p8
 17 79 1 p8
 18 0 80 p8
+19 1 2 p4
+19 3 26 #a6a8b0
 21 1 1 p4 on #30323a
 21 2 1 on #30323a
 21 3 35 p8 on #30323a

@@ -1,6 +1,7 @@
 size 120x40 cursor 0,0 hidden
 |
  › Run the tests.|
+ │|
  ✗ Run    go test ./... | tee /tmp/test.log ▾                                                                    exit 1|
      go test ./... | tee /tmp/test.log|
      ok      devtools/internal/pkg4    0.4s                                                                           │|
@@ -35,27 +36,25 @@ size 120x40 cursor 0,0 hidden
 |
 |
 |
-|
  › Write a message|
 |
  insert  ○ idle  Claude Code  claude-opus-5-5  high effort                    ━━────── 21% context  12.3k tokens  $0.42|
 styles
 1 1 1 p4 on #30323a
 1 2 117 on #30323a
-2 1 1 p1
-2 3 3 bold #e6e7eb
-2 44 1 p8
-2 113 6 p1
-3 5 2 bold #e6e7eb
-3 21 3 bold #e6e7eb
-4 5 2 p2
-4 118 1 p8
+2 1 1 p8
+3 1 1 p1
+3 3 3 bold #e6e7eb
+3 44 1 p8
+3 113 6 p1
+4 5 2 bold #e6e7eb
+4 21 3 bold #e6e7eb
 5 5 2 p2
 5 118 1 p8
 6 5 2 p2
 6 118 1 p8
 7 5 2 p2
-7 118 1 bold p4
+7 118 1 p8
 8 5 2 p2
 8 118 1 bold p4
 9 5 2 p2
@@ -66,13 +65,15 @@ styles
 11 118 1 bold p4
 12 5 2 p2
 12 118 1 bold p4
-13 5 31 p1
+13 5 2 p2
 13 118 1 bold p4
-14 31 6 bold
-14 44 5 bold
+14 5 31 p1
 14 118 1 bold p4
-15 5 4 bold p1
+15 31 6 bold
+15 44 5 bold
 15 118 1 bold p4
+16 5 4 bold p1
+16 118 1 bold p4
 37 1 1 p4 on #30323a
 37 2 1 on #30323a
 37 3 15 p8 on #30323a

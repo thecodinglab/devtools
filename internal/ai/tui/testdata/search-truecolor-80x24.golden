@@ -1,10 +1,10 @@
 size 80x24 cursor 0,0 hidden
 |
  › Why does the parser fail on tabs?|
+ │|
  ▸ 2 steps|
  │|
  ● The parser test passes now.|
-|
 |
 |
 |
@@ -29,13 +29,14 @@ styles
 1 16 6 reverse #ec8a3f
 1 22 57 on #30323a
 2 1 1 p8
-2 3 7 p8
 3 1 1 p8
-4 0 1 on #3a4150
-4 1 1 p4 on #3a4150
-4 2 5 on #3a4150
-4 7 6 bold on #3a4150
-4 13 67 on #3a4150
+3 3 7 p8
+4 1 1 p8
+5 0 1 on #3a4150
+5 1 1 p4 on #3a4150
+5 2 5 on #3a4150
+5 7 6 bold on #3a4150
+5 13 67 on #3a4150
 19 1 4 bold p4
 19 67 6 #a6a8b0
 21 1 1 p4 on #30323a

@@ -73,6 +73,7 @@ const (
 	keyComplete      = "complete"
 	keyCompleteRow   = "complete/row/" // and the path's index
 	keyJump          = "jump/bottom"   // the pill that counts the rows below and goes to them
+	keyWorking       = "working"       // the working line over the composer, which holds the pill
 	keyTurnFail      = "turn/failed/"  // and the row's number: the row of a failed turn
 	keyEnded         = "ended"         // the last row of a conversation that has ended
 	keyFold          = "turn/fold/"    // and the turn's key: the fold line of a turn
@@ -171,11 +172,16 @@ func (m *Model) ensureTick() tea.Cmd {
 }
 
 // animating reports whether anything on screen changes with time: the
-// time of the running turn too, which the status bar counts while it
-// knows when the turn began, whether or not anything of the transcript
-// runs.
+// time of the running turn too, which the working line counts while it
+// knows when the turn began, and the line's blinking mark while it shows,
+// whether or not anything of the transcript runs.
 func (m *Model) animating() bool {
-	return m.tr.running() || m.toastsLeave() || m.agentRuns() || m.elapsedSecs() >= 0
+	if m.ended {
+		// nothing runs on in a conversation that has ended, however its
+		// last items were left
+		return m.toastsLeave()
+	}
+	return m.tr.running() || m.toastsLeave() || m.agentRuns() || m.elapsedSecs() >= 0 || m.working()
 }
 
 // render lays the frame out, paints it and keeps its string. It is the

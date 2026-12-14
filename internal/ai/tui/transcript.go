@@ -105,6 +105,9 @@ type entry struct {
 	// up and down say whether the rail of the item's turn joins it to the
 	// item above and goes on below it (linkRail).
 	up, down bool
+	// gap says whether a message of the user has the blank line under it:
+	// the row after it has none of its own over it (linkRail).
+	gap      bool
 	md       *mdDoc    // the parse of an agent message
 	expanded bool      // a card shows its body
 	since    time.Time // when the item was first seen running; Item.Started comes first
@@ -772,6 +775,13 @@ func (t *transcript) userElement(e *entry) *widget.Element {
 	row := widget.RowOf(st.railCol(st.theme.Glyph(ui.GlyphPrompt), st.accent, st.userGround, 0, false, e.down), text)
 	row.Style = st.userGround
 	out := widget.Col(row)
+	if e.gap {
+		// A blank line under the message keeps it apart from what the
+		// turn does; the rail goes on through it to the turn's first item.
+		gap := st.railCol("", st.comment, screen.Style{}, -1, false, e.down)
+		gap.H = widget.Fixed(1)
+		out = widget.Col(row, gap)
+	}
 	out.Pad = widget.Insets{Top: 1}
 	return out
 }
@@ -976,7 +986,13 @@ func (t *transcript) linkRail() {
 		(links[n-1].it.Turn == "" || links[n-1].it.Turn == t.turn) {
 		links[n-1].down = true
 	}
-	for _, l := range links {
+	for i, l := range links {
+		if l.e != nil && l.e.item.Type == harness.ItemUser {
+			if gap := i+1 == len(t.rows) || !t.spaced(t.rows[i+1]); gap != l.e.gap {
+				l.e.gap = gap
+				t.bump(l.e)
+			}
+		}
 		if l.fold != nil {
 			l.fold.up, l.fold.down = l.up, l.down
 		}
@@ -985,6 +1001,20 @@ func (t *transcript) linkRail() {
 			t.bump(l.e)
 		}
 	}
+}
+
+// spaced reports whether row r has a blank line of its own over it: a
+// message, a plan, a phase of a workflow, a divider and the rows of a
+// failed turn and of the end do; a card and the fold line of a turn do
+// not.
+func (t *transcript) spaced(r row) bool {
+	switch r.kind {
+	case rowFold:
+		return false
+	case rowItem:
+		return !isCard(t.items[r.i].Type)
+	}
+	return true
 }
 
 // railCol is the column of the marks of an item on the rail: two cells,
