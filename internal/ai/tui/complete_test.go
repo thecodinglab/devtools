@@ -104,7 +104,7 @@ func TestAnAtStartsCompletionAndTabInsertsTheQuotedPath(t *testing.T) {
 		t.Fatalf("asked %q, want every prefix", got)
 	}
 	s := screenText(m)
-	if !strings.Contains(s, "my notes/plan one.md") || !strings.Contains(s, ui.AI("hint-complete")) || strings.Contains(s, "README.md") {
+	if !strings.Contains(s, "my notes/plan one.md") || !m.completeShown() || strings.Contains(s, "README.md") {
 		t.Fatalf("the popup of my:\n%s", s)
 	}
 
@@ -453,7 +453,7 @@ func TestThePopupTakesNoKeysWhileTheSearchHasThem(t *testing.T) {
 		t.Fatal("ctrl+r did not open the search")
 	}
 	exec(t, m, cmd)
-	if m.menuOpen() || strings.Contains(screenText(m), ui.AI("hint-complete")) {
+	if m.menuOpen() || m.completeShown() {
 		t.Fatal("the popup opened over the search bar")
 	}
 	typeText(t, m, "README")
@@ -461,8 +461,9 @@ func TestThePopupTakesNoKeysWhileTheSearchHasThem(t *testing.T) {
 	if got := m.comp.Text(); got != "@read" || m.find == nil || m.find.field.Text() != "README" {
 		t.Fatalf("enter in the search left the composer %q", got)
 	}
-	// Back in the composer, the popup of its mention is there again.
-	press(t, m, keyEsc)
+	// Back in the composer (i from the transcript, where enter put the
+	// cursor on the match), the popup of its mention is there again.
+	pressKeys(t, m, "i")
 	if m.find != nil || !m.menuOpen() {
 		t.Fatalf("after the search: search %v, popup %v", m.find != nil, m.menuOpen())
 	}

@@ -1,15 +1,8 @@
 size 120x40 cursor 0,0 hidden
 |
  › Why does the parser fail on tabs?|
- ▾ ✓ Run go test ./internal/parser                                                                                 0.8s|
-     go test ./internal/parser|
-     --- FAIL: TestParser (0.00s)|
-         parser_test.go:12: the parser saw a tab|
-|
- ● The lexer splits on spaces only, so a tab ends up inside a token.|
-|
-   Taking \t as whitespace fixes it.|
-|
+ ▸ 2 steps|
+ │|
  ● The parser test passes now.|
 |
 |
@@ -34,46 +27,45 @@ size 120x40 cursor 0,0 hidden
 |
 |
 |
- Find parser                                                   6 of 7        enter older, shift+enter newer, esc closes|
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.                                                    │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5 · high effort ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+|
+|
+|
+|
+|
+|
+|
+ Find parser                                                                                               7 of 7|
+|
+ › Write a message|
+|
+ transcript  ○ idle  Claude Code  claude-opus-5-5  high effort                ━━────── 21% context  12.3k tokens  $0.42|
 styles
-0 1 118 on #30323a
-1 1 1 #a6a8b0 on #30323a
+1 1 1 p4 on #30323a
 1 2 14 on #30323a
 1 16 6 reverse #ec8a3f
 1 22 97 on #30323a
-2 1 1 #a6a8b0
-2 3 1 p4
-2 5 3 bold #e6e7eb
-2 9 19 #a6a8b0
-2 28 6 reverse #ec8a3f
-2 115 4 #a6a8b0
-3 5 2 bold #e6e7eb
-3 24 6 reverse #ec8a3f
-4 19 6 reverse #ec8a3f
-5 9 6 reverse #ec8a3f
-5 32 6 bold reverse p4
-7 1 1 p4
-7 7 5 bold
-9 10 2 p4
-11 1 1 p4
-11 7 6 reverse #ec8a3f
+2 1 1 p8
+2 3 7 p8
+3 1 1 p8
+4 0 1 on #3a4150
+4 1 1 p4 on #3a4150
+4 2 5 on #3a4150
+4 7 6 bold on #3a4150
+4 13 107 on #3a4150
 35 1 4 bold p4
-35 63 6 #a6a8b0
-35 77 42 #a6a8b0
-36 0 120 #a6a8b0
-37 0 1 #a6a8b0
-37 2 1 p4
-37 4 63 #a6a8b0
-37 119 1 #a6a8b0
-38 0 120 #a6a8b0
-39 1 9 #a6a8b0
-39 10 11 bold #e6e7eb
-39 21 3 #a6a8b0
-39 39 14 #a6a8b0
-39 54 2 p4
-39 56 44 #a6a8b0
-39 100 19 p8
+35 107 6 #a6a8b0
+37 1 1 p4 on #30323a
+37 2 1 on #30323a
+37 3 15 p8 on #30323a
+37 18 101 on #30323a
+39 1 10 bold #e6e7eb
+39 11 10 p8
+39 21 11 bold #e6e7eb
+39 32 2 p8
+39 34 15 #a6a8b0
+39 49 13 p8
+39 78 2 p4
+39 80 6 p8
+39 86 12 #a6a8b0
+39 98 16 p8
+39 114 5 #a6a8b0

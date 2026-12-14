@@ -1,9 +1,9 @@
 size 120x40 cursor 0,0 hidden
 |
  › Write a parser for the config format.|
-|
+ ▸ ● writing|
+ │|
  ● Reading the format first.|
-|
 |
 |
 |
@@ -35,15 +35,30 @@ size 120x40 cursor 0,0 hidden
   ▸ steered Keep the old parser as a fallback.|
   ○ queued  Then add tests for every error the parser reports, with the line and the column of each, and a table of t…|
   ○ queued  Commit it.|
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.                                             │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ● working · Claude Code · claude-opus-5-5 · high effort         ──────── 21% context · 12.3k tokens · $0.42 · 2 queued|
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+ › Queue a message for after this turn|
+|
+ ● working 0s  writing  Claude Code  claude-opus-5-5  high effort   ━━────── 21% context  12.3k tokens  $0.42  2 queued|
 styles
+1 1 1 p4
+1 3 37 bold
+2 1 1 p8
+2 3 2 p4
+2 5 7 p8
+3 1 1 p8
 33 2 1 p4
 33 4 7 p4
-37 2 1 p4
+36 1 118 p8
+37 1 1 p4
+37 3 35 p8
 39 1 9 p4
-39 13 11 bold
-39 65 2 p4
+39 13 2 p8
+39 22 2 p8
+39 24 11 bold
+39 35 2 p8
+39 52 13 p8
+39 68 2 p4
+39 70 6 p8
+39 88 16 p8
+39 109 2 p8
 39 111 8 p3

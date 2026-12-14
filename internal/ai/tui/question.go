@@ -4,8 +4,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"devtools/internal/ai/harness"
+	"devtools/internal/screen"
 	"devtools/internal/ui"
 	"devtools/internal/widget"
 )
@@ -23,8 +25,7 @@ import (
 // once, through Conversation.Answer, with the labels of the options chosen
 // or the text typed, by question id.
 //
-// The card is at most half the screen high. Its buttons and hints always
-// fit: the text above them gives way, and the buttons of a question that
+// The card is at most half the screen high. Its buttons always fit: the text above them gives way, and the buttons of a question that
 // has more than fit scroll, keeping the highlighted one in view.
 //
 // An approval or an elicitation shows the harness's own text and exactly
@@ -44,10 +45,46 @@ type card struct {
 	other   composer            // the field for an answer of one's own
 	top     int                 // the first button shown when not all fit
 	sent    bool                // the answer is on its way: the card takes no keys
+	// until is the end of the card's guard (guard), zero when it has
+	// none.
+	until time.Time
 }
 
 func newCard(r harness.Request, h harness.Name) *card {
 	return &card{req: r, harness: h, answers: map[string][]string{}, picked: map[int]bool{}, other: composer{want: -1}}
+}
+
+// The guard of a card. A card takes the keys the moment it comes, with
+// its first button highlighted, so an enter or a space the user meant for
+// the message they were typing would answer it unseen: approve a command
+// they never read. So when the composer's text was typed (or sent) during
+// the typedWithin before the card came, enter and space do nothing on the
+// card for cardGuard after it came; the arrows, esc and the other keys
+// work as ever, and so does a click, which is aimed.
+const (
+	cardGuard   = 400 * time.Millisecond
+	typedWithin = time.Second
+)
+
+// guard starts the card's guard when it comes at now and the composer's
+// text was last typed at typed (zero when never).
+func (c *card) guard(now, typed time.Time) {
+	if !typed.IsZero() && !now.Before(typed) && now.Sub(typed) <= typedWithin {
+		c.until = now.Add(cardGuard)
+	}
+}
+
+// edited notes that the user changed or sent the composer's text now, the
+// start of a card's guard (guard). Every way the text changes or leaves
+// calls it: a key, a paste, the clipboard's text or images (ctrl+v), a
+// path the completion inserts and a row of the palette, which sends or
+// fills in a command as enter does.
+func (m *Model) edited() { m.typedAt = m.now() }
+
+// guarded reports whether the card's guard holds at now: enter and space
+// do nothing.
+func (c *card) guarded(now time.Time) bool {
+	return !c.until.IsZero() && now.Before(c.until)
 }
 
 // isQuestion reports whether the card asks questions (else it offers
@@ -210,10 +247,13 @@ func (c *card) answer(labels []string) (harness.Answer, bool) {
 	return harness.Answer{Answers: out}, true
 }
 
-// element builds the card at width w, at most maxH lines high.
+// element builds the card at width w, at most maxH lines high: a bar in
+// the warning colour down its left edge, as a card that wants the reader,
+// then its title and the body, a blank line above it to keep it
+// apart from the transcript.
 func (c *card) element(w, maxH int, st *styles) *widget.Element {
 	maxH = max(maxH, 3)
-	room := maxH - 2 // inside the border
+	room := maxH - 2 // less the blank line and the title
 	if c.sent {
 		room--
 	}
@@ -225,20 +265,37 @@ func (c *card) element(w, maxH int, st *styles) *widget.Element {
 		col, title = c.decisionBody(room, st)
 	}
 	if c.sent {
-		col.Children = append(col.Children, line(widget.Label(ui.AI("answering"), st.muted)))
+		col.Children = append(col.Children, line(widget.Label(ui.AI("answering"), st.comment)))
 	}
-	col.Key = keyCard
-	col.Border = widget.BorderRounded
-	col.BorderStyle = st.warning
-	col.Title = title
-	col.TitleStyle = st.warning
-	col.Pad = widget.PadXY(1, 0)
-	col.MaxH = maxH
-	return col
+	ts := st.warning
+	ts.Attrs |= screen.Bold
+	col.Children = append([]*widget.Element{line(widget.Label(title, ts))}, col.Children...)
+	col.W = widget.Fill(1)
+	col.Pad = widget.Insets{Left: 1, Right: 1}
+	// The card is a sheet on the raised ground where the theme has one,
+	// its edge in the warning colour: what wants the reader.
+	ground := st.codeGround
+	bar := st.theme.Glyph(ui.GlyphHere)
+	edgeStyle := st.warning
+	edgeStyle.Bg = ground.Bg
+	edge := &widget.Element{W: widget.Fixed(1), Draw: func(cv *screen.Canvas) {
+		_, h := cv.Size()
+		for y := range h {
+			cv.Set(0, y, screen.Cell{S: bar, W: 1, Style: edgeStyle})
+		}
+	}}
+	sheet := widget.RowOf(edge, col)
+	sheet.Style = ground
+	sheet.W = widget.Fill(1)
+	row := widget.RowOf(sheet)
+	row.Key = keyCard
+	row.Pad = widget.Insets{Top: 1, Left: 1, Right: 1}
+	row.MaxH = maxH
+	return row
 }
 
-// line marks a line of the card that never gives way to the text: a
-// button or a hint.
+// line marks a line of the card, or of a picker, that never gives way to
+// the text: a button or a row.
 func line(e *widget.Element) *widget.Element {
 	e.MinH = 1
 	return e
@@ -281,11 +338,11 @@ func (c *card) questionBody(w, room int, st *styles) (*widget.Element, string) {
 	if q.Multi {
 		buttons = append(buttons, c.button(c.submitIndex(), ui.GlyphEnter, ui.AI("answer"), "", st))
 	}
-	// the buttons that fit under a line of the text and over the hint;
-	// when not all do, a window of them that holds the highlighted one,
-	// and a line that says how many more there are
+	// the buttons that fit under a line of the text; when not all do, a
+	// window of them that holds the highlighted one, and a line that says
+	// how many more there are
 	hidden := 0
-	if fit := room - 2; len(buttons) > fit {
+	if fit := room - 1; len(buttons) > fit {
 		n := max(fit-1, 1)
 		c.top = max(min(c.top, c.sel, len(buttons)-n), c.sel-n+1, 0)
 		hidden = len(buttons) - n
@@ -299,14 +356,6 @@ func (c *card) questionBody(w, room int, st *styles) (*widget.Element, string) {
 	if hidden > 0 {
 		col.Children = append(col.Children, line(moreLines(hidden, st)))
 	}
-	hint := ui.AI("hint-single")
-	switch {
-	case c.onField():
-		hint = ui.AI("hint-other")
-	case q.Multi:
-		hint = ui.AI("hint-multi")
-	}
-	col.Children = append(col.Children, line(widget.Label(hint, st.muted)))
 	return col, title
 }
 
@@ -344,15 +393,15 @@ func (c *card) field(w int, st *styles) *widget.Element {
 	i := c.fieldIndex()
 	row := c.button(i, ui.GlyphPrompt, ui.AI("other"), "", st)
 	c.other.secret = c.question().Secret
-	text := c.other.element(keyField, max(w-16, 1), 1, ui.AI("other-hint"), st.ink, st.muted, st.ink, st.mode2027)
+	text := c.other.element(keyField, max(w-16, 1), 1, ui.AI("other-hint"), st.ink, st.comment, st.ink, st.mode2027)
 	text.Pad = widget.Insets{Left: 2}
 	row.Children = append(row.Children, text)
 	return row
 }
 
 // decisionBody is the body of an approval or an elicitation and its
-// title, with room lines inside the border: the text gets what the title,
-// the decisions and the hint leave.
+// title, with room lines inside the border: the text gets what the title
+// and the decisions leave.
 func (c *card) decisionBody(room int, st *styles) (*widget.Element, string) {
 	r := c.req
 	title := ui.AI("approval", string(c.harness))
@@ -360,7 +409,7 @@ func (c *card) decisionBody(room int, st *styles) (*widget.Element, string) {
 		title = ui.AI("elicitation", r.Title)
 	}
 	col := widget.Col()
-	fixed := 2 // the decisions and the hint
+	fixed := 1 // the decisions
 	if r.Kind != harness.RequestElicitation && r.Title != "" {
 		col.Children = append(col.Children, line(widget.Label(r.Title, st.strong)))
 		fixed++
@@ -380,11 +429,11 @@ func (c *card) decisionBody(room int, st *styles) (*widget.Element, string) {
 	row := widget.RowOf()
 	row.Gap = 1
 	for i, d := range r.Decisions {
-		b := widget.Label(" "+d+" ", buttonStyle(i == c.sel, st))
+		b := widget.Label(" "+ui.AIDecision(d)+" ", buttonStyle(i == c.sel, st))
 		b.Key = keyCard + keyButton + strconv.Itoa(i)
 		row.Children = append(row.Children, b)
 	}
-	col.Children = append(col.Children, line(row), line(widget.Label(ui.AI("hint-approval"), st.muted)))
+	col.Children = append(col.Children, line(row))
 	return col, title
 }
 

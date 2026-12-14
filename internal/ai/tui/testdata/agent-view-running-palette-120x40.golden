@@ -1,0 +1,57 @@
+size 120x40 cursor 0,0 hidden
+ Fix the lexer › find the callers of lex                                                                         1 of 5|
+|
+ › Find every caller of lex in internal/ and list them with their files.|
+ ▸ ● Grep internal/|
+ │|
+ ● I'll search the package for calls of lex first.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+ ● running · 14 tools · 1m 12s|
+styles
+0 14 3 p8
+0 17 23 bold
+0 113 6 p8
+2 0 3 reverse
+2 3 69 bold reverse
+2 72 48 reverse
+3 1 1 p8
+3 3 2 p4
+3 5 14 p8
+4 1 1 p8
+5 1 1 p4
+5 40 3 p4
+38 1 118 p8
+39 1 1 p4
+39 3 27 p4

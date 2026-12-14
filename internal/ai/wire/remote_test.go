@@ -361,6 +361,74 @@ func TestARemoteConversationEndsWhenItsConnectionDoes(t *testing.T) {
 	}
 }
 
+// TestARemoteTellsALostConnectionFromAnEndTheHostSaid ends a remote view in
+// each way it ends: its connection drops, the host says the conversation
+// ended (in an event, in the snapshot of a resync or in the first
+// snapshot), or the view closes it. Each leaves the snapshot ended; only
+// the drop is Lost.
+func TestARemoteTellsALostConnectionFromAnEndTheHostSaid(t *testing.T) {
+	ended := func(t *testing.T, r *Remote) {
+		t.Helper()
+		select {
+		case <-r.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("the conversation did not end")
+		}
+		if s := r.Snapshot(); s.Status != conv.Ended {
+			t.Fatalf("the final snapshot is %s", s.Status)
+		}
+	}
+	endTheHost := func(h *scriptedHost) {
+		h.mu.Lock()
+		h.st.Seq++
+		h.st.Status = conv.Ended
+		h.mu.Unlock()
+	}
+	for _, tc := range []struct {
+		name string
+		lost bool
+		end  func(h *scriptedHost, r *Remote)
+	}{
+		{"the connection drops", true, func(h *scriptedHost, r *Remote) { h.conn.Close() }},
+		{"the host says so", false, func(h *scriptedHost, r *Remote) {
+			endTheHost(h)
+			h.write(EncodeEvent(conv.Event{Seq: 1, Kind: conv.KindStatus, Status: conv.Ended}))
+		}},
+		{"a resync says so", false, func(h *scriptedHost, r *Remote) {
+			endTheHost(h)
+			h.write(EncodeEvent(conv.Event{Kind: conv.KindResync}))
+		}},
+		{"the view closes it", false, func(h *scriptedHost, r *Remote) { r.Close() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, cl := newScripted(t, nil)
+			r := open(t, cl)
+			if r.Lost() {
+				t.Fatal("a conversation that goes on is lost")
+			}
+			tc.end(h, r)
+			ended(t, r)
+			if r.Lost() != tc.lost {
+				t.Fatalf("Lost = %v, want %v", r.Lost(), tc.lost)
+			}
+			// A Close after the end changes nothing of it.
+			r.Close()
+			if r.Lost() != tc.lost {
+				t.Fatalf("after Close, Lost = %v, want %v", r.Lost(), tc.lost)
+			}
+		})
+	}
+	t.Run("the first snapshot says so", func(t *testing.T) {
+		h, cl := newScripted(t, nil)
+		endTheHost(h)
+		r := open(t, cl)
+		ended(t, r)
+		if r.Lost() {
+			t.Fatal("a conversation the host had ended is lost")
+		}
+	})
+}
+
 func TestTheErrorsOfTheHostAreTheConversationsOwn(t *testing.T) {
 	for code, want := range map[string]error{
 		CodeEnded: conv.ErrEnded, CodeNoItem: conv.ErrNoItem, CodeSameHarness: conv.ErrSameHarness,

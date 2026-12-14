@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 
 	"devtools/internal/ai/harness"
@@ -38,8 +40,9 @@ const codeMethodNotFound = -32601
 // arrives, before done gets it, so that what the response starts or ends
 // (a turn) is in step with the notifications around it; it gets the
 // result, or the error. done gets the response, wrote the error of
-// writing the request.
+// writing the request. id is the request's.
 type call struct {
+	id     int64
 	method string
 	then   func(result json.RawMessage, err error)
 	done   chan callResult // buffered
@@ -119,7 +122,7 @@ func (s *Session) startCall(method string, params any, then func(json.RawMessage
 		s.nextID--
 		return nil, err
 	}
-	c := &call{method: method, then: then, done: make(chan callResult, 1)}
+	c := &call{id: id, method: method, then: then, done: make(chan callResult, 1)}
 	s.calls[id] = c
 	c.wrote = s.enqueue(line)
 	return c, nil
@@ -160,11 +163,74 @@ func (s *Session) callWait(ctx context.Context, method string, params any, then 
 	return s.await(ctx, c)
 }
 
+// maxLate bounds Session.late: the read-only calls given up whose answers
+// may still come.
+const maxLate = 64
+
+// callRead makes a call that only reads, and changes nothing a later call
+// depends on (thread/read, thread/turns/list, fuzzyFileSearch), and waits
+// for its response. A ctx that ends first takes the call back (abandon),
+// so that a caller that asks again and again of an app-server that does
+// not answer, as an agent's view does, leaves no call nor line behind. A
+// ctx that has ended already writes nothing. The calls that run the
+// conversation go through callWait, whose ctx leaves them registered.
+func (s *Session) callRead(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	c, err := s.startCall(method, params, nil)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := s.await(ctx, c)
+	if err != nil && ctx.Err() != nil {
+		s.abandon(c)
+	}
+	return raw, err
+}
+
+// abandon takes back the read-only call c, whose caller has stopped
+// waiting: its line, when the writer has not taken it yet, leaves the
+// queue unwritten; else its id goes to late, so that its answer, should
+// it come, is dropped as a late one rather than counted as unknown. A
+// call answered meanwhile is left alone.
+func (s *Session) abandon(c *call) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.calls[c.id] != c {
+		return
+	}
+	delete(s.calls, c.id)
+	s.wmu.Lock()
+	n := len(s.wq)
+	s.wq = slices.DeleteFunc(s.wq, func(w write) bool { return w.done == c.wrote })
+	unwritten := len(s.wq) < n
+	s.wmu.Unlock()
+	if unwritten {
+		return
+	}
+	if s.late == nil {
+		s.late = map[int64]string{}
+	}
+	if len(s.late) >= maxLate {
+		delete(s.late, slices.Min(slices.Collect(maps.Keys(s.late))))
+	}
+	s.late[c.id] = c.method
+}
+
 // onResponse hands a response to its call. mu is held. A response to no
-// call of the driver's is counted as unknown.
+// call of the driver's is counted as unknown, but for the late answer of
+// a call given up (abandon), which is dropped.
 func (s *Session) onResponse(m rpcMessage, line []byte) {
 	id, err := strconv.ParseInt(string(bytes.TrimSpace(m.ID)), 10, 64)
 	c := s.calls[id]
+	if method, ok := s.late[id]; err == nil && c == nil && ok {
+		delete(s.late, id)
+		s.frames.Known("late response " + method)
+		return
+	}
 	if err != nil || c == nil {
 		s.frames.Unknown("response", line)
 		return

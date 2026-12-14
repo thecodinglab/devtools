@@ -93,6 +93,15 @@ func TestAWatcherARunningTurnOrAWaitingQuestionKeepsAHeadlessHostAlive(t *testin
 			fake.Push(harness.Event{Request: &harness.Request{ID: "q1", Kind: harness.RequestQuestion}})
 			return func() { fake.Push(harness.Event{Resolved: &harness.Resolved{ID: "q1"}}) }
 		}},
+		{"a background agent past its turn", func(t *testing.T, h *Host, fake *harness.Fake) func() {
+			agent := harness.Item{ID: "toolu_bg1", Turn: "t0", Type: harness.ItemSubagent, State: harness.ItemRunning,
+				Run: harness.AgentRun{Kind: harness.AgentTask, ID: "a77", Background: true}}
+			fake.Push(harness.Event{Item: &agent})
+			return func() {
+				agent.State = harness.ItemDone
+				fake.Push(harness.Event{Item: &agent})
+			}
+		}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -103,7 +112,7 @@ func TestAWatcherARunningTurnOrAWaitingQuestionKeepsAHeadlessHostAlive(t *testin
 			// The status or the subscription has reached the owner.
 			waitFor(t, "the keeper to reach the host", func() bool {
 				var busy bool
-				h.do(context.Background(), func() { busy = len(h.subs) > 0 || h.st.Status != conv.Idle })
+				h.do(context.Background(), func() { busy = len(h.subs) > 0 || h.st.Status != conv.Idle || len(h.bgAgents) > 0 })
 				return busy
 			})
 			h.GoHeadless()

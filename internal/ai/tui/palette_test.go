@@ -61,17 +61,26 @@ func TestASlashInAnEmptyComposerOpensThePaletteWithTheViewsAndTheHarnesssCommand
 	if m.pal == nil || m.comp.Text() != "/" {
 		t.Fatalf("a / did not open the palette (composer %q)", m.comp.Text())
 	}
-	want := []string{"harness", "model", "compact", "resume", "clear", "review", "deploy", "rea:trace"}
+	want := []string{"harness", "model", "compact", "resume", "keys", "q", "clear", "review", "deploy", "rea:trace"}
 	if got := paletteNames(m); !slices.Equal(got, want) {
 		t.Fatalf("the palette lists %q, want %q", got, want)
 	}
 	s := screenText(m)
 	for _, w := range []string{"/harness", ui.AI("palette-harness-args"), ui.AI("palette-harness"), "/resume", ui.AI("palette-resume"),
-		"/clear", "[name]", "Start a new session", "/rea:trace (MCP)", "Trace a call through the binary", ui.AI("hint-palette")} {
+		"/clear", "[name]", "Start a new session"} {
 		if !strings.Contains(s, w) {
 			t.Fatalf("the palette does not show %q:\n%s", w, s)
 		}
 	}
+	// The last row, past the rows shown, scrolls into view with up, which
+	// goes round to it.
+	press(t, m, keyUp)
+	for _, w := range []string{"/rea:trace (MCP)", "Trace a call through the binary"} {
+		if s := screenText(m); !strings.Contains(s, w) {
+			t.Fatalf("the palette does not show %q:\n%s", w, s)
+		}
+	}
+	press(t, m, keyDown)
 	if strings.Contains(s, "Set the AI model") {
 		t.Fatalf("the harness's /model is listed beside the view's:\n%s", s)
 	}
@@ -101,7 +110,7 @@ func TestASlashInAnEmptyComposerOpensThePaletteWithTheViewsAndTheHarnesssCommand
 	if m.pal != nil || m.comp.Text() != "/cl" {
 		t.Fatalf("esc left the palette %v and the composer %q", m.pal, m.comp.Text())
 	}
-	if s := screenText(m); strings.Contains(s, ui.AI("hint-palette")) {
+	if s := screenText(m); strings.Contains(s, ui.AI("palette-harness")) {
 		t.Fatalf("the palette is still drawn:\n%s", s)
 	}
 	if calls := convCalls(c, aitest.ConvSend); len(calls) != 0 {
@@ -132,10 +141,10 @@ func TestASlashInAnEmptyComposerOpensThePaletteWithTheViewsAndTheHarnesssCommand
 func TestThePaletteFiltersFuzzilyAndEnterRunsACommandWithoutArguments(t *testing.T) {
 	entries := paletteEntries(paletteCommands)
 	for q, want := range map[string][]string{
-		"":    {"harness", "model", "compact", "resume", "clear", "review", "deploy", "rea:trace"},
+		"":    {"harness", "model", "compact", "resume", "keys", "q", "clear", "review", "deploy", "rea:trace"},
 		"re":  {"resume", "review", "rea:trace", "harness"},
 		"RVW": {"review"},
-		"es":  {"resume", "harness"},
+		"es":  {"resume", "harness", "keys"},
 		"mdl": {"model"},
 		"cpt": {"compact"},
 		"zzz": nil,
@@ -150,12 +159,12 @@ func TestThePaletteFiltersFuzzilyAndEnterRunsACommandWithoutArguments(t *testing
 	}
 
 	c, m := paletteModel(t, harness.Claude, paletteCommands)
-	// up, down, tab and shift+tab move round the ends.
+	// up and down move round the ends; tab and shift+tab do not move.
 	typeText(t, m, "/")
 	for _, step := range []struct {
 		k   tea.KeyPressMsg
 		sel int
-	}{{keyDown, 1}, {keyTab, 2}, {keyShiftTab, 1}, {keyUp, 0}, {keyUp, 7}, {keyDown, 0}} {
+	}{{keyDown, 1}, {keyDown, 2}, {keyUp, 1}, {keyUp, 0}, {keyUp, 9}, {keyDown, 0}} {
 		press(t, m, step.k)
 		if m.pal == nil || m.pal.sel != step.sel {
 			t.Fatalf("after %s the highlight is on %+v, want %d", step.k, m.pal, step.sel)
@@ -172,6 +181,39 @@ func TestThePaletteFiltersFuzzilyAndEnterRunsACommandWithoutArguments(t *testing
 	if got := sentTexts(c); !slices.Equal(got, []string{"/review"}) || m.pal != nil || !m.comp.Empty() {
 		t.Fatalf("enter on /review sent %q, the palette %v, the composer %q", got, m.pal, m.comp.Text())
 	}
+
+	// tab completes the highlighted command and runs nothing; the palette
+	// stays open on it, for enter to run it.
+	typeText(t, m, "/re")
+	press(t, m, keyDown)
+	press(t, m, keyTab)
+	if m.comp.Text() != "/review" || m.pal == nil || m.pal.sel != 0 || paletteNames(m)[0] != "review" || len(sentTexts(c)) != 1 {
+		t.Fatalf("tab on review left the composer %q, the palette %+v on %q, sent %q", m.comp.Text(), m.pal, paletteNames(m), sentTexts(c))
+	}
+	press(t, m, keyTab)
+	press(t, m, keyShiftTab)
+	if m.comp.Text() != "/review" || m.pal == nil || m.pal.sel != 0 {
+		t.Fatalf("tab again left the composer %q, the palette %+v", m.comp.Text(), m.pal)
+	}
+	// Tab on a command spelled out puts the cursor after it.
+	m.comp.Reset()
+	m.pal = nil
+	typeText(t, m, "/review")
+	press(t, m, keyLeft)
+	press(t, m, keyTab)
+	if m.comp.Text() != "/review" || m.comp.cur != len("/review") {
+		t.Fatalf("tab on /review left the composer %q with the cursor at %d", m.comp.Text(), m.comp.cur)
+	}
+	m.comp.Reset()
+	m.pal = nil
+	// A command that needs an argument completes with the space for it,
+	// which closes the palette.
+	typeText(t, m, "/dep")
+	press(t, m, keyTab)
+	if m.comp.Text() != "/deploy " || m.pal != nil || len(sentTexts(c)) != 1 {
+		t.Fatalf("tab on /dep left the composer %q, the palette %v, sent %q", m.comp.Text(), m.pal, sentTexts(c))
+	}
+	m.comp.Reset()
 
 	// deploy needs one: enter inserts it with a space, and sends nothing.
 	typeText(t, m, "/depl")
@@ -251,7 +293,7 @@ func TestAPaletteCommandRunsAsIfTyped(t *testing.T) {
 func TestCodexListsOnlyTheViewsCommands(t *testing.T) {
 	_, m := paletteModel(t, harness.Codex, nil)
 	typeText(t, m, "/")
-	if got, want := paletteNames(m), []string{"harness", "model", "compact", "resume"}; !slices.Equal(got, want) {
+	if got, want := paletteNames(m), []string{"harness", "model", "compact", "resume", "keys", "q"}; !slices.Equal(got, want) {
 		t.Fatalf("the palette of Codex lists %q, want %q", got, want)
 	}
 	// A switch to Codex leaves the commands of Claude Code behind.
@@ -259,7 +301,7 @@ func TestCodexListsOnlyTheViewsCommands(t *testing.T) {
 	c.Push(conv.Event{Kind: conv.KindSegment, Segment: &conv.Segment{Harness: harness.Codex, Model: "gpt-6-sol", AtItem: 0}})
 	feed(m)
 	typeText(t, m, "/")
-	if got := paletteNames(m); len(got) != 4 {
+	if got := paletteNames(m); len(got) != 6 {
 		t.Fatalf("after a switch to Codex the palette lists %q", got)
 	}
 }
@@ -302,6 +344,8 @@ func TestThePaletteAndThePopupDoNotTakeKeysFromAnOpenQuestionCard(t *testing.T) 
 
 	// The popup is open when the question comes: it closes too.
 	c2, m2 := paletteModel(t, harness.Claude, nil)
+	clk := newClock()
+	m2.now = clk.now
 	c2.SetComplete(func(prefix string) []string { return []string{"notes.md", "docs/"} })
 	typeText(t, m2, "see @no")
 	if !m2.compl.visible() {
@@ -309,10 +353,17 @@ func TestThePaletteAndThePopupDoNotTakeKeysFromAnOpenQuestionCard(t *testing.T) 
 	}
 	questionWithField(c2)
 	feed(m2)
-	if m2.menuOpen() || strings.Contains(screenText(m2), ui.AI("hint-complete")) {
+	if m2.menuOpen() || m2.completeShown() {
 		t.Fatal("the popup stayed open over the card")
 	}
 	press(t, m2, tea.KeyPressMsg{Code: tea.KeyTab})
+	// The card came while the user typed: enter answers it only after its
+	// guard (card.guard).
+	press(t, m2, keyEnter)
+	if a := convCalls(c2, aitest.ConvAnswer); len(a) != 0 {
+		t.Fatalf("enter answered the card that came while the user typed: %+v", a)
+	}
+	clk.advance(cardGuard)
 	press(t, m2, keyEnter)
 	if m2.comp.Text() != "see @no" {
 		t.Fatalf("a key on the card reached the composer: %q", m2.comp.Text())
@@ -371,5 +422,14 @@ func TestAScrolledPaletteSurvivesTheHarnessDroppingEveryMatch(t *testing.T) {
 	press(t, m, keyEnter)
 	if got := sentTexts(c); !slices.Equal(got, []string{"/zz-02"}) {
 		t.Fatalf("enter sent %q", got)
+	}
+}
+
+func TestAFullNameAsTypedRanksFirst(t *testing.T) {
+	entries := []paletteEntry{{name: "q"}, {name: "Q"}, {name: "quit"}}
+	for q, want := range map[string]string{"q": "q", "Q": "Q", "qu": "quit"} {
+		if got := filterPalette(entries, q); len(got) == 0 || got[0].name != want {
+			t.Errorf("%q ranks %v first, want %q", q, got, want)
+		}
 	}
 }

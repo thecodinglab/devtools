@@ -557,7 +557,9 @@ func (s *Sub) Len() int {
 // Fit returns it cut so that its JSON encoding takes at most limit bytes,
 // and whether anything was cut. It cuts the longest text field first
 // (the text, the output, the input or result of a tool, an error, a
-// command, a query, a diff or the path of an image), at a UTF-8 boundary,
+// command, a query, a diff, the path of an image, or the name, id, model
+// or last step of a subagent: Item.Agent and Item.Run, which the harness
+// fills from what the agent's call said), at a UTF-8 boundary,
 // and repeats until the item fits or every such field is empty. The steps
 // of a plan are cut before those fields when they take more than both the
 // room the fields leave and half of limit, and after them when the item
@@ -582,7 +584,8 @@ func Fit(it harness.Item, limit int) (harness.Item, bool) {
 		}
 	}
 	for n > limit {
-		fields := []*string{&it.Text, &it.Output, &it.Input, &it.Result, &it.Err, &it.Command, &it.Query}
+		fields := []*string{&it.Text, &it.Output, &it.Input, &it.Result, &it.Err, &it.Command, &it.Query,
+			&it.Agent, &it.Run.ID, &it.Run.Model, &it.Run.Last}
 		for i := range it.Files {
 			fields = append(fields, &it.Files[i].Diff)
 		}

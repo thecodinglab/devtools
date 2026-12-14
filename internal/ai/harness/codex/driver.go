@@ -32,6 +32,12 @@
 //   - A Session is a harness.Reviewer: Review starts review/start on the
 //     session's thread, and the review's findings end its turn as the
 //     final agent message.
+//   - The sub-agents the model spawns run as child threads. The
+//     conversation is the session's own thread only: a child's
+//     notifications never reach its turns, and its collab calls are
+//     subagent items that name the child; a child's transcript is read on
+//     demand (Session.AgentTranscript), a child's requests are shown as the
+//     session's (agents.go).
 package codex
 
 import (

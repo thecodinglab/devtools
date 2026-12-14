@@ -1,7 +1,7 @@
 size 120x40 cursor 0,0 hidden
 |
  › Why does the parser test fail?|
-|
+ │|
  ● The test feeds a tab where the lexer expects spaces.|
 |
 |
@@ -27,53 +27,53 @@ size 120x40 cursor 0,0 hidden
 |
 |
 |
-                  ╭──────────────────────────────────────────────────────────────────────╮|
-                  │  internal/ai/tui/complete.go                                         │|
-                  │▌ internal/ai/tui/complete_test.go                                    │|
-                  │  internal/ai/harness/claude/testda…ext-interrupt-tools.events.golden │|
-                  │  internal/ai/conv/                                                   │|
-                  │  internal/ai/tui/testdata/my notes/palette and completion.md         │|
-                  │  tab or enter inserts, esc closes                                    │|
-                  ╰──────────────────────────────────────────────────────────────────────╯|
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Compare it with @int                                                                                               │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5 · high effort ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+|
+                 ╭──────────────────────────────────────────────────────────────────────╮|
+                 │  internal/ai/tui/complete.go                                         │|
+                 │▌ internal/ai/tui/complete_test.go                                    │|
+                 │  internal/ai/harness/claude/testda…ext-interrupt-tools.events.golden │|
+                 │  internal/ai/conv/                                                   │|
+                 │  internal/ai/tui/testdata/my notes/palette and completion.md         │|
+                 ╰──────────────────────────────────────────────────────────────────────╯|
+|
+ › Compare it with @int|
+|
+ insert  ○ idle  Claude Code  claude-opus-5-5  high effort                    ━━────── 21% context  12.3k tokens  $0.42|
 styles
-0 1 118 on #30323a
-1 1 1 #a6a8b0 on #30323a
+1 1 1 p4 on #30323a
 1 2 117 on #30323a
+2 1 1 p8
 3 1 1 p4
-28 18 72 #a6a8b0
-29 18 1 #a6a8b0
-29 19 1 p4
-29 89 1 #a6a8b0
-30 18 1 #a6a8b0
-30 19 1 p4
-30 21 32 bold #e6e7eb
-30 89 1 #a6a8b0
-31 18 1 #a6a8b0
-31 19 1 p4
-31 89 1 #a6a8b0
-32 18 1 #a6a8b0
-32 19 1 p4
-32 89 1 #a6a8b0
-33 18 1 #a6a8b0
-33 19 1 p4
-33 89 1 #a6a8b0
-34 18 1 #a6a8b0
-34 21 32 #a6a8b0
-34 89 1 #a6a8b0
-35 18 72 #a6a8b0
-36 0 120 #a6a8b0
-37 0 1 #a6a8b0
-37 2 1 p4
-37 119 1 #a6a8b0
-38 0 120 #a6a8b0
-39 1 9 #a6a8b0
-39 10 11 bold #e6e7eb
-39 21 3 #a6a8b0
-39 39 14 #a6a8b0
-39 54 2 p4
-39 56 44 #a6a8b0
-39 100 19 p8
+29 17 72 p8
+30 17 1 p8
+30 18 1 p4
+30 88 1 p8
+31 17 1 p8
+31 18 1 p4 on #30323a
+31 19 1 on #30323a
+31 20 32 bold #e6e7eb on #30323a
+31 52 36 on #30323a
+31 88 1 p8
+32 17 1 p8
+32 18 1 p4
+32 88 1 p8
+33 17 1 p8
+33 18 1 p4
+33 88 1 p8
+34 17 1 p8
+34 18 1 p4
+34 88 1 p8
+35 17 72 p8
+37 1 1 p4 on #30323a
+37 2 117 on #30323a
+39 1 6 #a6a8b0
+39 7 10 p8
+39 17 11 bold #e6e7eb
+39 28 2 p8
+39 30 15 #a6a8b0
+39 45 13 p8
+39 78 2 p4
+39 80 6 p8
+39 86 12 #a6a8b0
+39 98 16 p8
+39 114 5 #a6a8b0

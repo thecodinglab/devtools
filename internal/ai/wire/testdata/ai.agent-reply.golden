@@ -1,0 +1,25 @@
+{
+  "t": "ok",
+  "id": 21,
+  "doc": {
+    "title": "Find where the parser is",
+    "state": "done",
+    "items": [
+      {
+        "id": "c4",
+        "type": "command",
+        "state": "done",
+        "command": "rg -l parse",
+        "output": "parse/parse.go\n"
+      },
+      {
+        "id": "m5",
+        "type": "agent",
+        "state": "done",
+        "text": "It is in parse/parse.go.",
+        "phase": "final"
+      }
+    ],
+    "omitted": 3
+  }
+}

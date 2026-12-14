@@ -1,8 +1,7 @@
 size 160x48 cursor 0,0 hidden
 |
  › Let Parse take options.|
- ▾ ✓ Edit internal/config/parse.go|
-     internal/config/parse.go|
+ ✓ Edit   internal/config/parse.go ▾|
      ── @@ -8,7 +8,11 @@ import ( ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
       8   // Parse reads a config from src.                                      │ 8   // Parse reads a config from src.|
       9 - func Parse(src string) (*Config, error) {                              │ 9 + func Parse(src string, opts Options) (*Config, error) {|
@@ -43,106 +42,116 @@ size 160x48 cursor 0,0 hidden
 |
 |
 |
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.                                                                                            │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5 · high effort                                         ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+|
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+ › Write a message|
+|
+ insert  ○ idle  Claude Code  claude-opus-5-5  high effort                                       ━━────── 21% context  12.3k tokens  $0.42  devtools/feature-ai|
 styles
-2 3 1 p4
-2 5 4 bold
-3 5 24 bold
-4 5 153 p8
+1 1 1 p4
+1 3 23 bold
+2 1 1 p4
+2 3 4 bold
+2 35 1 p8
+3 5 153 p8
+4 5 3 p8
+4 10 33 p8
+4 81 4 p8
+4 87 33 p8
 5 5 3 p8
-5 10 33 p8
+5 8 2 p1
+5 10 4 p4
+5 15 5 bold
+5 25 6 italic p4
+5 35 6 italic p4
+5 43 5 italic p4
 5 81 4 p8
-5 87 33 p8
+5 85 6 p4
+5 92 5 bold
+5 102 6 italic p4
+5 108 7 reverse
+5 115 7 italic reverse
+5 126 6 italic p4
+5 134 5 italic p4
 6 5 3 p8
 6 8 2 p1
-6 10 4 p4
-6 15 5 bold
-6 25 6 italic p4
-6 35 6 italic p4
-6 43 5 italic p4
+6 14 2 p4
+6 24 2 bold
 6 81 4 p8
-6 85 6 p4
-6 92 5 bold
-6 102 6 italic p4
-6 108 7 reverse
-6 115 7 italic reverse
-6 126 6 italic p4
-6 134 5 italic p4
+6 85 2 p4
+6 91 2 p4
+6 94 8 reverse
+6 102 9 bold reverse
+6 111 1 reverse
+6 115 1 reverse
+6 120 2 bold
 7 5 3 p8
-7 8 2 p1
-7 14 2 p4
-7 24 2 bold
+7 18 6 p4
+7 25 3 p3
 7 81 4 p8
-7 85 2 p4
-7 91 2 p4
-7 94 8 reverse
-7 102 9 bold reverse
-7 111 1 reverse
-7 115 1 reverse
-7 120 2 bold
+7 95 6 p4
+7 102 3 p3
 8 5 3 p8
-8 18 6 p4
-8 25 3 p3
 8 81 4 p8
-8 95 6 p4
-8 102 3 p3
 9 5 3 p8
+9 8 2 p1
+9 14 6 reverse
+9 21 5 bold
+9 32 1 reverse
 9 81 4 p8
-10 5 3 p8
-10 8 2 p1
-10 14 6 reverse
-10 21 5 bold
-10 32 1 reverse
+9 85 2 p4
+9 91 12 reverse
+9 103 5 bold
+9 114 10 reverse
 10 81 4 p8
 10 85 2 p4
-10 91 12 reverse
-10 103 5 bold
-10 114 10 reverse
+10 91 2 p4
+10 101 3 p3
 11 81 4 p8
 11 85 2 p4
-11 91 2 p4
-11 101 3 p3
+11 95 6 p4
+11 102 3 p3
+11 111 6 bold
+11 118 11 bold
 12 81 4 p8
 12 85 2 p4
-12 95 6 p4
-12 102 3 p3
-12 111 6 bold
-12 118 11 bold
 13 81 4 p8
 13 85 2 p4
+13 91 6 p4
+13 103 3 p3
+14 5 3 p8
 14 81 4 p8
-14 85 2 p4
-14 91 6 p4
-14 103 3 p3
-15 5 3 p8
-15 81 4 p8
-16 5 153 p8
+15 5 153 p8
+16 5 3 p8
+16 14 3 p4
+16 29 5 p4
+16 81 4 p8
+16 91 3 p4
+16 106 5 p4
 17 5 3 p8
-17 14 3 p4
-17 29 5 p4
-17 81 4 p8
-17 91 3 p4
-17 106 5 p4
+17 8 2 p1
+17 18 19 p8
+17 81 1 p8
 18 5 3 p8
-18 8 2 p1
-18 18 19 p8
-18 81 1 p8
+18 18 2 p4
+18 29 2 bold
+18 81 4 p8
+18 95 2 p4
+18 106 2 bold
 19 5 3 p8
-19 18 2 p4
-19 29 2 bold
+19 22 8 p4
 19 81 4 p8
-19 95 2 p4
-19 106 2 bold
+19 99 8 p4
 20 5 3 p8
-20 22 8 p4
 20 81 4 p8
-20 99 8 p4
-21 5 3 p8
-21 81 4 p8
-45 2 1 p4
-47 10 11 bold
-47 94 2 p4
-47 140 19 p8
+44 1 158 p8
+45 1 1 p4
+45 3 15 p8
+47 7 10 p8
+47 17 11 bold
+47 28 2 p8
+47 45 13 p8
+47 97 2 p4
+47 99 6 p8
+47 117 16 p8
+47 138 21 p8

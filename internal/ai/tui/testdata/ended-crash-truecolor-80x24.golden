@@ -1,0 +1,48 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Refactor the lexer.|
+ ▸ 1 step|
+ │|
+ ● Starting with the token types.|
+|
+ ── Claude Code exited unexpectedly: exit status 2 ────────────────────────────|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+ › The conversation has ended.|
+|
+ ○ ended  Claude Code  claude-opus-5-5              ━━────── 21% context  $0.42|
+styles
+1 1 1 p4 on #30323a
+1 2 77 on #30323a
+2 1 1 p8
+2 3 6 p8
+3 1 1 p8
+4 1 1 p4
+6 1 2 p8
+6 3 48 p1
+6 51 28 p8
+21 1 1 p8 on #30323a
+21 2 1 on #30323a
+21 3 27 p8 on #30323a
+21 30 49 on #30323a
+23 1 9 p8
+23 10 11 bold #e6e7eb
+23 21 2 p8
+23 23 15 #a6a8b0
+23 52 2 p4
+23 54 6 p8
+23 60 12 #a6a8b0
+23 72 2 p8
+23 74 5 #a6a8b0

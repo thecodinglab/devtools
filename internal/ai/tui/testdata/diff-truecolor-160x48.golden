@@ -1,8 +1,7 @@
 size 160x48 cursor 0,0 hidden
 |
  › Let Parse take options.|
- ▾ ✓ Edit internal/config/parse.go|
-     internal/config/parse.go|
+ ✓ Edit   internal/config/parse.go ▾|
      ── @@ -8,7 +8,11 @@ import ( ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
       8   // Parse reads a config from src.                                      │ 8   // Parse reads a config from src.|
       9 - func Parse(src string) (*Config, error) {                              │ 9 + func Parse(src string, opts Options) (*Config, error) {|
@@ -43,166 +42,167 @@ size 160x48 cursor 0,0 hidden
 |
 |
 |
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.                                                                                            │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5 · high effort                                         ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+|
+|
+ › Write a message|
+|
+ insert  ○ idle  Claude Code  claude-opus-5-5  high effort                                       ━━────── 21% context  12.3k tokens  $0.42  devtools/feature-ai|
 styles
-0 1 158 on #30323a
-1 1 1 #a6a8b0 on #30323a
+1 1 1 p4 on #30323a
 1 2 157 on #30323a
-2 1 1 #a6a8b0
-2 3 1 p4
-2 5 4 bold #e6e7eb
-2 10 24 #a6a8b0
-3 5 24 bold #e6e7eb
-4 5 153 p8
-5 5 3 p8
-5 10 33 p8
-5 81 4 p8
-5 87 33 p8
+2 1 1 p4
+2 3 4 bold #e6e7eb
+2 35 1 p8
+3 5 153 p8
+4 5 3 p8
+4 10 33 p8
+4 81 4 p8
+4 87 33 p8
+5 5 3 #a6a8b0 on #3a2226
+5 8 2 bold on #3a2226
+5 10 4 p4 on #3a2226
+5 14 1 on #3a2226
+5 15 5 bold #e6e7eb on #3a2226
+5 20 5 on #3a2226
+5 25 6 italic p4 on #3a2226
+5 31 4 on #3a2226
+5 35 6 italic p4 on #3a2226
+5 41 2 on #3a2226
+5 43 5 italic p4 on #3a2226
+5 48 33 on #3a2226
+5 81 1 p8
+5 82 3 #a6a8b0 on #1c2e22
+5 85 6 p4 on #1c2e22
+5 91 1 on #1c2e22
+5 92 5 bold #e6e7eb on #1c2e22
+5 97 5 on #1c2e22
+5 102 6 italic p4 on #1c2e22
+5 108 7 on #214029
+5 115 7 italic p4 on #214029
+5 122 4 on #1c2e22
+5 126 6 italic p4 on #1c2e22
+5 132 2 on #1c2e22
+5 134 5 italic p4 on #1c2e22
+5 139 19 on #1c2e22
 6 5 3 #a6a8b0 on #3a2226
 6 8 2 bold on #3a2226
-6 10 4 p4 on #3a2226
-6 14 1 on #3a2226
-6 15 5 bold #e6e7eb on #3a2226
-6 20 5 on #3a2226
-6 25 6 italic p4 on #3a2226
-6 31 4 on #3a2226
-6 35 6 italic p4 on #3a2226
-6 41 2 on #3a2226
-6 43 5 italic p4 on #3a2226
-6 48 33 on #3a2226
+6 10 4 on #3a2226
+6 14 2 p4 on #3a2226
+6 16 8 on #3a2226
+6 24 2 bold #e6e7eb on #3a2226
+6 26 55 on #3a2226
 6 81 1 p8
 6 82 3 #a6a8b0 on #1c2e22
-6 85 6 p4 on #1c2e22
-6 91 1 on #1c2e22
-6 92 5 bold #e6e7eb on #1c2e22
-6 97 5 on #1c2e22
-6 102 6 italic p4 on #1c2e22
-6 108 7 on #214029
-6 115 7 italic p4 on #214029
-6 122 4 on #1c2e22
-6 126 6 italic p4 on #1c2e22
-6 132 2 on #1c2e22
-6 134 5 italic p4 on #1c2e22
-6 139 19 on #1c2e22
-7 5 3 #a6a8b0 on #3a2226
-7 8 2 bold on #3a2226
-7 10 4 on #3a2226
-7 14 2 p4 on #3a2226
-7 16 8 on #3a2226
-7 24 2 bold #e6e7eb on #3a2226
-7 26 55 on #3a2226
-7 81 1 p8
-7 82 3 #a6a8b0 on #1c2e22
-7 85 2 p4 on #1c2e22
-7 87 4 on #1c2e22
-7 91 2 p4 on #1c2e22
-7 93 1 on #1c2e22
-7 94 8 on #214029
-7 102 9 bold #e6e7eb on #214029
-7 111 1 on #214029
-7 112 3 on #1c2e22
-7 115 1 on #214029
-7 116 4 on #1c2e22
-7 120 2 bold #e6e7eb on #1c2e22
-7 122 36 on #1c2e22
+6 85 2 p4 on #1c2e22
+6 87 4 on #1c2e22
+6 91 2 p4 on #1c2e22
+6 93 1 on #1c2e22
+6 94 8 on #214029
+6 102 9 bold #e6e7eb on #214029
+6 111 1 on #214029
+6 112 3 on #1c2e22
+6 115 1 on #214029
+6 116 4 on #1c2e22
+6 120 2 bold #e6e7eb on #1c2e22
+6 122 36 on #1c2e22
+7 5 3 p8
+7 18 6 p4
+7 25 3 #ec8a3f
+7 81 4 p8
+7 95 6 p4
+7 102 3 #ec8a3f
 8 5 3 p8
-8 18 6 p4
-8 25 3 #ec8a3f
 8 81 4 p8
-8 95 6 p4
-8 102 3 #ec8a3f
-9 5 3 p8
-9 81 4 p8
-10 5 3 #a6a8b0 on #3a2226
-10 8 2 bold on #3a2226
-10 10 4 on #3a2226
-10 14 6 p4 on #642830
-10 20 1 on #3a2226
-10 21 5 bold #e6e7eb on #3a2226
-10 26 6 on #3a2226
-10 32 1 bold #ec8a3f on #642830
-10 33 48 on #3a2226
+9 5 3 #a6a8b0 on #3a2226
+9 8 2 bold on #3a2226
+9 10 4 on #3a2226
+9 14 6 p4 on #642830
+9 20 1 on #3a2226
+9 21 5 bold #e6e7eb on #3a2226
+9 26 6 on #3a2226
+9 32 1 bold #ec8a3f on #642830
+9 33 48 on #3a2226
+9 81 1 p8
+9 82 3 #a6a8b0 on #1c2e22
+9 85 2 p4 on #1c2e22
+9 87 4 on #1c2e22
+9 91 12 on #214029
+9 103 5 bold #e6e7eb on #1c2e22
+9 108 6 on #1c2e22
+9 114 10 on #214029
+9 124 34 on #1c2e22
 10 81 1 p8
 10 82 3 #a6a8b0 on #1c2e22
 10 85 2 p4 on #1c2e22
 10 87 4 on #1c2e22
-10 91 12 on #214029
-10 103 5 bold #e6e7eb on #1c2e22
-10 108 6 on #1c2e22
-10 114 10 on #214029
-10 124 34 on #1c2e22
+10 91 2 p4 on #1c2e22
+10 93 8 on #1c2e22
+10 101 3 bold #ec8a3f on #1c2e22
+10 104 54 on #1c2e22
 11 81 1 p8
 11 82 3 #a6a8b0 on #1c2e22
 11 85 2 p4 on #1c2e22
-11 87 4 on #1c2e22
-11 91 2 p4 on #1c2e22
-11 93 8 on #1c2e22
-11 101 3 bold #ec8a3f on #1c2e22
-11 104 54 on #1c2e22
+11 87 8 on #1c2e22
+11 95 6 p4 on #1c2e22
+11 101 1 on #1c2e22
+11 102 3 bold #ec8a3f on #1c2e22
+11 105 6 on #1c2e22
+11 111 6 bold #e6e7eb on #1c2e22
+11 117 1 on #1c2e22
+11 118 11 bold #e6e7eb on #1c2e22
+11 129 29 on #1c2e22
 12 81 1 p8
 12 82 3 #a6a8b0 on #1c2e22
 12 85 2 p4 on #1c2e22
-12 87 8 on #1c2e22
-12 95 6 p4 on #1c2e22
-12 101 1 on #1c2e22
-12 102 3 bold #ec8a3f on #1c2e22
-12 105 6 on #1c2e22
-12 111 6 bold #e6e7eb on #1c2e22
-12 117 1 on #1c2e22
-12 118 11 bold #e6e7eb on #1c2e22
-12 129 29 on #1c2e22
+12 87 71 on #1c2e22
 13 81 1 p8
 13 82 3 #a6a8b0 on #1c2e22
 13 85 2 p4 on #1c2e22
-13 87 71 on #1c2e22
-14 81 1 p8
-14 82 3 #a6a8b0 on #1c2e22
-14 85 2 p4 on #1c2e22
-14 87 4 on #1c2e22
-14 91 6 p4 on #1c2e22
-14 97 6 on #1c2e22
-14 103 3 bold #ec8a3f on #1c2e22
-14 106 52 on #1c2e22
-15 5 3 p8
-15 81 4 p8
-16 5 153 p8
-17 5 3 p8
-17 14 3 p4
-17 29 5 p4
-17 81 4 p8
-17 91 3 p4
-17 106 5 p4
-18 5 3 #a6a8b0 on #3a2226
-18 8 2 bold on #3a2226
-18 10 8 on #3a2226
-18 18 19 #a6a8b0 on #3a2226
-18 37 44 on #3a2226
-18 81 1 p8
+13 87 4 on #1c2e22
+13 91 6 p4 on #1c2e22
+13 97 6 on #1c2e22
+13 103 3 bold #ec8a3f on #1c2e22
+13 106 52 on #1c2e22
+14 5 3 p8
+14 81 4 p8
+15 5 153 p8
+16 5 3 p8
+16 14 3 p4
+16 29 5 p4
+16 81 4 p8
+16 91 3 p4
+16 106 5 p4
+17 5 3 #a6a8b0 on #3a2226
+17 8 2 bold on #3a2226
+17 10 8 on #3a2226
+17 18 19 #a6a8b0 on #3a2226
+17 37 44 on #3a2226
+17 81 1 p8
+18 5 3 p8
+18 18 2 p4
+18 29 2 bold #e6e7eb
+18 81 4 p8
+18 95 2 p4
+18 106 2 bold #e6e7eb
 19 5 3 p8
-19 18 2 p4
-19 29 2 bold #e6e7eb
+19 22 8 p4
 19 81 4 p8
-19 95 2 p4
-19 106 2 bold #e6e7eb
+19 99 8 p4
 20 5 3 p8
-20 22 8 p4
 20 81 4 p8
-20 99 8 p4
-21 5 3 p8
-21 81 4 p8
-44 0 160 #a6a8b0
-45 0 1 #a6a8b0
-45 2 1 p4
-45 4 63 #a6a8b0
-45 159 1 #a6a8b0
-46 0 160 #a6a8b0
-47 1 9 #a6a8b0
-47 10 11 bold #e6e7eb
-47 21 3 #a6a8b0
-47 39 14 #a6a8b0
-47 94 2 p4
-47 96 44 #a6a8b0
-47 140 19 p8
+45 1 1 p4 on #30323a
+45 2 1 on #30323a
+45 3 15 p8 on #30323a
+45 18 141 on #30323a
+47 1 6 #a6a8b0
+47 7 10 p8
+47 17 11 bold #e6e7eb
+47 28 2 p8
+47 30 15 #a6a8b0
+47 45 13 p8
+47 97 2 p4
+47 99 6 p8
+47 105 12 #a6a8b0
+47 117 16 p8
+47 133 5 #a6a8b0
+47 138 21 p8

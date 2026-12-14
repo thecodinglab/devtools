@@ -1,0 +1,64 @@
+size 120x40 cursor 0,0 hidden
+|
+ › Fix the failing test.|
+ │|
+ ● Reading the test first.|
+ │|
+ ✗ The turn failed: the API refused the request: overloaded|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+ › Write a message|
+|
+ insert  ○ idle  Claude Code  claude-opus-5-5  high effort                    ━━────── 21% context  12.3k tokens  $0.42|
+styles
+1 1 1 p4 on #30323a
+1 2 117 on #30323a
+2 1 1 p8
+3 1 1 p4
+4 1 1 p8
+5 1 1 p1
+5 3 56 p1
+37 1 1 p4 on #30323a
+37 2 1 on #30323a
+37 3 15 p8 on #30323a
+37 18 101 on #30323a
+39 1 6 #a6a8b0
+39 7 10 p8
+39 17 11 bold #e6e7eb
+39 28 2 p8
+39 30 15 #a6a8b0
+39 45 13 p8
+39 78 2 p4
+39 80 6 p8
+39 86 12 #a6a8b0
+39 98 16 p8
+39 114 5 #a6a8b0

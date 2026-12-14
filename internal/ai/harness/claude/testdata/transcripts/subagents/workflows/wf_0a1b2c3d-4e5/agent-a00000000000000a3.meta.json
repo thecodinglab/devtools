@@ -1,0 +1,1 @@
+{"agentType":"workflow-subagent","isBuiltIn":false,"description":"fix the comments","model":"claude-haiku-5-5","workflowPhase":"Fix","spawnDepth":1,"requestShape":"background","requestNonInteractive":true,"inWorkflowRun":true}

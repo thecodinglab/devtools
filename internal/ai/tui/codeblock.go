@@ -18,16 +18,23 @@ import (
 // their indentation kept.
 
 // codeElement is a fenced code block: its language in the comment colour
-// above the code, the code on the raised ground where the theme has one,
-// one cell in from each side.
+// over the code. Where the theme has the raised ground both stand on it,
+// one slab one cell in from each side; elsewhere both are indented two
+// cells, so the block stays apart from the text around it.
 func codeElement(lang, code string, spans []syntax.Span, st *styles) *widget.Element {
+	pad := widget.Insets{Left: 2}
+	if st.codeGround.Bg.Kind != 0 {
+		pad = widget.PadXY(1, 0)
+	}
 	body := widget.Text(codeSpans(code, spans, st.codeGround, st)...)
 	body.Style = st.codeGround
-	body.Pad = widget.PadXY(1, 0)
+	body.Pad = pad
 	if lang == "" {
 		return body
 	}
 	head := widget.Label(strings.Fields(lang)[0], st.comment)
+	head.Style = st.codeGround
+	head.Pad = pad
 	return widget.Col(head, body)
 }
 

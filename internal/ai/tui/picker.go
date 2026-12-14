@@ -488,16 +488,16 @@ const (
 )
 
 // rowsFit is the number of result rows the picker w wide and h high
-// shows: what the border, the query line, the footer (footer) and the
-// hint leave, at least one.
-func (p *convPicker) rowsFit(w, h int) int { return max(h-2-2-len(p.footer(max(w-4, 1), h)), 1) }
+// shows: what the border, the query line and the footer (footer) leave,
+// at least one.
+func (p *convPicker) rowsFit(w, h int) int { return max(h-2-1-len(p.footer(max(w-4, 1), h)), 1) }
 
 // element builds the picker w wide and h high.
 func (p *convPicker) element(w, h int, st *styles) *widget.Element {
 	col := widget.Col()
 	col.Key = keyResume
 	col.Border = widget.BorderRounded
-	col.BorderStyle = st.accent
+	col.BorderStyle = st.comment
 	col.Title = ui.AI("resume-title")
 	col.TitleStyle = st.strong
 	col.Pad = widget.PadXY(1, 0)
@@ -510,7 +510,7 @@ func (p *convPicker) element(w, h int, st *styles) *widget.Element {
 	rows.H = widget.Fill(1)
 	items := p.res.Items
 	foot := p.footer(inner, h)
-	fit := max(h-2-2-len(foot), 1)
+	fit := max(h-2-1-len(foot), 1)
 	first := 0
 	if len(items) > fit {
 		p.top = max(min(p.top, p.sel, len(items)-fit), p.sel-fit+1, 0)
@@ -525,7 +525,6 @@ func (p *convPicker) element(w, h int, st *styles) *widget.Element {
 	for _, f := range foot {
 		col.Children = append(col.Children, line(widget.Label(f.text, f.style(st))))
 	}
-	col.Children = append(col.Children, line(widget.Label(ui.AI("hint-resume"), st.muted)))
 	return col
 }
 
@@ -549,7 +548,7 @@ func (p *convPicker) queryLine(w int, st *styles) *widget.Element {
 		bar.Children = append(bar.Children, l)
 	}
 	bar.Pad = widget.Insets{Left: 2}
-	field := p.query.element(keyResumeQuery, max(w-2-p.barWidth(w), 1), 1, ui.AI("resume-placeholder"), st.ink, st.muted, st.ink, st.mode2027)
+	field := p.query.element(keyResumeQuery, max(w-2-p.barWidth(w), 1), 1, ui.AI("resume-placeholder"), st.ink, st.comment, st.ink, st.mode2027)
 	return line(widget.RowOf(gutter(st.theme.Glyph(ui.GlyphPrompt), st.accent), field, bar))
 }
 
@@ -622,6 +621,7 @@ func (p *convPicker) rowElement(i int, r index.Result, w int, st *styles) *widge
 	ago.Pad = widget.Insets{Left: 1}
 	kids = append(kids, ago)
 	row := widget.RowOf(kids...)
+	st.selectRow(row, on)
 	row.Key = keyResumeRow + strconv.Itoa(i)
 	return row
 }
@@ -727,9 +727,9 @@ func (p *convPicker) footer(w, h int) []footLine {
 }
 
 // maxFootLines bounds the footer of a picker h high: a third of what the
-// border, the query line and the hint leave, at least one line, so that
-// the results keep two thirds.
-func maxFootLines(h int) int { return max((h-4)/3, 1) }
+// border and the query line leave, at least one line, so that the results
+// keep two thirds.
+func maxFootLines(h int) int { return max((h-3)/3, 1) }
 
 // noticeWords is what the footer says of a notice: a source that
 // failed, was cut or was not asked, of this machine or, named, of another;

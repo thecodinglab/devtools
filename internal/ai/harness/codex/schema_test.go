@@ -85,6 +85,7 @@ var wireTypes = []wireType{
 	{threadReadResponse{}, "v2/ThreadReadResponse.json"},
 	{threadTurnsParams{}, "v2/ThreadTurnsListParams.json"},
 	{threadTurnsResponse{}, "v2/ThreadTurnsListResponse.json"},
+	{threadStartedNote{}, "v2/ThreadStartedNotification.json"},
 	{turnNote{}, "v2/TurnStartedNotification.json"},
 	{turnNote{}, "v2/TurnCompletedNotification.json"},
 	{itemNote{}, "v2/ItemStartedNotification.json"},
@@ -142,7 +143,7 @@ var (
 	}
 	serverNotifications = func() map[string]string {
 		m := map[string]string{
-			noteThreadStarted: "", noteThreadStatus: "ThreadStatusChangedNotification",
+			noteThreadStarted: "ThreadStartedNotification", noteThreadStatus: "ThreadStatusChangedNotification",
 			noteTurnStarted: "TurnStartedNotification", noteTurnCompleted: "TurnCompletedNotification",
 			noteTurnDiff: "TurnDiffUpdatedNotification", noteItemStarted: "ItemStartedNotification",
 			notePlanUpdated: "TurnPlanUpdatedNotification", noteCompacted: "ContextCompactedNotification",

@@ -28,47 +28,59 @@ import (
 // The keys of the elements the model looks up in the hit map or keeps
 // across frames. They are names, never shown.
 const (
-	keyTranscript   = "transcript"
-	keyComposer     = "composer"
-	keyComposerText = "composer/text"
-	keyStatus       = "status"
-	keyCard         = "card"
-	keyButton       = "/b/"
-	keyField        = "card/field"
-	keyHeader       = "/h"
-	keyDiff         = "/diff/" // after the item's id: the panel of a file's diff, then its index and the index of its part
-	keyOutput       = "/out"   // after the item's id: the panel of its output
-	keyOmitted      = "omitted"
-	keyToasts       = "toasts"
-	keyToastRow     = "toasts/" // and the toast's index
-	keyQueue        = "queue"
-	keyModels       = "models"
-	keyModelRow     = "models/row/" // and the row's index, then keyModelEffort and the effort's
-	keyModelEffort  = "/e/"
-	keyDivider      = "segment/" // and the item it goes before, "/", its place among the dividers there
-	keyPicker       = "picker"
-	keyPickerRow    = "picker/row/" // and the row's index
-	keyAsk          = "ask"
-	keyAskButton    = "ask/b/" // and the button's index
-	keyResume       = "resume"
-	keyResumeQuery  = "resume/query"
-	keyResumeRow    = "resume/row/"   // and the result's index
-	keyResumeScope  = "resume/scope/" // and the scope's index
-	keySidebar      = "sidebar"
-	keySideRow      = "sidebar/row/" // and the child's index
-	keyChildHeader  = "child/header"
-	keySearch       = "search"
-	keySearchField  = "search/field"
-	keyLines        = "lines"
-	keyMatch        = "/match" // after the item's id: the text holding the search's current match
-	keyPalette      = "palette"
-	keyPaletteRow   = "palette/row/" // and the row's index
-	keyComplete     = "complete"
-	keyCompleteRow  = "complete/row/" // and the path's index
+	keyTranscript    = "transcript"
+	keyComposer      = "composer"
+	keyComposerText  = "composer/text"
+	keyStatus        = "status"
+	keyCard          = "card"
+	keyButton        = "/b/"
+	keyField         = "card/field"
+	keyHeader        = "/h"
+	keyDiff          = "/diff/" // after the item's id: the panel of a file's diff, then its index and the index of its part
+	keyOutput        = "/out"   // after the item's id: the panel of its output
+	keyOmitted       = "omitted"
+	keyToasts        = "toasts"
+	keyToastRow      = "toasts/" // and the toast's index
+	keyQueue         = "queue"
+	keyModels        = "models"
+	keyModelRow      = "models/row/" // and the row's index, then keyModelEffort and the effort's
+	keyModelEffort   = "/e/"
+	keyDivider       = "segment/" // and the item it goes before, "/", its place among the dividers there
+	keyPicker        = "picker"
+	keyPickerRow     = "picker/row/" // and the row's index
+	keyAsk           = "ask"
+	keyAskButton     = "ask/b/" // and the button's index
+	keyResume        = "resume"
+	keyResumeQuery   = "resume/query"
+	keyResumeRow     = "resume/row/"   // and the result's index
+	keyResumeScope   = "resume/scope/" // and the scope's index
+	keySidebar       = "sidebar"
+	keySideRow       = "sidebar/row/" // and the child's index
+	keyChildHeader   = "child/header"
+	keyOpen          = "/open"          // after the item's id: the affordance that opens the view of its agent
+	keyPhase         = "phase/"         // and the phase's index: the row of a phase in a workflow's overview
+	keyWorkflowAgent = "agent/"         // and the agent's index: the row of a workflow's agent without an id
+	keySideAgentRow  = "sidebar/agent/" // and the agent's index among the sidebar's agents
+	keyAgents        = "agents"         // the overlay of the agents and the children on a narrow screen
+	keyAgentBar      = "agent/bar"      // the bar of an agent's view, in place of the composer
+	keySearch        = "search"
+	keySearchField   = "search/field"
+	keyLines         = "lines"
+	keyKeys          = "keys"
+	keyMatch         = "/match" // after the item's id: the text holding the search's current match
+	keyPalette       = "palette"
+	keyPaletteRow    = "palette/row/" // and the row's index
+	keyComplete      = "complete"
+	keyCompleteRow   = "complete/row/" // and the path's index
+	keyJump          = "jump/bottom"   // the pill that counts the rows below and goes to them
+	keyTurnFail      = "turn/failed/"  // and the row's number: the row of a failed turn
+	keyEnded         = "ended"         // the last row of a conversation that has ended
+	keyFold          = "turn/fold/"    // and the turn's key: the fold line of a turn
 )
 
 // tickEvery is the interval of the animation: the spinner of a running
-// card, its elapsed time, and the toasts that leave. Ticks run only while
+// card, its elapsed time, the time of the running turn in the status bar
+// (progress.go), and the toasts that leave. Ticks run only while
 // something animates.
 const tickEvery = 125 * time.Millisecond
 
@@ -158,8 +170,13 @@ func (m *Model) ensureTick() tea.Cmd {
 	return tea.Tick(tickEvery, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
-// animating reports whether anything on screen changes with time.
-func (m *Model) animating() bool { return m.tr.running() || m.toastsLeave() }
+// animating reports whether anything on screen changes with time: the
+// time of the running turn too, which the status bar counts while it
+// knows when the turn began, whether or not anything of the transcript
+// runs.
+func (m *Model) animating() bool {
+	return m.tr.running() || m.toastsLeave() || m.agentRuns() || m.elapsedSecs() >= 0
+}
 
 // render lays the frame out, paints it and keeps its string. It is the
 // only place that paints.
@@ -176,8 +193,18 @@ func (m *Model) render() {
 		m.canvas.Resize(m.w, m.h)
 	}
 	root, overlays := m.tree()
+	pill := m.newRows() > 0
 	m.p.Frame(m.canvas, root, overlays...)
 	again := m.afterFrame()
+	// The rows of a transcript that follows its bottom have been seen; one
+	// that reached the bottom in this layout no longer shows the pill.
+	if m.scroll.Following() {
+		m.seenRows = m.tr.reach()
+		if pill {
+			root, overlays = m.tree()
+			again = true
+		}
+	}
 	// A menu over the composer hangs from where the frame before put the
 	// composer; when this frame moved it (the first frame, a composer
 	// that grew), the menu is placed again.
@@ -188,27 +215,35 @@ func (m *Model) render() {
 	if again {
 		m.p.Frame(m.canvas, root, overlays...)
 	}
+	m.paintCursorRow()
 	m.cached = m.canvas.Render()
 	m.renders++
 	m.cursor = m.cursorCell()
 }
 
-// cursorCell is where the terminal's cursor goes: in the composer, or in
-// the free-text field of the card when it has the keys; nil elsewhere,
-// and while the picker or the dialog of a switch is open.
+// cursorCell is where the terminal's cursor goes: in the composer, a bar
+// in insert mode and a block in normal mode (vim.go), in the query of the
+// search while it is typed, or in the free-text field of the card when it
+// has the keys; nil elsewhere, in the transcript's line cursor, and while
+// the picker or the dialog of a switch is open.
 func (m *Model) cursorCell() *tea.Cursor {
 	key, ed := keyComposerText, &m.comp
+	shape := tea.CursorBar
 	switch {
 	case m.resume != nil:
 		return m.resume.cursorIn(m.p)
-	case m.picker != nil || m.models != nil || m.ask != nil || m.lines.on:
+	case m.picker != nil || m.models != nil || m.ask != nil || m.side.overlay:
 		return nil
-	case m.find != nil:
+	case m.find != nil && m.find.typing:
 		key, ed = keySearchField, &m.find.field
+	case m.lines.on || m.find != nil:
+		return nil
 	case m.card != nil && m.card.onField():
 		key, ed = keyField, &m.card.other
-	case m.card != nil || m.ended:
+	case m.card != nil || m.ended || m.ro != nil:
 		return nil
+	case m.vim.normal:
+		shape = tea.CursorBlock
 	}
 	r, ok := m.p.Rect(key)
 	if !ok || r.W <= 0 {
@@ -219,7 +254,7 @@ func (m *Model) cursorCell() *tea.Cursor {
 		return nil
 	}
 	c := tea.NewCursor(r.X+min(x, r.W-1), r.Y+y)
-	c.Shape = tea.CursorBar
+	c.Shape = shape
 	c.Blink = false
 	return c
 }

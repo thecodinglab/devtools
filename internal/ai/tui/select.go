@@ -7,6 +7,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"devtools/internal/ai/harness"
 	"devtools/internal/proto"
 	"devtools/internal/screen"
 	"devtools/internal/ui"
@@ -28,11 +29,20 @@ import (
 // click, which opens or closes the card, and selects nothing; a click there
 // again soon after is another such click, not a double click.
 //
-// With the keyboard: alt+up puts a line cursor in the transcript, on the
-// last row shown (lineMode). up and down, pgup and pgdown move it over the
-// rows with text; shift+up and shift+down, or v and then the arrows,
-// extend a selection from where the extension began; y or enter copies,
-// and esc leaves.
+// With the keyboard: k on the first line of the composer in normal mode,
+// or alt+up, puts a line cursor in the transcript, on the last row shown
+// (lineMode): the transcript's normal mode, whose keys are vim's
+// (lineKey). It moves over the rows with text, the fold lines of the
+// turns among them; [ and ] jump to the header of the card, or the fold
+// line, before or after it, { and } to the message of the user before or
+// after it; V or v, or shift+up and shift+down, extend a selection from
+// where the extension began; y copies. enter, l and o open or close the
+// card the cursor is on (on its header or in its body), as a click on its
+// header does, but on the card of an agent the view opens they enter that
+// agent's view (agentview.go); on a fold line, a message of the user or
+// the result of a turn they open or close the fold of its turn (fold.go);
+// on any other row they do nothing, and enter there never sends the
+// composer's text.
 //
 // A copy is what the selection covers in the items' text as the
 // transcript shows it (markdown as drawn, code without its highlighting;
@@ -58,10 +68,6 @@ const lineEnd = 1 << 20
 // move.
 const maxSkip = 4096
 
-// lineKeys are the letters the line cursor takes: y copies, v starts or
-// ends the extension of a selection. They are typed, never shown.
-var lineKeys = struct{ copy, extend string }{copy: "y", extend: "v"}
-
 // dragMsg asks for the next scroll step of a drag held past an edge.
 type dragMsg struct{}
 
@@ -70,6 +76,7 @@ type dragState struct {
 	held   bool
 	moved  bool   // the selection followed a motion: the press is no click
 	header string // the item whose card header the press was on, "" none
+	open   string // the item whose open affordance the press was on, "" none
 	last   widget.Mouse
 	edge   int       // rows past the edge at the last motion; 0 inside
 	stepAt time.Time // the last scroll step
@@ -95,6 +102,9 @@ func (m *Model) pressTranscript(ev widget.Mouse, res widget.Result) tea.Cmd {
 	if _, sel := m.p.Selection(); !sel {
 		if id, ok := strings.CutSuffix(res.Target, keyHeader); ok {
 			m.drag.header = id
+		}
+		if id, ok := strings.CutSuffix(res.Target, keyOpen); ok {
+			m.drag.open = id
 		}
 	}
 	return nil
@@ -122,11 +132,15 @@ func (m *Model) dragMouse(ev widget.Mouse) tea.Cmd {
 			m.dirty = true
 			return m.copySelection()
 		}
+		if !d.moved && d.open != "" {
+			// a click on the open affordance of an agent's card
+			m.p.ForgetClicks()
+			return m.openAgent(d.open, false)
+		}
 		if !d.moved && d.header != "" {
 			// the click was on the card's control, not on text: a second
 			// click there soon after toggles again and selects no word
 			m.p.ForgetClicks()
-			m.selected = d.header
 			if m.tr.toggle(d.header) {
 				m.dirty = true
 			}
@@ -180,6 +194,7 @@ func (m *Model) afterFrame() bool {
 		m.find.reveal = false
 		again = m.revealMatch() || again
 	}
+	again = m.followMatch() || again
 	if _, ok := m.p.Selection(); !ok {
 		m.p.ClearSelection()
 	}
@@ -293,22 +308,57 @@ func (m *Model) leaveLines() {
 	m.dirty = true
 }
 
-// lineKey handles a key while the line cursor is in the transcript; ok
-// false hands it on to the view's keys (ctrl+c, ctrl+d, ctrl+r, ctrl+t).
+// lineNames are the keys of the transcript's normal mode that keys of
+// other names stand for: the arrows, the pages, home and end, enter and
+// space; ctrl+d and ctrl+u (half a page), ctrl+f and ctrl+b (a page) as
+// the control characters they type.
+var lineNames = map[string]string{"up": "k", "down": "j", "left": "h", "right": "l", "pgup": "\x02", "pgdown": "\x06",
+	"ctrl+b": "\x02", "ctrl+f": "\x06", "ctrl+d": "\x04", "ctrl+u": "\x15", "home": "gg", "end": "G", "enter": "\r", "space": " ", "ctrl+o": " "}
+
+// lineKey handles a key while the line cursor is in the transcript, its
+// normal mode: j and k (and the arrows) move it, ctrl+d and ctrl+u by half
+// a page, ctrl+f, ctrl+b, pgdown and pgup by a page, gg and G to the top
+// and the bottom, { and } to the message of the user before and after
+// it, [ and ] to the card or the fold line before and after it, a count
+// before any of them repeating it. enter, l and o open (toggleLine, or the
+// view of an agent), space opens or closes, zo, zc and za open, close or
+// toggle the fold of the turn under the cursor, zR and zM every fold. V
+// and v start or end a selection that j and k extend, y copies it (or
+// the cursor's line) and puts it in the register of the composer too. /
+// searches, n and N go to the next older and newer match of the search.
+// i, a, I and A go to the composer in insert mode; h, esc, and j past
+// the last line to it in normal mode. In an agent's view, which has no
+// composer, the view above takes h and esc (Model.childKey), and j stops
+// at the last line. ok false hands a key on to the view's keys (ctrl+c,
+// ctrl+r, ctrl+t, ctrl+o, alt+up).
 func (m *Model) lineKey(act action, msg tea.KeyPressMsg) (tea.Cmd, bool) {
 	if m.dirty {
 		m.render()
 	}
 	_, h, _ := m.transcriptView()
-	page := max(h/2, 1)
+	half, page := max(h/2, 1), max(h-1, 1)
 	l := &m.lines
+	v := &m.vim
 	switch act {
+	case actQuit, actSearch, actChildren, actTranscript:
+		v.keys = ""
+		return nil, false
 	case actInterrupt:
-		m.leaveLines()
-	case actUp, actDown, actPageUp, actPageDown:
-		n := map[action]int{actUp: -1, actDown: 1, actPageUp: -page, actPageDown: page}[act]
-		m.moveLines(n, sign(n))
+		switch {
+		case v.keys != "":
+		case l.extend:
+			l.extend = false
+			m.selectLines()
+		case m.find != nil:
+			m.closeSearch()
+		default:
+			m.toComposer(false)
+		}
+		v.keys = ""
+		m.dirty = true
+		return nil, true
 	case actSelectUp, actSelectDown:
+		v.keys = ""
 		if !l.extend {
 			l.extend, l.akey, l.aline = true, l.key, l.line
 		}
@@ -317,25 +367,272 @@ func (m *Model) lineKey(act action, msg tea.KeyPressMsg) (tea.Cmd, bool) {
 			n = 1
 		}
 		m.moveLines(n, n)
-	case actSend:
-		return m.copyLines(), true
-	case actQuit, actEOF, actSearch, actChildren:
-		return nil, false
-	default:
-		switch typed(msg) {
-		case lineKeys.copy:
-			return m.copyLines(), true
-		case lineKeys.extend:
-			if l.extend {
-				l.extend = false
-			} else {
-				l.extend, l.akey, l.aline = true, l.key, l.line
-			}
-			m.selectLines()
+		m.dirty = true
+		return nil, true
+	}
+	tok := typed(msg)
+	if k, ok := lineNames[msg.String()]; ok {
+		tok = k
+	}
+	if tok == "" {
+		return nil, true
+	}
+	keys := v.keys + tok
+	i := 0
+	for i < len(keys) && keys[i] >= '0' && keys[i] <= '9' && !(i == 0 && keys[i] == '0') {
+		i++
+	}
+	n := countOf(keys[:i])
+	n = max(n, 1)
+	cmd := keys[i:]
+	v.keys = ""
+	m.dirty = true
+	switch cmd {
+	case "", "g", "z":
+		v.keys = keys
+		return nil, true
+	case "j", "k", "\x04", "\x15", "\x06", "\x02":
+		step := n
+		switch cmd {
+		case "k":
+			step = -n
+		case "\x04", "\x15":
+			step = half * n
+		case "\x06", "\x02":
+			step = page * n
 		}
+		if cmd == "\x15" || cmd == "\x02" {
+			step = -step
+		}
+		before := *l
+		scrolled := m.moveLines(step, sign(step))
+		if cmd == "j" && m.lines.on && *l == before && !scrolled && !l.extend && m.ro == nil && !m.ended {
+			// j past the last line: down into the composer.
+			m.toComposer(false)
+		}
+	case "gg", "G":
+		m.lineEdge(cmd == "G")
+	case "[", "]":
+		for range n {
+			m.jumpLines(isCardRow, cmd == "]")
+		}
+	case "{", "}":
+		for range n {
+			m.jumpLines(isPromptRow, cmd == "}")
+		}
+	case "\r", "l", "o":
+		// enter on the card of an agent the view opens enters it; on
+		// any other card it opens or closes it, as space does.
+		if m.openable(l.key) {
+			return m.openAgent(l.key, false), true
+		}
+		m.toggleLine()
+	case " ":
+		m.toggleLine()
+	case "zo", "zc", "za", "zR", "zM":
+		m.foldKey(cmd)
+	case "v", "V":
+		if l.extend {
+			l.extend = false
+		} else {
+			l.extend, l.akey, l.aline = true, l.key, l.line
+		}
+		m.selectLines()
+	case "y":
+		return m.copyLines(), true
+	case "/":
+		return m.openSearch(), true
+	case "n", "N":
+		if m.find != nil {
+			m.find.follow = true
+			dir := -1
+			if cmd == "N" {
+				dir = 1
+			}
+			var cmds []tea.Cmd
+			for range n {
+				cmds = append(cmds, m.searchMove(dir))
+			}
+			return tea.Batch(cmds...), true
+		}
+	case "i", "a", "I", "A":
+		if m.ro == nil && !m.ended && m.card == nil {
+			m.toComposer(true)
+			c := &m.comp
+			switch cmd {
+			case "a":
+				if c.cur < c.lineEnd(c.cur) {
+					c.cur = c.next(c.cur)
+				}
+			case "I":
+				c.cur = 0
+			case "A":
+				c.cur = len(c.s)
+			}
+		}
+	case "h":
+		if m.ro == nil {
+			m.toComposer(false)
+		}
+	case ":":
+		if m.ro == nil && !m.ended && m.card == nil {
+			m.toComposer(false)
+			return m.commandLine(), true
+		}
+	case "?":
+		m.openKeys()
+	}
+	return nil, true
+}
+
+// toComposer leaves the transcript for the composer, in insert mode or in
+// normal mode; the search bar closes with it.
+func (m *Model) toComposer(insert bool) {
+	m.leaveLines()
+	m.closeSearch()
+	m.vim.keys = ""
+	if insert {
+		m.toInsert()
+	} else if !m.vim.normal {
+		m.toNormal()
 	}
 	m.dirty = true
-	return nil, true
+}
+
+// lineEdge puts the line cursor on the first line with text of the
+// transcript, or on its last.
+func (m *Model) lineEdge(last bool) {
+	w, _, ok := m.transcriptView()
+	if !ok || m.tr.Len() == 0 {
+		return
+	}
+	l := &m.lines
+	if last {
+		i := m.tr.Len() - 1
+		l.key, l.line = m.tr.Key(i), max(m.rowHeight(i, w)-1, 0)
+		m.moveLines(0, -1)
+		return
+	}
+	l.key, l.line = m.tr.Key(0), 0
+	m.moveLines(0, 1)
+}
+
+// foldKey opens or closes folds by the keys of vim: zo, zc and za the fold
+// of the turn under the cursor, zR every fold, zM none. A cursor whose
+// line a fold hid goes to the fold line of its turn.
+func (m *Model) foldKey(cmd string) {
+	l := &m.lines
+	key := m.tr.foldAt(m.rowIndex(l.key))
+	switch cmd {
+	case "zo", "zc", "za":
+		if key == "" || !m.tr.hasFold(key) {
+			return
+		}
+		open := cmd == "zo" || cmd == "za" && !m.tr.foldOpen(key)
+		m.tr.setFold(key, open)
+	case "zR":
+		m.tr.openFolds()
+	case "zM":
+		m.tr.closeFolds()
+	}
+	l.extend = false
+	if m.rowIndex(l.key) < 0 && key != "" {
+		l.key, l.line = keyFold+key, 0
+	}
+	if i := m.rowIndex(l.key); i >= 0 {
+		m.selectLines()
+		m.showLine(i, l.line)
+	} else {
+		m.leaveLines()
+		m.enterLines()
+	}
+}
+
+// toggleLine opens or closes the card the line cursor is on, on its header
+// or in its body, as a click on its header does, and puts the cursor on
+// the header, which stays where it is while the body comes or goes under
+// it. On a row that no fold hides (a message of the user, the result of a
+// turn) it opens or closes the fold of the row's turn (fold.go), and the
+// cursor stays where it is; on any other row it does nothing. A selection
+// being extended stops: its start may lie in what closed.
+func (m *Model) toggleLine() {
+	l := &m.lines
+	switch {
+	case m.tr.toggle(l.key):
+		l.line = 0
+	case m.tr.foldOf(l.key) == "" && m.tr.toggleFoldAt(m.rowIndex(l.key)):
+	default:
+		return
+	}
+	l.extend = false
+	m.selectLines()
+	if i := m.rowIndex(l.key); i >= 0 {
+		m.showLine(i, l.line)
+	}
+}
+
+// isCardRow reports whether row i of the transcript is a card, whose
+// first line is its header, or the fold line of a turn; isPromptRow whether it is a message of the
+// user.
+func isCardRow(t *transcript, i int) bool {
+	r := t.rows[i]
+	return r.kind == rowFold || r.kind == rowItem && isCard(t.items[r.i].Type)
+}
+
+func isPromptRow(t *transcript, i int) bool {
+	r := t.rows[i]
+	return r.kind == rowItem && t.items[r.i].Type == harness.ItemUser
+}
+
+// jumpLines moves the line cursor to the first line with text of the next
+// row after it that is such a row (forward), or of the one before it: the
+// row it is in counts as before it while the cursor is below that line,
+// so [ in a card's body goes to its header. A selection being extended
+// extends to there. With no such row the cursor stays.
+func (m *Model) jumpLines(is func(t *transcript, i int) bool, forward bool) {
+	w, _, ok := m.transcriptView()
+	l := &m.lines
+	i := m.rowIndex(l.key)
+	if !ok || i < 0 {
+		return
+	}
+	to := -1
+	if forward {
+		for j := i + 1; j < m.tr.Len() && to < 0; j++ {
+			if is(m.tr, j) {
+				to = j
+			}
+		}
+	} else {
+		if is(m.tr, i) && l.line > m.firstLine(i, w) {
+			to = i
+		}
+		for j := i - 1; j >= 0 && to < 0; j-- {
+			if is(m.tr, j) {
+				to = j
+			}
+		}
+	}
+	if to < 0 {
+		m.selectLines()
+		return
+	}
+	line := m.firstLine(to, w)
+	l.key, l.line = m.tr.Key(to), line
+	m.selectLines()
+	m.showLine(to, line)
+}
+
+// firstLine is the first line with text of transcript row i at width w:
+// a message of the user starts with a blank line over its band.
+func (m *Model) firstLine(i, w int) int {
+	h := min(m.rowHeight(i, w), maxSkip)
+	for line := range h {
+		if m.rowText(i, line) != "" {
+			return line
+		}
+	}
+	return 0
 }
 
 // sign is -1, 0 or 1 by the sign of n.
@@ -350,10 +647,18 @@ func sign(n int) int {
 }
 
 // copyLines copies what the line cursor selected, its row when nothing
-// was extended, and leaves the cursor.
+// was extended, and puts it in the register of the composer (vim.go) for
+// p, as whole lines, which the line cursor always takes, one row as
+// well as more; the cursor stays, back on its line alone.
 func (m *Model) copyLines() tea.Cmd {
 	text := m.p.SelectedTextUpTo(proto.MaxClip)
-	m.leaveLines()
+	if strings.TrimSpace(text) != "" {
+		m.vim.reg = strings.TrimSuffix(m.comp.clean(text), "\n") + "\n"
+		m.vim.regLines = true
+	}
+	m.lines.extend = false
+	m.selectLines()
+	m.dirty = true
 	return m.copyText(text)
 }
 
@@ -382,22 +687,25 @@ func (m *Model) rowHeight(i, w int) int {
 // moveLines moves the line cursor n rows (up when negative), then on in
 // direction dir past rows that hold no text (a blank between items, a
 // rule), back the other way when the end is such a row, selects what it
-// covers and scrolls it into view.
-func (m *Model) moveLines(n, dir int) {
+// covers and scrolls it into view. It reports whether a panel scrolled
+// under the cursor where the cursor did not move (stepLines).
+func (m *Model) moveLines(n, dir int) bool {
 	w, _, ok := m.transcriptView()
 	l := &m.lines
 	i := m.rowIndex(l.key)
 	if !ok || i < 0 {
 		m.leaveLines()
-		return
+		return false
 	}
-	i, line := m.stepRows(i, l.line, n, w)
+	i, line, scrolled := m.stepLines(i, l.line, n, w)
 	for _, d := range []int{dir, -dir} {
 		if d == 0 {
 			continue
 		}
 		j, ln := i, line
-		for k := 0; k < maxSkip && m.rowText(j, ln) == ""; k++ {
+		// A blank line of a panel is a line of what it shows: the cursor
+		// stops on it, as the panel scrolls under it.
+		for k := 0; k < maxSkip && m.rowText(j, ln) == "" && m.panelAt(j, ln, w) == nil; k++ {
 			nj, nl := m.stepRows(j, ln, d, w)
 			if nj == j && nl == ln {
 				break
@@ -412,6 +720,7 @@ func (m *Model) moveLines(n, dir int) {
 	l.key, l.line = m.tr.Key(i), line
 	m.selectLines()
 	m.showLine(i, line)
+	return scrolled
 }
 
 // stepRows moves n rows from row line of transcript row i, within the
@@ -488,19 +797,140 @@ func (m *Model) showLine(i, line int) {
 	}
 }
 
-// linesElement is the bar of the line cursor, above the composer: what
-// the keys do.
-func (m *Model) linesElement() *widget.Element {
-	st := m.styles
-	label := st.strong
-	label.Attrs |= screen.Bold
-	name := widget.Label(ui.AI("transcript-label"), label)
-	name.Pad = widget.Insets{Right: 2}
-	hint := widget.Label(ui.AI("hint-transcript"), st.muted)
-	hint.W = widget.Fill(1)
-	row := widget.RowOf(name, hint)
-	row.Key = keyLines
-	row.Pad = widget.PadXY(2, 0)
-	row.H = widget.Fixed(1)
-	return row
+// keepLines keeps the line cursor on a row once the rows changed under
+// it: when its row went (a step that a newer message of the agent folded
+// away, an item a resync dropped), it goes onto the fold line of its
+// turn, else onto the last row, so the transcript keeps the keys.
+func (m *Model) keepLines() {
+	l := &m.lines
+	if !l.on || m.rowIndex(l.key) >= 0 {
+		return
+	}
+	if f := m.tr.foldOf(l.key); f != "" && m.rowIndex(keyFold+f) >= 0 {
+		l.key, l.line = keyFold+f, 0
+	} else if n := m.tr.Len(); n > 0 {
+		l.key, l.line = m.tr.Key(n-1), 0
+	} else {
+		m.leaveLines()
+		return
+	}
+	m.selectLines()
+	m.dirty = true
+}
+
+// rowPanel is a capped panel of a transcript row (the output of a
+// command, the diff of a file), and the lines of the row it takes.
+type rowPanel struct {
+	pn   *widget.Panel
+	y, h int
+}
+
+// panelsOf are the capped panels of transcript row i laid out w wide.
+func (m *Model) panelsOf(i, w int) []rowPanel {
+	el := m.tr.Element(i)
+	rects := m.p.Layout(el, w, -1).Rects()
+	var out []rowPanel
+	var walk func(e *widget.Element)
+	walk = func(e *widget.Element) {
+		if e == nil {
+			return
+		}
+		if e.Panel != nil && e.Key != "" {
+			if r, ok := rects[e.Key]; ok && r.H > 0 {
+				out = append(out, rowPanel{pn: e.Panel, y: r.Y, h: r.H})
+			}
+			return
+		}
+		for _, c := range e.Children {
+			walk(c)
+		}
+	}
+	walk(el)
+	return out
+}
+
+// panelAt is the capped panel that line of transcript row i, laid out w
+// wide, lies in; nil for none.
+func (m *Model) panelAt(i, line, w int) *rowPanel {
+	for _, p := range m.panelsOf(i, w) {
+		if line >= p.y && line < p.y+p.h {
+			return &p
+		}
+	}
+	return nil
+}
+
+// stepLines moves n lines from line of transcript row i as stepRows does,
+// but through the capped panels on its way, so that the keys read a panel
+// end to end: the panel the cursor is in scrolls before the cursor leaves
+// it past its edge, and one it comes into shows its first lines when it
+// comes from above, its last from below. scrolled says that a panel
+// scrolled under the cursor.
+func (m *Model) stepLines(i, line, n, w int) (int, int, bool) {
+	scrolled := false
+	for ; n != 0; n -= sign(n) {
+		d := sign(n)
+		p := m.panelAt(i, line, w)
+		if p != nil {
+			top, total, view := p.pn.Position()
+			if d > 0 && line == p.y+p.h-1 && top < total-view || d < 0 && line == p.y && top > 0 {
+				p.pn.ScrollBy(d)
+				m.dirty, scrolled = true, true
+				continue
+			}
+		}
+		ni, nl := m.stepRows(i, line, d, w)
+		if ni == i && nl == line {
+			break
+		}
+		if q := m.panelAt(ni, nl, w); q != nil && (p == nil || q.pn != p.pn) {
+			_, total, _ := q.pn.Position()
+			q.pn.ScrollBy(-d * total)
+			m.dirty = true
+		}
+		i, line = ni, nl
+	}
+	return i, line, scrolled
+}
+
+// paintCursorRow paints the whole row of the line cursor in the selection
+// face, from the transcript's left edge to its right, while the cursor
+// marks one row and no selection is being extended. The painter's
+// selection takes only the text of that row, which on a row of separate
+// pieces (a workflow's agent row, a card's header) leaves gaps between
+// them; a cursor reads as one bar.
+func (m *Model) paintCursorRow() {
+	if !m.lines.on || m.lines.extend || m.canvas == nil {
+		return
+	}
+	r, ok := m.p.Rect(keyTranscript)
+	if !ok {
+		return
+	}
+	for _, v := range m.scroll.Visible() {
+		if v.Key != m.lines.key {
+			continue
+		}
+		y := r.Y + v.Y + m.lines.line
+		if y < r.Y || y >= r.Y+r.H {
+			return
+		}
+		face := widget.RoleStyle(m.theme, ui.RoleInk, ui.GroundSelection)
+		m.canvas.Restyle(screen.Rect{X: r.X, Y: y, W: r.W, H: 1}, func(s screen.Style) screen.Style {
+			if s.Attrs&screen.Reverse != 0 {
+				return s // a search's mark, drawn in reverse video, keeps its look
+			}
+			if face.Bg.Kind != 0 {
+				s.Bg = face.Bg
+				return s
+			}
+			// The palette tier's face is reverse video of the ink: a piece
+			// drawn in a colour of its own takes the ink too, so the bar is
+			// one colour.
+			s.Fg = face.Fg
+			s.Attrs |= face.Attrs
+			return s
+		})
+		return
+	}
 }

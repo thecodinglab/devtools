@@ -25,6 +25,7 @@
 //	ai.command    -> ok              runs one of the harness's slash commands
 //	ai.complete   -> ok CompleteReply the files an @ mention may complete a prefix to
 //	ai.notify     -> ok NotifyReply  a child's turn ended: a note for its idle parent
+//	ai.agent      -> ok AgentReply   the transcript of a subagent, read from the harness
 //
 // A view's connection takes every request but ai.tool; a tool's takes
 // ai.tool only. A tool's hello is accepted only with the credential of the
@@ -73,6 +74,21 @@
 // returns as an error that is errors.ErrUnsupported. The paths of a
 // CompleteReply are cut in the host (conv.CutCompletions,
 // CompleteReplyMsg).
+//
+// ai.agent reads the transcript of the agent of a subagent item
+// (conv.AgentReader): the view names the item, and an agent below it (a
+// workflow's agent, a nested one) by its id, never a file; the host looks
+// the item up in its own state and asks the harness session that runs the
+// conversation, which reads its own storage, and reads an agent below
+// the item's only when that storage tells it is. The transcript goes to the view and nowhere else: not
+// into the state, the events or the item log. The host runs it off its
+// reader, at most MaxAgentReads of a connection at once, and ai.cancel
+// gives it up, as the Client sends it when the context of the call ends.
+// A harness that keeps no transcripts is answered with an err of code
+// not-offered, an item that has no transcript with no-transcript, which
+// Remote returns as errors.ErrUnsupported and harness.ErrNoTranscript; a
+// host older than ai.agent answers unsupported. The reply is cut to fit
+// (AgentReplyMsg).
 //
 // ai.turn answers for the turn of a ref that ai.send returned (section 7
 // of the plan, "Turn semantics"): working, needs_you, idle with how it
@@ -151,6 +167,7 @@ const (
 	TypeCommand   = "ai.command"
 	TypeComplete  = "ai.complete"
 	TypeNotify    = "ai.notify"
+	TypeAgent     = "ai.agent"
 )
 
 // Error codes of the family besides those of internal/proto
@@ -181,6 +198,10 @@ const (
 	// proto.CodeUnsupported, which says that the host does not know the
 	// request at all; Remote returns both as errors.ErrUnsupported.
 	CodeNotOffered = "not-offered"
+	// CodeNoTranscript answers ai.agent for an item that is no subagent of
+	// the conversation, whose agent the harness has not named yet, or whose
+	// transcript the harness does not find (harness.ErrNoTranscript).
+	CodeNoTranscript = "no-transcript"
 )
 
 // The variables the host gives the devtools MCP process of each harness
@@ -460,6 +481,153 @@ func CompleteReplyMsg(id uint64, paths []string) proto.Msg {
 		}
 		paths = paths[:len(paths)/2]
 	}
+}
+
+// Agent asks for the transcript of the agent of a subagent item
+// (conv.AgentReader.Agent). The item's id goes in "item": "id" is the
+// envelope's. Sub names an agent below the item's (conv.AgentReader), ""
+// the item's own.
+type Agent struct {
+	Item string `json:"item"`
+	Sub  string `json:"sub,omitempty"`
+}
+
+func (Agent) Type() string { return TypeAgent }
+
+// AgentReply is the ok reply to Agent: the transcript as the host read it
+// from its harness, cut to fit (AgentReplyMsg).
+type AgentReply struct {
+	Doc harness.AgentDoc `json:"doc"`
+}
+
+// MaxAgentReads bounds the ai.agent requests of one connection that the
+// host runs at once; one more is refused with the code internal. A view
+// reads one transcript at a time, again every second or so while its
+// agent runs.
+const MaxAgentReads = 4
+
+// AgentItemMax bounds every item of an AgentReply before the oldest are
+// dropped. An agent's items cannot be read whole with ai.item, which reads
+// the conversation's own: the view of a transcript draws what it got, and
+// a tool's output is drawn folded, its first lines.
+const AgentItemMax = 32 << 10
+
+// AgentReplyMsg returns the reply to Agent for doc: bounded by
+// conv.CutAgent, every item cut to AgentItemMax (fitAgentItem), then the
+// oldest items dropped, and counted in Omitted, until the reply fits
+// proto.MaxMessage with id. An item that cannot be cut to AgentItemMax (an
+// id of more than that) is left out where it was, and counted in Omitted
+// too, so that the items around it still come. A reply that still does
+// not fit with no item left (a workflow of a thousand agents whose every
+// string is all control characters, which JSON spells in six bytes each)
+// has the strings of its agents, but their ids, cut shorter and shorter,
+// and then loses its last agents half by half, as fitQueue does. The
+// sizes of the items are taken once: the items to drop are counted from
+// them, so that a doc of many large items is encoded about once, not once
+// per drop.
+func AgentReplyMsg(id uint64, doc harness.AgentDoc) proto.Msg {
+	doc = conv.CutAgent(doc)
+	items := make([]harness.Item, 0, len(doc.Items))
+	sizes := make([]int, 0, len(doc.Items))
+	total := 0
+	for _, it := range doc.Items {
+		it, n, ok := fitAgentItem(it)
+		if !ok {
+			doc.Omitted++
+			continue
+		}
+		items = append(items, it)
+		sizes = append(sizes, n+1) // and its comma
+		total += n + 1
+	}
+	doc.Items = nil
+	// The reply without its items, and `,"items":[]` with room to spare.
+	room := proto.MaxMessage - len(proto.OKReply(id, AgentReply{Doc: doc}).Body) - 32
+	drop := 0
+	for drop < len(items) && total > room {
+		total -= sizes[drop]
+		drop++
+	}
+	if drop < len(items) {
+		doc.Items = items[drop:]
+	}
+	doc.Omitted += drop
+	share := agentTextMax
+	for {
+		m := proto.OKReply(id, AgentReply{Doc: doc})
+		if len(m.Body) <= proto.MaxMessage {
+			return m
+		}
+		switch {
+		case len(doc.Items) > 0:
+			n := max(1, len(doc.Items)/8)
+			doc.Items = doc.Items[n:]
+			doc.Omitted += n
+		case share > 0:
+			share /= 2
+			doc = cutAgentText(doc, share)
+		case len(doc.Agents) > 0:
+			doc.Agents = doc.Agents[:len(doc.Agents)/2]
+		default:
+			return m // cannot be: an empty doc is a few hundred bytes
+		}
+	}
+}
+
+// agentTextMax is where AgentReplyMsg starts cutting the strings of a doc
+// that does not fit without its items: the longest of conv's bounds.
+const agentTextMax = max(conv.MaxAgentTitle, conv.MaxAgentField, conv.MaxAgentErr, harness.MaxAgentLast)
+
+// agentNameMax bounds each of the strings conv.Fit leaves whole, the cwd,
+// server and tool of an item and the paths of its files, in an item of an
+// agent's transcript that Fit could not bring to AgentItemMax.
+const agentNameMax = 1 << 10
+
+// fitAgentItem returns it cut to AgentItemMax and its length in JSON.
+// conv.Fit cuts its texts; when that is not enough, what Fit leaves
+// whole is cut too: its cwd, server and tool and the paths of its files
+// to agentNameMax bytes each, then, of a change of more files than fit,
+// the last files, half of them at a time. ok is false for an item still
+// longer: its id or its turn alone are, which a cut would make name
+// another item, and it is left out.
+func fitAgentItem(it harness.Item) (_ harness.Item, n int, ok bool) {
+	it, _ = conv.Fit(it, AgentItemMax)
+	if n = jsonLen(it); n <= AgentItemMax {
+		return it, n, true
+	}
+	it.Cwd = conv.CutText(it.Cwd, agentNameMax)
+	it.Server = conv.CutText(it.Server, agentNameMax)
+	it.Tool = conv.CutText(it.Tool, agentNameMax)
+	it.Files = slices.Clone(it.Files)
+	for i := range it.Files {
+		f := &it.Files[i]
+		f.Path, f.MovePath = conv.CutText(f.Path, agentNameMax), conv.CutText(f.MovePath, agentNameMax)
+	}
+	n = jsonLen(it)
+	for n > AgentItemMax && len(it.Files) > 1 {
+		it.Files = it.Files[:len(it.Files)/2]
+		n = jsonLen(it)
+	}
+	return it, n, n <= AgentItemMax
+}
+
+// cutAgentText returns doc with its title, its phases and the strings of
+// its agents but their ids cut to n bytes; doc's own slices are not
+// changed.
+func cutAgentText(doc harness.AgentDoc, n int) harness.AgentDoc {
+	doc.Title = conv.CutText(doc.Title, n)
+	doc.Phases = slices.Clone(doc.Phases)
+	for i := range doc.Phases {
+		doc.Phases[i] = conv.CutText(doc.Phases[i], n)
+	}
+	doc.Agents = slices.Clone(doc.Agents)
+	for i := range doc.Agents {
+		a := &doc.Agents[i]
+		a.Label, a.Phase = conv.CutText(a.Label, n), conv.CutText(a.Phase, n)
+		a.Type, a.Model = conv.CutText(a.Type, n), conv.CutText(a.Model, n)
+		a.Result, a.Err = conv.CutText(a.Result, n), conv.CutText(a.Err, n)
+	}
+	return doc
 }
 
 // Tool is a call of a devtools tool by the MCP process of the harness:
@@ -1025,10 +1193,11 @@ func (c *Client) Call(ctx context.Context, req proto.Typed, reply any) error {
 
 // mayWait reports whether a request of type t may wait in the host, and so
 // is given up with ai.cancel: ai.send and the control calls wait for a
-// switch to end, and ai.switch for the running turn.
+// switch to end, ai.switch for the running turn, and ai.agent for the
+// harness to read a transcript.
 func mayWait(t string) bool {
 	switch t {
-	case TypeSend, TypeSwitch, TypeModel, TypeCompact, TypeCommand, TypeComplete:
+	case TypeSend, TypeSwitch, TypeModel, TypeCompact, TypeCommand, TypeComplete, TypeAgent:
 		return true
 	}
 	return false
@@ -1229,6 +1398,17 @@ func (c *Client) Complete(ctx context.Context, prefix string) ([]string, error) 
 	var r CompleteReply
 	err := c.Call(ctx, Complete{Prefix: prefix}, &r)
 	return r.Paths, err
+}
+
+// Agent returns the transcript of the agent of the subagent item item,
+// or of sub, an agent below it (conv.AgentReader), as the host cut it to
+// fit.
+func (c *Client) Agent(ctx context.Context, item, sub string) (harness.AgentDoc, error) {
+	var r AgentReply
+	if err := c.Call(ctx, Agent{Item: item, Sub: sub}, &r); err != nil {
+		return harness.AgentDoc{}, err
+	}
+	return r.Doc, nil
 }
 
 // MaxItem bounds the whole item Item reads: the item log cuts items to a

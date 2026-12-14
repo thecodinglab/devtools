@@ -1,15 +1,16 @@
 size 160x48 cursor 0,0 hidden
 |
  › Write a parser for the config format.|
-|
+ ▸ ● writing|
+ │|
  ● Here is the plan for the parser. It reads the input once, and keeps the positions of every token so the errors can point at them.|
 |
    1. Split the input into tokens|
    2. Build the tree from the tokens|
 |
-   go|
-    func parse(src string) (*Node, error) {|
-        toks := lex(src)|
+     go|
+     func parse(src string) (*Node, error) {|
+         toks := lex(src)|
 |
 |
 |
@@ -42,21 +43,36 @@ size 160x48 cursor 0,0 hidden
 |
 |
 |
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+ › Queue a message for after this turn|
 |
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.                                                                                     │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ● working · Claude Code · claude-opus-5-5 · high effort                                      ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+ insert  ● working  Claude Code  claude-opus-5-5  high effort                                    ━━────── 21% context  12.3k tokens  $0.42  devtools/feature-ai|
 styles
-8 3 2 p8
-9 4 4 p4
-9 9 5 bold
-9 19 6 italic p4
-9 29 4 italic p4
-9 35 5 italic p4
-10 16 3 italic p4
-45 2 1 p4
-47 1 9 p4
-47 13 11 bold
-47 94 2 p4
-47 140 19 p8
+1 1 1 p4
+1 3 37 bold
+2 1 1 p8
+2 3 2 p4
+2 5 7 p8
+3 1 1 p8
+6 3 2 p8
+7 3 2 p8
+9 5 2 p8
+10 5 4 p4
+10 10 5 bold
+10 20 6 italic p4
+10 30 4 italic p4
+10 36 5 italic p4
+11 17 3 italic p4
+44 1 158 p8
+45 1 1 p4
+45 3 35 p8
+47 7 2 p8
+47 9 9 p4
+47 18 2 p8
+47 20 11 bold
+47 31 2 p8
+47 48 13 p8
+47 97 2 p4
+47 99 6 p8
+47 117 16 p8
+47 138 21 p8

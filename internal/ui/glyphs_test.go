@@ -11,7 +11,7 @@ var glyphNames = [glyphCount]string{
 	"here", "divider vertical", "divider horizontal", "pointer left", "pointer right",
 	"pointer up", "pointer down", "blocked", "done", "working", "idle", "bell", "failed",
 	"ellipsis", "prompt", "enter", "control", "ahead", "behind", "pad", "create",
-	"selected", "branch", "last branch",
+	"selected", "branch", "last branch", "meter", "bullet",
 }
 
 func TestEveryGlyphIsOneCellWide(t *testing.T) {
@@ -67,6 +67,10 @@ var e9Record = map[Glyph]rune{
 	// they are provisional with it
 	GlyphTee:   0x251C,
 	GlyphElbow: 0x2514,
+	// Not in E9: added with the redesign of devtools ai, from the same
+	// blocks as the divider and the stand-in of the working mark.
+	GlyphMeter:  0x2501,
+	GlyphBullet: 0x2022,
 }
 
 func TestTheGlyphTableMatchesTheRecordOfE9(t *testing.T) {
@@ -101,7 +105,7 @@ func codePoints(s string) string {
 // asciiRecord is the ASCII column of the table of 5a.7.2.
 var asciiRecord = [glyphCount]string{
 	"|", "|", "-", "<", ">", "^", "v", "?", "+", "*", "-", "!", "x",
-	"...", ">", "enter", "ctrl+", "^", "v", ".", "+", ">", "|", "`",
+	"...", ">", "enter", "ctrl+", "^", "v", ".", "+", ">", "|", "`", "=", "-",
 }
 
 func TestTheASCIISetIsASCII(t *testing.T) {
@@ -242,7 +246,7 @@ func TestAGlyphTheFontLacksIsDrawnAsAStandIn(t *testing.T) {
 	})
 	t.Run("Spleen", func(t *testing.T) {
 		check(t, theme(fontOf(spleenGlyphs)), map[Glyph]string{
-			GlyphHere: "▌", GlyphDone: "√", GlyphEnter: "enter", GlyphControl: "^",
+			GlyphHere: "▌", GlyphDone: "√", GlyphEnter: "enter", GlyphControl: "^", GlyphMeter: "=",
 		})
 	})
 	t.Run("the console baseline", func(t *testing.T) {
@@ -250,7 +254,7 @@ func TestAGlyphTheFontLacksIsDrawnAsAStandIn(t *testing.T) {
 			GlyphHere: "|", GlyphLeft: "←", GlyphRight: "→", GlyphUp: "↑", GlyphDown: "↓",
 			GlyphBlocked: "?", GlyphDone: "+", GlyphWorking: "*", GlyphIdle: "-", GlyphFailed: "x",
 			GlyphEllipsis: "...", GlyphPrompt: "»", GlyphEnter: "enter", GlyphControl: "^",
-			GlyphSelected: ">",
+			GlyphSelected: ">", GlyphMeter: "=", GlyphBullet: "·",
 		})
 	})
 	t.Run("a font without anything outside ASCII", func(t *testing.T) {

@@ -217,6 +217,11 @@ func viewStatus(status string) string {
 	return glyph(g) + " " + ui.AgentWord(status)
 }
 
+// cardGuardWait outlasts the guard of a card of the view (cardGuard in
+// internal/ai/tui, 400 ms): an enter or a space typed that soon after a
+// card that came while the composer was typed into answers nothing.
+const cardGuardWait = 600 * time.Millisecond
+
 // The texts of the scenarios that the view shows.
 const (
 	codexHello  = "Hello from the fake Codex. Ask me anything."
@@ -237,19 +242,36 @@ func TestAiOutsideDevtoolsChatsAsksAndInterrupts(t *testing.T) {
 	// A question, answered with the second option.
 	send(t, x, "Ask me: tabs or spaces?")
 	waitText(t, x, 15*time.Second, "Tabs or spaces?")
-	waitText(t, x, 5*time.Second, ui.AI("hint-single"))
+	// The card came within a second of the message typed for it, so for
+	// cardGuard (400 ms, internal/ai/tui) an enter answers nothing: it
+	// may have been typed for the composer. The answer waits it out, as a
+	// person who reads the card does.
+	time.Sleep(cardGuardWait)
 	x.Key("down")
 	x.Key("enter")
 	waitText(t, x, 15*time.Second, codexAnswer)
 
-	// A turn interrupted while it streams.
+	// A turn interrupted while it streams: ctrl+c interrupts, esc never
+	// does.
 	send(t, x, "Count to twenty, slowly.")
 	waitText(t, x, 15*time.Second, "five, six,")
-	x.Key("escape")
+	// The fake Codex holds the turn open until it is interrupted, and
+	// takes one interrupt: esc takes the composer to normal mode, and the
+	// turn goes on.
+	x.Key("esc")
+	waitText(t, x, 5*time.Second, ui.AI("mode", "normal"))
+	time.Sleep(500 * time.Millisecond)
+	if all := strings.Join(x.Screen(), "\n"); strings.Contains(all, ui.AI("interrupted-turn")) || !strings.Contains(all, "five, six,") {
+		t.Fatalf("esc interrupted the turn:\n%s", all)
+	}
+	x.Key("ctrl+c")
 	waitText(t, x, 15*time.Second, ui.AI("interrupted-turn"))
 	waitText(t, x, 15*time.Second, ui.AI("placeholder"))
 
-	// Quitting ends the host and its harness.
+	// Quitting ends the host and its harness: ctrl+d quits from insert
+	// mode (in normal mode it scrolls).
+	x.Type("i")
+	waitText(t, x, 5*time.Second, ui.AI("mode", "insert"))
 	x.Key("ctrl+d")
 	code, out := x.Exit()
 	if code != 0 {
@@ -273,7 +295,7 @@ func TestAiOutsideDevtoolsOpensThePaletteAndResumesFromIt(t *testing.T) {
 	// A / opens the palette: the view's commands, then those the fake
 	// Claude Code reported in its answer to initialize.
 	x.Type("/")
-	waitText(t, x, 10*time.Second, ui.AI("hint-palette"))
+	waitText(t, x, 10*time.Second, ui.AI("palette-resume"))
 	waitUntil(t, x, 5*time.Second, "the view's and the harness's commands", func(rows []string) bool {
 		all := strings.Join(rows, "\n")
 		return strings.Contains(all, ui.AI("palette-resume")) && strings.Contains(all, ui.AI("palette-harness")) &&
@@ -563,7 +585,7 @@ func openAgentsHub(t *testing.T, x *Term) {
 }
 
 // closeAgentsHub closes the hub with one escape: a second one would reach
-// the view and interrupt its turn.
+// the view.
 func closeAgentsHub(t *testing.T, x *Term) {
 	t.Helper()
 	x.Key("escape")
@@ -798,16 +820,42 @@ func scenarioPrompt(t *testing.T, scenario string) string {
 // the command cmd on screen, open telling whether its mark says it is
 // open; ok is false when it is not on screen.
 func cardHeader(rows []string, cmd string) (y, x int, open, ok bool) {
-	run := ui.AI("tool-command") + " " + cmd
+	tool := ui.AI("tool-command")
 	for i, r := range rows {
-		j := strings.Index(r, run)
+		j := strings.Index(r, cmd)
 		if j < 0 {
 			continue
 		}
-		before := r[:j]
-		return i, len([]rune(before)), strings.Contains(before, glyph(ui.GlyphDown)), true
+		// the tool in its column, then the argument
+		before := strings.TrimRight(r[:j], " ")
+		if !strings.HasSuffix(before, tool) || len(before) == j {
+			continue
+		}
+		// the open or closed mark follows the argument
+		after := strings.TrimLeft(r[j+len(cmd):], " ")
+		return i, len([]rune(before)) - len([]rune(tool)), strings.HasPrefix(after, glyph(ui.GlyphDown)), true
 	}
 	return 0, 0, false, false
+}
+
+// foldLine returns the row and the column of the closed fold line of a
+// turn on screen, its mark and the steps it counts; ok is false when none
+// is on screen.
+func foldLine(rows []string) (y, x int, ok bool) {
+	mark := glyph(ui.GlyphRight) + " "
+	for i, r := range rows {
+		j := strings.Index(r, mark)
+		if j < 0 {
+			continue
+		}
+		rest := r[j+len(mark):]
+		for n := 1; n <= 100; n++ {
+			if strings.HasPrefix(rest, ui.AI("fold-steps", strconv.Itoa(n))) {
+				return i, len([]rune(r[:j])), true
+			}
+		}
+	}
+	return 0, 0, false
 }
 
 // click clicks the left button at column x and row y (from 0) with the
@@ -833,17 +881,29 @@ func TestAiTakesABracketedPasteAndAMouseClick(t *testing.T) {
 	}
 	x.Key("enter")
 
-	// The Bash card, closed; the turn ends.
+	// The turn ends with its result; the Bash card is a step, folded away
+	// under the fold line.
 	const cmd = "echo hi-from-bash && pwd"
-	waitUntil(t, x, 15*time.Second, "the card of the command", func(rows []string) bool {
+	waitText(t, x, 15*time.Second, "Done. All four steps completed")
+	waitText(t, x, 15*time.Second, viewStatus(proto.StatusIdle))
+	if _, _, _, ok := cardHeader(x.Screen(), cmd); ok {
+		t.Fatalf("the folded turn shows the card:\n%s", strings.Join(x.Screen(), "\n"))
+	}
+	fy, fx, ok := foldLine(x.Screen())
+	if !ok {
+		t.Fatalf("no fold line under the prompt:\n%s", strings.Join(x.Screen(), "\n"))
+	}
+
+	// A click on the fold line opens the fold: the card shows, closed.
+	click(x, fx, fy)
+	waitUntil(t, x, 10*time.Second, "the card of the command", func(rows []string) bool {
 		_, _, _, ok := cardHeader(rows, cmd)
 		return ok
 	})
-	waitText(t, x, 15*time.Second, "Done. All four steps completed")
-	waitText(t, x, 15*time.Second, viewStatus(proto.StatusIdle))
 	output := func(rows []string) bool {
 		for _, r := range rows {
-			if strings.TrimSpace(r) == "hi-from-bash" {
+			// beside the rail of the turn
+			if strings.TrimSpace(strings.TrimLeft(r, " "+glyph(ui.GlyphDividerV))) == "hi-from-bash" {
 				return true
 			}
 		}

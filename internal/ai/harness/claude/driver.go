@@ -3,8 +3,10 @@
 // NDJSON frames in both directions over the harness's stdin and stdout,
 // with control_request and control_response frames for initialize,
 // interrupt, set_model and the harness's own can_use_tool and elicitation
-// requests. It is a codec over a harness.Pipe: it starts no process and
-// reads no file, so every behaviour is tested against recorded transcripts.
+// requests. It is a codec over a harness.Pipe: it starts no process, so every
+// behaviour is tested against recorded transcripts, and it reads no file but
+// the transcripts claude keeps of the agents it ran, when a view asks for one
+// (Session.AgentTranscript, transcripts.go).
 //
 // What the driver does, by the verified behaviour of Claude Code 2.1.336:
 //
@@ -33,6 +35,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"devtools/internal/ai/harness"
@@ -79,6 +84,12 @@ type Driver struct {
 	// Debug keeps the unknown frames in a ring as well as counting them;
 	// New sets it from DEVTOOLS_AI_DEBUG.
 	Debug bool
+	// ConfigDir is claude's configuration directory, under whose projects
+	// directory claude keeps a session's transcripts of its agents
+	// (Session.AgentTranscript). "" finds it as claude does: the
+	// CLAUDE_CONFIG_DIR of claude's environment, else ~/.claude. The
+	// tests set it, so that they never read the developer's own files.
+	ConfigDir string
 
 	// initTimeout and exitGrace replace the constants of the same names
 	// when set, for the tests.
@@ -100,6 +111,29 @@ func (d *Driver) ids() harness.IDs {
 		return harness.RandomIDs()
 	}
 	return d.IDs
+}
+
+// configDir returns claude's configuration directory for a claude started
+// with the environment env: ConfigDir, else env's CLAUDE_CONFIG_DIR (the
+// last one, as a process reads its environment), else .claude in the
+// user's home, "" when there is no home.
+func (d *Driver) configDir(env []string) string {
+	if d.ConfigDir != "" {
+		return d.ConfigDir
+	}
+	for _, kv := range slices.Backward(env) {
+		if v, ok := strings.CutPrefix(kv, "CLAUDE_CONFIG_DIR="); ok {
+			if v != "" {
+				return v
+			}
+			break
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".claude")
 }
 
 func (d *Driver) initWait() time.Duration {
@@ -307,7 +341,7 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 	if err != nil {
 		return nil, err
 	}
-	s := newSession(d, p, o)
+	s := newSession(d, p, o, d.configDir(env))
 	ictx, cancel := context.WithTimeout(ctx, d.initWait())
 	defer cancel()
 	if _, err := s.control(ictx, s.initID, "initialize", nil, nil); err != nil {

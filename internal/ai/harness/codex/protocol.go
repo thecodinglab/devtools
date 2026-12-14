@@ -441,18 +441,29 @@ type threadTurnsResponse struct {
 	NextCursor *string      `json:"nextCursor"`
 }
 
-// threadInfo is a thread as thread/list, thread/search and thread/read
-// describe it. Cwd is the spelling the thread was started with, not the
-// one the list asked for (P0). Name is the title the user gave it, Preview
-// its first user message; the times are Unix seconds.
+// threadInfo is a thread as thread/list, thread/search, thread/read and
+// thread/started describe it. Cwd is the spelling the thread was started
+// with, not the one the list asked for (P0). Name is the title the user
+// gave it, Preview its first user message; the times are Unix seconds.
+//
+// The rest is read for the child threads a collab tool call spawns (the
+// agents of agents.go). ParentThreadID is set only for such a sub-agent's
+// thread, by the schema of 0.174.0: the thread that spawned it.
+// AgentNickname is the random name Codex gives the sub-agent, AgentRole
+// the role it was spawned with, either nil when Codex gave none. Status
+// is the thread's runtime status: active while one of its turns runs.
 type threadInfo struct {
-	ID        string  `json:"id"`
-	Cwd       string  `json:"cwd"`
-	Name      *string `json:"name"`
-	Preview   string  `json:"preview"`
-	CreatedAt int64   `json:"createdAt"`
-	UpdatedAt int64   `json:"updatedAt"`
-	Path      *string `json:"path"`
+	ID             string       `json:"id"`
+	Cwd            string       `json:"cwd"`
+	Name           *string      `json:"name"`
+	Preview        string       `json:"preview"`
+	CreatedAt      int64        `json:"createdAt"`
+	UpdatedAt      int64        `json:"updatedAt"`
+	Path           *string      `json:"path"`
+	ParentThreadID *string      `json:"parentThreadId"`
+	AgentNickname  *string      `json:"agentNickname"`
+	AgentRole      *string      `json:"agentRole"`
+	Status         threadStatus `json:"status"`
 }
 
 // threadTurn is a turn of thread/turns/list with its items. A turn that
@@ -469,6 +480,19 @@ type threadTurn struct {
 const statusInProgress = "inProgress"
 
 // notifications
+//
+// Every notification of a thread names it, so that the driver can tell
+// those of the session's own thread from those of the child threads its
+// collab tool calls spawn, should they come on the same connection
+// (agents.go): most in threadId, thread/started in its thread's id, and
+// mcpServer/startupStatus/updated in a threadId that is null for a server
+// of the whole app-server.
+
+// threadStartedNote is thread/started: a thread the app-server has
+// started or loaded, the session's own or a child's.
+type threadStartedNote struct {
+	Thread threadInfo `json:"thread"`
+}
 
 // turnNote is turn/started and turn/completed.
 type turnNote struct {
@@ -503,6 +527,7 @@ type threadItem struct {
 	Summary  []string `json:"summary"`  // reasoning
 	Query    string   `json:"query"`    // webSearch
 	Prompt   *string  `json:"prompt"`   // collabAgentToolCall
+	Model    *string  `json:"model"`    // collabAgentToolCall, subAgentActivity
 	Path     string   `json:"path"`     // imageView
 	Server   string   `json:"server"`   // mcpToolCall
 	Tool     string   `json:"tool"`     // mcpToolCall, dynamicToolCall, collabAgentToolCall
@@ -518,7 +543,43 @@ type threadItem struct {
 	CallError    *mcpError       `json:"error"`        // mcpToolCall
 	ContentItems []dynamicOutput `json:"contentItems"` // dynamicToolCall
 	DurationMs   *int64          `json:"durationMs"`   // commandExecution, mcpToolCall, dynamicToolCall
+
+	// The fields of a collabAgentToolCall, the call of one of the model's
+	// tools that spawn and address sub-agents (Tool: spawnAgent, wait,
+	// sendInput, closeAgent, ...). SenderThreadID is the thread that
+	// called it; ReceiverThreadIDs the threads it addresses, for
+	// spawnAgent the new child's, and empty while the spawn has not made
+	// it yet; ReasoningEffort the effort asked for a spawned agent;
+	// AgentsStates the last known state of each addressed agent, by its
+	// thread id.
+	SenderThreadID    string                      `json:"senderThreadId"`
+	ReceiverThreadIDs []string                    `json:"receiverThreadIds"`
+	ReasoningEffort   *string                     `json:"reasoningEffort"`
+	AgentsStates      map[string]collabAgentState `json:"agentsStates"`
+
+	// The fields of a subAgentActivity item, which tells what became of a
+	// sub-agent: Kind is started, interacted, interrupted or completed,
+	// AgentThreadID the sub-agent's thread.
+	Kind          string `json:"kind"`
+	AgentThreadID string `json:"agentThreadId"`
 }
+
+// collabAgentState is the state of one agent a collab tool call
+// addresses: Status is pendingInit, running, interrupted, completed,
+// errored, shutdown or notFound, and Message what it said last, by the
+// schema its answer once completed and its error once errored, nil when it
+// has said nothing (provisional: no collab call was recorded).
+type collabAgentState struct {
+	Status  string  `json:"status"`
+	Message *string `json:"message"`
+}
+
+// The agent states of collabAgentState whose Message is the agent's
+// answer, or its error.
+const (
+	agentCompleted = "completed"
+	agentErrored   = "errored"
+)
 
 // userInputItem is one part of a userMessage item: Text for a text, Path
 // for a localImage.
@@ -562,14 +623,16 @@ type dynamicOutput struct {
 
 // deltaNote is every item/*/delta: a piece of an item's text or output.
 type deltaNote struct {
-	TurnID string `json:"turnId"`
-	ItemID string `json:"itemId"`
-	Delta  string `json:"delta"`
+	ThreadID string `json:"threadId"`
+	TurnID   string `json:"turnId"`
+	ItemID   string `json:"itemId"`
+	Delta    string `json:"delta"`
 }
 
 type diffNote struct {
-	TurnID string `json:"turnId"`
-	Diff   string `json:"diff"`
+	ThreadID string `json:"threadId"`
+	TurnID   string `json:"turnId"`
+	Diff     string `json:"diff"`
 }
 
 // planUpdatedNote is turn/plan/updated: the whole checklist of a turn as
@@ -580,6 +643,7 @@ type diffNote struct {
 // tool only with tools.update_plan.enabled in the thread's config
 // (toolUpdatePlan); without it no turn/plan/updated comes at all.
 type planUpdatedNote struct {
+	ThreadID    string     `json:"threadId"`
 	TurnID      string     `json:"turnId"`
 	Explanation *string    `json:"explanation"`
 	Plan        []planStep `json:"plan"`
@@ -596,10 +660,12 @@ type planStep struct {
 // compaction asked for brings the item alone (testdata/compact.ndjson).
 // The driver takes it should a version send it as well (onCompacted).
 type compactedNote struct {
-	TurnID string `json:"turnId"`
+	ThreadID string `json:"threadId"`
+	TurnID   string `json:"turnId"`
 }
 
 type tokenUsageNote struct {
+	ThreadID   string     `json:"threadId"`
 	TurnID     string     `json:"turnId"`
 	TokenUsage tokenUsage `json:"tokenUsage"`
 }
@@ -655,6 +721,7 @@ type fuzzyMatch struct {
 // errorNote is the error notification: a failure of the turn TurnID, after
 // which the turn fails unless WillRetry says Codex retries by itself.
 type errorNote struct {
+	ThreadID  string    `json:"threadId"`
 	TurnID    string    `json:"turnId"`
 	Error     turnError `json:"error"`
 	WillRetry bool      `json:"willRetry"`
@@ -664,13 +731,15 @@ type errorNote struct {
 // server of the thread: starting, ready, failed or cancelled. P0 saw
 // starting and ready only; Error is Codex's text of a failure.
 type mcpStatusNote struct {
-	Name   string  `json:"name"`
-	Status string  `json:"status"`
-	Error  *string `json:"error"`
+	ThreadID *string `json:"threadId"`
+	Name     string  `json:"name"`
+	Status   string  `json:"status"`
+	Error    *string `json:"error"`
 }
 
 type statusNote struct {
-	Status threadStatus `json:"status"`
+	ThreadID string       `json:"threadId"`
+	Status   threadStatus `json:"status"`
 }
 
 type threadStatus struct {
@@ -679,8 +748,14 @@ type threadStatus struct {
 }
 
 // server requests
+//
+// The params of every request name the thread it comes from: threadId,
+// or conversationId for the approvals of the v1 protocol. A child
+// thread's request comes on the session's connection as well, and waits
+// for its answer there (onServerRequest).
 
 type userInputParams struct {
+	ThreadID   string          `json:"threadId"`
 	TurnID     string          `json:"turnId"`
 	ItemID     string          `json:"itemId"`
 	Questions  []inputQuestion `json:"questions"`
@@ -714,6 +789,7 @@ type inputAnswer struct {
 // commandApprovalParams is item/commandExecution/requestApproval, the one
 // approval that lists its own decisions.
 type commandApprovalParams struct {
+	ThreadID  string            `json:"threadId"`
 	TurnID    string            `json:"turnId"`
 	ItemID    string            `json:"itemId"`
 	Command   *string           `json:"command"`
@@ -723,14 +799,16 @@ type commandApprovalParams struct {
 
 // fileApprovalParams is item/fileChange/requestApproval.
 type fileApprovalParams struct {
-	TurnID string  `json:"turnId"`
-	ItemID string  `json:"itemId"`
-	Reason *string `json:"reason"`
+	ThreadID string  `json:"threadId"`
+	TurnID   string  `json:"turnId"`
+	ItemID   string  `json:"itemId"`
+	Reason   *string `json:"reason"`
 }
 
 // permissionsApprovalParams is item/permissions/requestApproval; the
 // permissions it asks for are granted back as they are, or none.
 type permissionsApprovalParams struct {
+	ThreadID    string          `json:"threadId"`
 	TurnID      string          `json:"turnId"`
 	ItemID      string          `json:"itemId"`
 	Reason      *string         `json:"reason"`
@@ -740,14 +818,16 @@ type permissionsApprovalParams struct {
 // applyPatchParams and execCommandParams are applyPatchApproval and
 // execCommandApproval, the approvals of the v1 protocol.
 type applyPatchParams struct {
-	CallID string  `json:"callId"`
-	Reason *string `json:"reason"`
+	ConversationID string  `json:"conversationId"`
+	CallID         string  `json:"callId"`
+	Reason         *string `json:"reason"`
 }
 
 type execCommandParams struct {
-	CallID  string   `json:"callId"`
-	Reason  *string  `json:"reason"`
-	Command []string `json:"command"`
+	ConversationID string   `json:"conversationId"`
+	CallID         string   `json:"callId"`
+	Reason         *string  `json:"reason"`
+	Command        []string `json:"command"`
 }
 
 // decisionResponse answers every approval but the permissions one.
@@ -761,6 +841,7 @@ type permissionsResponse struct {
 }
 
 type elicitationParams struct {
+	ThreadID   string          `json:"threadId"`
 	TurnID     *string         `json:"turnId"`
 	ServerName string          `json:"serverName"`
 	Mode       string          `json:"mode"`

@@ -1,7 +1,7 @@
 size 80x24 cursor 0,0 hidden
 |
  › Run the tests.|
- ▾ ✗ Run go test ./... | tee /tmp/test.log                               exit 1|
+ ✗ Run    go test ./... | tee /tmp/test.log ▾                            exit 1|
      go test ./... | tee /tmp/test.log|
      ok      devtools/internal/pkg8    0.8s                                   │|
      ok      devtools/internal/pkg9    0.9s                                   │|
@@ -19,19 +19,17 @@ size 80x24 cursor 0,0 hidden
 |
 |
 |
-╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.            │|
-╰──────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5            ──────── 21% context · $0.42|
+|
+ › Write a message|
+|
+ ○ idle  Claude Code  claude-opus-5-5               ━━────── 21% context  $0.42|
 styles
-0 1 78 on #30323a
-1 1 1 #a6a8b0 on #30323a
+1 1 1 p4 on #30323a
 1 2 77 on #30323a
-2 1 1 #a6a8b0
-2 3 1 p1
-2 5 3 bold #e6e7eb
-2 9 33 #a6a8b0
-2 73 6 #a6a8b0
+2 1 1 p1
+2 3 3 bold #e6e7eb
+2 44 1 p8
+2 73 6 p1
 3 5 2 bold #e6e7eb
 3 21 3 bold #e6e7eb
 4 5 2 p2
@@ -51,14 +49,16 @@ styles
 10 78 1 bold p4
 11 5 4 bold p1
 11 78 1 bold p4
-20 0 80 #a6a8b0
-21 0 1 #a6a8b0
-21 2 1 p4
-21 4 63 #a6a8b0
-21 79 1 #a6a8b0
-22 0 80 #a6a8b0
-23 1 9 #a6a8b0
-23 10 11 bold #e6e7eb
-23 21 3 #a6a8b0
-23 51 2 p4
-23 53 26 #a6a8b0
+21 1 1 p4 on #30323a
+21 2 1 on #30323a
+21 3 15 p8 on #30323a
+21 18 61 on #30323a
+23 1 8 p8
+23 9 11 bold #e6e7eb
+23 20 2 p8
+23 22 15 #a6a8b0
+23 52 2 p4
+23 54 6 p8
+23 60 12 #a6a8b0
+23 72 2 p8
+23 74 5 #a6a8b0

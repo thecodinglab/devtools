@@ -2,6 +2,7 @@ package tui
 
 import (
 	"hash/fnv"
+	"math"
 	"strconv"
 	"strings"
 	"unicode"
@@ -669,10 +670,10 @@ func (d *mdDoc) blockElement(b *mdBlock, st *styles) *widget.Element {
 		for _, it := range b.items {
 			marker := it.marker
 			if marker == "" {
-				marker = st.theme.Glyph(ui.GlyphPad)
+				marker = st.theme.Glyph(ui.GlyphBullet)
 			}
 			indent := 2 * it.depth
-			m := widget.Label(strings.Repeat(" ", indent)+marker, st.muted)
+			m := widget.Label(strings.Repeat(" ", indent)+marker, st.comment)
 			m.W = widget.Fixed(indent + ui.Width(marker) + 1)
 			text := widget.Text(inline(it.text, st.ink, st)...)
 			text.W = widget.Fill(1)
@@ -695,7 +696,7 @@ func (d *mdDoc) blockElement(b *mdBlock, st *styles) *widget.Element {
 }
 
 // ruleElement is a thematic break: a line of the horizontal divider.
-func ruleElement(st *styles) *widget.Element { return ruleOf(st, st.muted) }
+func ruleElement(st *styles) *widget.Element { return ruleOf(st, st.comment) }
 
 // ruleOf is a horizontal rule in style.
 func ruleOf(st *styles, style screen.Style) *widget.Element {
@@ -713,9 +714,9 @@ func ruleOf(st *styles, style screen.Style) *widget.Element {
 
 // tableElement draws a table: the header in bold, a rule under it, the
 // columns separated by the vertical divider. Columns take their natural
-// width; when the row is too wide the widest columns give way first, to
-// at least three cells, and a cell that does not fit is cut with the
-// ellipsis. Each row is one line.
+// width; when the row is too wide the widest columns give way first
+// (fitColumns), and a cell wider than its column wraps at its words
+// within it (widget.WrapSpans), its row as high as its highest cell.
 func tableElement(rows [][]string, st *styles) *widget.Element {
 	ncol := 0
 	cells := make([][][]widget.Span, len(rows))
@@ -729,40 +730,93 @@ func tableElement(rows [][]string, st *styles) *widget.Element {
 			cells[r] = append(cells[r], inline(c, base, st))
 		}
 	}
-	natural := make([]int, ncol)
+	natural, words := make([]int, ncol), make([]int, ncol)
 	for _, row := range cells {
 		for c, spans := range row {
-			natural[c] = max(natural[c], spansWidth(spans))
+			// measured as the wrap draws it: sanitized, tabs as spaces, a
+			// cluster that spans two styles as one
+			var b strings.Builder
+			for _, l := range widget.WrapSpans(spans, math.MaxInt32) {
+				for _, sp := range l {
+					b.WriteString(sp.Text)
+				}
+			}
+			natural[c] = max(natural[c], textCells(b.String()))
+			words[c] = max(words[c], longestWord(b.String()))
 		}
+	}
+	// lay is the widths of the columns at width w and how much of each is
+	// on the canvas (a column the minimum widths push past its edge is cut
+	// there, or not drawn at all), every cell wrapped to what is shown of
+	// its column, and the lines the table takes.
+	lay := func(w int) (widths, shown []int, wrapped [][][][]widget.Span, h int) {
+		widths = fitColumns(natural, words, w-3*(ncol-1))
+		shown = make([]int, ncol)
+		x := 0
+		for c := range ncol {
+			if c > 0 {
+				x += 3
+			}
+			shown[c] = max(min(widths[c], w-x), 0)
+			x += widths[c]
+		}
+		wrapped = make([][][][]widget.Span, len(cells))
+		for r, row := range cells {
+			rh := 1
+			for c, spans := range row {
+				var ls [][]widget.Span
+				if shown[c] > 0 {
+					ls = widget.WrapSpans(spans, shown[c])
+				}
+				wrapped[r] = append(wrapped[r], ls)
+				rh = max(rh, len(ls))
+			}
+			h += rh
+		}
+		return widths, shown, wrapped, h + 1
 	}
 	dv, dh := st.theme.Glyph(ui.GlyphDividerV), st.theme.Glyph(ui.GlyphDividerH)
 	return &widget.Element{
-		Measure: func(w int) int { return len(rows) + 1 },
+		Measure: func(w int) int { _, _, _, h := lay(w); return h },
 		Draw: func(c *screen.Canvas) {
 			w, h := c.Size()
-			widths := fitColumns(natural, w-3*(ncol-1))
+			widths, shown, wrapped, _ := lay(w)
 			blank := screen.Cell{S: " ", W: 1, Style: st.ink}
 			c.Fill(screen.Rect{W: w, H: h}, blank)
 			y := 0
-			for r, row := range cells {
+			for r, row := range wrapped {
 				if y >= h {
 					break
+				}
+				rh := 1
+				for _, ls := range row {
+					rh = max(rh, len(ls))
 				}
 				x := 0
 				for col := range ncol {
 					if col > 0 {
-						widget.DrawText(c, x+1, y, x+2, dv, st.muted, st.mode2027)
+						for i := range rh {
+							if y+i >= h {
+								break
+							}
+							widget.DrawText(c, x+1, y+i, x+2, dv, st.comment, st.mode2027)
+						}
 						x += 3
 					}
 					if col < len(row) {
-						drawSpans(c, x, y, widths[col], row[col], st)
+						for i, l := range row[col] {
+							if y+i >= h {
+								break
+							}
+							drawSpans(c, x, y+i, shown[col], l, st)
+						}
 					}
 					x += widths[col]
 				}
-				y++
+				y += rh
 				if r == 0 && y < h {
 					for i := range min(x, w) {
-						c.Set(i, y, screen.Cell{S: dh, W: 1, Style: st.muted})
+						c.Set(i, y, screen.Cell{S: dh, W: 1, Style: st.comment})
 					}
 					y++
 				}
@@ -771,29 +825,46 @@ func tableElement(rows [][]string, st *styles) *widget.Element {
 	}
 }
 
-// fitColumns shrinks natural column widths to avail cells in all: the
-// widest column gives a cell first, none below three cells (or its natural
-// width when that is less).
-func fitColumns(natural []int, avail int) []int {
+// fitColumns shrinks natural column widths to avail cells in all, the
+// widest column giving a cell first: none below its longest word (words)
+// while that is enough, so that its cells wrap between words, and then
+// none below three cells (or its width when that is less), its longest
+// words breaking.
+func fitColumns(natural, words []int, avail int) []int {
 	widths := append([]int(nil), natural...)
 	sum := 0
 	for _, w := range widths {
 		sum += w
 	}
-	for sum > avail {
-		widest := -1
-		for i, w := range widths {
-			if w > 3 && (widest < 0 || w > widths[widest]) {
-				widest = i
+	for _, floor := range []func(int) int{
+		func(i int) int { return max(words[i], 1) },
+		func(int) int { return 3 },
+	} {
+		for sum > avail {
+			widest := -1
+			for i, w := range widths {
+				if w > floor(i) && (widest < 0 || w > widths[widest]) {
+					widest = i
+				}
 			}
+			if widest < 0 {
+				break
+			}
+			widths[widest]--
+			sum--
 		}
-		if widest < 0 {
-			break
-		}
-		widths[widest]--
-		sum--
 	}
 	return widths
+}
+
+// longestWord is the cells of the widest word of s, the text between two
+// spaces.
+func longestWord(s string) int {
+	best := 0
+	for _, f := range strings.Split(s, " ") {
+		best = max(best, textCells(f))
+	}
+	return best
 }
 
 // spansWidth is the cells spans take on one line.

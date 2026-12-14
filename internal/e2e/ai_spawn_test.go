@@ -618,12 +618,8 @@ func TestAiAnswersAHeadlessChildsQuestionFromTheParentsSidebar(t *testing.T) {
 
 	// The sidebar opens the child in place, its question with it.
 	x.Key("ctrl+t")
-	waitText(t, x, 10*time.Second, ui.AI("hint-children-focused"))
 	x.Key("enter")
-	waitUntil(t, x, 15*time.Second, "the child shown in place with its question", func(rows []string) bool {
-		all := strings.Join(rows, "\n")
-		return strings.Contains(all, ui.AI("hint-child")) && strings.Contains(all, "Tabs or spaces?")
-	})
+	waitText(t, x, 15*time.Second, "Tabs or spaces?")
 	if strings.Contains(strings.Join(x.Screen(), "\n"), spawnFinal) {
 		t.Fatal("the parent answered before the child's question was")
 	}
@@ -634,7 +630,9 @@ func TestAiAnswersAHeadlessChildsQuestionFromTheParentsSidebar(t *testing.T) {
 		return strings.Contains(strings.Join(rows, "\n"), spawnAnswer)
 	})
 
-	// esc goes back to the parent, whose wait returns the child's answer.
+	// esc goes back to the parent, whose wait returns the child's answer:
+	// the first takes the child's composer to normal mode.
+	x.Key("escape")
 	x.Key("escape")
 	waitParentAnswered(t, x, log)
 	if gone(host) || gone(rf.HarnessPid) {

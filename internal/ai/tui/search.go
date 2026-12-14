@@ -17,13 +17,15 @@ import (
 	"devtools/internal/widget"
 )
 
-// The search of the transcript: ctrl+r opens a bar above the composer, and
-// what is typed there is looked for in the items of the conversation (the
+// The search of the transcript: / in normal mode (and in the transcript),
+// or ctrl+r, opens a bar above the composer, and what is typed there is
+// looked for in the items of the conversation (the
 // conv.State the view holds, not the cells painted): the text of messages
 // as it was written, and of every card its header, command, output,
-// arguments, result, diffs and error, whether the card is open or not. An
-// upper-case letter in the query makes it match case; without one it
-// ignores case (smart case).
+// arguments, result, diffs and error, whether the card is open or not and
+// whether the fold of its turn (fold.go) hides it or not. An upper-case
+// letter in the query makes it match case; without one it ignores case
+// (smart case).
 //
 // Matches are counted per item by a pass on the screen's goroutine that
 // goes from the newest item to the oldest and stops after searchItems
@@ -31,11 +33,18 @@ import (
 // next message (searchMsg), as widget.Scroll.Measure does between frames:
 // a transcript of thousands of items never makes a frame late. An item is
 // counted again only when it changed. The newest match becomes the
-// current one as soon as it is found; enter (or ctrl+r, or up) goes to the
-// next older match, shift+enter (or down) to the next newer one, round the
-// ends. The current match's card is opened (and closed again when the
-// search moves on to another item), and the transcript, and a capped panel
-// the match lies in, scroll to show it. esc closes the bar.
+// current one as soon as it is found; while the query is typed, up (or
+// ctrl+r, ctrl+p) goes to the next older match and down (or shift+enter,
+// ctrl+n) to the next newer one, round the ends. enter puts the line
+// cursor of the transcript (select.go) on the current match and gives the
+// transcript the keys, the bar staying with its query and its count: there
+// n goes on to the next older match and N to the next newer one, the
+// cursor following, / types the query again, and esc closes the bar. The current match's card is opened (and closed again when the
+// search moves on to another item), as is the fold of its turn that hid it
+// (closed again when the search moves on to another turn), and the
+// transcript, and a capped panel the match lies in, scroll to show it. esc
+// while the query is typed closes the bar, and gives the keys back to
+// where it was opened from; enter with no match does too.
 //
 // The marks are painted from the elements of the items: every occurrence
 // in the text an element draws (widget.Element.Marks), the current one in
@@ -66,26 +75,68 @@ type search struct {
 	cur    string // the item of the current match, "" none yet
 	k      int    // the index of the current match among the item's
 	opened string // the card the search opened, closed again when it moves on
+	fold   string // the turn whose fold the search opened, closed again when it moves on to another turn
 
 	next    int // the item the pass looks at next, counting down round the items
 	clean   int // the items looked at since one was counted
 	running bool
 	done    bool
 	reveal  bool // the next frame shows the current match
+	typing  bool // the query has the keys; else the transcript has them
+	follow  bool // the line cursor goes to the current match when it is shown
+	line    int  // the line of the current match in its item, as the last frame showed it
 	seek    int  // a move to the next match (-1 older, 1 newer) that waits for the pass
 	scanned int  // the items counted by the last step
 
 	total, pos int // the matches counted, and the place of the current one (from 1)
 }
 
-// openSearch opens the search bar, empty.
+// openSearch opens the search bar, empty, or types the query of the open
+// one again; the line cursor stays where it is, for esc to go back to.
 func (m *Model) openSearch() tea.Cmd {
-	m.leaveLines()
+	m.vim.keys = ""
 	if m.find == nil {
 		m.find = &search{field: composer{want: -1}}
 	}
+	m.find.typing = true
+	m.find.field.cur = len(m.find.field.s)
+	m.lines.extend = false
 	m.dirty = true
 	return nil
+}
+
+// confirmSearch is enter in the query: the line cursor goes to the
+// current match, and the transcript has the keys; with no match the bar
+// closes.
+func (m *Model) confirmSearch() tea.Cmd {
+	s := m.find
+	if s.cur == "" {
+		m.closeSearch()
+		return nil
+	}
+	s.typing, s.follow, s.reveal = false, true, true
+	if !m.lines.on {
+		m.lines = lineMode{on: true, key: s.cur}
+		m.vim.keys = ""
+	}
+	m.dirty = true
+	return nil
+}
+
+// followMatch puts the line cursor on the current match after a frame
+// showed it, when the search asked for that.
+func (m *Model) followMatch() bool {
+	s := m.find
+	if s == nil || !s.follow || !m.lines.on || s.cur == "" {
+		return false
+	}
+	s.follow = false
+	if i := m.rowIndex(s.cur); i >= 0 {
+		m.lines.key, m.lines.line, m.lines.extend = s.cur, s.line, false
+		m.selectLines()
+		return true
+	}
+	return false
 }
 
 // closeSearch closes the search bar and takes its marks away; the card it
@@ -102,15 +153,18 @@ func (m *Model) closeSearch() {
 	m.dirty = true
 }
 
-// searchKey handles a key while the search bar is open; ok false hands it
-// on to the view's keys (pgup and pgdown, ctrl+o, ctrl+t, ctrl+d, alt+up).
+// searchKey handles a key while the query of the search is typed; ok
+// false hands it on to the view's keys (pgup and pgdown, ctrl+o, ctrl+t,
+// ctrl+d, alt+up).
 func (m *Model) searchKey(act action, msg tea.KeyPressMsg) (tea.Cmd, bool) {
 	f := &m.find.field
 	switch act {
 	case actInterrupt, actQuit:
 		m.closeSearch()
 		return nil, true
-	case actSend, actSearch, actUp:
+	case actSend:
+		return m.confirmSearch(), true
+	case actSearch, actUp:
 		return m.searchMove(-1), true
 	case actNewline, actDown:
 		return m.searchMove(1), true
@@ -134,7 +188,10 @@ func (m *Model) searchKey(act action, msg tea.KeyPressMsg) (tea.Cmd, bool) {
 		f.KillLine()
 	case actSpace:
 		f.Insert(" ")
-	case actPageUp, actPageDown, actExpand, actChildren, actEOF, actTranscript:
+	case actEOF:
+		// ctrl+d over a query typed edits nothing and does not quit.
+		return nil, f.Text() != ""
+	case actPageUp, actPageDown, actExpand, actChildren, actTranscript:
 		return nil, false
 	default:
 		t := typed(msg)
@@ -354,9 +411,11 @@ func (m *Model) searchMove(dir int) tea.Cmd {
 	return nil
 }
 
-// setCurrent makes match k of item id the current one: its card opens
-// (the one the search opened before closes), both items are built again
-// with their marks, and the next frame shows it.
+// setCurrent makes match k of item id the current one: the fold of its
+// turn opens when it hides the item, and its card opens (the card and the
+// fold the search opened before close, the fold only for another turn),
+// both items are built again with their marks, and the next frame shows
+// it.
 func (m *Model) setCurrent(id string, k int) {
 	s, t := m.find, m.tr
 	if s.cur != id || s.k != k {
@@ -369,18 +428,27 @@ func (m *Model) setCurrent(id string, k int) {
 			}
 			s.opened = ""
 		}
+		if s.fold != "" && s.fold != t.turnOf(id) {
+			t.setFold(s.fold, false)
+			s.fold = ""
+		}
 		s.cur, s.k = id, k
 		if t.mq != nil {
 			t.mq.cur, t.mq.k, t.mq.curKey = id, k, ""
 		}
 		if e := t.entries[id]; e != nil {
-			if isCard(e.item.Type) && !e.expanded {
-				t.toggle(id)
-				s.opened = id
-			} else {
-				t.bump(e)
-			}
+			t.bump(e)
 		}
+	}
+	// The match is shown whether it changed or not: n on the only match
+	// shows it again after its fold or its card was closed.
+	if key := t.foldOf(id); key != "" && !t.foldOpen(key) {
+		t.setFold(key, true)
+		s.fold = key
+	}
+	if e := t.entries[id]; e != nil && isCard(e.item.Type) && !e.expanded {
+		t.toggle(id)
+		s.opened = id
 	}
 	s.reveal = true
 	m.dirty = true
@@ -420,6 +488,7 @@ func (m *Model) revealMatch() bool {
 			}
 		}
 	}
+	s.line = row
 	for _, v := range m.scroll.Visible() {
 		if v.Key == s.cur {
 			if y := v.Y + row; y >= 0 && y < h {
@@ -449,27 +518,20 @@ func (m *Model) searchCount() string {
 }
 
 // searchElement is the search bar, above the composer: its label, the
-// query, where the search is and, where there is room, what the keys do.
+// query and where the search is.
 func (m *Model) searchElement() *widget.Element {
 	st := m.styles
 	s := m.find
 	avail := max(m.mainWidth()-2, 1)
-	labelText, count, hint := ui.AI("search-label"), m.searchCount(), ui.AI("hint-search")
+	labelText, count := ui.AI("search-label"), m.searchCount()
 	countW := max(ui.Width(count), 12)
 	fixed := ui.Width(labelText) + 1 + countW + 2
-	if avail-fixed-ui.Width(hint)-2 < 16 {
-		hint = ""
-	}
-	fw := avail - fixed
-	if hint != "" {
-		fw -= ui.Width(hint) + 2
-	}
-	fw = max(fw, 1)
+	fw := max(avail-fixed, 1)
 	lstyle := st.accent
 	lstyle.Attrs |= screen.Bold
 	label := widget.Label(labelText, lstyle)
 	label.Pad = widget.Insets{Right: 1}
-	field := s.field.element(keySearchField, fw, 1, ui.AI("search-placeholder"), st.ink, st.muted, st.ink, st.mode2027)
+	field := s.field.element(keySearchField, fw, 1, ui.AI("search-placeholder"), st.ink, st.comment, st.ink, st.mode2027)
 	field.W = widget.Fixed(fw)
 	cstyle := st.muted
 	if s.f.q != "" && s.total == 0 && s.done {
@@ -478,14 +540,7 @@ func (m *Model) searchElement() *widget.Element {
 	cl := widget.Label(count, cstyle)
 	cl.W = widget.Fixed(countW + 2)
 	cl.Pad = widget.Insets{Left: 2}
-	kids := []*widget.Element{label, field, cl}
-	if hint != "" {
-		hl := widget.Label(hint, st.muted)
-		hl.Pad = widget.Insets{Left: 2}
-		hl.W = widget.Fill(1)
-		kids = append(kids, hl)
-	}
-	row := widget.RowOf(kids...)
+	row := widget.RowOf(label, field, cl)
 	row.Key = keySearch
 	row.Pad = widget.PadXY(1, 0)
 	row.H = widget.Fixed(1)
@@ -802,7 +857,11 @@ func itemTexts(it harness.Item) []string {
 		out = append(out, it.Command, ansi.Strip(it.Output))
 	case harness.ItemFileChange:
 		for _, f := range it.Files {
-			out = append(out, f.Path, f.MovePath, f.Diff)
+			// the body names a file only when the header does not (diffElements)
+			if len(it.Files) > 1 || f.MovePath != "" {
+				out = append(out, f.Path, f.MovePath)
+			}
+			out = append(out, f.Diff)
 		}
 	case harness.ItemReasoning:
 		out = append(out, it.Text)

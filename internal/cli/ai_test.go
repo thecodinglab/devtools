@@ -241,9 +241,10 @@ func TestAiResumeOfAConversationWithoutEndpointStillWaitsTwoSeconds(t *testing.T
 
 // scriptView makes devtools ai run its view on pipes at 80x24, with a
 // terminal as far as the command can tell: once the view shows text, it
-// calls then, which may type keys into the view. It records the
-// conversation the view was given.
-func scriptView(t *testing.T, text string, then func(typing io.Writer)) *aiconv.Conversation {
+// calls then, which may type keys into the view and wait until it shows
+// another text (shows, which reports false when it never did). It records
+// the conversation the view was given.
+func scriptView(t *testing.T, text string, then func(typing io.Writer, shows func(text string) bool)) *aiconv.Conversation {
 	t.Helper()
 	shown := new(aiconv.Conversation)
 	savedTerminal, savedView := aiTerminal, aiView
@@ -255,27 +256,35 @@ func scriptView(t *testing.T, text string, then func(typing io.Writer)) *aiconv.
 		defer typing.Close()
 		out := &pickerOutput{}
 		o.In, o.Out, o.Width, o.Height = in, out, 80, 24
-		go func() {
+		shows := func(text string) bool {
 			deadline := time.Now().Add(10 * time.Second)
 			for !out.has(text) {
 				if time.Now().After(deadline) {
 					t.Errorf("the view never showed %q", text)
 					typing.Close()
-					return
+					return false
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
-			then(typing)
+			return true
+		}
+		go func() {
+			if shows(text) {
+				then(typing, shows)
+			}
 		}()
 		return tui.Run(ctx, o)
 	}
 	return shown
 }
 
+// quitView is a then of scriptView that quits the view with ctrl+d.
+func quitView(typing io.Writer, _ func(string) bool) { io.WriteString(typing, "\x04") }
+
 func TestAiResumeAttachesToALiveHostAndLeavesItRunning(t *testing.T) {
 	w := newAIWorld(t)
 	h, _ := aiHostOnFakeClaude(t, w, nil)
-	shown := scriptView(t, ui.AI("placeholder"), func(typing io.Writer) { io.WriteString(typing, "\x04") })
+	shown := scriptView(t, ui.AI("placeholder"), quitView)
 
 	r := runCommand("ai", "resume", h.ID())
 	if r.code != 0 || r.stdout != ui.AI("resume-hint", h.ID())+"\n" || strings.TrimSpace(r.stderr) != ui.AI("goes-on", h.ID()) {
@@ -311,7 +320,7 @@ func TestAiResumeAttachesToALiveHostAndLeavesItRunning(t *testing.T) {
 func TestAiResumeAttachesToAHostThatBeginsToTakeViewsDuringItsWaitForTheLock(t *testing.T) {
 	w := newAIWorld(t)
 	h, _ := aiHostOnFakeClaude(t, w, nil)
-	shown := scriptView(t, ui.AI("placeholder"), func(typing io.Writer) { io.WriteString(typing, "\x04") })
+	shown := scriptView(t, ui.AI("placeholder"), quitView)
 
 	// The host has not published its endpoint yet when resume looks for
 	// it, and does so while resume waits for the lock.
@@ -343,7 +352,14 @@ func TestAiResumeAttachesToAHostThatBeginsToTakeViewsDuringItsWaitForTheLock(t *
 func TestAiResumeOfAHostThatEndsWhileViewedSaysItEnded(t *testing.T) {
 	w := newAIWorld(t)
 	h, _ := aiHostOnFakeClaude(t, w, nil)
-	scriptView(t, ui.AI("placeholder"), func(io.Writer) { h.Stop() })
+	// The host stops: the view stays, saying that the conversation ended
+	// (the host said so), until ctrl+d.
+	scriptView(t, ui.AI("placeholder"), func(typing io.Writer, shows func(string) bool) {
+		h.Stop()
+		if shows(ui.AI("ended-clean")) && shows(ui.AI("placeholder-ended")) {
+			io.WriteString(typing, "\x04")
+		}
+	})
 
 	r := runCommand("ai", "resume", h.ID())
 	if r.code != 0 || r.stdout != ui.AI("resume-hint", h.ID())+"\n" || strings.TrimSpace(r.stderr) != ui.AI("ended") {

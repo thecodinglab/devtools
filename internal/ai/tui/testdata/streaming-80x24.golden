@@ -1,16 +1,17 @@
 size 80x24 cursor 0,0 hidden
 |
  › Write a parser for the config format.|
-|
+ ▸ ● writing|
+ │|
  ● Here is the plan for the parser. It reads the input once, and keeps the|
    positions of every token so the errors can point at them.|
 |
    1. Split the input into tokens|
    2. Build the tree from the tokens|
 |
-   go|
-    func parse(src string) (*Node, error) {|
-        toks := lex(src)|
+     go|
+     func parse(src string) (*Node, error) {|
+         toks := lex(src)|
 |
 |
 |
@@ -18,20 +19,33 @@ size 80x24 cursor 0,0 hidden
 |
 |
 |
+ ──────────────────────────────────────────────────────────────────────────────|
+ › Queue a message for after this turn|
 |
-╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.     │|
-╰──────────────────────────────────────────────────────────────────────────────╯|
- ● working · Claude Code · claude-opus-5-5         ──────── 21% context · $0.42|
+ ● working  Claude Code  claude-opus-5-5            ━━────── 21% context  $0.42|
 styles
-9 3 2 p8
-10 4 4 p4
-10 9 5 bold
-10 19 6 italic p4
-10 29 4 italic p4
-10 35 5 italic p4
-11 16 3 italic p4
-21 2 1 p4
+1 1 1 p4
+1 3 37 bold
+2 1 1 p8
+2 3 2 p4
+2 5 7 p8
+3 1 1 p8
+7 3 2 p8
+8 3 2 p8
+10 5 2 p8
+11 5 4 p4
+11 10 5 bold
+11 20 6 italic p4
+11 30 4 italic p4
+11 36 5 italic p4
+12 17 3 italic p4
+20 1 78 p8
+21 1 1 p4
+21 3 35 p8
 23 1 9 p4
-23 13 11 bold
-23 51 2 p4
+23 10 2 p8
+23 12 11 bold
+23 23 2 p8
+23 52 2 p4
+23 54 6 p8
+23 72 2 p8

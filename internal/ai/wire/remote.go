@@ -43,6 +43,8 @@ import (
 // with the status ended, every Sub ends once it has given what it holds,
 // Subscribe returns an ended Sub, and the other methods return
 // conv.ErrEnded. Close ends the connection and only that: the host goes on.
+// Lost tells an end the host never said, a connection that dropped, from
+// one it did.
 type Remote struct {
 	c       *Client
 	welcome Welcome
@@ -56,9 +58,16 @@ type Remote struct {
 	st    conv.State
 	subs  map[*conv.Sub]struct{}
 	ended bool
+	// hostEnded is set once the host has said that the conversation
+	// ended, closed once this view closed the connection itself while
+	// the conversation went on: neither end is a lost connection.
+	hostEnded, closed bool
 }
 
-var _ conv.Conversation = (*Remote)(nil)
+var (
+	_ conv.Conversation = (*Remote)(nil)
+	_ conv.AgentReader  = (*Remote)(nil)
+)
 
 // stateWait bounds an ai.state the pump sends to resync. A host answers
 // it from its owner goroutine at once; one that does not within this time
@@ -111,6 +120,7 @@ func OpenConversation(ctx context.Context, c *Client) (*Remote, error) {
 	}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	if sr.State.Status == conv.Ended {
+		r.hostEnded = true
 		r.end()
 		return r, nil
 	}
@@ -128,9 +138,26 @@ func (r *Remote) Done() <-chan struct{} { return r.done }
 // Close ends the connection: the conversation ends for this view, and
 // goes on in its host. It returns once the subscribers have been ended.
 func (r *Remote) Close() error {
+	r.mu.Lock()
+	if !r.ended {
+		r.closed = true
+	}
+	r.mu.Unlock()
 	r.c.Close()
 	r.end()
 	return nil
+}
+
+// Lost reports whether the conversation has ended for this view without
+// the host having ended it: the connection dropped, or the host did not
+// answer a resync in time (stateWait), and the status Snapshot says is
+// ended is this view's guess, while the conversation may well go on in
+// its host. It is false while the conversation goes on, once the host has
+// said that it ended, and once this view has closed it itself (Close).
+func (r *Remote) Lost() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.ended && !r.hostEnded && !r.closed
 }
 
 // pump reads the events of the connection until it ends, folds each in
@@ -168,7 +195,10 @@ func (r *Remote) apply(ev conv.Event) (ended bool) {
 	for sub := range r.subs {
 		sub.Push(ev)
 	}
-	return ev.Kind == conv.KindStatus && ev.Status == conv.Ended
+	if ev.Kind == conv.KindStatus && ev.Status == conv.Ended {
+		r.hostEnded = true
+	}
+	return r.hostEnded
 }
 
 // fold folds one event into s, as the host folds it into its own state:
@@ -225,7 +255,8 @@ func (r *Remote) resync() bool {
 		// A full queue drops what it holds and resyncs all the same.
 		sub.Push(conv.Event{Kind: conv.KindResync})
 	}
-	return sr.State.Status != conv.Ended
+	r.hostEnded = sr.State.Status == conv.Ended
+	return !r.hostEnded
 }
 
 // end ends the conversation for the view, once: the status of the last
@@ -389,20 +420,44 @@ func (r *Remote) Complete(ctx context.Context, prefix string) ([]string, error) 
 	return conv.CutCompletions(paths), nil
 }
 
-// unsupported is an err of the host that says the call is not offered,
-// by the harness the conversation runs on (CodeNotOffered) or by a host
-// that does not know the request (proto.CodeUnsupported): it is
-// errors.ErrUnsupported, and still the host's *Error.
-type unsupported struct{ err *Error }
+// Agent reads the transcript of the agent of a subagent item from the
+// host (ai.agent), which asks its harness: it is never part of the
+// snapshot this view keeps. The doc comes cut to fit the wire; it is
+// bounded again here (conv.CutAgent), which changes nothing a host of
+// this build sent. A harness that keeps no transcripts, and a host older
+// than ai.agent, give an error that is errors.ErrUnsupported; an item
+// without one an error that is harness.ErrNoTranscript.
+func (r *Remote) Agent(ctx context.Context, item, sub string) (harness.AgentDoc, error) {
+	if r.isEnded() {
+		return harness.AgentDoc{}, conv.ErrEnded
+	}
+	doc, err := r.c.Agent(ctx, item, sub)
+	if err != nil {
+		return harness.AgentDoc{}, convError(err)
+	}
+	return conv.CutAgent(doc), nil
+}
 
-func (u unsupported) Error() string   { return u.err.Error() }
-func (u unsupported) Unwrap() []error { return []error{errors.ErrUnsupported, u.err} }
+// hostErr is an err of the host that is one of the errors a caller tells
+// apart with errors.Is, and still the host's *Error, whose text says more:
+// errors.ErrUnsupported for a call that is not offered, by the harness the
+// conversation runs on (CodeNotOffered) or by a host that does not know
+// the request (proto.CodeUnsupported), and harness.ErrNoTranscript for an
+// agent that has no transcript (CodeNoTranscript).
+type hostErr struct {
+	is  error
+	err *Error
+}
+
+func (e hostErr) Error() string   { return e.err.Error() }
+func (e hostErr) Unwrap() []error { return []error{e.is, e.err} }
 
 // convError is err as a conv.Conversation returns it: the end of the
 // connection and an err of code ended are conv.ErrEnded, the codes of
 // the conversation's own errors their conv errors, and the codes
-// not-offered and unsupported errors.ErrUnsupported. Anything else is
-// returned as it is.
+// not-offered and unsupported errors.ErrUnsupported, and the code
+// no-transcript harness.ErrNoTranscript. Anything else is returned as it
+// is.
 func convError(err error) error {
 	if err == nil {
 		return nil
@@ -426,7 +481,9 @@ func convError(err error) error {
 	case CodeSwitching:
 		return conv.ErrSwitching
 	case CodeNotOffered, proto.CodeUnsupported:
-		return unsupported{we}
+		return hostErr{errors.ErrUnsupported, we}
+	case CodeNoTranscript:
+		return hostErr{harness.ErrNoTranscript, we}
 	}
 	return err
 }

@@ -1,8 +1,9 @@
 size 80x24 cursor 0,0 hidden
 |
  › Hello.|
-|
+ │|
  ● Hello. What should we work on?|
+|
 |
 |
 |
@@ -12,39 +13,45 @@ size 80x24 cursor 0,0 hidden
                │   ○ Codex  its default model                   │|
                │ ▌     gpt-6-sol                                │|
                │       gpt-6-astra                              │|
-               │ up and down choose, enter switches, esc closes │|
                ╰────────────────────────────────────────────────╯|
 |
 |
 |
 |
 |
-╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.            │|
-╰──────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5            ──────── 21% context · $0.42|
+ ──────────────────────────────────────────────────────────────────────────────|
+ › Write a message|
+|
+ ○ idle  Claude Code  claude-opus-5-5               ━━────── 21% context  $0.42|
 styles
+1 1 1 p4
+1 3 6 bold
+2 1 1 p8
 3 1 1 p4
-8 15 3 p4
-8 18 14 bold
-8 32 33 p4
-9 15 1 p4
-9 17 1 p4
-9 19 1 p4
-9 64 1 p4
-10 15 1 p4
+9 15 3 p8
+9 18 14 bold
+9 32 33 p8
+10 15 1 p8
 10 17 1 p4
-10 64 1 p4
-11 15 1 p4
+10 19 1 p4
+10 64 1 p8
+11 15 1 p8
 11 17 1 p4
-11 23 9 bold
-11 64 1 p4
-12 15 1 p4
+11 64 1 p8
+12 15 1 p8
 12 17 1 p4
-12 64 1 p4
-13 15 1 p4
-13 64 1 p4
-14 15 50 p4
-21 2 1 p4
-23 10 11 bold
-23 51 2 p4
+12 23 9 bold
+12 64 1 p8
+13 15 1 p8
+13 17 1 p4
+13 64 1 p8
+14 15 50 p8
+20 1 78 p8
+21 1 1 p4
+21 3 15 p8
+23 1 8 p8
+23 9 11 bold
+23 20 2 p8
+23 52 2 p4
+23 54 6 p8
+23 72 2 p8

@@ -1,7 +1,7 @@
 size 160x48 cursor 0,0 hidden
 |
  › Split the release into parts and hand them out.|
-|
+ │|
  ● I spawned three conversations for the parts.|
 |
 |
@@ -43,13 +43,23 @@ size 160x48 cursor 0,0 hidden
 |
 |
 |
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.                                                                                            │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5 · high effort                                         ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+ › Write a message|
+|
+ insert  ○ idle  Claude Code  claude-opus-5-5  high effort                                       ━━────── 21% context  12.3k tokens  $0.42  devtools/feature-ai|
 styles
+1 1 1 p4
+1 3 47 bold
+2 1 1 p8
 3 1 1 p4
-45 2 1 p4
-47 10 11 bold
-47 94 2 p4
-47 140 19 p8
+44 1 158 p8
+45 1 1 p4
+45 3 15 p8
+47 7 10 p8
+47 17 11 bold
+47 28 2 p8
+47 45 13 p8
+47 97 2 p4
+47 99 6 p8
+47 117 16 p8
+47 138 21 p8

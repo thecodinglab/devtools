@@ -286,6 +286,33 @@ func (p *Painter) wrapPara(para []Span, width int, out []line) []line {
 	return out
 }
 
+// WrapSpans is spans broken into lines of at most width cells as a text
+// element wraps them (wrapPara), each line its spans: for a custom
+// painter that lays text out itself, such as a table's cell. A cluster
+// wider than width is alone on a line that is wider, for the canvas to
+// cut. The spans are sanitized, and a newline starts a line. A width
+// below 1 gives no lines.
+func WrapSpans(spans []Span, width int) [][]Span {
+	var p Painter
+	var out [][]Span
+	var lines []line
+	for _, para := range paragraphs(spans) {
+		lines = p.wrapPara(para, width, lines[:0])
+		for _, ln := range lines {
+			l := make([]Span, 0, len(ln.runs))
+			for _, r := range ln.runs {
+				var st screen.Style
+				if r.st != nil {
+					st = *r.st
+				}
+				l = append(l, Span{Text: r.text, Style: st})
+			}
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 // truncPara is one paragraph on one line of width cells: as it is when it
 // fits, else cut between clusters with the theme's ellipsis after the cut
 // in the style of the last span kept. When the width leaves no room for

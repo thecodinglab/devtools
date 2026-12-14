@@ -14,11 +14,12 @@ import (
 	"devtools/internal/widget"
 )
 
-// The transcript: every item of the conversation, top to bottom, in a
-// virtualized scroll view of widget that follows the bottom while a turn
-// streams. Each item is an entry that keeps what the item draws from (its
-// last snapshot, the markdown parse of a message, whether a card is open)
-// and a version that grows with every change of any of it, which is the
+// The transcript: every item of the conversation, top to bottom, but the
+// steps of the turns whose fold is closed (fold.go), in a virtualized
+// scroll view of widget that follows the bottom while a turn streams.
+// Each item is an entry that keeps what the item draws from (its last
+// snapshot, the markdown parse of a message, whether a card is open) and
+// a version that grows with every change of any of it, which is the
 // version of the item's element: widget lays an unchanged item out once
 // per width and keeps its height for the scroll view.
 
@@ -33,6 +34,7 @@ type styles struct {
 	quote                                             screen.Style
 	codeGround                                        screen.Style // the ground of a code block
 	userGround                                        screen.Style // the ground of a user message
+	prompt                                            screen.Style // the text of a user message
 
 	// mode2027 is the painter's Mode2027, for the Draw functions that
 	// write text themselves (widget.DrawText); they read it as they draw,
@@ -52,9 +54,13 @@ func newStyles(t ui.Theme, gen uint64) *styles {
 	}
 	st.quote = st.comment
 	st.quote.Attrs |= screen.Italic
+	st.prompt = st.ink
 	if t.HasGround(ui.GroundRaised) {
 		st.codeGround = widget.RoleStyle(t, ui.RoleInk, ui.GroundRaised)
 		st.userGround = st.codeGround
+	} else {
+		// Without the band, the weight sets a message of the user apart.
+		st.prompt.Attrs |= screen.Bold
 	}
 	return st
 }
@@ -94,8 +100,11 @@ func (st *styles) heading(lv int) screen.Style {
 
 // entry is what the transcript keeps of one item.
 type entry struct {
-	item     harness.Item
-	ver      uint64    // the version of the item's element; grows with every change
+	item harness.Item
+	ver  uint64 // the version of the item's element; grows with every change
+	// up and down say whether the rail of the item's turn joins it to the
+	// item above and goes on below it (linkRail).
+	up, down bool
 	md       *mdDoc    // the parse of an agent message
 	expanded bool      // a card shows its body
 	since    time.Time // when the item was first seen running; Item.Started comes first
@@ -148,6 +157,35 @@ type transcript struct {
 	// panels of diffs and of output.
 	side                 bool
 	diffRows, outputRows int
+	// width is the width of the main column; narrow says it is below
+	// narrowBelow, where a card's header sets its tool in no column.
+	width  int
+	narrow bool
+	// agents says that the conversation reads the transcripts of its
+	// agents (conv.AgentReader), or is the view of an agent, which reads
+	// those of the agents below it: a subagent's card with an agent id
+	// opens its view (canOpen). below says that it is the view of an
+	// agent, whose cards name agents below the item the chain of views
+	// started from (readable). overview says that it is a workflow's
+	// overview (agentconv.go): its agents are drawn by what the workflow
+	// called them, under the rows of their phases.
+	agents, below, overview bool
+	// under are the items of a workflow's overview under the row of a
+	// phase, drawn indented below it.
+	under map[string]bool
+
+	// groups are the turns of the items and their folds (fold.go), worked
+	// out with the rows: groupOf is the turn of each item that has one,
+	// groupIdx the turn of each key, and step says which items a closed
+	// fold hides. opened holds the keys of the turns whose fold is open;
+	// working says that the conversation works, which runs the newest turn
+	// of a view that names none (an agent's).
+	groups   []turnGroup
+	groupOf  map[string]int
+	groupIdx map[string]int
+	step     map[string]bool
+	opened   map[string]bool
+	working  bool
 
 	// mq is what the search marks, nil while none is open.
 	mq *markQuery
@@ -157,11 +195,37 @@ type transcript struct {
 	// image takes, a third of the view's height.
 	imgs      *imageStore
 	imageRows int
+
+	// fails are the rows of the turns that failed, oldest first, at most
+	// maxFails, each after the item it follows (progress.go), and failSeq
+	// numbers them for their keys; end is the last row of a conversation
+	// that has ended, nil before.
+	fails   []turnFail
+	failSeq uint64
+	end     *endRow
+}
+
+// turnFail is the row of a turn that failed: the item it goes after ("" for
+// the top), its words, the number in its key, and whether it hangs on the
+// rail of the item above it (linkRail).
+type turnFail struct {
+	after, text, turn string
+	seq               uint64
+	up                bool
+}
+
+// endRow is the last row of a conversation that has ended: its words, and
+// whether they tell a failure, drawn in the error colour.
+type endRow struct {
+	text   string
+	failed bool
 }
 
 // row is one row of the transcript's scroll view: the line about the
-// omitted items, an item (i into items), or the divider of a segment (i
-// into segs).
+// omitted items, an item (i into items), the divider of a segment (i into
+// segs), the row of a failed turn (i into fails), the last row of a
+// conversation that has ended, or the fold line of a turn (i into
+// groups).
 type row struct {
 	kind rowKind
 	i    int
@@ -173,6 +237,9 @@ const (
 	rowItem rowKind = iota
 	rowOmitted
 	rowDivider
+	rowFail
+	rowEnd
+	rowFold
 )
 
 func newTranscript(st *styles, now func() time.Time, imgs *imageStore) *transcript {
@@ -191,6 +258,17 @@ func (t *transcript) setSize(w, h int) {
 	if rows := max(h/imageRowsShare, 1); rows != t.imageRows {
 		t.imageRows = rows
 		t.bumpImages("")
+	}
+	if w != t.width {
+		// What a card's header fits changes with the width: the column
+		// of the tool.
+		narrow := w < narrowBelow
+		for _, e := range t.entries {
+			if narrow != t.narrow && isCard(e.item.Type) {
+				t.bump(e)
+			}
+		}
+		t.width, t.narrow = w, narrow
 	}
 	side := w >= sideBySideFrom
 	diffRows := max(min(diffPanelRows, h/diffPanelShare), 1)
@@ -216,6 +294,7 @@ func (t *transcript) bump(e *entry) {
 // for a changed one; the entries of items that are gone are dropped.
 func (t *transcript) sync(s *conv.State) {
 	t.items, t.omitted = s.Items, s.Omitted
+	t.working = s.Status == conv.Working
 	t.segs = slices.Clone(s.Segments)
 	if s.Turn != t.turn {
 		// A plan of the turn that ended, or of the one that began, is
@@ -228,6 +307,14 @@ func (t *transcript) sync(s *conv.State) {
 		t.turn = s.Turn
 	}
 	t.layoutRows()
+	if t.overview {
+		t.under = map[string]bool{}
+		phased := false
+		for _, it := range s.Items {
+			phased = phased || it.Type == itemPhase
+			t.under[it.ID] = phased && it.Type != itemPhase
+		}
+	}
 	seen := make(map[string]bool, len(s.Items))
 	for _, it := range s.Items {
 		seen[it.ID] = true
@@ -242,6 +329,7 @@ func (t *transcript) sync(s *conv.State) {
 			delete(t.entries, id)
 		}
 	}
+	t.linkRail()
 }
 
 // put records the latest snapshot of one item.
@@ -268,11 +356,11 @@ func (t *transcript) put(it harness.Item) *entry {
 
 // sameItem reports whether two snapshots of an item draw the same.
 func sameItem(a, b harness.Item) bool {
-	return a.State == b.State && a.Text == b.Text && a.Output == b.Output && a.Command == b.Command && slices.Equal(a.ImagePaths, b.ImagePaths) &&
+	return a.Turn == b.Turn && a.State == b.State && a.Text == b.Text && a.Output == b.Output && a.Command == b.Command && slices.Equal(a.ImagePaths, b.ImagePaths) &&
 		a.Input == b.Input && a.Result == b.Result && a.Err == b.Err && a.Duration == b.Duration &&
 		a.Tool == b.Tool && a.Query == b.Query && len(a.Files) == len(b.Files) && len(a.Steps) == len(b.Steps) &&
 		filesEqual(a.Files, b.Files) && stepsEqual(a.Steps, b.Steps) && a.Agent == b.Agent && exitEqual(a.ExitCode, b.ExitCode) &&
-		a.Trigger == b.Trigger && a.Before == b.Before && a.Started.Equal(b.Started)
+		a.Trigger == b.Trigger && a.Before == b.Before && a.Started.Equal(b.Started) && a.Run == b.Run
 }
 
 func filesEqual(a, b []harness.File) bool {
@@ -306,12 +394,13 @@ func (t *transcript) restyle(st *styles) {
 // tick moves the spinner on and bumps the entries that animate: the cards
 // of running items, whose spinner and elapsed time change, and the live
 // plans whose step in progress spins (planSpins). It reports whether any
-// did.
+// did, or the fold line of a turn that runs spins: its version follows the
+// frame.
 func (t *transcript) tick() bool {
 	t.frame++
 	any := false
 	for _, e := range t.entries {
-		animates := e.item.State == harness.ItemRunning && isCard(e.item.Type)
+		animates := e.item.State == harness.ItemRunning && (isCard(e.item.Type) || e.item.Type == itemPhase)
 		if e.item.Type == harness.ItemPlan {
 			animates = t.planSpins(e.item)
 		}
@@ -320,7 +409,7 @@ func (t *transcript) tick() bool {
 			any = true
 		}
 	}
-	return any
+	return any || t.foldRunning()
 }
 
 // planLive reports whether a plan is live: its turn runs, or the plan
@@ -338,7 +427,9 @@ func (t *transcript) planSpins(it harness.Item) bool {
 }
 
 // running reports whether an item is running, or a plan spins
-// (planSpins) after its item has ended while its turn goes on.
+// (planSpins) after its item has ended while its turn goes on. The fold
+// line of a turn that runs asks for no ticks of its own: it spins with
+// those of the turn's time in the status bar, or of its running items.
 func (t *transcript) running() bool {
 	for _, it := range t.items {
 		if it.State == harness.ItemRunning || it.Type == harness.ItemPlan && t.planSpins(it) {
@@ -361,29 +452,106 @@ func (t *transcript) close() {
 }
 
 // layoutRows works the rows out from the items, the omitted count and the
-// segments. The first segment held starts the transcript and has no
-// divider; when MaxSegments dropped older ones, the switch to it loses its
-// divider too, which is a thousand switches back.
+// segments, and the turns and their folds (groupTurns). The first segment
+// held starts the transcript and has no divider; when MaxSegments dropped
+// older ones, the switch to it loses its divider too, which is a thousand
+// switches back. An item a closed fold hides has no row; the fold line of
+// a turn goes right under its first message of the user, or before its
+// first item when none is held. The row of a failed turn goes after the
+// item it follows, hidden or not, and is gone with it; the last row of an
+// ended conversation goes last.
 func (t *transcript) layoutRows() {
+	t.groupTurns()
+	var under, before map[int]int // the fold lines after and before an item, by the item's index
+	for gi, g := range t.groups {
+		if !g.folded() {
+			continue
+		}
+		if under == nil {
+			under, before = map[int]int{}, map[int]int{}
+		}
+		if g.head >= 0 {
+			under[g.head] = gi
+		} else {
+			before[g.first] = gi
+		}
+	}
 	t.rows = t.rows[:0]
 	if t.omitted > 0 {
 		t.rows = append(t.rows, row{kind: rowOmitted})
+	}
+	var after map[string][]int
+	for k, f := range t.fails {
+		if f.after == "" {
+			t.rows = append(t.rows, row{kind: rowFail, i: k})
+			continue
+		}
+		if after == nil {
+			after = map[string][]int{}
+		}
+		after[f.after] = append(after[f.after], k)
 	}
 	s := 1
 	for i := range t.items {
 		for ; s < len(t.segs) && t.segs[s].AtItem-t.omitted <= i; s++ {
 			t.rows = append(t.rows, row{kind: rowDivider, i: s})
 		}
-		t.rows = append(t.rows, row{kind: rowItem, i: i})
+		if gi, ok := before[i]; ok {
+			t.rows = append(t.rows, row{kind: rowFold, i: gi})
+		}
+		if t.shown(i) {
+			t.rows = append(t.rows, row{kind: rowItem, i: i})
+		}
+		if gi, ok := under[i]; ok {
+			t.rows = append(t.rows, row{kind: rowFold, i: gi})
+		}
+		for _, k := range after[t.items[i].ID] {
+			t.rows = append(t.rows, row{kind: rowFail, i: k})
+		}
 	}
 	for ; s < len(t.segs); s++ {
 		t.rows = append(t.rows, row{kind: rowDivider, i: s})
 	}
+	if t.end != nil {
+		t.rows = append(t.rows, row{kind: rowEnd})
+	}
+}
+
+// addFail adds the row of failed turn turn, with text, after the item
+// after; the oldest goes once there are maxFails.
+func (t *transcript) addFail(after, text, turn string) {
+	t.failSeq++
+	t.fails = append(t.fails, turnFail{after: after, text: text, turn: turn, seq: t.failSeq})
+	if len(t.fails) > maxFails {
+		t.fails = slices.Delete(t.fails, 0, len(t.fails)-maxFails)
+	}
+	t.layoutRows()
+	t.linkRail()
+}
+
+// setEnd sets the last row of a conversation that has ended.
+func (t *transcript) setEnd(text string, failed bool) {
+	t.end = &endRow{text: text, failed: failed}
+	t.layoutRows()
+	t.linkRail()
 }
 
 // Len, Key, Version and Element make transcript a widget.Items, one row
 // each.
 func (t *transcript) Len() int { return len(t.rows) }
+
+// reach is the number of rows the transcript has had, those of the items
+// dropped from its front (omitted) counted in: the line that stands for
+// them is no row of its own. Unlike Len it grows with every item that
+// comes, also when as many go from the front; the pill over the composer
+// counts the rows that came below with it (Model.newRows).
+func (t *transcript) reach() int {
+	n := t.omitted + len(t.rows)
+	if t.omitted > 0 {
+		n--
+	}
+	return n
+}
 
 func (t *transcript) Key(i int) string {
 	r := t.rows[i]
@@ -392,6 +560,12 @@ func (t *transcript) Key(i int) string {
 		return keyOmitted
 	case rowDivider:
 		return t.dividerKey(r.i)
+	case rowFail:
+		return keyTurnFail + strconv.FormatUint(t.fails[r.i].seq, 10)
+	case rowEnd:
+		return keyEnded
+	case rowFold:
+		return keyFold + t.groups[r.i].key
 	}
 	return t.items[r.i].ID
 }
@@ -422,6 +596,24 @@ func (t *transcript) Version(i int) uint64 {
 		h := fnv.New64a()
 		h.Write([]byte(t.dividerLabel(r.i)))
 		return h.Sum64() | 1 ^ t.st.gen
+	case rowFail, rowEnd:
+		// A hash of what the row shows: its words, and how it hangs
+		// on the rail or which colour it has.
+		h := fnv.New64a()
+		flag := false
+		if r.kind == rowFail {
+			h.Write([]byte(t.fails[r.i].text))
+			flag = t.fails[r.i].up
+		} else {
+			h.Write([]byte(t.end.text))
+			flag = t.end.failed
+		}
+		if flag {
+			h.Write([]byte{1})
+		}
+		return h.Sum64() | 1 ^ t.st.gen
+	case rowFold:
+		return t.foldVersion(&t.groups[r.i])
 	}
 	if e := t.entries[t.items[r.i].ID]; e != nil {
 		return e.ver ^ t.st.gen
@@ -438,6 +630,22 @@ func (t *transcript) Element(i int) *widget.Element {
 		return el
 	case rowDivider:
 		el := t.dividerElement(t.dividerLabel(r.i))
+		el.Key, el.Version = t.Key(i), t.Version(i)
+		return el
+	case rowFail:
+		el := t.failElement(t.fails[r.i])
+		el.Key, el.Version = t.Key(i), t.Version(i)
+		return el
+	case rowEnd:
+		style := t.st.muted
+		if t.end.failed {
+			style = t.st.err
+		}
+		el := t.ruleRow(t.end.text, style)
+		el.Key, el.Version = t.Key(i), t.Version(i)
+		return el
+	case rowFold:
+		el := t.foldElement(&t.groups[r.i])
 		el.Key, el.Version = t.Key(i), t.Version(i)
 		return el
 	}
@@ -476,6 +684,14 @@ func (t *transcript) build(e *entry) *widget.Element {
 		return t.dividerElement(compactionLabel(it))
 	case harness.ItemPlan:
 		return t.planElement(e)
+	case itemPhase:
+		return t.phaseElement(e)
+	}
+	if t.under[it.ID] {
+		// an agent of a workflow under its phase
+		el := widget.Col(t.cardElement(e))
+		el.Pad = widget.Insets{Left: 2}
+		return el
 	}
 	return t.cardElement(e)
 }
@@ -538,7 +754,7 @@ func (t *transcript) userElement(e *entry) *widget.Element {
 	if note {
 		body = strings.TrimPrefix(body, conv.NoteMark)
 	}
-	text := widget.Text(widget.Span{Text: strings.TrimRight(body, "\n"), Style: st.ink})
+	text := widget.Text(widget.Span{Text: strings.TrimRight(body, "\n"), Style: st.prompt})
 	text.W = widget.Fill(1)
 	if note {
 		text = widget.Col(widget.Label(ui.AI("note-from-devtools"), st.muted), text)
@@ -553,11 +769,17 @@ func (t *transcript) userElement(e *entry) *widget.Element {
 		text = widget.Col(images...)
 		text.W = widget.Fill(1)
 	}
-	row := widget.RowOf(st.markCol(st.theme.Glyph(ui.GlyphPrompt), st.muted, st.userGround), text)
+	row := widget.RowOf(st.railCol(st.theme.Glyph(ui.GlyphPrompt), st.accent, st.userGround, 0, false, e.down), text)
 	row.Style = st.userGround
-	row.Pad = widget.Insets{Top: 1}
-	return row
+	out := widget.Col(row)
+	out.Pad = widget.Insets{Top: 1}
+	return out
 }
+
+// narrowBelow is the width of the main column below which a card's header
+// sets its tool in no column (toolColumn), so that the argument and how
+// the card ended keep the cells.
+const narrowBelow = 60
 
 // agentElement is a message of the agent: its mark and its markdown, a
 // block per element.
@@ -574,16 +796,31 @@ func (t *transcript) agentElement(e *entry) *widget.Element {
 	if e.item.State == harness.ItemRunning {
 		mark = st.muted
 	}
-	row := widget.RowOf(st.markCol(st.theme.Glyph(ui.GlyphWorking), mark, screen.Style{}), body)
-	row.Pad = widget.Insets{Top: 1}
-	return row
+	body.Pad = widget.Insets{Top: 1}
+	return widget.RowOf(st.railCol(st.theme.Glyph(ui.GlyphWorking), mark, screen.Style{}, 1, e.up, e.down), body)
 }
 
 // dividerElement is a line across the transcript with a label: what
 // happened between two turns, such as a compaction.
 func (t *transcript) dividerElement(label string) *widget.Element {
+	return t.ruleRow(label, t.st.muted)
+}
+
+// failElement is the row of a turn that failed: the failure's mark in the
+// column of the rail, hanging on the rail of the item above when it is of
+// the turn, and the words in the error colour, wrapped.
+func (t *transcript) failElement(f turnFail) *widget.Element {
 	st := t.st
-	l := widget.Label(" "+label+" ", st.muted)
+	text := widget.Text(widget.Span{Text: f.text, Style: st.err})
+	text.W = widget.Fill(1)
+	text.Pad = widget.Insets{Top: 1}
+	return widget.RowOf(st.railCol(st.theme.Glyph(ui.GlyphFailed), st.err, screen.Style{}, 1, f.up, false), text)
+}
+
+// ruleRow is a line across the transcript with label in style on it.
+func (t *transcript) ruleRow(label string, style screen.Style) *widget.Element {
+	st := t.st
+	l := widget.Label(" "+label+" ", style)
 	left, right := ruleElement(st), ruleElement(st)
 	left.W, right.W = widget.Fixed(2), widget.Fill(1)
 	row := widget.RowOf(left, l, right)
@@ -655,32 +892,26 @@ func (t *transcript) planElement(e *entry) *widget.Element {
 		row.Animating = animating
 		col.Children = append(col.Children, row)
 	}
-	col.Pad = widget.Insets{Top: 1, Left: 2}
-	return col
+	col.Pad = widget.Insets{Top: 1}
+	col.W = widget.Fill(1)
+	return widget.RowOf(st.railCol(st.theme.Glyph(ui.GlyphWorking), st.accent, screen.Style{}, 1, e.up, e.down), col)
 }
 
 // isCard reports whether items of type tp are drawn as a card.
 func isCard(tp harness.ItemType) bool {
 	switch tp {
-	case harness.ItemUser, harness.ItemAgent, harness.ItemCompaction, harness.ItemPlan:
+	case harness.ItemUser, harness.ItemAgent, harness.ItemCompaction, harness.ItemPlan, itemPhase:
 		return false
 	}
 	return true
 }
 
-// lastCard returns the id of the last item drawn as a card, "" when there
-// is none.
-func (t *transcript) lastCard() string {
-	for i := len(t.items) - 1; i >= 0; i-- {
-		if isCard(t.items[i].Type) {
-			return t.items[i].ID
-		}
-	}
-	return ""
-}
-
-// toggle opens or closes the card of the item id.
+// toggle opens or closes the card of the item id, or the fold of a turn
+// when id is the key of its fold line (keyFold and the turn's key).
 func (t *transcript) toggle(id string) bool {
+	if key, ok := strings.CutPrefix(id, keyFold); ok {
+		return t.toggleFold(key)
+	}
 	e := t.entries[id]
 	if e == nil || !isCard(e.item.Type) {
 		return false
@@ -691,3 +922,113 @@ func (t *transcript) toggle(id string) bool {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// onRail reports whether items of type tp hang on the rail of their turn:
+// every item but a compaction, which is drawn as a divider between turns.
+func onRail(tp harness.ItemType) bool { return tp != harness.ItemCompaction && tp != itemPhase }
+
+// linkRail works out the rail of every turn: the line in the column of the
+// marks that joins a message of the user to the items of the turn it
+// started, like the graph of git log. An item is joined to the row above
+// it when both hang on the rail, nothing (a divider) is between them, and
+// both belong to one turn (sameTurn); the last item goes on below while
+// its turn runs. The fold line of a turn hangs on the rail as an item of
+// its turn would (itemFold). The row of a failed turn hangs on the rail of
+// the row right above it when that row is of the turn. An entry whose
+// links change is bumped, so it is drawn again; a fold line and a row of a
+// failed turn tell their links in their versions.
+func (t *transcript) linkRail() {
+	type link struct {
+		it       *harness.Item // what the row stands as on the rail; nil for a row off it
+		e        *entry
+		fold     *turnGroup
+		up, down bool
+	}
+	links := make([]link, len(t.rows))
+	for k := range t.fails {
+		t.fails[k].up = false
+	}
+	folds := make([]harness.Item, len(t.groups))
+	for i, r := range t.rows {
+		l := &links[i]
+		switch r.kind {
+		case rowItem:
+			if l.e = t.entries[t.items[r.i].ID]; l.e != nil && onRail(l.e.item.Type) {
+				l.it = &l.e.item
+			}
+		case rowFold:
+			l.fold = &t.groups[r.i]
+			folds[r.i] = harness.Item{Turn: l.fold.turn, Type: itemFold}
+			l.it = &folds[r.i]
+		}
+		if i == 0 {
+			continue
+		}
+		it, prev := l.it, links[i-1].it
+		if r.kind == rowFail && prev != nil && prev.Turn != "" && prev.Turn == t.fails[r.i].turn {
+			links[i-1].down, t.fails[r.i].up = true, true
+		}
+		if it != nil && prev != nil && sameTurn(*prev, *it) {
+			l.up, links[i-1].down = true, true
+		}
+	}
+	if n := len(links); n > 0 && links[n-1].it != nil && t.turn != "" &&
+		(links[n-1].it.Turn == "" || links[n-1].it.Turn == t.turn) {
+		links[n-1].down = true
+	}
+	for _, l := range links {
+		if l.fold != nil {
+			l.fold.up, l.fold.down = l.up, l.down
+		}
+		if l.e != nil && (l.e.up != l.up || l.e.down != l.down) {
+			l.e.up, l.e.down = l.up, l.down
+			t.bump(l.e)
+		}
+	}
+}
+
+// railCol is the column of the marks of an item on the rail: two cells,
+// glyph in style on row node, the rail in comment above it when up and
+// below it when down, and blanks of ground elsewhere. Like markCol it is
+// drawn, not written, so a selection never takes it.
+func (st *styles) railCol(glyph string, style, ground screen.Style, node int, up, down bool) *widget.Element {
+	gs := style
+	if gs.Bg.Kind == 0 {
+		gs.Bg = ground.Bg
+	}
+	rail := st.comment
+	ground.Link = ""
+	line := st.theme.Glyph(ui.GlyphDividerV)
+	return &widget.Element{
+		W:       widget.Fixed(2),
+		Measure: func(int) int { return node + 1 },
+		Draw: func(c *screen.Canvas) {
+			w, h := c.Size()
+			c.Fill(screen.Rect{W: w, H: h}, screen.Cell{S: " ", W: 1, Style: ground})
+			for y := range h {
+				switch {
+				case y == node:
+					widget.DrawText(c, 0, y, w, glyph, gs, st.mode2027)
+				case y < node && up, y > node && down:
+					rs := rail
+					if y > node {
+						rs.Bg = ground.Bg
+					}
+					c.Set(0, y, screen.Cell{S: line, W: 1, Style: rs})
+				}
+			}
+		},
+	}
+}
+
+// sameTurn reports whether item b, right after item a, belongs to a's
+// turn: by their turns' ids where both have one, so a message steered into
+// a running turn stays on its rail and a turn that opens with a tool call
+// starts one of its own; else b goes on a's turn unless it is a message of
+// the user, which starts the next.
+func sameTurn(a, b harness.Item) bool {
+	if a.Turn != "" && b.Turn != "" {
+		return a.Turn == b.Turn
+	}
+	return b.Type != harness.ItemUser
+}

@@ -87,7 +87,7 @@ func TestTheSidebarListsLiveChildrenWithHarnessStatusAndTitle(t *testing.T) {
 		for _, want := range []string{
 			"Port the lexer", "working", "Claude Code",
 			"Write the release notes", ui.AgentWord("blocked"), "Codex",
-			"Check the benchmarks", "idle", ui.AI("hint-children-focused"),
+			"Check the benchmarks", "idle",
 		} {
 			if !strings.Contains(side, want) {
 				t.Errorf("the sidebar does not say %q:\n%s", want, side)
@@ -261,7 +261,7 @@ func TestSelectingAChildShowsItsConversationAndEscReturnsToTheParent(t *testing.
 		t.Fatalf("the child is not shown:\n%s", screenText(m))
 	}
 	screen := screenText(m.child.m)
-	for _, want := range []string{"Write the release notes", ui.AI("child-of", "Release the parser"), ui.AI("hint-child"), "Which tone should the notes take?"} {
+	for _, want := range []string{"Write the release notes", ui.AI("child-of", "Release the parser"), "Which tone should the notes take?"} {
 		if !strings.Contains(screen, want) {
 			t.Errorf("the child's view does not say %q:\n%s", want, screen)
 		}
@@ -307,9 +307,14 @@ func TestSelectingAChildShowsItsConversationAndEscReturnsToTheParent(t *testing.
 		t.Fatalf("the child's event is not shown:\n%s", screenText(m.child.m))
 	}
 
-	// esc goes back to the parent and closes the child's connection.
+	// esc goes back to the parent and closes the child's connection: the
+	// first takes the child's composer to normal mode.
 	if n := kid.closed.Load(); n != 0 {
 		t.Fatalf("the child's connection was closed %d times while shown", n)
+	}
+	press(t, m, keyEsc)
+	if m.child == nil || !m.child.m.vim.normal {
+		t.Fatal("the first esc did not take the child's composer to normal mode")
 	}
 	press(t, m, keyEsc)
 	if m.child != nil {
@@ -351,9 +356,10 @@ func TestAClickOnAChildRowSelectsIt(t *testing.T) {
 	if m.child == nil || m.child.id != someChildren[2].ID || !strings.Contains(screenText(m.child.m), "Check the benchmarks") {
 		t.Fatalf("the clicked child is not shown:\n%s", screenText(m))
 	}
-	// ctrl+c with an empty composer goes back too, and ends nothing.
-	_, cmd = m.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
-	if cmd != nil || m.child != nil || m.quitting {
+	// ctrl+c with an empty composer goes back too: the child's quit; it
+	// ends nothing.
+	press(t, m, keyCtrlC)
+	if m.child != nil || m.quitting {
 		t.Fatalf("ctrl+c in the child: shown %v, quitting %v", m.child != nil, m.quitting)
 	}
 	if n := r.kids[someChildren[2].ID].closed.Load(); n != 1 {
@@ -370,13 +376,13 @@ func TestAChildThatEndsWhileShownSaysEnded(t *testing.T) {
 		t.Fatal("the child is not shown")
 	}
 	kid := r.kids[someChildren[0].ID]
-	kid.End()
+	hostEnds(kid.Conversation)
 	feedChild(m)
 	if m.child == nil || m.quitting || m.ended {
 		t.Fatalf("the child's end ended the view: shown %v, quitting %v, ended %v", m.child != nil, m.quitting, m.ended)
 	}
 	screen := screenText(m.child.m)
-	for _, want := range []string{ui.AI("status-ended"), ui.AI("placeholder-ended")} {
+	for _, want := range []string{ui.AI("status-ended"), ui.AI("placeholder-ended"), ui.AI("ended-clean")} {
 		if !strings.Contains(screen, want) {
 			t.Errorf("the ended child does not say %q:\n%s", want, screen)
 		}
@@ -697,11 +703,19 @@ func TestEveryChildTheSpawnLimitAllowsCanBeChosen(t *testing.T) {
 }
 
 func TestACrowdedSidebarDrawsEveryRowWhole(t *testing.T) {
-	// At 120x24 eleven children are one row too many; at 30 rows,
-	// fourteen are.
-	for _, size := range [][2]int{{24, 11}, {25, 11}, {30, 14}} {
+	// The sidebar is as high as the screen. At 120x24 twelve children
+	// are one row too many, and the line that counts the others takes
+	// another; at 25 rows the line fits beside eleven; at 30 rows fifteen
+	// are one too many. Each case: the rows of the screen, the children,
+	// and the rows drawn unfocused and focused (the same: no line of
+	// hints).
+	for _, size := range [][4]int{{24, 12, 10, 10}, {25, 12, 11, 11}, {30, 15, 13, 13}} {
 		h := size[0]
 		for _, focused := range []bool{false, true} {
+			want := size[2]
+			if focused {
+				want = size[3]
+			}
 			c := aitest.NewConversation(fakeState(harness.Claude))
 			m := newModel(t, c, 120, h, nil)
 			kids := manyChildren(size[1])
@@ -722,8 +736,11 @@ func TestACrowdedSidebarDrawsEveryRowWhole(t *testing.T) {
 					t.Errorf("at %d rows, focused %v, the row of %q is %d high:\n%s", h, focused, kids[i].Title, r.H, side)
 				}
 			}
-			if drawn == 0 || drawn == len(kids) {
-				t.Fatalf("at %d rows, focused %v, %d rows are drawn", h, focused, drawn)
+			if drawn != want {
+				t.Fatalf("at %d rows, focused %v, %d rows are drawn, want %d", h, focused, drawn, want)
+			}
+			if r, ok := m.p.Rect(keySidebar); !ok || r.Y != 0 || r.H != h {
+				t.Errorf("at %d rows the sidebar is at %+v, want the whole height", h, r)
 			}
 			if want := ui.AI("children-more", itoa(len(kids)-drawn)); !strings.Contains(side, want) {
 				t.Errorf("at %d rows, focused %v, the sidebar does not say %q:\n%s", h, focused, want, side)
@@ -736,8 +753,8 @@ func TestCtrlTHidesTheSidebarUntilCtrlTShowsItAgain(t *testing.T) {
 	r := newAttachRig(t)
 	m := r.m
 	press(t, m, keyCtrlT)
-	if !strings.Contains(strings.Join(sidebarRows(t, m), "\n"), ui.AI("hint-children-hide")) {
-		t.Fatalf("the focused sidebar does not say how to hide it:\n%s", screenText(m))
+	if !m.side.focused || !m.sidebarShown() {
+		t.Fatalf("ctrl+t did not give the shown sidebar the keys:\n%s", screenText(m))
 	}
 	press(t, m, keyCtrlT)
 	m.View()
@@ -825,7 +842,7 @@ func TestTheHeaderKeepsTheParentBesideALongChildTitle(t *testing.T) {
 	}
 	m.Update(sizeMsg(80, 24))
 	header := strings.Split(screenText(m.child.m), "\n")[0]
-	if !strings.Contains(header, "Rewrite the") || !strings.Contains(header, "spawned by Release") || !strings.Contains(header, ui.AI("hint-child")) {
+	if !strings.Contains(header, "Rewrite the") || !strings.Contains(header, "spawned by Release") {
 		t.Fatalf("the header at 80 columns is %q", header)
 	}
 	if ui.Width(header) > 80 {
@@ -917,18 +934,27 @@ func TestAChildShownInPlaceListsAndOpensItsOwnChildren(t *testing.T) {
 		t.Fatalf("B and A got %d answers", n)
 	}
 
-	// esc goes back one level at a time: to B, then to A.
+	// esc goes back one level at a time: to B, whose sidebar has the keys
+	// on C's row again, then, once B's sidebar and composer let go of esc,
+	// to A, whose sidebar has them on B's row.
 	press(t, m, keyEsc)
 	if m.child == nil || m.child.id != b || bm.child != nil || grandchild.closed.Load() != 1 {
 		t.Fatalf("the first esc: B shown %v, C shown %v, C closed %d", m.child != nil, bm.child != nil, grandchild.closed.Load())
 	}
+	if !bm.side.focused || bm.side.selID != cID {
+		t.Fatalf("back in B its sidebar has the keys %v, on %q", bm.side.focused, bm.side.selID)
+	}
+	press(t, m, keyEsc) // B's sidebar
+	press(t, m, keyEsc) // B's composer, to normal mode
 	press(t, m, keyEsc)
 	if m.child != nil || r.kids[b].closed.Load() != 1 {
 		t.Fatalf("the second esc: B shown %v, B closed %d", m.child != nil, r.kids[b].closed.Load())
 	}
+	if !m.side.focused || m.side.selID != b {
+		t.Fatalf("back in A its sidebar has the keys %v, on %q", m.side.focused, m.side.selID)
+	}
 
 	// An attach B made that answers after B was left is closed.
-	press(t, m, keyCtrlT)
 	press(t, m, keyEnter)
 	if m.child == nil || m.child.id != b {
 		t.Fatalf("B is not shown again:\n%s", screenText(m))
@@ -1061,14 +1087,15 @@ func TestEscInAChildClosesItsSearchAndItsLineCursorFirst(t *testing.T) {
 	if m.child == nil || cm.lines.on {
 		t.Fatalf("esc with the child's line cursor: the child shown %v, the cursor on %v", m.child != nil, cm.lines.on)
 	}
-	// ctrl+c with the search open closes the search too.
-	press(t, m, keyCtrlR)
+	// ctrl+c with the search open closes the search too; the composer is
+	// in normal mode, where / opens it.
+	typeText(t, m, "/")
 	press(t, m, tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl})
 	if m.child == nil || cm.find != nil {
 		t.Fatalf("ctrl+c with the child's search open: the child shown %v, its search open %v", m.child != nil, cm.find != nil)
 	}
 	// So does the palette of the child's composer.
-	typeText(t, m, "/")
+	typeText(t, m, "i/")
 	if cm.pal == nil {
 		t.Fatal("/ did not open the child's palette")
 	}
@@ -1077,6 +1104,7 @@ func TestEscInAChildClosesItsSearchAndItsLineCursorFirst(t *testing.T) {
 		t.Fatalf("esc with the child's palette open: the child shown %v, its palette open %v", m.child != nil, cm.pal != nil)
 	}
 	cm.comp.Reset()
+	press(t, m, keyEsc) // the composer, to normal mode
 	press(t, m, keyEsc)
 	if m.child != nil {
 		t.Fatal("esc with nothing open in the child did not leave it")
@@ -1096,6 +1124,7 @@ func TestEscInAChildClosesItsModelPickerBeforeLeavingIt(t *testing.T) {
 	if m.child == nil || cm.models != nil {
 		t.Fatalf("esc with the child's model picker open: the child shown %v, its picker open %v", m.child != nil, cm.models != nil)
 	}
+	press(t, m, keyEsc) // the composer, to normal mode
 	press(t, m, keyEsc)
 	if m.child != nil {
 		t.Fatal("esc with nothing open in the child did not leave it")

@@ -84,6 +84,19 @@ type Session struct {
 	// make new ones.
 	plan    []planEntry
 	planSet bool
+	// agents is the registry of the subagent items whose agents run on in
+	// the background past their call, by the call's tool_use id, and
+	// tasks maps the id of a task claude names in its task frames to that
+	// tool_use id (agents.go). selfTurn is set once such an agent has
+	// ended while the session holds it: claude takes the end in with a
+	// turn of its own, which runs no message of the driver's (running),
+	// and is cleared when any turn starts.
+	agents   map[string]harness.Item
+	tasks    map[string]string
+	selfTurn bool
+	// configDir is claude's configuration directory, under whose projects
+	// directory it keeps the session's files (AgentTranscript).
+	configDir string
 	// injected names the MCP servers of Options.MCP, and mcpTold the state
 	// of each that was last told in a NoticeMCPFailed, so that a server
 	// that stays failed is told once, not at every turn's system/init.
@@ -170,7 +183,7 @@ type openRequest struct {
 	decisions []string
 }
 
-func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
+func newSession(d *Driver, p harness.Pipe, o harness.Options, configDir string) *Session {
 	s := &Session{
 		pipe:       p,
 		grace:      d.exitWait(),
@@ -187,6 +200,9 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
 		catchUp:    harness.RenderCatchUp(o.CatchUp, o.From, o.CarryMax),
 		injected:   map[string]bool{},
 		mcpTold:    map[string]string{},
+		agents:     map[string]harness.Item{},
+		tasks:      map[string]string{},
+		configDir:  configDir,
 		setting:    make(chan struct{}, 1),
 	}
 	for _, m := range o.MCP {
@@ -517,6 +533,7 @@ func (s *Session) finish() {
 		}})
 		s.cur = nil
 	}
+	s.closeAgents()
 	for _, id := range slices.Sorted(maps.Keys(s.requests)) {
 		s.emit(harness.Event{Resolved: &harness.Resolved{ID: id}})
 	}

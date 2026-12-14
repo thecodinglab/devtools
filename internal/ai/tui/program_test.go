@@ -114,7 +114,9 @@ func waitOutput(t *testing.T, out *lockedBuffer, from int, want string) int {
 func TestTheViewWritesWorkingBlockedAndIdleWithOsc7501AndTheTitleWithOsc2(t *testing.T) {
 	c := aitest.NewConversation(fakeState(harness.Claude))
 	out := &lockedBuffer{}
-	done := runView(t, c, blockReader{done: make(chan struct{})}, out)
+	in, typing := io.Pipe()
+	t.Cleanup(func() { typing.Close() })
+	done := runView(t, c, in, out)
 
 	waitOutput(t, out, 0, ansi.SetWindowTitle("devtools ai"))
 	at := waitOutput(t, out, 0, "\x1b]7501;state=idle")
@@ -125,19 +127,67 @@ func TestTheViewWritesWorkingBlockedAndIdleWithOsc7501AndTheTitleWithOsc2(t *tes
 	c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Blocked})
 	at = waitOutput(t, out, at, "\x1b]7501;state=blocked")
 	c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Idle})
-	waitOutput(t, out, at, "\x1b]7501;state=idle")
+	at = waitOutput(t, out, at, "\x1b]7501;state=idle")
 	if s := out.String(); !strings.Contains(s, ansi.SetProgramStatus(tea.ProgramStatus{State: tea.ProgramStateBlocked, Kind: tea.ProgramStatusKindQuestion})) {
 		t.Fatalf("blocked is not reported as a question:\n%q", s)
 	}
 
-	c.End()
+	// The conversation ends while it works, as a host that stops ends it:
+	// the view reports idle and stays, until ctrl+d quits it.
+	c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Working})
+	at = waitOutput(t, out, at, "\x1b]7501;state=working")
+	hostEnds(c)
+	waitOutput(t, out, at, "\x1b]7501;state=idle")
+	select {
+	case err := <-done:
+		t.Fatalf("the view ended with the conversation, with %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	io.WriteString(typing, "\x04")
 	select {
 	case err := <-done:
 		if err != nil {
-			t.Fatalf("the view ended with %v when the conversation ended", err)
+			t.Fatalf("ctrl+d after the end ended the view with %v", err)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("the view did not end with the conversation")
+		t.Fatal("ctrl+d did not end the view of an ended conversation")
+	}
+}
+
+func TestAViewWhoseEventsEndWithoutTheHostSayingSoReportsTheConnectionLost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  func(c *aitest.Conversation)
+		lost bool
+	}{
+		{"lost", func(c *aitest.Conversation) { c.End() }, true},
+		{"ended", hostEnds, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := aitest.NewConversation(fakeState(harness.Claude))
+			c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Working})
+			out := &lockedBuffer{}
+			in, typing := io.Pipe()
+			t.Cleanup(func() { typing.Close() })
+			got := make(chan Result, 1)
+			go func() {
+				res, _ := Run(context.Background(), Options{Conv: c, In: in, Out: out, Env: []string{"TERM=xterm-256color", "LANG=en_US.UTF-8"}, Width: 80, Height: 24})
+				got <- res
+			}()
+			at := waitOutput(t, out, 0, "\x1b]7501;state=working")
+			tc.end(c)
+			waitOutput(t, out, at, "\x1b]7501;state=idle")
+			time.Sleep(100 * time.Millisecond)
+			io.WriteString(typing, "\x04")
+			select {
+			case res := <-got:
+				if !res.Ended || res.Lost != tc.lost || res.Gone {
+					t.Fatalf("the view ended with %+v", res)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("ctrl+d did not end the view")
+			}
+		})
 	}
 }
 
@@ -231,7 +281,7 @@ func TestTheViewRunsOnAPtyAndCtrlCEndsIt(t *testing.T) {
 		res, err = Run(ctx, Options{Conv: c, In: slave, Out: slave, Env: []string{"TERM=xterm-256color", "LANG=en_US.UTF-8"}})
 		done <- err
 	}()
-	waitOutput(t, out, 0, "Enter sends it")
+	waitOutput(t, out, 0, "Write a message")
 	if _, err := master.WriteString("hi\r"); err != nil {
 		t.Fatal(err)
 	}

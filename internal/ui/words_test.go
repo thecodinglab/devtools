@@ -572,17 +572,20 @@ func TestEveryUpgradeKindHasWords(t *testing.T) {
 
 // aiKinds is every kind of AI with the arguments of an example.
 var aiKinds = map[string][]string{
-	"placeholder": nil, "placeholder-busy": nil, "placeholder-ended": nil,
+	"placeholder": nil, "placeholder-busy": nil, "placeholder-ended": nil, "placeholder-lost": nil,
+	"activity-thinking": nil, "activity-writing": nil, "new-below": {"3"},
+	"ended-crash": {"claude", "exit status 2"}, "ended-clean": nil, "ended-lost": nil,
+	"lost":    {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
 	"harness": {"claude"}, "effort": {"high"}, "context": {"42"}, "queued": {"2"}, "status-ended": nil,
 	"thinking": nil, "compacted": nil, "plan": nil, "omitted": {"500"},
 	"compacting": nil, "compact-failed": nil, "compact-interrupted": nil, "compact-skipped": nil, "compacted-how": {"manual", "52340"},
 	"continued-from": {"claude:00000000-0000-4000-8000-000000000001"}, "forked-from": {"devtools:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
 	"tool-command": nil, "tool-add": nil, "tool-update": nil, "tool-delete": nil, "tool-move": nil,
-	"tool-search": nil, "tool-agent": nil, "more-files": {"3"},
+	"tool-search": nil, "tool-agent": nil, "more-files": {"3"}, "fold-steps": {"12"}, "fold-more": {"4"},
 	"interrupted": nil, "declined": nil, "failed": nil, "exit": {"1"}, "more-lines": {"12"},
 	"question": nil, "question-of": {"1", "2"}, "other": nil, "other-hint": nil, "answer": nil, "answering": nil,
 	"approval": {"codex"}, "elicitation": {"github"},
-	"hint-single": nil, "hint-multi": nil, "hint-approval": nil, "hint-other": nil,
+
 	"interrupted-turn": nil, "queue-dropped": nil, "command-dropped": {"/compact"}, "ended": nil,
 	"turn-failed": {"overloaded"}, "not-sent": {"the conversation has ended"},
 	"not-answered": {"timeout"}, "not-interrupted": {"timeout"},
@@ -593,8 +596,8 @@ var aiKinds = map[string][]string{
 	"no-record": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "no-harness": {"gemini"},
 	"not-started": {"claude", "executable file not found"},
 	"switched":    {"codex", "gpt-6-sol"}, "picker-title": nil, "picker-default": nil, "picker-last": nil, "picker-current": nil,
-	"picker-listing": nil, "hint-picker": nil, "ask-title": {"codex"}, "ask-text": nil, "ask-wait": nil,
-	"ask-interrupt": nil, "hint-ask": nil, "switching": {"codex"}, "not-switched": {"timeout"},
+	"picker-listing": nil, "ask-title": {"codex"}, "ask-text": nil, "ask-wait": nil,
+	"ask-interrupt": nil, "switching": {"codex"}, "not-switched": {"timeout"},
 	"no-models": {"codex: not logged in"}, "same-harness": {"claude"}, "switching-already": nil, "harness-usage": nil,
 	"col-title": nil, "col-harnesses": nil, "col-updated": nil, "col-place": nil, "col-ref": nil,
 	"col-machine": nil, "machine-skipped": {"macmini", "no-server", ""}, "machine-notice": {"macmini", "The conversations of Codex were not searched."},
@@ -608,20 +611,29 @@ var aiKinds = map[string][]string{
 	"not-read": {"codex:x", "thread not found"}, "read-you": nil, "read-no-turns": nil,
 	"read-more": {"claude:x", "3", "transcript", "50", "json"}, "read-turn-cut": {"262144"}, "read-turn-cut-max": {"262144"}, "read-cut": nil,
 	"mcp-local": {"it has no endpoint"}, "mcp-no-endpoint": nil, "mcp-no-local": {"it has no endpoint", "bad config"}, "mcp-no-write": {"conversation_send", "it has no endpoint"}, "mcp-failed": {"codex", "failed to start"},
-	"resume-title": nil, "resume-placeholder": nil, "hint-resume": nil, "searching": nil,
+	"resume-title": nil, "resume-placeholder": nil, "searching": nil,
 	"scope": {"worktree"}, "remote-pick": {"macmini", "0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "remote-pick-on": {"macmini"}, "remote-pick-run": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "more-notices": {"3"}, "badge": {"codex"}, "found": {"12"}, "found-more": {"1000"}, "found-next": {"50"}, "loading-more": nil,
 	"resume-usage": nil, "no-search": nil,
-	"children-title": nil, "hint-children": nil, "hint-children-focused": nil, "hint-children-hide": nil, "children-more": {"3"},
+	"children-title": nil, "children-more": {"3"},
 	"children-failed": {"permission denied"}, "not-attached": {"connection refused"}, "no-attach": nil,
 	"not-attachable": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
-	"child-title":    {"Fix the lexer"}, "child-of": {"Release the parser"}, "hint-child": nil,
+	"child-title":    {"Fix the lexer"}, "child-of": {"Release the parser"},
+	"tool-workflow": nil, "agent-title": {"Explore", "find the callers of lex"}, "agent-tools": {"14"}, "agent-background": nil,
+	"agent-open": nil, "agents-title": nil, "agent-running": nil, "agent-done": nil, "agent-failed": nil, "agent-interrupted": nil,
+	"agent-done-in": {"2m 03s"}, "agent-failed-with": {"the model refused"}, "agent-missing": nil, "agent-unsupported": nil,
+	"agent-unreadable": {"permission denied"}, "agent-empty": nil, "workflow-empty": nil, "phase-count": {"2", "5"},
+	"agent-of": {"2", "3"}, "needs-you": nil,
 	"copied": {"3"}, "copy-cut": nil, "nothing-selected": nil,
-	"search-label": nil, "search-placeholder": nil, "hint-search": nil, "search-count": {"3", "17"},
-	"search-count-more": {"3", "17"}, "search-none": nil, "transcript-label": nil, "hint-transcript": nil,
+	"search-label": nil, "search-placeholder": nil, "search-count": {"3", "17"},
+	"search-count-more": {"3", "17"}, "search-none": nil,
 	"palette-harness": nil, "palette-model": nil, "palette-compact": nil, "palette-resume": nil,
-	"palette-harness-args": nil, "palette-model-args": nil, "palette-none": nil, "hint-palette": nil,
-	"no-completion": {"codex"}, "not-completed": {"context deadline exceeded"}, "hint-complete": nil,
-	"model-title": {"codex"}, "model-current": nil, "model-none": nil, "hint-model": nil, "model-usage": nil,
+	"palette-harness-args": nil, "palette-model-args": nil, "palette-none": nil,
+	"palette-keys": nil, "keys-title": nil, "keys-usage": nil,
+	"keys-group": {"normal"}, "mode": {"insert"}, "palette-quit": nil,
+	"keys-modes": nil, "keys-insert": nil, "keys-normal": nil, "keys-transcript": nil, "keys-folds": nil, "keys-questions": nil, "keys-pickers": nil, "keys-commands": nil,
+	"keys-search": nil, "keys-agents": nil,
+	"no-completion": {"codex"}, "not-completed": {"context deadline exceeded"},
+	"model-title": {"codex"}, "model-current": nil, "model-none": nil, "model-usage": nil,
 	"compact-usage": nil, "no-model": {"codex", "gpt-9"}, "no-effort": {"gpt-6-sol", "ultra", "low, medium, high"},
 	"effort-needed": {"gpt-6-luna", "ultra", "low, medium"},
 	"not-set":       {"claude: unknown model"}, "not-compacted": {"timeout"}, "not-offered": {"codex", "/compact"},
@@ -690,6 +702,31 @@ func TestEveryAIKindHasWords(t *testing.T) {
 	}
 	if got := AI("harness-notice", "codex", "a\x1b[2Jb\nc"); strings.ContainsAny(got, "\n\x1b") {
 		t.Errorf("a harness's text keeps its control characters: %q", got)
+	}
+	// A harness that gave no reason, and a turn that failed without one,
+	// are told without a colon that leads nowhere.
+	for _, c := range []struct{ got, want string }{
+		{AI("ended-crash", "codex", "exit status 2"), "Codex exited unexpectedly: exit status 2"},
+		{AI("ended-crash", "claude", ""), "Claude Code exited unexpectedly"},
+		{AI("ended-crash", "claude", "a\nb"), "Claude Code exited unexpectedly: a b"},
+		{AI("turn-failed", "rate limited"), "The turn failed: rate limited"},
+		{AI("turn-failed", " "), "The turn failed"},
+		{AI("new-below", "1204"), "1,204 new"},
+	} {
+		if c.got != c.want {
+			t.Errorf("got %q, want %q", c.got, c.want)
+		}
+	}
+}
+
+func TestAIElapsedCountsWholeSeconds(t *testing.T) {
+	for d, want := range map[time.Duration]string{
+		0: "0s", 999 * time.Millisecond: "0s", 9500 * time.Millisecond: "9s", 42 * time.Second: "42s",
+		184 * time.Second: "3m 04s", 62 * time.Minute: "1h 02m", -time.Hour: "0s",
+	} {
+		if got := AIElapsed(d); got != want {
+			t.Errorf("AIElapsed(%v) = %q, want %q", d, got, want)
+		}
 	}
 }
 

@@ -309,7 +309,7 @@ func TestUnknownFramesAreCountedAndNeverFatal(t *testing.T) {
 	s.w.frame(
 		`{"type":"system","subtype":"status","status":"requesting"}`,
 		`{"type":"system","subtype":"hook_started","hook_id":"h"}`,
-		`{"type":"system","subtype":"task_notification","task_id":"t"}`,
+		`{"type":"system","subtype":"thinking_tokens","estimated_tokens":50}`,
 		`{"type":"brand_new","payload":[1,2,3]}`,
 		`this is not json`,
 		`{"type":"control_request","request_id":"r1","request":{"subtype":"mcp_message","server_name":"x","message":{}}}`,

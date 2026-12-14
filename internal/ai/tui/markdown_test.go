@@ -3,7 +3,9 @@ package tui
 import (
 	"fmt"
 	"reflect"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -143,4 +145,54 @@ func TestAFinishedMessageClosesAFenceAtItsEnd(t *testing.T) {
 	if got, want := shape(whole.blocks), shape(d.blocks); got != want {
 		t.Fatalf("parsed whole\n%s\nwant\n%s", got, want)
 	}
+}
+
+func TestANarrowTableWrapsItsCellsAtWords(t *testing.T) {
+	st := newStyles(ui.Theme{}, 0)
+	cell := "breaks a long cell between its words"
+	e := tableElement([][]string{{"name", "what it does"}, {"wrap", cell}}, st)
+	const w = 24
+	h := e.Measure(w)
+	if h <= 3 {
+		t.Fatalf("the table takes %d lines at %d cells, want its cell wrapped", h, w)
+	}
+	cv := screen.New(w, h)
+	e.Draw(cv)
+	var lines []string
+	for _, l := range cv.Lines() {
+		lines = append(lines, regexp.MustCompile("\x1b\\[[0-9;]*m").ReplaceAllString(l, ""))
+	}
+	text := strings.Join(lines, "\n")
+	if strings.Contains(text, st.theme.Glyph(ui.GlyphEllipsis)) {
+		t.Fatalf("a cell was cut:\n%s", text)
+	}
+	var words []string
+	for _, l := range lines[2:] {
+		_, right, _ := strings.Cut(l, st.theme.Glyph(ui.GlyphDividerV))
+		words = append(words, strings.Fields(right)...)
+	}
+	if got := strings.Join(words, " "); got != cell {
+		t.Fatalf("the cell reads %q, want %q:\n%s", got, cell, text)
+	}
+
+	// A column gives way down to its longest word before any word breaks.
+	if got := fitColumns([]int{4, 36}, []int{4, 7}, 12); !slices.Equal(got, []int{4, 8}) {
+		t.Fatalf("fitColumns gives %v", got)
+	}
+	if got := fitColumns([]int{10, 10}, []int{10, 10}, 12); !slices.Equal(got, []int{6, 6}) {
+		t.Fatalf("fitColumns past the words gives %v", got)
+	}
+	if got := fitColumns([]int{10, 7}, []int{8, 1}, 9); !slices.Equal(got, []int{8, 1}) {
+		t.Fatalf("fitColumns with a column of short words gives %v", got)
+	}
+}
+
+func TestATableColumnPastTheEdgeTakesNoLines(t *testing.T) {
+	st := newStyles(ui.Theme{}, 0)
+	e := tableElement([][]string{{"aaa", "bbb", "ccc"}, {"x", "y", strings.Repeat("abc ", 80)}}, st)
+	if h := e.Measure(10); h != 3 {
+		t.Fatalf("the table takes %d lines at 10 cells, want 3: its last column is not drawn", h)
+	}
+	cv := screen.New(10, 3)
+	e.Draw(cv)
 }

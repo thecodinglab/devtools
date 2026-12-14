@@ -1,0 +1,35 @@
+size 80x24 cursor 0,0 hidden
+ Fix the lexer › Plan: plan the parser rewrite                           3 of 5|
+|
+|
+|
+|
+|
+|
+         The transcript of this agent cannot be found yet, or is gone.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+ ✗ failed: the agent stopped: the model refused the request|
+styles
+0 1 13 #a6a8b0
+0 14 3 p8
+0 17 29 bold #e6e7eb
+0 73 6 p8
+7 9 61 #a6a8b0
+23 1 1 p1 on #30323a
+23 2 1 on #30323a
+23 3 56 p1 on #30323a
+23 59 20 on #30323a

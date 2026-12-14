@@ -383,6 +383,9 @@ func (h *Host) begin(l *live, model string) error {
 			ended = true // the stop sequence closes l, which it holds in lives
 			return
 		}
+		// The items the outgoing session left running, its background
+		// agents', end with it, under its segment (agents.go).
+		h.closeRunning(h.cur)
 		// The model the harness reported at its start, when it did,
 		// rather than the one asked for, which may be "" or an alias.
 		reported := l.session().Info().Model
@@ -920,9 +923,17 @@ func userQuote(turn []harness.Item) string {
 }
 
 // summarize asks old, in a hidden turn, for a summary with prompt, of at
-// most room bytes. The turn's events go to the switch, not to the views
-// or the item log, from now until old ends. It is bounded by SummaryWait
-// and by the stop sequence.
+// most room bytes. The events of old go to the switch, not to the views
+// or the item log, from now until old ends (fromLive), but for the
+// snapshots of the items the conversation holds already. It is bounded by
+// SummaryWait and by the stop sequence.
+//
+// The summary is the turn of the message it sent, and that turn alone:
+// the turn whose ref is the one Send returned, or which covers it, and
+// the agent items of that turn. Another turn may come first: claude takes
+// in the end of a background agent with a turn it starts by itself, which
+// may run before the summary's, and whose answer is about that agent, no
+// summary. Such a turn is passed over, whatever its outcome.
 func (h *Host) summarize(ctx context.Context, old *live, prompt string, room int) (string, error) {
 	events := make(chan harness.Event, summaryEvents)
 	// The hidden turn is work the status does not show: it keeps the
@@ -940,9 +951,12 @@ func (h *Host) summarize(ctx context.Context, old *live, prompt string, room int
 	})
 	ctx, cancel := context.WithTimeout(ctx, h.summaryWait)
 	defer cancel()
-	if _, err := old.session().Send(ctx, harness.Input{Text: prompt}); err != nil {
+	ref, err := old.session().Send(ctx, harness.Input{Text: prompt})
+	if err != nil {
 		return "", err
 	}
+	ours := func(t *harness.Turn) bool { return t.Ref == ref || slices.Contains(t.Covers, ref) }
+	turn := "" // the id of the summary's turn, once it has started
 	var order []string
 	agents := map[string]harness.Item{}
 	for {
@@ -954,10 +968,13 @@ func (h *Host) summarize(ctx context.Context, old *live, prompt string, room int
 					order = append(order, ev.Item.ID)
 				}
 				agents[ev.Item.ID] = *ev.Item
-			case ev.Turn != nil && ev.Turn.Phase == harness.TurnEnded:
+			case ev.Turn != nil && ev.Turn.Phase == harness.TurnStarted && ours(ev.Turn):
+				turn = ev.Turn.ID
+			case ev.Turn != nil && ev.Turn.Phase == harness.TurnEnded && (ours(ev.Turn) || turn != "" && ev.Turn.ID == turn):
 				if ev.Turn.Status != harness.TurnOK {
 					return "", fmt.Errorf("the summary's turn ended %s %s", ev.Turn.Status, ev.Turn.Err)
 				}
+				order = slices.DeleteFunc(order, func(id string) bool { return agents[id].Turn != ev.Turn.ID })
 				text := summaryText(order, agents)
 				if text == "" {
 					return "", errors.New("the summary's turn wrote nothing")

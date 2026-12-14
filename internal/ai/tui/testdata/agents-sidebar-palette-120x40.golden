@@ -1,0 +1,154 @@
+size 120x40 cursor 0,0 hidden
+                                                                                          │ Agents|
+ › Find who calls lex, update the tokens and draft the notes.                             │|
+ ▸ ● thinking                                                                             │  ● release-notes|
+ ● Agent  Explore: find the callers of lex ▸                     14 tools  1m 12s  › open │    running  3m 10s|
+ │        Grep "lex(" internal/                                                           │ ▌● Explore: watch the benc…|
+ ✓ Agent  general-purpose: update the token table ▸              31 tools  2m 03s  › open │    running  40s  Bash go t…|
+ ✗ Agent  Plan: plan the parser rewrite ▸                              failed 12s  › open │  ● Explore: find the calle…|
+ │   the agent stopped: the model refused the request                                     │    running  1m 12s  Grep "…|
+ ● Agent  Explore: watch the benchmarks ▸                3 tools  background  40s  › open │  ✗ Plan: plan the parser r…|
+ │        Bash go test -bench . ./internal/lex                                            │    failed  12s|
+ ● Workflow release-notes ▸                                                3m 10s  › open │  ✓ general-purpose: update…|
+ │                                                                                        │    done  2m 03s  31 tools|
+ ● Two agents are still at work; the benchmarks run in the background.                    │|
+                                                                                          │ Spawned|
+                                                                                          │|
+                                                                                          │  ● Port the lexer to the n…|
+                                                                                          │    working  Claude Code|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+ ──────────────────────────────────────────────────────────────────────────────────────── │|
+ › Queue a message for after this turn                                                    │|
+                                                                                          │|
+ ○ idle  Claude Code  claude-opus-5-5           ━━────── 21% context  12.3k tokens  $0.42 │|
+styles
+0 90 1 p4
+0 92 6 bold
+1 1 1 p4
+1 3 58 bold
+1 90 1 p4
+2 1 1 p8
+2 3 2 p4
+2 5 8 p8
+2 90 1 p4
+2 92 2 p4
+3 1 1 p4
+3 3 5 bold
+3 43 1 p8
+3 65 8 p8
+3 75 6 p8
+3 83 6 p4
+3 90 1 p4
+3 95 7 p4
+3 102 8 p8
+4 1 1 p8
+4 10 21 p8
+4 90 1 p4
+4 92 2 p4
+4 95 24 bold
+5 1 1 p4
+5 3 5 bold
+5 50 1 p8
+5 65 8 p8
+5 75 6 p8
+5 83 6 p4
+5 90 1 p4
+5 95 7 p4
+5 102 17 p8
+6 1 1 p1
+6 3 5 bold
+6 40 1 p8
+6 71 10 p1
+6 83 6 p4
+6 90 1 p4
+6 92 2 p4
+7 1 1 p8
+7 5 48 p1
+7 90 1 p4
+7 95 7 p4
+7 102 17 p8
+8 1 1 p4
+8 3 5 bold
+8 40 1 p8
+8 57 19 p8
+8 78 3 p8
+8 83 6 p4
+8 90 1 p4
+8 92 1 p4
+8 93 1 p1
+9 1 1 p8
+9 10 36 p8
+9 90 1 p4
+9 95 6 p1
+9 101 5 p8
+10 1 1 p4
+10 3 8 bold
+10 26 1 p8
+10 75 6 p8
+10 83 6 p4
+10 90 1 p4
+10 92 2 p4
+11 1 1 p8
+11 90 1 p4
+11 95 4 p4
+11 99 18 p8
+12 1 1 p4
+12 90 1 p4
+13 90 1 p4
+13 92 7 bold
+14 90 1 p4
+15 90 1 p4
+15 92 2 p4
+16 90 1 p4
+16 95 7 p4
+16 102 13 p8
+17 90 1 p4
+18 90 1 p4
+19 90 1 p4
+20 90 1 p4
+21 90 1 p4
+22 90 1 p4
+23 90 1 p4
+24 90 1 p4
+25 90 1 p4
+26 90 1 p4
+27 90 1 p4
+28 90 1 p4
+29 90 1 p4
+30 90 1 p4
+31 90 1 p4
+32 90 1 p4
+33 90 1 p4
+34 90 1 p4
+35 90 1 p4
+36 1 88 p8
+36 90 1 p4
+37 1 1 p4
+37 3 35 p8
+37 90 1 p4
+38 90 1 p4
+39 1 8 p8
+39 9 11 bold
+39 20 2 p8
+39 48 2 p4
+39 50 6 p8
+39 68 16 p8
+39 90 1 p4

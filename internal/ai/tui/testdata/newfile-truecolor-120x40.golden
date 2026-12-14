@@ -1,8 +1,7 @@
 size 120x40 cursor 0,0 hidden
 |
  › Write a hello world.|
- ▾ ✓ Write cmd/hello/main.go|
-     cmd/hello/main.go|
+ ✓ Write  cmd/hello/main.go ▾|
      ── @@ -0,0 +1,8 @@ ──────────────────────────────────────────────────────────────────────────────────────────────|
        1 + package main|
        2 +|
@@ -35,63 +34,63 @@ size 120x40 cursor 0,0 hidden
 |
 |
 |
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.                                                    │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5 · high effort ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+|
+|
+ › Write a message|
+|
+ insert  ○ idle  Claude Code  claude-opus-5-5  high effort                    ━━────── 21% context  12.3k tokens  $0.42|
 styles
-0 1 118 on #30323a
-1 1 1 #a6a8b0 on #30323a
+1 1 1 p4 on #30323a
 1 2 117 on #30323a
-2 1 1 #a6a8b0
-2 3 1 p4
-2 5 5 bold #e6e7eb
-2 11 17 #a6a8b0
-3 5 17 bold #e6e7eb
-4 5 113 p8
+2 1 1 p4
+2 3 5 bold #e6e7eb
+2 28 1 p8
+3 5 113 p8
+4 5 4 #a6a8b0 on #1c2e22
+4 9 9 p4 on #1c2e22
+4 18 100 on #1c2e22
 5 5 4 #a6a8b0 on #1c2e22
-5 9 9 p4 on #1c2e22
-5 18 100 on #1c2e22
+5 9 2 p4 on #1c2e22
+5 11 107 on #1c2e22
 6 5 4 #a6a8b0 on #1c2e22
-6 9 2 p4 on #1c2e22
-6 11 107 on #1c2e22
+6 9 8 p4 on #1c2e22
+6 17 1 on #1c2e22
+6 18 5 bold #e6e7eb on #1c2e22
+6 23 95 on #1c2e22
 7 5 4 #a6a8b0 on #1c2e22
-7 9 8 p4 on #1c2e22
-7 17 1 on #1c2e22
-7 18 5 bold #e6e7eb on #1c2e22
-7 23 95 on #1c2e22
+7 9 2 p4 on #1c2e22
+7 11 107 on #1c2e22
 8 5 4 #a6a8b0 on #1c2e22
 8 9 2 p4 on #1c2e22
-8 11 107 on #1c2e22
+8 11 15 #a6a8b0 on #1c2e22
+8 26 92 on #1c2e22
 9 5 4 #a6a8b0 on #1c2e22
-9 9 2 p4 on #1c2e22
-9 11 15 #a6a8b0 on #1c2e22
-9 26 92 on #1c2e22
+9 9 6 p4 on #1c2e22
+9 15 1 on #1c2e22
+9 16 4 bold #e6e7eb on #1c2e22
+9 20 98 on #1c2e22
 10 5 4 #a6a8b0 on #1c2e22
-10 9 6 p4 on #1c2e22
-10 15 1 on #1c2e22
-10 16 4 bold #e6e7eb on #1c2e22
-10 20 98 on #1c2e22
+10 9 2 p4 on #1c2e22
+10 11 8 on #1c2e22
+10 19 7 bold #e6e7eb on #1c2e22
+10 26 1 on #1c2e22
+10 27 7 bold #e6e7eb on #1c2e22
+10 34 84 on #1c2e22
 11 5 4 #a6a8b0 on #1c2e22
 11 9 2 p4 on #1c2e22
-11 11 8 on #1c2e22
-11 19 7 bold #e6e7eb on #1c2e22
-11 26 1 on #1c2e22
-11 27 7 bold #e6e7eb on #1c2e22
-11 34 84 on #1c2e22
-12 5 4 #a6a8b0 on #1c2e22
-12 9 2 p4 on #1c2e22
-12 11 107 on #1c2e22
-36 0 120 #a6a8b0
-37 0 1 #a6a8b0
-37 2 1 p4
-37 4 63 #a6a8b0
-37 119 1 #a6a8b0
-38 0 120 #a6a8b0
-39 1 9 #a6a8b0
-39 10 11 bold #e6e7eb
-39 21 3 #a6a8b0
-39 39 14 #a6a8b0
-39 54 2 p4
-39 56 44 #a6a8b0
-39 100 19 p8
+11 11 107 on #1c2e22
+37 1 1 p4 on #30323a
+37 2 1 on #30323a
+37 3 15 p8 on #30323a
+37 18 101 on #30323a
+39 1 6 #a6a8b0
+39 7 10 p8
+39 17 11 bold #e6e7eb
+39 28 2 p8
+39 30 15 #a6a8b0
+39 45 13 p8
+39 78 2 p4
+39 80 6 p8
+39 86 12 #a6a8b0
+39 98 16 p8
+39 114 5 #a6a8b0

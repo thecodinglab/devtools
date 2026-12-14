@@ -102,9 +102,9 @@ func TestTheScreenOfToolCardsInEveryState(t *testing.T) {
 			Diff: "@@ -10,4 +10,3 @@\n func parse(src string) error {\n-\treturn nil\n-\tpanic(\"unreachable\")\n+\treturn nil\n }\n"}}})
 		item(c, harness.Item{ID: "c3", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "go test ./..."})
 		feed(m)
-		m.expand() // the last card, running, opens
-		m.selected = "f1"
-		m.expand() // and the file change
+		m.expand()        // the fold of the turn opens
+		m.tr.toggle("c3") // the last card, running
+		m.tr.toggle("f1") // and the file change
 		clk.advance(4 * time.Second)
 		m.Update(tickMsg{})
 	})
@@ -231,6 +231,7 @@ func TestTheScreenOfALivePlanWhileTheTurnRuns(t *testing.T) {
 		item(c, harness.Item{ID: "t1/plan", Turn: "t1", Type: harness.ItemPlan, State: harness.ItemDone,
 			Steps: planSteps(harness.StepCompleted, harness.StepInProgress, harness.StepPending, harness.StepPending)})
 		item(c, harness.Item{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "go test ./internal/config"})
+		m.tr.setFold("t1", true) // the plan is a step: the turn's open fold shows it
 		feed(m)
 		m.Update(tickMsg{})
 	})
@@ -252,6 +253,7 @@ func TestTheScreenOfAPlanWithEveryStepDone(t *testing.T) {
 		item(c, harness.Item{ID: "t1/plan", Turn: "t1", Type: harness.ItemPlan, State: harness.ItemDone,
 			Text: "The lexer now takes a **tab** as whitespace; the new test covers it.", Steps: steps})
 		c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+		m.tr.setFold("t1", true) // the plan is a step: the turn's open fold shows it
 	})
 }
 
@@ -293,6 +295,7 @@ func TestAPlanUpdateKeepsTheReaderWhereTheyWere(t *testing.T) {
 		item(c, harness.Item{ID: "a" + itoa(i), Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone,
 			Text: "Step " + itoa(i) + " of the work, which takes a line or two to tell about."})
 	}
+	m.tr.setFold("t1", true) // the plan and the messages are steps of the turn: its fold shows them
 	feed(m)
 	m.View()
 	press(t, m, tea.KeyPressMsg{Code: tea.KeyPgUp})

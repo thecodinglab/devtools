@@ -205,7 +205,125 @@ type resultFrame struct {
 	Usage            *apiUsage            `json:"usage"`
 	ModelUsage       map[string]modelCost `json:"modelUsage"`
 	SinceLastResult  map[string]modelCost `json:"model_usage_since_last_result"`
+	// Origin is set on the result of a turn claude started by itself
+	// rather than for a message of the driver's: Kind "task-notification"
+	// for the turn that takes in the end of a background agent (recorded
+	// with 2.1.336, claude -p). Such a result lists no user_message_uuids,
+	// null like those of the older recordings.
+	Origin *struct {
+		Kind string `json:"kind"`
+	} `json:"origin"`
 }
+
+// originNotification is the origin kind of a turn claude starts by itself
+// to take in a background task's end.
+const originNotification = "task-notification"
+
+// selfStarted reports whether the result ends a turn claude started by
+// itself: such a turn runs no message of the driver's.
+func (r resultFrame) selfStarted() bool {
+	return r.Origin != nil && r.Origin.Kind == originNotification
+}
+
+// taskFrame is one of the system frames claude sends about its tasks: a
+// subagent of the Agent (or Task) tool, a Workflow run, or a Bash command
+// it runs as a task. They carry no parent_tool_use_id; TaskID names the
+// task (for an agent, its agentId; for a workflow, the taskId of the
+// Workflow call's result, not its runId) and ToolUseID the call that
+// started it, on every frame but task_updated. The subtypes, as Claude
+// Code 2.1.336 sends them (recorded with claude -p, the SDK schema of its
+// bundle for the rest):
+//
+//   - task_started{task_id, tool_use_id, task_type, is_backgrounded,
+//     description, subagent_type, workflow_name}, which can come before
+//     the result of the call that launched the task;
+//   - task_progress{task_id, tool_use_id, usage{total_tokens, tool_uses,
+//     duration_ms}, last_tool_name, summary};
+//   - task_updated{task_id, patch{status, error}}, status one of pending,
+//     running, completed, failed, killed, paused;
+//   - task_notification{task_id, tool_use_id, status, summary, usage},
+//     status completed, failed or stopped, once the task has ended.
+//
+// TaskType is local_agent for an agent, local_workflow for a workflow
+// and local_bash for a command (testdata/steer-plain-during-tool.ndjson);
+// only task_started and background_tasks_changed carry it.
+type taskFrame struct {
+	TaskID         string     `json:"task_id"`
+	ToolUseID      string     `json:"tool_use_id"`
+	TaskType       string     `json:"task_type"`
+	IsBackgrounded *bool      `json:"is_backgrounded"`
+	WorkflowName   string     `json:"workflow_name"`
+	Status         string     `json:"status"`
+	Summary        string     `json:"summary"`
+	LastToolName   string     `json:"last_tool_name"`
+	Usage          *taskUsage `json:"usage"`
+	Patch          *struct {
+		Status string          `json:"status"`
+		Error  json.RawMessage `json:"error"`
+	} `json:"patch"`
+}
+
+// taskUsage is what a task used so far, or in all once it has ended.
+type taskUsage struct {
+	TotalTokens int64 `json:"total_tokens"`
+	ToolUses    int   `json:"tool_uses"`
+	DurationMS  int64 `json:"duration_ms"`
+}
+
+// The task types of the tasks a subagent item shows.
+const (
+	taskAgent    = "local_agent"
+	taskWorkflow = "local_workflow"
+)
+
+// agentInput is the input of the Agent tool (Task in older versions and in
+// system/init's tool list): the task in a few words, the prompt, the type
+// of agent and, optionally, a model. The input also takes effort,
+// run_in_background and isolation, which a card does not show.
+type agentInput struct {
+	Description  string `json:"description"`
+	Prompt       string `json:"prompt"`
+	SubagentType string `json:"subagent_type"`
+	Model        string `json:"model"`
+}
+
+// workflowInput is the input of the Workflow tool: the script of the run,
+// whose exported meta names the workflow. Name is read too, should a
+// version name a stored workflow instead of passing its script.
+type workflowInput struct {
+	Script string `json:"script"`
+	Name   string `json:"name"`
+}
+
+// agentResult is the tool_use_result of an Agent or a Workflow call, its
+// structured result (camelCase, in the stream and on disk alike):
+//
+//   - an agent that ran to its end before the call returned (status
+//     "completed"): agentId, content (its answer as text blocks),
+//     totalTokens, totalToolUseCount, totalDurationMs and more;
+//   - an agent launched in the background (status "async_launched", the
+//     default in 2.1.336): agentId and resolvedModel, and the agent runs
+//     on, its end told by task frames;
+//   - a workflow, always launched (status "async_launched"): runId
+//     ("wf_..."), taskId and workflowName.
+type agentResult struct {
+	Status            string          `json:"status"`
+	AgentID           string          `json:"agentId"`
+	ResolvedModel     string          `json:"resolvedModel"`
+	Content           json.RawMessage `json:"content"`
+	TotalTokens       int64           `json:"totalTokens"`
+	TotalToolUseCount int             `json:"totalToolUseCount"`
+	TotalDurationMS   int64           `json:"totalDurationMs"`
+	RunID             string          `json:"runId"`
+	TaskID            string          `json:"taskId"`
+	WorkflowName      string          `json:"workflowName"`
+}
+
+// The statuses of an agentResult.
+const (
+	agentCompleted = "completed"
+	agentLaunched  = "async_launched"
+)
 
 // modelCost is one model's entry in a result's modelUsage.
 type modelCost struct {

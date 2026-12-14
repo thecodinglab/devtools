@@ -1,0 +1,32 @@
+{
+  "t": "ok",
+  "id": 22,
+  "doc": {
+    "title": "review",
+    "state": "running",
+    "phases": [
+      "Find",
+      "Check"
+    ],
+    "agents": [
+      {
+        "id": "w1",
+        "label": "find",
+        "phase": "Find",
+        "type": "Explore",
+        "model": "claude-haiku-5-5",
+        "state": "done",
+        "tokens": 9100,
+        "tools": 6,
+        "duration": 42000000000,
+        "result": "Three call sites."
+      },
+      {
+        "id": "w2",
+        "label": "check",
+        "phase": "Check",
+        "state": "running"
+      }
+    ]
+  }
+}

@@ -1,0 +1,84 @@
+size 120x40 cursor 0,0 hidden
+ Fix the lexer › release-notes                                                                                   5 of 5|
+|
+ ✓ Gather  2 of 2|
+   ✓ changelog  general-purpose · claude-sonnet-5-5 ▸                                              9 tools  41s  › open|
+   ✓ contributors  general-purpose ▸                                                               4 tools  18s  › open|
+|
+ ● Draft  1 of 2|
+   ● section-api  writer · claude-opus-5-5 ▸                                                   18 tools  1m 02s  › open|
+   ✗ section-cli  writer ▸                                                                 2 tools  failed 7.0s  › open|
+       the file was locked|
+|
+ ○ Review|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+ ● running · 3m 10s|
+styles
+0 1 13 #a6a8b0
+0 14 3 p8
+0 17 13 bold #e6e7eb
+0 113 6 p8
+2 1 1 p4
+2 3 6 bold #e6e7eb
+2 11 6 p8
+3 0 3 on #3a4150
+3 3 1 p4 on #3a4150
+3 4 48 on #3a4150
+3 52 1 p8 on #3a4150
+3 53 60 on #3a4150
+3 113 6 p4 on #3a4150
+3 119 1 on #3a4150
+4 3 1 p4
+4 19 15 p8
+4 35 1 p8
+4 99 7 p8
+4 108 3 p8
+4 113 6 p4
+6 1 1 p4
+6 3 5 bold #e6e7eb
+6 10 6 p8
+7 3 1 p4
+7 18 24 p8
+7 43 1 p8
+7 95 8 p8
+7 105 6 p8
+7 113 6 p4
+8 3 1 p1
+8 18 6 p8
+8 25 1 p8
+8 91 7 p8
+8 100 11 p1
+8 113 6 p4
+9 7 19 p1
+11 1 1 p8
+11 3 6 bold #e6e7eb
+39 1 1 p4 on #30323a
+39 2 1 on #30323a
+39 3 16 p4 on #30323a
+39 19 100 on #30323a

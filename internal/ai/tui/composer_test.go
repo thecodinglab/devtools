@@ -398,3 +398,89 @@ func TestAPasteOfPathsOnAFileSystemThatDoesNotAnswerIsText(t *testing.T) {
 		t.Fatalf("the paste made %q, %d chips", m.comp.Text(), m.comp.chipCount())
 	}
 }
+
+func TestTheComposerWrapsAtWordsAndKeepsTheCursorOnItsLine(t *testing.T) {
+	// An area 11 cells wide takes 10 of text: the cursor after a full line
+	// keeps the last cell.
+	const area = 11
+	type cur struct{ at, row, col int }
+	for _, tc := range []struct {
+		name, s string
+		secret  bool
+		lines   []string
+		curs    []cur
+	}{
+		{name: "words", s: "hello world again", lines: []string{"hello ", "world ", "again"},
+			curs: []cur{{6, 1, 0}, {5, 0, 5}, {17, 2, 5}}},
+		{name: "a space past the end hangs", s: "abcdefghij klm", lines: []string{"abcdefghij ", "klm"},
+			curs: []cur{{10, 0, 10}, {11, 1, 0}}},
+		{name: "a hanging space at the end leaves a line for the cursor", s: "abcdefghij ", lines: []string{"abcdefghij ", ""},
+			curs: []cur{{10, 0, 10}, {11, 1, 0}}},
+		{name: "spaces hang together", s: "abcdefgh    x", lines: []string{"abcdefgh    ", "x"},
+			curs: []cur{{11, 0, 10}, {12, 1, 0}}},
+		{name: "a word wider than the line", s: "a verylongwordhere", lines: []string{"a ", "verylongwo", "rdhere"}},
+		{name: "indentation is no break", s: "            ab", lines: []string{"          ", "  ab"}},
+		{name: "newlines", s: "one two\nthree four five", lines: []string{"one two", "three four ", "five"}},
+		{name: "a secret breaks between clusters", s: "ab cd ef gh ij", secret: true, lines: []string{"ab cd ef g", "h ij"}},
+		{name: "a space with a mark on it does not hang", s: "abcdefghij \u0301x", lines: []string{"abcdefghij", " \u0301x"}},
+		{name: "what follows hanging spaces starts the next line", s: "abcdefghij \u200bx", lines: []string{"abcdefghij ", "\u200bx"},
+			curs: []cur{{11, 1, 0}}},
+	} {
+		c := &composer{s: tc.s, secret: tc.secret, want: -1}
+		var got []string
+		for _, l := range c.layout(area) {
+			got = append(got, tc.s[l.start:l.end])
+			if l.w > area-1 {
+				t.Errorf("%s: line %q takes %d cells", tc.name, tc.s[l.start:l.end], l.w)
+			}
+		}
+		if !slices.Equal(got, tc.lines) {
+			t.Errorf("%s: lines %q, want %q", tc.name, got, tc.lines)
+		}
+		for _, k := range tc.curs {
+			c.cur = k.at
+			if x, y := c.cursor(area); x != k.col || y != k.row {
+				t.Errorf("%s: the cursor at %d is at %d,%d, want %d,%d", tc.name, k.at, x, y, k.col, k.row)
+			}
+		}
+	}
+
+	// Up and down keep the column, and never land on the end of a line
+	// the next continues, which is the next one's start.
+	c := &composer{s: "hello world again", want: -1}
+	c.cur = len(c.s)
+	if !c.Up(area) || c.cur != 11 {
+		t.Fatalf("up from the end went to %d, want 11", c.cur)
+	}
+	if !c.Up(area) || c.cur != 5 {
+		t.Fatalf("up again went to %d, want 5", c.cur)
+	}
+	c = &composer{s: "abcdefghijklmnopqrst", want: -1}
+	c.cur = len(c.s)
+	if !c.Up(area) || c.cur != 9 {
+		t.Fatalf("up from the end of a full last line went to %d, want 9", c.cur)
+	}
+	if x, y := c.cursor(area); x != 9 || y != 0 {
+		t.Fatalf("the cursor is at %d,%d, want 9,0", x, y)
+	}
+	if !c.Down(area) || c.cur != 20 {
+		t.Fatalf("down went to %d, want back to the end, 20", c.cur)
+	}
+	// The line after spaces hanging at the end is the cursor's alone: down
+	// does not go there.
+	c = &composer{s: "top\nabcdefghij ", want: -1}
+	if !c.Down(area) || c.cur != 4 {
+		t.Fatalf("down from the top went to %d, want 4", c.cur)
+	}
+	if c.Down(area) || c.cur != 4 {
+		t.Fatalf("down onto the cursor's line went to %d", c.cur)
+	}
+
+	// Replace keeps the draft, so a paste on its way still comes.
+	c = &composer{s: "/dep", cur: 2, want: -1}
+	draft := c.draft
+	c.Replace("/deploy ")
+	if c.s != "/deploy " || c.cur != len(c.s) || c.draft != draft {
+		t.Fatalf("replace left %q, the cursor at %d, draft %d (was %d)", c.s, c.cur, c.draft, draft)
+	}
+}

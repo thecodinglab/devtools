@@ -1,0 +1,59 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Another thing to do, number 12.|
+ │|
+ ● Done with number 12.|
+|
+ › Another thing to do, number 13.|
+ │|
+ ● Done with number 13.|
+|
+ › Another thing to do, number 14.|
+ │|
+ ● Done with number 14.|
+|
+ › Another thing to do, number 15.|
+ │|
+ ● Done with number 15.|
+|
+ › Another thing to do, number 16.|
+ │|
+                                                                       ▾ 1 new|
+|
+ › Write a message|
+|
+ ○ idle  Claude Code  claude-opus-5-5               ━━────── 21% context  $0.42|
+styles
+1 1 1 p4 on #30323a
+1 2 77 on #30323a
+2 1 1 p8
+3 1 1 p4
+5 1 1 p4 on #30323a
+5 2 77 on #30323a
+6 1 1 p8
+7 1 1 p4
+9 1 1 p4 on #30323a
+9 2 77 on #30323a
+10 1 1 p8
+11 1 1 p4
+13 1 1 p4 on #30323a
+13 2 77 on #30323a
+14 1 1 p8
+15 1 1 p4
+17 1 1 p4 on #30323a
+17 2 77 on #30323a
+18 1 1 p8
+19 71 7 p4
+21 1 1 p4 on #30323a
+21 2 1 on #30323a
+21 3 15 p8 on #30323a
+21 18 61 on #30323a
+23 1 8 p8
+23 9 11 bold #e6e7eb
+23 20 2 p8
+23 22 15 #a6a8b0
+23 52 2 p4
+23 54 6 p8
+23 60 12 #a6a8b0
+23 72 2 p8
+23 74 5 #a6a8b0

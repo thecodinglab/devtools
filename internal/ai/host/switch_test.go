@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -1323,5 +1324,73 @@ func TestACommandTakenBackGoesBackToTheOutgoingHarnessAsACommandWhenTheSwitchGiv
 	}
 	if got := sends(claude); !slices.Equal(got, []string{"first"}) {
 		t.Fatalf("the command went back as a message: claude got %q", got)
+	}
+}
+
+// While the outgoing harness writes the summary of a switch, a background
+// agent of the conversation can end, and claude take in its end with a
+// turn of its own before it runs the summary's. That turn is no summary:
+// the switch takes only the turn of the message it sent. And the agent's
+// end is the conversation's: its card, which the views show already, ends
+// as the harness said, not interrupted by the switch.
+func TestASummaryIsTheTurnOfItsOwnMessageNotABackgroundAgentsEnd(t *testing.T) {
+	o, a := agentOptions(t)
+	h := start(t, o)
+	c := h.Conversation()
+	sub := c.Subscribe()
+	defer sub.Close()
+	claude := a.claude.Started()[0]
+	bigTurns(t, c, sub, claude, 6, 30<<10)
+	bg := taskItem
+	bg.Turn, bg.State, bg.Run.Background = "t6", harness.ItemRunning, true
+	push(t, h, claude, bg)
+
+	done := make(chan error, 1)
+	go func() { done <- c.Switch(context.Background(), conv.SwitchTo{Harness: harness.Codex}) }()
+	var ask harness.Call
+	waitFor(t, "the request for a summary", func() bool {
+		for _, call := range claude.Calls() {
+			if call.Method == harness.CallSend && strings.Contains(call.Input.Text, "summary") {
+				ask = call
+				return true
+			}
+		}
+		return false
+	})
+	// The agent ends, and claude takes its end in with a turn of its own.
+	ended := bg
+	ended.State, ended.Result = harness.ItemDone, "It is in parse/parse.go."
+	claude.Push(harness.Event{Item: &ended})
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "self", Phase: harness.TurnStarted}})
+	claude.Push(harness.Event{Item: &harness.Item{ID: "self-a", Turn: "self", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal, Text: "THE AGENT'S NEWS"}})
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "self", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	// Then the summary's turn.
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "hidden", Ref: ask.Ref, Phase: harness.TurnStarted}})
+	claude.Push(harness.Event{Item: &harness.Item{ID: "hidden-a", Turn: "hidden", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal, Text: "THE SUMMARY"}})
+	claude.Push(harness.Event{Turn: &harness.Turn{ID: "hidden", Ref: ask.Ref, Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+
+	co := lastOptions(t, a.codex.FakeDriver)
+	if len(co.Preamble) == 0 || co.Preamble[0].Type != harness.ItemCompaction || co.Preamble[0].Text != "THE SUMMARY" {
+		if len(co.Preamble) == 0 {
+			t.Fatal("no preamble")
+		}
+		t.Fatalf("the preamble does not begin with the summary but with %q", conv.CutText(co.Preamble[0].Text, 40))
+	}
+	if strings.Contains(co.StartInstructions(), "THE AGENT'S NEWS") {
+		t.Fatal("the carried context holds the turn claude took the agent's end in with")
+	}
+	got, _ := findItem(c, bg.ID)
+	got.Started = time.Time{}
+	if !reflect.DeepEqual(got, ended) {
+		t.Fatalf("after the switch the agent's card is %+v, want %+v", got, ended)
+	}
+	if logged := itemLogged(t, o, h, bg.ID); len(logged) != 1 || logged[0].Item.State != harness.ItemDone {
+		t.Fatalf("the item log holds the agent as %+v", logged)
+	}
+	if _, ok := findItem(c, "self-a"); ok {
+		t.Fatal("the state holds the turn claude took the agent's end in with")
 	}
 }

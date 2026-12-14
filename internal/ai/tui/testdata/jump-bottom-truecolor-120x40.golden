@@ -1,0 +1,93 @@
+size 120x40 cursor 0,0 hidden
+|
+ › Another thing to do, number 6.|
+ │|
+ ● Done with number 6.|
+|
+ › Another thing to do, number 7.|
+ │|
+ ● Done with number 7.|
+|
+ › Another thing to do, number 8.|
+ │|
+ ● Done with number 8.|
+|
+ › Another thing to do, number 9.|
+ │|
+ ● Done with number 9.|
+|
+ › Another thing to do, number 10.|
+ │|
+ ● Done with number 10.|
+|
+ › Another thing to do, number 11.|
+ │|
+ ● Done with number 11.|
+|
+ › Another thing to do, number 12.|
+ │|
+ ● Done with number 12.|
+|
+ › Another thing to do, number 13.|
+ │|
+ ● Done with number 13.|
+|
+ › Another thing to do, number 14.|
+ │|
+                                                                                                               ▾ 1 new|
+|
+ › Write a message|
+|
+ insert  ○ idle  Claude Code  claude-opus-5-5  high effort                    ━━────── 21% context  12.3k tokens  $0.42|
+styles
+1 1 1 p4 on #30323a
+1 2 117 on #30323a
+2 1 1 p8
+3 1 1 p4
+5 1 1 p4 on #30323a
+5 2 117 on #30323a
+6 1 1 p8
+7 1 1 p4
+9 1 1 p4 on #30323a
+9 2 117 on #30323a
+10 1 1 p8
+11 1 1 p4
+13 1 1 p4 on #30323a
+13 2 117 on #30323a
+14 1 1 p8
+15 1 1 p4
+17 1 1 p4 on #30323a
+17 2 117 on #30323a
+18 1 1 p8
+19 1 1 p4
+21 1 1 p4 on #30323a
+21 2 117 on #30323a
+22 1 1 p8
+23 1 1 p4
+25 1 1 p4 on #30323a
+25 2 117 on #30323a
+26 1 1 p8
+27 1 1 p4
+29 1 1 p4 on #30323a
+29 2 117 on #30323a
+30 1 1 p8
+31 1 1 p4
+33 1 1 p4 on #30323a
+33 2 117 on #30323a
+34 1 1 p8
+35 111 7 p4
+37 1 1 p4 on #30323a
+37 2 1 on #30323a
+37 3 15 p8 on #30323a
+37 18 101 on #30323a
+39 1 6 #a6a8b0
+39 7 10 p8
+39 17 11 bold #e6e7eb
+39 28 2 p8
+39 30 15 #a6a8b0
+39 45 13 p8
+39 78 2 p4
+39 80 6 p8
+39 86 12 #a6a8b0
+39 98 16 p8
+39 114 5 #a6a8b0

@@ -15,7 +15,10 @@ import (
 //   - something is attached: a view or a watcher subscribed (the local
 //     view until it closes its subscription, each ai.watch of the endpoint
 //     until its connection ends; local.go);
-//   - a switch of harness runs.
+//   - a switch of harness runs;
+//   - a background agent runs past the turn that started it (bgAgents,
+//     agents.go): the status says idle, but the harness, and the agent
+//     with it, would end with the host.
 //
 // When none has held for Options.IdleExit, the host stops; the
 // conversation can be resumed, so nothing is lost. The timer runs on the
@@ -29,7 +32,7 @@ import (
 // idle reports whether the headless host has nothing to do. It runs on
 // the owner goroutine.
 func (h *Host) idle() bool {
-	return h.headless && !h.ended && h.st.Status == conv.Idle && len(h.subs) == 0 && h.sw == nil
+	return h.headless && !h.ended && h.st.Status == conv.Idle && len(h.subs) == 0 && h.sw == nil && len(h.bgAgents) == 0
 }
 
 // checkIdle starts the idle timer when the host has become idle and stops

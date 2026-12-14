@@ -306,6 +306,7 @@ func (m *Model) insertPath(i int) tea.Cmd {
 	m.comp.s = s[:c.start] + text + s[end:]
 	m.comp.cur, m.comp.want = c.start+cur, -1
 	m.dirty = true
+	m.edited()
 	return m.composerChanged()
 }
 
@@ -328,8 +329,7 @@ func (m *Model) completeOverlay() widget.Overlay {
 	n := min(len(c.paths), completeRows, m.completeRoom())
 	c.top = max(min(c.top, c.sel), c.sel-n+1, 0)
 	c.top = min(c.top, max(len(c.paths)-n, 0))
-	hint := ui.AI("hint-complete")
-	want := ui.Width(hint)
+	want := 0
 	for _, p := range c.paths[c.top : c.top+n] {
 		want = max(want, ui.Width(p))
 	}
@@ -338,16 +338,15 @@ func (m *Model) completeOverlay() widget.Overlay {
 	for i := c.top; i < c.top+n; i++ {
 		col.Children = append(col.Children, m.completeRow(i, w-5))
 	}
-	col.Children = append(col.Children, line(padded(widget.Label(hint, st.muted))))
 	col.Key = keyComplete
 	col.Border = widget.BorderRounded
-	col.BorderStyle = st.muted
+	col.BorderStyle = st.comment
 	col.W = widget.Fixed(w)
-	col.H = widget.Fixed(n + 3)
+	col.H = widget.Fixed(n + 2)
 	// It hangs from the @, above the composer's box: below the cursor
 	// there is the rest of the composer and the status bar, never room.
 	x, box := m.mentionColumn(), m.composerBox()
-	return widget.Overlay{El: col, Place: widget.PlaceAt, X: x - 2, Y: box.Y - (n + 3) - 1, Modal: true}
+	return widget.Overlay{El: col, Place: widget.PlaceAt, X: x - 2, Y: box.Y - (n + 2) - 1, Modal: true}
 }
 
 // completeRow is the row of path i, cut in the middle to w cells.
@@ -362,6 +361,7 @@ func (m *Model) completeRow(i, w int) *widget.Element {
 	p := widget.Label(st.theme.CutMiddle(m.compl.paths[i], w), style)
 	p.W = widget.Fill(1)
 	row := widget.RowOf(lead, p)
+	st.selectRow(row, i == m.compl.sel)
 	row.Key = keyCompleteRow + strconv.Itoa(i)
 	return row
 }
@@ -373,7 +373,7 @@ func (m *Model) completeRow(i, w int) *widget.Element {
 func (m *Model) mentionColumn() int {
 	r, ok := m.p.Rect(keyComposerText)
 	if !ok || r.W <= 0 {
-		return m.composerBox().X + 4
+		return m.composerBox().X + 3
 	}
 	cx, cy := m.comp.cellAt(m.compl.start, r.W)
 	if cy < 0 || cy >= r.H {
@@ -383,14 +383,14 @@ func (m *Model) mentionColumn() int {
 }
 
 // completeRoom is how many paths fit above the composer's box with the
-// popup's border and hint, which may be none on a short screen.
-func (m *Model) completeRoom() int { return m.composerBox().Y - 3 }
+// popup's border, which may be none on a short screen.
+func (m *Model) completeRoom() int { return m.composerBox().Y - 2 }
 
 // completeShown reports whether the popup of the completion is shown and
 // takes keys: it has paths, the composer has the keys, and a path fits
 // above the composer.
 func (m *Model) completeShown() bool {
-	return m.compl.visible() && m.composerFocused() && m.completeRoom() >= 1
+	return m.compl.visible() && m.composerFocused() && !m.vim.normal && m.completeRoom() >= 1
 }
 
 // composerFocused reports whether the composer has the keys: no search
@@ -404,7 +404,7 @@ func (m *Model) composerBox() screen.Rect {
 	if r, ok := m.p.Rect(keyComposer); ok && r.W > 0 {
 		return r
 	}
-	h := m.comp.height(m.composerWidth(), max(m.h/3-2, 1)) + 2
+	h := m.comp.height(m.composerWidth(), composerMaxLines(m.h)) + 2
 	return screen.Rect{X: 0, Y: max(m.h-1-h, 0), W: m.mainWidth(), H: h}
 }
 

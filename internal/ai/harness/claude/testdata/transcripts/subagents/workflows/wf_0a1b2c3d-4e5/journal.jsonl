@@ -1,0 +1,6 @@
+{"type":"launched"}
+{"type":"started","key":"v2:1111","agentId":"a00000000000000a1","label":"check a.go","phase":"Check"}
+{"type":"started","key":"v2:2222","agentId":"a00000000000000a2","label":"check b.go","phase":"Check"}
+{"type":"result","key":"v2:1111","agentId":"a00000000000000a1","result":{"verdict":"ok","notes":"The doc comments of a.go are right."},"toolsUsed":["Read"]}
+{"type":"started","key":"v2:3333","agentId":"a00000000000000a3","label":"fix the comments","phase":"Fix"}
+{"type":"result","key":"v2:2222","agentId":"a00000000000000a2","result":"b.go: the comment of Close names the wrong type.","toolsUsed":["Read","Grep"]}

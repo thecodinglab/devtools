@@ -748,11 +748,17 @@ func Message(kind string, args ...string) string {
 // AI is a text of devtools ai. Kinds and arguments:
 //
 //	placeholder, placeholder-busy, placeholder-ended   the empty composer
+//	placeholder-lost none: the composer of a view whose connection to the conversation was lost
+//	mode           the mode of the keys: insert, normal, transcript or visual: its word at the left of the status bar
 //	harness        the harness's name (claude, codex)
 //	effort         the reasoning effort
 //	context        the percentage of the context window used
 //	queued         the number of messages queued
 //	status-ended   none: the status of an ended conversation
+//	activity-thinking, activity-writing   none: what a running turn does, in the status bar, while no tool of it runs
+//	new-below      the number of rows that came below the part of the transcript in view: the pill over the composer
+//	ended-crash    the harness's name, the reason ("" when the harness gave none): the last row of a conversation whose harness ended unexpectedly
+//	ended-clean, ended-lost   none: the last row of a conversation that ended, and of a view whose connection to it was lost
 //	thinking, compacted, plan                           transcript labels
 //	compacting, compact-failed, compact-interrupted     the divider of a compaction that runs, failed or was cut
 //	compact-skipped  none: the divider of a compaction the harness skipped (a hook blocked it)
@@ -768,9 +774,11 @@ func Message(kind string, args ...string) string {
 //	question-of    the number of the question, the number of questions
 //	approval       the harness's name
 //	elicitation    the name of the MCP server that asks
-//	hint-single, hint-multi, hint-approval, hint-other  the hint line of the card
+//	fold-steps     the number of steps a closed fold hides: the fold line of a turn, under its prompt
+//	fold-more      the number of changed files the fold line of a turn does not name
 //	interrupted-turn, queue-dropped, ended              notices
-//	turn-failed, not-sent, not-answered, not-interrupted    notices: the reason
+//	turn-failed, not-sent, not-answered, not-interrupted    notices: the reason ("" for a turn that failed without one); turn-failed is also the row at the end of a failed turn
+//	lost           the conversation's id: the connection of a view to a conversation was lost, which may go on
 //	provisional, unreadable                             notices: the harness's name
 //	harness-notice the harness's name, its text
 //	title          none: the window title of a conversation without a title
@@ -782,14 +790,14 @@ func Message(kind string, args ...string) string {
 //	no-harness     the name asked for
 //	not-started    the harness's name, the reason
 //	switched       the harness taking over, its model ("" when not known): the divider
-//	picker-title, picker-default, picker-last, picker-current, picker-listing, hint-picker   the harness picker
+//	picker-title, picker-default, picker-last, picker-current, picker-listing   the harness picker
 //	ask-title      the harness switched to: the dialog of a switch while a turn runs
-//	ask-text, ask-wait, ask-interrupt, hint-ask                                 that dialog
+//	ask-text, ask-wait, ask-interrupt                                           that dialog
 //	switching      the harness switched to: the notice of a switch that began
 //	not-switched, no-models                             notices: the reason
 //	same-harness   the harness's name: the notice of a switch to the harness that runs
 //	switching-already, harness-usage                    notices
-//	resume-title, resume-placeholder, hint-resume, searching   the conversation picker
+//	resume-title, resume-placeholder, searching   the conversation picker
 //	scope          the scope's kind: worktree, project, directory, all or machines
 //	remote-pick    the machine, the conversation's devtools id ("" for a session of Claude Code or Codex): the notice of a conversation of another machine chosen in the picker
 //	remote-pick-on the machine: the first part of remote-pick, where
@@ -799,7 +807,7 @@ func Message(kind string, args ...string) string {
 //	found-more     the number shown when more matched
 //	more-notices   the number of notices the picker has no room for
 //	resume-usage, no-search                             notices of /resume
-//	children-title, hint-children, hint-children-focused, hint-children-hide   the children sidebar
+//	children-title none: the heading of the children in the sidebar
 //	children-more  the number of children the sidebar has no room for
 //	children-failed the reason: the notice of a listing of the children that failed
 //	not-attached   the reason: the notice of a child that could not be opened
@@ -807,19 +815,36 @@ func Message(kind string, args ...string) string {
 //	not-attachable the child's id: that reason when the child has no endpoint
 //	child-title    the child's title: the header of a child shown in place
 //	child-of       the parent's title: the header of a child shown in place
-//	hint-child     none: the header of a child shown in place
+//	tool-workflow  none: the tool of the card of a workflow
+//	agent-title    the agent's type, its task: the argument of a subagent's card and its title
+//	agent-tools    the number of tools an agent called: the tail of its card
+//	agent-background none: the tail of the card of an agent that runs in the background
+//	agent-open     none: the affordance at the right of a card that opens the agent's view
+//	agents-title   none: the heading of the agents in the sidebar
+//	agent-running, agent-done, agent-failed, agent-interrupted   the state of an agent, in the sidebar and the bar of its view
+//	agent-done-in  the duration: the bar of the view of an agent that finished
+//	agent-failed-with the error: the bar of the view of an agent that failed
+//	agent-missing, agent-unsupported, agent-empty, workflow-empty   the view of an agent without a transcript to show
+//	agent-unreadable the reason: the view of an agent whose transcript could not be read
+//	phase-count    the number of agents of a phase that ended, of all: a phase of a workflow's view
+//	agent-of       the number of the agent among its siblings, of all: the header of an agent's view
+//	needs-you      none: the header of a view shown in place while a conversation above it waits for an answer
 //	copied         the number of lines: the notice of a copy of the transcript's selection
 //	copy-cut, nothing-selected                          notices of a copy: cut to 1 MiB, nothing to copy
-//	search-label, search-placeholder, hint-search       the search bar of the transcript
+//	search-label, search-placeholder                    the search bar of the transcript
 //	search-count   the number of the current match and of all: where the search is
 //	search-count-more the same while the search goes on through the transcript
 //	search-none    none: the search found nothing
-//	transcript-label, hint-transcript                   the bar of the transcript's line cursor
 //	palette-harness, palette-model, palette-compact, palette-resume   the palette: what the view's own commands do
 //	palette-harness-args, palette-model-args            the palette: the arguments those commands take
-//	palette-none, hint-palette                          the palette: no command matches, its hint line
+//	palette-keys, palette-quit   none: the palette: what /keys and /q do
+//	palette-none   none: the palette: no command matches
+//	keys-title     none: the title of the list of every key (? and f1, /keys)
+//	keys-group     the group: modes, insert, normal, transcript, folds, search, agents, questions, pickers or commands: its heading in that list
+//	keys-modes, keys-insert, keys-normal, keys-transcript, keys-folds, keys-search, keys-agents, keys-questions, keys-pickers, keys-commands   none: the keys of those groups of that list
+//	keys-usage     none: the notice of /keys with arguments
 //	model-title    the harness's name: the model picker of /model
-//	model-current, model-none, hint-model               that picker: the model in use, no model listed, its hint line
+//	model-current, model-none                           that picker: the model in use, no model listed
 //	model-usage, compact-usage                          notices of /model and /compact with the wrong arguments
 //	no-model       the harness's name, the model asked for: the notice of a model the harness did not list
 //	no-effort      the model, the effort asked for, the efforts it takes (joined): the notice of an effort it does not take
@@ -832,7 +857,6 @@ func Message(kind string, args ...string) string {
 //	retrying       the harness's name, the attempt and the most attempts ("" when not known), its text: the toast of a retry
 //	no-completion  the harness's name: the notice of a harness that does not complete paths
 //	not-completed  the reason: the notice of a completion of paths that failed
-//	hint-complete  none: the hint line of the completion of paths
 //	image-chip     the image's file name: the chip of an attached image in the composer
 //	image-limit    the most images a message takes: the notice of an image past them
 //	image-too-large the most MiB an image may have: the notice of a clipboard image past them
@@ -845,13 +869,30 @@ func Message(kind string, args ...string) string {
 //	no-view        the conversation's id: the first line devtools ai host writes to its log
 func AI(kind string, args ...string) string {
 	arg := func(i int) string { return need("AI", kind, args, i) }
+	if hs, ok := aiHints[kind]; ok {
+		return JoinHints(hs)
+	}
 	switch kind {
 	case "placeholder":
-		return "Write a message. Enter sends it, shift+enter starts a new line."
+		return "Write a message"
 	case "placeholder-busy":
-		return "Enter queues for after this turn, ctrl+s steers it in. Esc interrupts."
+		return "Queue a message for after this turn"
 	case "placeholder-ended":
 		return "The conversation has ended."
+	case "placeholder-lost":
+		return "The connection to the conversation was lost."
+	case "mode":
+		switch arg(0) {
+		case "insert":
+			return "insert"
+		case "normal":
+			return "normal"
+		case "transcript":
+			return "transcript"
+		case "visual":
+			return "visual"
+		}
+		panic("ui.AI: unknown mode " + strconv.Quote(arg(0)))
 	case "harness":
 		return harnessName(arg(0))
 	case "effort":
@@ -862,6 +903,21 @@ func AI(kind string, args ...string) string {
 		return count(arg(0)) + " queued"
 	case "status-ended":
 		return "ended"
+	case "activity-thinking":
+		return "thinking"
+	case "activity-writing":
+		return "writing"
+	case "new-below":
+		return count(arg(0)) + " new"
+	case "ended-crash":
+		if r := strings.TrimSpace(oneLine(arg(1))); r != "" {
+			return harnessName(arg(0)) + " exited unexpectedly: " + r
+		}
+		return harnessName(arg(0)) + " exited unexpectedly"
+	case "ended-clean":
+		return "The conversation ended here."
+	case "ended-lost":
+		return "The connection to the conversation was lost here."
 	case "thinking":
 		return "Thinking"
 	case "compacted":
@@ -946,14 +1002,10 @@ func AI(kind string, args ...string) string {
 		return harnessName(arg(0)) + " asks for approval"
 	case "elicitation":
 		return oneLine(arg(0)) + " asks for input"
-	case "hint-single":
-		return "up and down choose, enter answers, esc interrupts"
-	case "hint-multi":
-		return "space selects, enter answers, esc interrupts"
-	case "hint-approval":
-		return "left and right choose, enter answers, esc interrupts"
-	case "hint-other":
-		return "enter answers, up leaves the field"
+	case "fold-steps":
+		return plural(arg(0), "step", "steps")
+	case "fold-more":
+		return "+" + count(arg(0)) + " more"
 	case "interrupted-turn":
 		return "Interrupted"
 	case "queue-dropped":
@@ -963,7 +1015,10 @@ func AI(kind string, args ...string) string {
 	case "ended":
 		return "The conversation has ended."
 	case "turn-failed":
-		return "The turn failed: " + oneLine(arg(0))
+		if r := strings.TrimSpace(oneLine(arg(0))); r != "" {
+			return "The turn failed: " + r
+		}
+		return "The turn failed"
 	case "not-sent":
 		return "Not sent: " + oneLine(arg(0))
 	case "not-answered":
@@ -991,6 +1046,8 @@ func AI(kind string, args ...string) string {
 			"its socket path would be too long. Close it there first."
 	case "goes-on":
 		return "Conversation " + arg(0) + " goes on without this view."
+	case "lost":
+		return "The connection to conversation " + arg(0) + " was lost; it may go on without this view."
 	case "adopting":
 		return "Another devtools ai is opening this session of " + harnessName(arg(0)) + " now. Try again once it has started."
 	case "no-record":
@@ -1014,8 +1071,6 @@ func AI(kind string, args ...string) string {
 		return "runs now"
 	case "picker-listing":
 		return "Listing the models…"
-	case "hint-picker":
-		return "up and down choose, enter switches, esc closes"
 	case "ask-title":
 		return "Switch to " + harnessName(arg(0))
 	case "ask-text":
@@ -1024,8 +1079,6 @@ func AI(kind string, args ...string) string {
 		return "Wait for the turn"
 	case "ask-interrupt":
 		return "Interrupt it"
-	case "hint-ask":
-		return "left and right choose, enter switches, esc cancels"
 	case "switching":
 		return "Switching to " + harnessName(arg(0)) + "…"
 	case "not-switched":
@@ -1042,8 +1095,6 @@ func AI(kind string, args ...string) string {
 		return "Resume a conversation"
 	case "resume-placeholder":
 		return "Type to search the titles and messages"
-	case "hint-resume":
-		return "tab changes the scope, up and down choose, enter resumes, esc cancels"
 	case "searching":
 		return "Searching…"
 	case "scope":
@@ -1086,12 +1137,6 @@ func AI(kind string, args ...string) string {
 		return "Conversations cannot be searched here."
 	case "children-title":
 		return "Spawned"
-	case "hint-children":
-		return "ctrl+t chooses"
-	case "hint-children-focused":
-		return "enter opens, esc returns"
-	case "hint-children-hide":
-		return "ctrl+t hides"
 	case "children-more":
 		return "and " + count(arg(0)) + " more"
 	case "children-failed":
@@ -1106,8 +1151,51 @@ func AI(kind string, args ...string) string {
 		return oneLine(arg(0))
 	case "child-of":
 		return "spawned by " + oneLine(arg(0))
-	case "hint-child":
-		return "esc returns"
+	case "tool-workflow":
+		return "Workflow"
+	case "agent-title":
+		// The type of an agent, when it has one, before its task.
+		switch {
+		case strings.TrimSpace(arg(0)) == "":
+			return oneLine(arg(1))
+		case strings.TrimSpace(arg(1)) == "":
+			return oneLine(arg(0))
+		}
+		return oneLine(arg(0)) + ": " + oneLine(arg(1))
+	case "agent-tools":
+		return plural(arg(0), "tool", "tools")
+	case "agent-background":
+		return "background"
+	case "agent-open":
+		return "open"
+	case "agents-title":
+		return "Agents"
+	case "agent-running":
+		return "running"
+	case "agent-done":
+		return "done"
+	case "agent-failed":
+		return "failed"
+	case "agent-interrupted":
+		return "interrupted"
+	case "agent-done-in":
+		return "done in " + arg(0)
+	case "agent-failed-with":
+		return "failed: " + oneLine(arg(0))
+	case "agent-missing":
+		return "The transcript of this agent cannot be found yet, or is gone."
+	case "agent-unsupported":
+		return "This conversation cannot show what its agents did."
+	case "agent-unreadable":
+		return "The agent's transcript could not be read: " + oneLine(arg(0))
+	case "agent-empty":
+		return "The agent has not done anything yet."
+	case "workflow-empty":
+		return "No agent of this workflow has started yet."
+	case "phase-count", "agent-of":
+		return arg(0) + " of " + arg(1)
+	case "needs-you":
+		return "needs you"
 	case "copied":
 		return "Copied " + plural(arg(0), "line", "lines")
 	case "copy-cut":
@@ -1118,18 +1206,12 @@ func AI(kind string, args ...string) string {
 		return "Find"
 	case "search-placeholder":
 		return "type to search the transcript"
-	case "hint-search":
-		return "enter older, shift+enter newer, esc closes"
 	case "search-count":
 		return count(arg(0)) + " of " + count(arg(1))
 	case "search-count-more":
 		return count(arg(0)) + " of " + count(arg(1)) + " so far"
 	case "search-none":
 		return "no matches"
-	case "transcript-label":
-		return "Transcript"
-	case "hint-transcript":
-		return "up and down move, shift or v selects, y copies, esc returns"
 	// devtools ai list, search and read
 	case "col-title":
 		return "title"
@@ -1244,18 +1326,46 @@ func AI(kind string, args ...string) string {
 		return "Compact the conversation's context"
 	case "palette-resume":
 		return "Resume another conversation"
+	case "palette-keys":
+		return "List every key"
+	case "palette-quit":
+		return "Quit, or go back from a view in place"
 	case "palette-none":
 		return "No command matches; enter sends the text as typed."
-	case "hint-palette":
-		return "up and down choose, enter takes, esc closes"
+	case "keys-title":
+		return "Keys"
+	case "keys-usage":
+		return "Use /keys alone."
+	case "keys-group":
+		switch arg(0) {
+		case "modes":
+			return "Modes"
+		case "insert":
+			return "Composer: insert"
+		case "normal":
+			return "Composer: normal"
+		case "transcript":
+			return "Transcript"
+		case "folds":
+			return "Folds"
+		case "search":
+			return "Search"
+		case "agents":
+			return "Agents"
+		case "questions":
+			return "Questions"
+		case "pickers":
+			return "Pickers"
+		case "commands":
+			return "Commands"
+		}
+		panic("ui.AI: unknown group of keys " + strconv.Quote(arg(0)))
 	case "model-title":
 		return "Model of " + harnessName(arg(0))
 	case "model-current":
 		return "in use"
 	case "model-none":
 		return "No models were listed; /model <model> [effort] sets one by name."
-	case "hint-model":
-		return "arrows choose the model and the effort, enter sets, esc closes"
 	case "model-usage":
 		return "Use /model to choose, or /model <model> [effort]."
 	case "compact-usage":
@@ -1298,8 +1408,6 @@ func AI(kind string, args ...string) string {
 		return "Path completion is not offered by " + harnessName(arg(0)) + "."
 	case "not-completed":
 		return "Paths could not be completed: " + oneLine(arg(0))
-	case "hint-complete":
-		return "tab or enter inserts, esc closes"
 	case "image-chip":
 		return "[image " + oneLine(arg(0)) + "]"
 	case "image-limit":
@@ -1379,6 +1487,21 @@ func AIDuration(d time.Duration) string {
 	return fmt.Sprintf("%dh %02dm", int(d/time.Hour), int(d%time.Hour/time.Minute))
 }
 
+// AIElapsed is how long a turn has run so far, in whole seconds, for the
+// status bar, which changes it once a second: "0s" and "42s" below a
+// minute, "3m 04s" below an hour, "1h 02m" above. A d below zero (a clock
+// that went back) reads "0s".
+func AIElapsed(d time.Duration) string {
+	d = max(d, 0)
+	switch {
+	case d < time.Minute:
+		return strconv.Itoa(int(d/time.Second)) + "s"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm %02ds", int(d/time.Minute), int(d%time.Minute/time.Second))
+	}
+	return fmt.Sprintf("%dh %02dm", int(d/time.Hour), int(d%time.Hour/time.Minute))
+}
+
 // AITokens is a count of tokens in the status bar: "950 tokens",
 // "12.3k tokens", "1.2M tokens".
 func AITokens(n int64) string {
@@ -1398,4 +1521,85 @@ func AICost(usd float64) string {
 		return "<$0.01"
 	}
 	return "$" + strconv.FormatFloat(usd, 'f', 2, 64)
+}
+
+// aiHints are the tables of the list of every key of devtools ai (? and
+// f1, /keys), by the kind AI and AIHints take: each a key and what it
+// does there, each key once in its table, in the order they are listed.
+// The views show no key hints of their own: this list is the one place
+// that names the keys. A key is written as it is typed: a space separates
+// the keys of one line, a key written twice is pressed twice, and a run
+// of letters that names no key is typed one letter after another (gg,
+// dw, 3w); a slash joins the keys of a pair (up/down).
+var aiHints = map[string][][2]string{
+	"keys-modes": {{"esc", "to normal; close"}, {"i a I A o O", "normal to insert"}, {"k", "top line: transcript"},
+		{"alt+up", "to the transcript"}, {"? f1", "this list"}, {"ctrl+c", "stop, clear or quit"},
+		{"ctrl+c ctrl+c", "drop the queue too"}, {"ctrl+d", "quit, empty draft"}, {":q", "quit"}},
+	"keys-insert": {{"enter", "send, or queue"}, {"ctrl+s", "steer into the turn"}, {"shift/alt+enter", "new line"},
+		{"/", "commands"}, {"@", "mention a file"}, {"ctrl+v", "paste an image"}, {"home/end", "line start, end"},
+		{"ctrl+u", "delete to start"}, {"alt+d", "delete to end"}, {"ctrl+w", "delete a word"}, {"ctrl+r", "search"}},
+	"keys-normal": {{"h l", "left, right"}, {"j k", "down, up a line"}, {"w b e", "word, back, end"}, {"W B E", "the same over blanks"},
+		{"0 ^ $", "start, text, end"}, {"gg G", "first, last line"}, {"x X", "delete a character"}, {"dd D", "delete line, to end"},
+		{"dw de db d$", "delete a motion"}, {"cw ce cc C", "change a motion"}, {"s S", "change char, line"}, {"rx", "replace with x"},
+		{"yy yw y$", "copy a motion"}, {"p P", "put after, before"}, {"u ctrl+r", "undo, redo"}, {"3w 2dd", "counts"},
+		{"enter", "send"}, {":", "commands"}, {"/", "search"}},
+	"keys-transcript": {{"j k", "down, up a line"}, {"ctrl+d ctrl+u", "half a page"}, {"ctrl+f ctrl+b", "a page"},
+		{"pgup/pgdown", "a page, anywhere"}, {"gg G", "top, bottom"}, {"{ }", "prompts"}, {"[ ]", "cards and folds"},
+		{"enter l o", "open, enter an agent"}, {"space", "open or close"}, {"V v", "select lines"}, {"y", "copy"},
+		{"i a I A", "to insert"}, {"h esc", "back"}},
+	"keys-folds":     {{"zo zc za", "open, close, toggle"}, {"zR zM", "open, close all"}, {"ctrl+o", "last turn, or the row"}},
+	"keys-search":    {{"/", "search"}, {"enter", "to the match"}, {"up/down", "older, newer"}, {"n N", "next, previous match"}, {"esc", "close"}},
+	"keys-agents":    {{"ctrl+t", "the list"}, {"j k", "choose"}, {"gg G", "first, last"}, {"enter l", "open"}, {"h esc", "close; back"}, {"left/right", "sibling agents"}},
+	"keys-questions": {{"h l j k", "choose"}, {"space", "select one of several"}, {"enter", "answer"}},
+	"keys-pickers": {{"j k", "choose"}, {"h l", "effort of /model"}, {"ctrl+n ctrl+p", "choose, with a query"}, {"up/down", "choose"},
+		{"tab", "scope of /resume"}, {"enter", "take"}, {"esc", "close"}},
+	"keys-commands": {{"ctrl+n ctrl+p", "choose"}, {"tab", "complete"}, {"enter", "run or fill in"}, {"esc", "close"}},
+}
+
+// HintGap is the cells between two key hints, as in the chrome's strip.
+const HintGap = 3
+
+// AIHints returns the keys of kind (a "keys-" kind of AI): each a key and
+// what it does. It panics on a kind that has none, as AI does.
+func AIHints(kind string) [][2]string {
+	hs, ok := aiHints[kind]
+	if !ok {
+		panic("ui.AIHints: no hints of kind " + kind)
+	}
+	return hs
+}
+
+// JoinHints is key hints as one line of text: each key, a space and what it
+// does, HintGap cells apart; the text a view shows for them.
+func JoinHints(hs [][2]string) string {
+	var b strings.Builder
+	for i, h := range hs {
+		if i > 0 {
+			b.WriteString(strings.Repeat(" ", HintGap))
+		}
+		b.WriteString(h[0] + " " + h[1])
+	}
+	return b.String()
+}
+
+// AIDecision is how a view names a decision of an approval or an
+// elicitation, spelled as the harness spells it (harness.Request): the
+// spellings Claude Code and Codex use get words a person reads, any other
+// is shown as it came.
+func AIDecision(d string) string {
+	switch d {
+	case "allow", "accept", "approved":
+		return "Allow"
+	case "acceptForSession", "approved_for_session":
+		return "Allow for this session"
+	case "deny":
+		return "Deny"
+	case "decline":
+		return "Decline"
+	case "abort":
+		return "Stop"
+	case "cancel":
+		return "Cancel"
+	}
+	return oneLine(d)
 }

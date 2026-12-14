@@ -19,12 +19,18 @@ import (
 // one-line header, an open or closed mark, the state (a spinner while it
 // runs, a tick when done, a cross when it failed or was declined, the idle
 // mark when a turn's end interrupted it), the tool, its argument and how
-// long it ran, and below it, once opened with a click or ctrl+o, its body:
-// the command highlighted as Bash and its output with its colours in a
-// capped panel (output.go), the diff of every file in a capped panel
-// (diff.go), the arguments and the result, at most bodyLines lines of each
-// of those. A failed card shows its error under the header even when
-// closed.
+// long it ran, and below it, once opened with a click or the line cursor,
+// its body: the command highlighted as Bash and its output with its
+// colours in a capped panel (output.go), the diff of every file in a
+// capped panel (diff.go), the arguments and the result, at most bodyLines
+// lines of each of those. A failed card shows its error under the header
+// even when closed. Every card but an agent's is a step of its turn,
+// folded away once the turn has ended (fold.go).
+
+// toolColumn is the cells of the tool's column in a card's header, its
+// gap after it included: the tools of six letters and less (Run, Edit,
+// Search) take it all, and their arguments line up.
+const toolColumn = 7
 
 // bodyLines bounds each part of an open card's body that is not in a
 // panel.
@@ -40,33 +46,44 @@ var spinner = [...]ui.Glyph{ui.GlyphWorking, ui.GlyphWorking, ui.GlyphPad, ui.Gl
 // on, best first: the header shows the first one that is a string.
 var argKeys = []string{"file_path", "path", "notebook_path", "command", "pattern", "query", "url", "description", "prompt", "skill"}
 
-// cardElement is the card of one item.
+// cardElement is the card of one item: the header with the item's state
+// on the rail, then what the card shows, the rail going on beside it.
 func (t *transcript) cardElement(e *entry) *widget.Element {
 	st := t.st
 	it := e.item
-	col := widget.Col(t.cardHeader(e))
+	var rest []*widget.Element
 	if it.State == harness.ItemFailed && it.Err != "" && !e.expanded {
-		col.Children = append(col.Children, t.cardLine(firstLine(it.Err), st.err))
+		rest = append(rest, t.cardLine(firstLine(it.Err), st.err))
 	}
 	// The image a codex imageView looked at is drawn under its header,
 	// open or closed, once it has been looked at.
 	if isImageView(it) && it.State == harness.ItemDone && len(e.images) > 0 {
 		img := t.imageElement(e.images[0], screen.Style{})
-		img.Pad = widget.Insets{Left: 4}
-		col.Children = append(col.Children, img)
+		img.Pad = widget.Insets{Left: 2}
+		rest = append(rest, img)
 	}
 	if e.expanded {
 		if body := t.cardBody(e); body != nil {
-			body.Pad = widget.Insets{Left: 4}
-			col.Children = append(col.Children, body)
+			body.Pad = widget.Insets{Left: 2}
+			rest = append(rest, body)
 		}
 	}
-	return col
+	if l := t.agentLast(e); l != nil {
+		rest = append([]*widget.Element{l}, rest...)
+	}
+	header := t.cardHeader(e)
+	if len(rest) == 0 {
+		return widget.Col(header) // the transcript keys the element by the item
+	}
+	under := widget.Col(rest...)
+	under.W = widget.Fill(1)
+	return widget.Col(header, widget.RowOf(st.railCol("", screen.Style{}, screen.Style{}, -1, false, e.down), under))
 }
 
-// cardHeader is the header line: open mark, state, tool, argument and
-// duration. Its key is the item's with "/h": a click on it opens or closes
-// the card.
+// cardHeader is the header line: the item's state on the rail, the tool,
+// its argument and the open or closed mark right after them, then how it
+// ended and how long it ran at the right end. Its key is the item's with
+// "/h": a click on it, the state included, opens or closes the card.
 func (t *transcript) cardHeader(e *entry) *widget.Element {
 	st := t.st
 	it := e.item
@@ -75,16 +92,50 @@ func (t *transcript) cardHeader(e *entry) *widget.Element {
 		open = ui.GlyphDown
 	}
 	glyph, gstyle := t.stateGlyph(it.State)
-	tool, arg := cardTitle(it)
-	name := widget.Label(tool, st.strong)
-	argEl := widget.Label(arg, st.muted)
-	argEl.W = widget.Fill(1)
-	name.Pad = widget.Insets{Right: 1}
-	children := []*widget.Element{st.markCol(st.theme.Glyph(open), st.muted, screen.Style{}), st.markCol(glyph, gstyle, screen.Style{}), name, argEl}
+	mark := disclosureMark(st.theme.Glyph(open), st)
+	var children []*widget.Element
+	if t.overview && it.Type == harness.ItemSubagent {
+		// An agent of a workflow's overview: what the workflow called it,
+		// then its type and its model.
+		label := widget.Label(firstLine(it.Text), st.ink)
+		meta := widget.Label(agentMeta(it, st.theme.Glyph(ui.GlyphPad)), st.comment)
+		meta.Pad = widget.Insets{Left: 2}
+		children = []*widget.Element{st.railCol(glyph, gstyle, screen.Style{}, 0, e.up, false), label, meta, mark, {W: widget.Fill(1)}}
+	} else {
+		tool, arg := cardTitle(it)
+		// When the line is short the argument gives way first: the tool
+		// keeps up to 24 cells and how it ended all of its own.
+		name := widget.Label(tool, st.strong)
+		name.Pad = widget.Insets{Right: 1}
+		name.MinW = min(ui.Width(tool), 24) + 1
+		if name.MinW < toolColumn && !t.narrow {
+			// The arguments of the cards one under the other start in
+			// one column, as in a log.
+			name.W = widget.Fixed(toolColumn)
+		}
+		argEl := widget.Label(arg, st.ink)
+		children = []*widget.Element{st.railCol(glyph, gstyle, screen.Style{}, 0, e.up, false), name, argEl, mark, {W: widget.Fill(1)}}
+	}
+	if extra := agentTail(it); extra != "" {
+		// What an agent did so far, before how it ended, in comment
+		// whatever its end.
+		el := widget.Label(extra, st.comment)
+		el.Pad = widget.Insets{Left: 2}
+		el.MinW = ui.Width(extra) + 2
+		children = append(children, el)
+	}
 	if tail := t.cardTail(e); tail != "" {
-		end := widget.Label(tail, st.muted)
-		end.Pad = widget.Insets{Left: 1}
+		style := st.comment
+		if it.State == harness.ItemFailed || it.State == harness.ItemDeclined || it.State == harness.ItemInterrupted {
+			_, style = t.stateGlyph(it.State)
+		}
+		end := widget.Label(tail, style)
+		end.Pad = widget.Insets{Left: 2}
+		end.MinW = ui.Width(tail) + 2
 		children = append(children, end)
+	}
+	if t.canOpen(it) {
+		children = append(children, openMark(it.ID, st))
 	}
 	row := widget.RowOf(children...)
 	row.Key = it.ID + keyHeader
@@ -172,11 +223,15 @@ func cardTitle(it harness.Item) (tool, arg string) {
 	case harness.ItemWebSearch:
 		return ui.AI("tool-search"), firstLine(it.Query)
 	case harness.ItemSubagent:
-		name := ui.AI("tool-agent")
-		if it.Agent != "" {
-			name += " " + it.Agent
+		switch {
+		case it.Run.Kind == harness.AgentWorkflow:
+			return ui.AI("tool-workflow"), firstLine(it.Text)
+		case it.Run.Kind == harness.AgentThread && it.Tool != "" && it.Tool != toolSpawnAgent:
+			// codex's other tools of its agents (wait, sendInput,
+			// closeAgent) name what they do to the agent.
+			return it.Tool, ui.AI("agent-title", it.Agent, firstLine(it.Text))
 		}
-		return name, firstLine(it.Text)
+		return ui.AI("tool-agent"), ui.AI("agent-title", it.Agent, firstLine(it.Text))
 	case harness.ItemReasoning:
 		return ui.AI("thinking"), firstLine(it.Text)
 	case harness.ItemMCP:
@@ -219,7 +274,7 @@ func firstLine(s string) string {
 // cardLine is one line of text in a card, under the header.
 func (t *transcript) cardLine(s string, style screen.Style) *widget.Element {
 	l := widget.Label(s, style)
-	l.Pad = widget.Insets{Left: 4}
+	l.Pad = widget.Insets{Left: 2}
 	return l
 }
 
@@ -255,8 +310,10 @@ func (t *transcript) cardBody(e *entry) *widget.Element {
 	case harness.ItemWebSearch:
 		add(it.Query, st.ink)
 	case harness.ItemSubagent:
-		add(it.Text, st.ink)
-		add(it.Result, st.ink)
+		// The prompt the agent was given and what it returned; the
+		// arguments of the call (a workflow's script) are not shown.
+		add(agentPrompt(it), st.muted)
+		add(ansi.Strip(it.Result), st.ink)
 	default:
 		add(prettyJSON(it.Input), st.muted)
 		add(ansi.Strip(it.Result), st.ink)
@@ -281,4 +338,126 @@ func prettyJSON(s string) string {
 		return s
 	}
 	return string(b)
+}
+
+// disclosureMark is the open or closed mark of a card's header, one cell
+// after the argument. Like the marks of the rail it is drawn, not written,
+// so neither a selection nor the search takes it.
+func disclosureMark(glyph string, st *styles) *widget.Element {
+	return &widget.Element{
+		W:       widget.Fixed(3),
+		MinW:    3,
+		Measure: func(int) int { return 1 },
+		Draw: func(c *screen.Canvas) {
+			w, _ := c.Size()
+			widget.DrawText(c, 1, 0, w, glyph, st.comment, st.mode2027)
+		},
+	}
+}
+
+// toolSpawnAgent is codex's tool that spawns an agent: its card is the
+// agent's, named as a claude Agent's is. A name, never shown.
+var toolSpawnAgent = "spawnAgent"
+
+// promptArg is the member of a claude Agent call's input that holds its
+// prompt. A name, never shown.
+var promptArg = "prompt"
+
+// agentTail is what the header of a subagent's card says before how it
+// ended: the tools its agent called, and that it runs in the background.
+// A workflow's card says neither: its agents are counted in its view.
+func agentTail(it harness.Item) string {
+	if it.Type != harness.ItemSubagent || it.Run.Kind == harness.AgentWorkflow {
+		return ""
+	}
+	var parts []string
+	if it.Run.Tools > 0 {
+		parts = append(parts, ui.AI("agent-tools", strconv.Itoa(it.Run.Tools)))
+	}
+	if it.Run.Background && it.State == harness.ItemRunning {
+		parts = append(parts, ui.AI("agent-background"))
+	}
+	return strings.Join(parts, "  ")
+}
+
+// agentMeta is the type and the model of an agent of a workflow, the
+// middle dot between them, each left out when not known.
+func agentMeta(it harness.Item, dot string) string {
+	var parts []string
+	for _, p := range []string{it.Agent, it.Run.Model} {
+		if p = firstLine(p); p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return strings.Join(parts, " "+dot+" ")
+}
+
+// agentPrompt is the prompt of a subagent's card: the "prompt" of a
+// claude Agent call's input, the text of a codex agent tool's call (its
+// prompt); "" for a workflow, whose input is a script.
+func agentPrompt(it harness.Item) string {
+	if it.Run.Kind == harness.AgentWorkflow {
+		return ""
+	}
+	if it.Input != "" {
+		var in map[string]any
+		if json.Unmarshal([]byte(it.Input), &in) == nil {
+			if s, ok := in[promptArg].(string); ok {
+				return s
+			}
+		}
+	}
+	if it.Run.Kind == harness.AgentThread {
+		return it.Text
+	}
+	return ""
+}
+
+// canOpen reports whether the card of it opens the view of its agent: a
+// subagent's card whose agent a harness reads (readable), in a view whose
+// conversation reads agents (or an agent's view, which reads the agents
+// below it).
+func (t *transcript) canOpen(it harness.Item) bool {
+	return t.agents && readable(it, t.below)
+}
+
+// agentLast is the line under the header of a running subagent's card
+// while it is closed: what its agent does now (Run.Last), in comment,
+// under the argument; nil for any other card.
+func (t *transcript) agentLast(e *entry) *widget.Element {
+	it := e.item
+	last := firstLine(it.Run.Last)
+	if it.Type != harness.ItemSubagent || it.State != harness.ItemRunning || e.expanded || last == "" {
+		return nil
+	}
+	pad := 0 // the label of an agent of a workflow's overview starts after the rail
+	if !t.overview || it.Type != harness.ItemSubagent {
+		tool, _ := cardTitle(it)
+		pad = min(ui.Width(tool), 24) + 1
+		if pad < toolColumn && !t.narrow {
+			pad = toolColumn
+		}
+	}
+	l := widget.Label(last, t.st.comment)
+	l.Pad = widget.Insets{Left: pad}
+	return l
+}
+
+// openMark is the affordance at the right end of the header of a card that
+// opens the view of its agent, keyed by the item's id and keyOpen. Like
+// the disclosure mark it is drawn, not written, so neither a selection nor
+// the search takes it.
+func openMark(id string, st *styles) *widget.Element {
+	text := st.theme.Glyph(ui.GlyphPrompt) + " " + ui.AI("agent-open")
+	w := ui.Width(text) + 2
+	return &widget.Element{
+		Key:     id + keyOpen,
+		W:       widget.Fixed(w),
+		MinW:    w,
+		Measure: func(int) int { return 1 },
+		Draw: func(c *screen.Canvas) {
+			cw, _ := c.Size()
+			widget.DrawText(c, 2, 0, cw, text, st.accent, st.mode2027)
+		},
+	}
 }

@@ -354,8 +354,10 @@ func frameTranscript(n int) []harness.Item {
 //
 // The view is ended as a host's end ends it, never by its context: the
 // probe stops querying, the view's reader takes the answers of the queries
-// already sent, and then the conversation ends, upon which the view quits.
-// bubbletea stops reading input before its last writes (the last frame,
+// already sent, and then the conversation ends, upon which the view quits
+// (Options.quitAtEnd: a view of its own stays once its conversation has
+// ended, and no key could reach it through a terminal the test does not
+// own). bubbletea stops reading input before its last writes (the last frame,
 // leaving the alternate screen), so a query among them would leave its
 // answer to the next reader of the terminal, the shell; and canceling the
 // context takes bubbletea's kill path, which closes the reader of the
@@ -376,7 +378,7 @@ func measureFrames(dev device, r frameRun) (rep frameReport, record []frameWrite
 	}
 	done := make(chan exit, 1)
 	go func() {
-		res, err := Run(ctx, Options{Conv: c, In: probe, Out: probe, Env: r.env, Place: "devtools/feature-ai"})
+		res, err := Run(ctx, Options{Conv: c, In: probe, Out: probe, Env: r.env, Place: "devtools/feature-ai", quitAtEnd: true})
 		done <- exit{res, err}
 	}()
 	var exited *exit
@@ -814,7 +816,7 @@ func TestAMeasurementFailsWhenTheViewEndsDuringIt(t *testing.T) {
 	newPTYTerminal(master)
 	run := frameRun{items: 300, rate: 200, length: 10 * time.Second, env: ptyEnv, during: func(i int) {
 		if i == 40 {
-			master.WriteString("\x03") // ctrl+c quits the view
+			master.WriteString("\x04") // ctrl+d on the empty draft quits the view
 		}
 	}}
 	start := time.Now()

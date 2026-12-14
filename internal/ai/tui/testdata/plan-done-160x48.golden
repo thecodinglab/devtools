@@ -1,15 +1,16 @@
 size 160x48 cursor 0,0 hidden
 |
  › The parser fails on tabs. Fix it.|
-|
-   Plan|
-   The lexer now takes a tab as whitespace; the new test covers it.|
-|
-   ✓ Read the lexer|
-   ✓ Take a tab as whitespace|
-   ✓ Add a test with tabs and spaces mixed|
-   ✓ Run go test ./internal/config|
-|
+ ▾ 1 step|
+ │|
+ ● Plan|
+ │ The lexer now takes a tab as whitespace; the new test covers it.|
+ │|
+ │ ✓ Read the lexer|
+ │ ✓ Take a tab as whitespace|
+ │ ✓ Add a test with tabs and spaces mixed|
+ │ ✓ Run go test ./internal/config|
+ │|
  ● Done: the tests pass.|
 |
 |
@@ -42,21 +43,39 @@ size 160x48 cursor 0,0 hidden
 |
 |
 |
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+ › Write a message|
 |
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.                                                                                            │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Codex · gpt-6-sol · medium effort                                                            ──────── 86% context · 9.0k tokens · devtools/feature-ai|
+ insert  ○ idle  Codex  gpt-6-sol  medium effort                                                         ━━━━━━━─ 86% context  9.0k tokens  devtools/feature-ai|
 styles
-3 3 4 bold
-4 25 3 bold
-6 3 1 p4
+1 1 1 p4
+1 3 33 bold
+2 1 1 p8
+2 3 6 p8
+3 1 1 p8
+4 1 1 p4
+4 3 4 bold
+5 1 1 p8
+5 25 3 bold
+6 1 1 p8
+7 1 1 p8
 7 3 1 p4
+8 1 1 p8
 8 3 1 p4
+9 1 1 p8
 9 3 1 p4
-9 9 25 p4
-11 1 1 p4
-45 2 1 p4
-47 10 5 bold
-47 103 7 p3
-47 140 19 p8
+10 1 1 p8
+10 3 1 p4
+10 9 25 p4
+11 1 1 p8
+12 1 1 p4
+44 1 158 p8
+45 1 1 p4
+45 3 15 p8
+47 7 10 p8
+47 17 5 bold
+47 22 2 p8
+47 33 15 p8
+47 105 7 p3
+47 112 1 p8
+47 125 34 p8

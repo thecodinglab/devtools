@@ -201,6 +201,9 @@ type peer struct {
 	cred    string
 	calls   sync.WaitGroup
 	running atomic.Int32
+	// reads counts the ai.agent requests that run, each on a goroutine of
+	// its own under ctx too, at most wire.MaxAgentReads (startAgent).
+	reads atomic.Int32
 
 	// sends holds the ai.send requests and the control calls (ai.model,
 	// ai.compact, ai.command, ai.complete) that wait for the sender, which
@@ -211,8 +214,8 @@ type peer struct {
 	// until the first of them. Only handle sends on it.
 	sends chan queuedCall
 
-	// cancels holds the cancel of each ai.send, control call and ai.switch
-	// that waits or runs, by its request id, for ai.cancel.
+	// cancels holds the cancel of each ai.send, control call, ai.switch
+	// and ai.agent that waits or runs, by its request id, for ai.cancel.
 	cmu     sync.Mutex
 	cancels map[uint64]context.CancelFunc
 
@@ -246,7 +249,8 @@ func (p *peer) fail(id uint64, code, text string) error {
 // time, in order, except ai.tool, ai.switch, ai.send and the control
 // calls, which run off this loop so that an answer or an interrupt that a
 // turn a switch waits for needs gets through, also while a message or a
-// control call of this connection waits for that switch.
+// control call of this connection waits for that switch; and ai.agent,
+// which waits for the harness to read a transcript (startAgent).
 //
 // The requests are read by a goroutine of their own (read), one ahead of
 // the one answered, so that the end of the connection is seen while a
@@ -518,6 +522,12 @@ func (p *peer) request(m proto.Msg) error {
 			p.pin = wire.ItemJSON{}
 		}
 		return p.write(proto.OKReply(m.ID, chunk))
+	case wire.TypeAgent:
+		var r wire.Agent
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		return p.startAgent(m.ID, r)
 	case wire.TypeTurn:
 		var r wire.Turn
 		if err := m.Decode(&r); err != nil {
@@ -729,6 +739,44 @@ func (p *peer) startSwitch(id uint64, r wire.Switch) error {
 	return nil
 }
 
+// startAgent reads the transcript of the agent of r.Item, or of r.Sub, on
+// a goroutine of its own, and returns at once: the read asks the harness,
+// which may take up to agentWait, and the requests read after it, an
+// interrupt say, are answered meanwhile. Its context is the connection's,
+// which ai.cancel of id ends too (track). At most wire.MaxAgentReads run
+// at once; one more is refused. The reply is cut to fit the wire
+// (wire.AgentReplyMsg), and nothing of it stays in the host.
+func (p *peer) startAgent(id uint64, r wire.Agent) error {
+	ar, ok := p.e.conv.(conv.AgentReader)
+	if !ok {
+		return p.fail(id, proto.CodeUnsupported, "this host reads no agents")
+	}
+	if p.reads.Add(1) > wire.MaxAgentReads {
+		p.reads.Add(-1)
+		return p.fail(id, proto.CodeInternal, "too many agent reads at once on one connection")
+	}
+	ctx, cancel := p.track(id)
+	p.calls.Add(1)
+	go func() {
+		defer p.calls.Done()
+		defer p.reads.Add(-1)
+		defer cancel()
+		doc, err := ar.Agent(ctx, r.Item, r.Sub)
+		if p.ctx.Err() != nil {
+			return // the connection has ended, and nobody reads
+		}
+		if err != nil {
+			err = p.failWith(id, err)
+		} else {
+			err = p.write(wire.AgentReplyMsg(id, doc))
+		}
+		if err != nil {
+			p.c.Close() // the read loop ends with it
+		}
+	}()
+	return nil
+}
+
 // failWith answers a request that failed with err.
 func (p *peer) failWith(id uint64, err error) error {
 	switch {
@@ -744,6 +792,8 @@ func (p *peer) failWith(id uint64, err error) error {
 		return p.fail(id, wire.CodeSwitching, err.Error())
 	case errors.Is(err, ErrNoTurn):
 		return p.fail(id, wire.CodeNoTurn, err.Error())
+	case errors.Is(err, harness.ErrNoTranscript):
+		return p.fail(id, wire.CodeNoTranscript, err.Error())
 	case errors.Is(err, errors.ErrUnsupported):
 		return p.fail(id, wire.CodeNotOffered, err.Error())
 	}

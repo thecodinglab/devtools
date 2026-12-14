@@ -17,19 +17,26 @@ import (
 // UTF-8 in their values, the members of a tool's JSON input, the debug
 // variable, and the slash commands the view takes for itself, which are
 // typed, never shown, the words of a diff's headers, the grammar of a
-// command line, the letters the line cursor of the transcript takes and
-// the extensions of the image files a paste attaches and the type of plain
+// command line, the keys of vim as typed (the motions, the keys the
+// arrows stand for, the motion cw changes over) and the extensions of the image files a paste attaches and the type of plain
 // text, the reasons an image is drawn as its chip (the chip is shown, they
 // are not), the item type of codex's imageView and the magic bytes of the
-// image types.
-var wordVars = map[string]bool{"lineKeys": true, "bindings": true, "localeVars": true, "utf8Codesets": true, "argKeys": true, "envDebug": true, "cmdHarness": true, "cmdResume": true, "cmdModel": true, "cmdCompact": true, "diffSyntax": true, "commandLang": true, "imageExts": true, "textType": true,
-	"errImageUnreadable": true, "errImageTooLarge": true, "errImageWebP": true, "toolImageView": true, "imageMagic": true}
+// image types, the item types of a workflow's phase in its overview and of
+// the fold line of a turn on its rail, the tool of codex that spawns an
+// agent and the member of a claude Agent call's input that holds its
+// prompt, and the code of the notice the drivers send when their harness
+// exited unexpectedly.
+var wordVars = map[string]bool{"bindings": true, "localeVars": true, "utf8Codesets": true, "argKeys": true, "envDebug": true, "cmdHarness": true, "cmdResume": true, "cmdModel": true, "cmdCompact": true, "cmdKeys": true, "cmdQuit": true, "vimMotions": true, "vimArrows": true, "lineNames": true, "vimChangeWord": true, "diffSyntax": true, "commandLang": true, "imageExts": true, "textType": true,
+	"errImageUnreadable": true, "itemPhase": true, "toolSpawnAgent": true, "promptArg": true, "errImageTooLarge": true, "errImageWebP": true, "toolImageView": true, "imageMagic": true,
+	"noticeExited": true, "itemFold": true}
 
 // TestEveryWordOfTheTuiComesFromUi reads the package's source: a string
 // literal with a letter in it may stand only where it is no word on
 // screen: an import path, an argument of a function of internal/ui (the
 // kind of ui.AI and its arguments), a constant whose name starts with key
-// (the keys of elements), or one of wordVars.
+// (the keys of elements), one of wordVars, or a value a key typed is
+// compared with (a case of a switch, an operand of == or !=), which is
+// only ever compared.
 func TestEveryWordOfTheTuiComesFromUi(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -81,6 +88,20 @@ func TestEveryWordOfTheTuiComesFromUi(t *testing.T) {
 			case *ast.Field:
 				if n.Tag != nil {
 					allowed[n.Tag] = true
+				}
+			case *ast.CaseClause:
+				for _, e := range n.List {
+					if lit, ok := e.(*ast.BasicLit); ok {
+						allowed[lit] = true
+					}
+				}
+			case *ast.BinaryExpr:
+				if n.Op == token.EQL || n.Op == token.NEQ {
+					for _, e := range []ast.Expr{n.X, n.Y} {
+						if lit, ok := e.(*ast.BasicLit); ok {
+							allowed[lit] = true
+						}
+					}
 				}
 			}
 			return true

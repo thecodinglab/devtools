@@ -494,7 +494,7 @@ func TestEveryMachineSkippedIsNamedWithItsReason(t *testing.T) {
 	if !strings.Contains(screen, ui.AI("more-notices", "3")) || !strings.Contains(screen, "Notes on lexer state machines") {
 		t.Errorf("an 80x11 picker on its last result shows:\n%s", screen)
 	}
-	if got, want := m.picker.rowsFit(m.w, m.h), 11-2-2-maxFootLines(11); got != want || len(m.picker.footer(m.w-4, m.h)) != maxFootLines(11) {
+	if got, want := m.picker.rowsFit(m.w, m.h), 11-2-1-maxFootLines(11); got != want || len(m.picker.footer(m.w-4, m.h)) != maxFootLines(11) {
 		t.Errorf("an 80x11 picker fits %d rows and %d footer lines, want %d and %d", got, len(m.picker.footer(m.w-4, m.h)), want, maxFootLines(11))
 	}
 }

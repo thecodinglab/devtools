@@ -29,7 +29,7 @@ import (
 // of its own, in no particular order, so every call waits for the one
 // made before it (Model.call): they reach the conversation in the order of
 // the keys that made them, so a steer never overtakes a message sent
-// before it, and an esc that drops the queue comes after the message sent
+// before it, and a ctrl+c that drops the queue comes after the message sent
 // before it.
 //
 // A switch of harness is such a call too, and it may wait for a whole
@@ -39,10 +39,11 @@ import (
 // turn interrupted while the switch waits for its end (the host lets them
 // reach the outgoing harness until it is being closed). A message sent
 // meanwhile waits for the switch and goes to the new harness, unless a
-// second esc drops the queue before the switch has returned: the view holds
-// that message, the host does not, so the esc drops it in the view.
+// second ctrl+c drops the queue before the switch has returned: the view
+// holds that message, the host does not, so the ctrl+c drops it in the
+// view.
 
-// escWindow is how long after an esc that interrupted a second esc also
+// escWindow is how long after a ctrl+c that interrupted a second one also
 // drops the queued messages (section 8, Interrupt).
 const escWindow = 2 * time.Second
 
@@ -87,6 +88,7 @@ const (
 	actSelectDown
 	actSteer
 	actImage
+	actKeys
 )
 
 // bindings are the keys of the view, by bubbletea's names. ctrl+j, and
@@ -95,8 +97,11 @@ const (
 // running turn (queue.go). ctrl+t gives the keys to the children sidebar
 // and back (sidebar.go). alt+up puts the line cursor in the transcript,
 // where shift+up and shift+down extend a selection (select.go), ctrl+r
-// opens the search (search.go), and ctrl+v attaches the clipboard's image
-// to the message, or inserts its text (chips.go).
+// opens the search (search.go), ctrl+v attaches the clipboard's image
+// to the message, or inserts its text (chips.go), and f1 opens the list of
+// every key over whatever has the keys (keys.go). esc leaves insert mode
+// for normal mode, whose keys are vim's (vim.go), or closes what is open,
+// and never interrupts: ctrl+c does (ctrlC).
 var bindings = map[string]action{
 	"enter": actSend, "shift+enter": actNewline, "alt+enter": actNewline,
 	"esc": actInterrupt, "ctrl+o": actExpand, "ctrl+c": actQuit, "ctrl+d": actEOF,
@@ -108,7 +113,7 @@ var bindings = map[string]action{
 	"pgup": actPageUp, "pgdown": actPageDown, "tab": actTab, "shift+tab": actBackTab, "space": actSpace,
 	"ctrl+t": actChildren, "alt+up": actTranscript, "ctrl+r": actSearch,
 	"shift+up": actSelectUp, "shift+down": actSelectDown, "ctrl+s": actSteer,
-	"ctrl+v": actImage,
+	"ctrl+v": actImage, "f1": actKeys,
 }
 
 // op names a call into the conversation whose result comes back as a
@@ -129,7 +134,7 @@ type doneMsg struct {
 	op      op
 	err     error
 	cancel  bool            // an interrupt that dropped the queue
-	dropped bool            // a send held behind a switch that a second esc dropped; never shown
+	dropped bool            // a send held behind a switch that a second ctrl+c dropped; never shown
 	to      harness.Name    // the harness of a switch
 	ref     harness.TurnRef // the ref a send returned
 	steer   uint64          // a send with delivery Steer: the number of its steeredMsg; 0 for any other
@@ -137,7 +142,7 @@ type doneMsg struct {
 }
 
 // heldSends are the sends made while a switch is on its way, which wait
-// for it in Model.call. A second esc drops them: those that have not
+// for it in Model.call. A second ctrl+c drops them: those that have not
 // started then are never made, and its interrupt waits for those that have
 // before it drops the host's queue, so no message of the batch reaches
 // the incoming harness after the notice that the queue was dropped. Once
@@ -208,7 +213,9 @@ type Model struct {
 	toasts []toast
 	debug  bool
 
-	escAt    time.Time     // when an esc interrupted; zero once a second esc came or the window passed
+	escAt    time.Time     // when a ctrl+c interrupted; zero once a second one came or the window passed
+	stopAt   time.Time     // when a ctrl+c last interrupted, for quitGuard
+	vim      vimState      // the mode of the composer and its commands (vim.go)
 	lastCall chan struct{} // closed when the call into the conversation made last has returned
 	// The lane beside a switch: beforeSwitch is closed when the call made
 	// before the running switch has returned, lastSide when the answer or
@@ -226,9 +233,10 @@ type Model struct {
 	picked     *index.Result  // the conversation /resume chose, which ends the view
 	infos      map[harness.Name]harness.Info
 	infosState int
-	selected   string // the card clicked last, which ctrl+o opens
-	pending    int    // sends on their way
-	sends      uint64 // the number of the last send made
+	help       *keysView // the list of every key (keys.go), nil when closed
+	typedAt    time.Time // when a key or a paste last changed or sent the composer's text: the guard of a card (card.guard)
+	pending    int       // sends on their way
+	sends      uint64    // the number of the last send made
 
 	// The steered messages the view lists (queue.go): the list, the
 	// number of the last steer, the turn events seen, and the refs of the
@@ -265,10 +273,40 @@ type Model struct {
 	attachCancel   context.CancelFunc // cancels the attach pending; nil when none is
 	// nested marks the Model of a child shown in place of its parent's
 	// conversation: it draws a header naming parent, the title of the
-	// parent's conversation, and the conversation's end does not end the
-	// program.
+	// parent's conversation, and a quit goes back to the parent.
 	nested bool
 	parent string
+
+	// The progress of the turn that runs (progress.go): the turn the view
+	// follows, when it began as far as the view can tell (zero while it
+	// cannot), whether the view saw it begin, and the whole seconds the
+	// last frame showed (-1 for none), which the tick compares.
+	turnID    string
+	turnSince time.Time
+	turnSeen  bool
+	barSecs   int64
+	// seenRows is the reach of the transcript (transcript.reach) at the
+	// last frame that followed its bottom: the rows past it came while the
+	// reader was scrolled up, and the pill over the composer counts them,
+	// also when as many went from the front.
+	seenRows int
+	// How the conversation ended, for its last row (progress.go): its
+	// harness exited unexpectedly (crashed), with the text of the driver's
+	// notice and of its toast, and the error of the turn the exit cut;
+	// or the events ended without the status ended (lost).
+	crashed                        bool
+	crashText, crashToast, exitErr string
+	lost                           bool
+
+	// The views of agents (agentview.go): ro is set in the nested Model of
+	// an agent's view, which is read-only; crumbs are the titles of the
+	// views above a nested one, the top's first, and waiting says that one
+	// of them waits for an answer, both handed down at every frame; agents
+	// are the subagent items of the conversation as the sidebar lists them.
+	ro      *agentView
+	crumbs  []string
+	waiting bool
+	agents  []harness.Item
 
 	// The selection of the transcript (select.go): the press held in it,
 	// and the line cursor of the keyboard; the search (search.go), nil
@@ -339,10 +377,13 @@ func New(o Options, look ui.ThemeOptions, t ui.Theme) *Model {
 	if m.conv != nil {
 		m.sub = m.conv.Subscribe()
 		m.st = m.conv.Snapshot()
+		_, m.tr.agents = m.conv.(conv.AgentReader)
 	}
 	m.id = m.st.ID
 	m.ended = m.st.Status == conv.Ended
 	m.tr.sync(&m.st)
+	m.syncTurn()
+	m.listAgents()
 	// A compaction that runs already says so: its start is among the
 	// events the snapshot holds, which the view skips.
 	m.compactItem = runningCompaction(&m.st)
@@ -496,13 +537,19 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		switch {
 		case m.child != nil:
 			return m.toChild(msg)
+		case m.help != nil:
+			// The list of every key lies over everything, /resume too, and
+			// takes a paste as it takes every key: nothing under it is
+			// edited.
+			return nil
 		case m.resume != nil:
 			m.resume.query.Insert(msg.Content)
 			m.dirty = true
 			return m.resume.changed()
-		case m.picker != nil || m.models != nil || m.ask != nil:
-			// The pickers and the dialog are modal: a paste reaches
-			// neither the composer nor a question under them.
+		case m.picker != nil || m.models != nil || m.ask != nil || m.side.overlay:
+			// The pickers, the dialog and the overlay of the agents of a
+			// narrow screen are modal: a paste reaches neither the
+			// composer nor a question under them.
 			return nil
 		case m.find != nil:
 			// The search bar has the keys: a paste is typed into its
@@ -515,15 +562,22 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 				m.card.sel = m.card.fieldIndex()
 				m.card.other.Insert(msg.Content)
 			}
-		case !m.ended:
+		case m.lines.on || m.side.focused:
+			// The transcript or the sidebar has the keys: a paste edits
+			// nothing, as typing there does not.
+			return nil
+		case !m.ended && m.ro == nil:
 			// A paste of nothing but the paths of image files attaches
 			// them (chips.go); any other paste is text.
-			if paths, ok := pastedImages(msg.Content); ok {
-				return m.addChips(paths)
-			}
-			m.comp.Insert(msg.Content)
-			m.dirty = true
-			return m.composerChanged()
+			m.edited()
+			return m.pasteEdit(func() tea.Cmd {
+				if paths, ok := pastedImages(msg.Content); ok {
+					return m.addChips(paths)
+				}
+				m.comp.Insert(msg.Content)
+				m.dirty = true
+				return m.composerChanged()
+			})
 		}
 		m.dirty = true
 	case tea.MouseMsg:
@@ -560,8 +614,10 @@ func (m *Model) frame() (string, *tea.Cursor) {
 		if cv.m.parent != m.st.Title {
 			cv.m.parent, cv.m.dirty = m.st.Title, true
 		}
+		m.handDown(cv.m, cv.id)
 		return cv.m.frame()
 	}
+	m.roCursor()
 	if m.dirty {
 		m.render()
 	}
@@ -667,16 +723,31 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 		m.tellMCPFailed(before)
 		m.compactItem = runningCompaction(&m.st)
 		m.compactQueued()
-	} else if segments || m.st.Omitted != m.tr.omitted || len(m.st.Items) != len(m.tr.items) {
+	} else if segments || m.st.Omitted != m.tr.omitted || len(m.st.Items) != len(m.tr.items) || m.st.Turn != m.tr.turn {
+		// A turn that began or ended moves the end of its rail (linkRail).
 		m.tr.sync(&m.st)
 	} else {
 		m.tr.items = m.st.Items
+		regroup := false
 		for id := range touched {
 			if it, ok := m.st.Find(id); ok {
+				if e := m.tr.entries[id]; e == nil || !foldSame(e.item, it) {
+					regroup = true
+				}
 				m.tr.put(it)
 			}
 		}
+		if regroup {
+			// An item that changed in place what its turn's fold says
+			// of it (a command that finished), or whether it is a step.
+			m.tr.layoutRows()
+		}
+		// an item that changed its turn in place moves the rail
+		m.tr.linkRail()
 	}
+	m.keepLines()
+	m.syncTurn()
+	m.listAgents()
 	if m.models != nil && (resync || session) {
 		// The marks of the model and the effort in use follow the session.
 		m.models.fill(&m.st, m.infos, m.infosState == infosListing)
@@ -684,8 +755,14 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 	m.syncCard()
 	m.dirty = true
 	if msg.ended {
+		// The host says that the conversation ends (its status ended)
+		// before it ends the events; events that end without it lost
+		// their way: a connection that broke. A conversation that knows
+		// whether its connection broke (Lost) says so whatever its status.
+		m.endRow(connLost(m.conv, m.st.Status))
 		m.ended = true
 		m.st.Status = conv.Ended
+		m.syncTurn()
 		// A request of an ended conversation can no longer be answered:
 		// its card goes, so no key or click reaches it.
 		m.card = nil
@@ -699,7 +776,11 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 			// A child that ends stays shown, saying so, until esc.
 			return m.searchKick()
 		}
-		return m.quit()
+		if m.o.quitAtEnd {
+			return m.quit()
+		}
+		// The view stays, saying so, until ctrl+c or ctrl+d.
+		return m.searchKick()
 	}
 	return tea.Batch(m.waitEvents(), m.searchKick())
 }
@@ -726,9 +807,10 @@ func (m *Model) segment(seg conv.Segment) {
 		m.models.fill(&m.st, m.infos, m.infosState == infosListing)
 	}
 	// The messages steered into the outgoing harness and its compaction
-	// went with it.
+	// went with it, and so did an exit of it.
 	m.steered, m.compactItem = nil, ""
 	m.endCompact()
+	m.forgetExit()
 }
 
 // harnessEvent does what an event of the harness means beyond the state:
@@ -749,16 +831,14 @@ func (m *Model) harnessEvent(ev harness.Event, touched map[string]bool) {
 		touched[ev.Delta.Item] = true
 	case ev.Turn != nil:
 		m.noteTurn(ev.Turn)
+		if ev.Turn.Phase == harness.TurnStarted {
+			m.turnStarted(ev.Turn.ID)
+		}
 		if ev.Turn.Phase != harness.TurnEnded {
 			return
 		}
 		m.compactTurnEnded(ev.Turn)
-		switch ev.Turn.Status {
-		case harness.TurnInterrupted:
-			m.toast(ui.AI("interrupted-turn"), toastNotice)
-		case harness.TurnFailed:
-			m.toast(ui.AI("turn-failed", ev.Turn.Err), toastError)
-		}
+		m.turnEnded(ev.Turn)
 	case ev.Notice != nil:
 		n := ev.Notice
 		if n.Level == harness.NoticeDebug && !m.debug {
@@ -780,7 +860,11 @@ func (m *Model) harnessEvent(ev harness.Event, touched map[string]bool) {
 		case harness.NoticeCommandDropped:
 			m.toast(ui.AI("command-dropped", n.Text), kind)
 		default:
-			m.toast(ui.AI("harness-notice", h, n.Text), kind)
+			text := ui.AI("harness-notice", h, n.Text)
+			if n.Code == noticeExited && n.Level == harness.NoticeError {
+				m.exitedNotice(n, text)
+			}
+			m.toast(text, kind)
 		}
 	}
 }
@@ -812,6 +896,7 @@ func (m *Model) syncCard() {
 		return
 	}
 	m.card = newCard(r, m.st.Harness)
+	m.card.guard(m.now(), m.typedAt)
 	// The card takes the keys: a menu of the composer must not keep
 	// them, nor open under it.
 	m.closeMenus()
@@ -819,12 +904,16 @@ func (m *Model) syncCard() {
 }
 
 // tick moves the animation on: the spinners and elapsed times of running
-// cards, and the toasts whose time is up.
+// cards, the toasts whose time is up, and the time of the running turn in
+// the status bar, which repaints when its second changed.
 func (m *Model) tick() {
 	if m.expireToasts(m.now()) {
 		m.dirty = true
 	}
-	if m.tr.tick() {
+	if m.tr.tick() || m.agentRuns() {
+		m.dirty = true
+	}
+	if m.elapsedSecs() != m.barSecs {
 		m.dirty = true
 	}
 }
@@ -1054,7 +1143,7 @@ func (m *Model) resumeOutcome(cmd tea.Cmd, out pickOutcome) tea.Cmd {
 	return cmd
 }
 
-// busy reports whether a turn runs or messages wait: what an esc
+// busy reports whether a turn runs or messages wait: what a ctrl+c
 // interrupts.
 func (m *Model) busy() bool {
 	return m.st.Status == conv.Working || m.st.Status == conv.Blocked || m.st.Turn != "" || len(m.st.Queue) > 0 || m.pending > 0
@@ -1067,7 +1156,7 @@ func (m *Model) busy() bool {
 // while a turn runs, or a send is on its way that may start one, it goes
 // into the running turn, and the view lists it as steered (queue.go).
 // Sent while a switch is on its way it is held in the view until the
-// switch returns, one of m.held, which a second esc drops; it is queued
+// switch returns, one of m.held, which a second ctrl+c drops; it is queued
 // then, whichever key sent it. images are the message's, by path; the
 // host reads them.
 func (m *Model) sendText(text string, images []harness.Image, d harness.Delivery) tea.Cmd {
@@ -1150,11 +1239,15 @@ func (m *Model) call(o op, f func(ctx context.Context) doneMsg) tea.Cmd {
 	}
 }
 
-// interrupt is esc: the first interrupts the running turn, a second within
-// escWindow also drops the queued messages, those the view holds behind a
-// switch among them: it waits for the held sends that have started, so
-// that the host's queue it drops holds them.
+// interrupt is ctrl+c while a turn runs (ctrlC): the first interrupts the
+// running turn, a second within escWindow also drops the queued messages,
+// those the view holds behind a switch among them: it waits for the held
+// sends that have started, so that the host's queue it drops holds them.
 func (m *Model) interrupt() tea.Cmd {
+	if m.ro != nil {
+		// An agent's view stops nothing.
+		return nil
+	}
 	now := m.now()
 	second := !m.escAt.IsZero() && now.Sub(m.escAt) <= escWindow
 	if !second && !m.busy() {
@@ -1165,6 +1258,7 @@ func (m *Model) interrupt() tea.Cmd {
 	} else {
 		m.escAt = now
 	}
+	m.stopAt = now
 	var held *heldSends
 	if second && m.held != nil {
 		held, m.held = m.held, nil
@@ -1197,62 +1291,80 @@ func (m *Model) answer(a harness.Answer) tea.Cmd {
 	})
 }
 
-// expand opens or closes a card: the one clicked last while it is there,
-// else the last card of the transcript.
+// expand opens or closes the fold of the newest turn that has one
+// (fold.go).
 func (m *Model) expand() {
-	id := m.selected
-	if _, ok := m.tr.entries[id]; !ok || id == "" {
-		id = m.tr.lastCard()
-	}
-	if id != "" && m.tr.toggle(id) {
-		m.selected = id
+	if key := m.tr.newestFold(); key != "" && m.tr.toggleFold(key) {
 		m.dirty = true
 	}
 }
 
 // key handles a key press: an open picker or dialog takes every key, and
 // an open menu of the composer (the palette, the completion's popup) every
-// key but those that edit the composer's text; else the keys of the whole
-// view first, then those of the card while a request waits, then the
-// composer's. A card closes the menus when it comes, so they never take
-// its keys.
+// key but those that edit the composer's text; else the search bar while
+// a query is typed, the transcript's line cursor, then the keys of the
+// whole view, then those of the card while a request waits, then the
+// composer's in its mode (vim.go). A card closes the menus when it comes,
+// so they never take its keys. esc never interrupts: ctrl+c does
+// (ctrlC).
 func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 	act := bindings[msg.String()]
 	if m.child != nil {
 		return m.childKey(msg)
 	}
-	if act == actInterrupt && m.attachCancel != nil && m.resume == nil && m.picker == nil && m.models == nil && m.ask == nil {
-		// esc while an attach is pending backs out of it, and does
-		// nothing else: the child never takes the view over later.
-		m.cancelAttach()
-		m.side.focused, m.dirty = false, true
+	// The list of every key lies over everything and takes every key
+	// while it is open; f1 opens it from anywhere, over what had the keys,
+	// which has them again once it closes.
+	if m.help != nil {
+		return m.keysKey(act, msg)
+	}
+	if act == actKeys {
+		m.openKeys()
 		return nil
 	}
+	if act == actInterrupt && m.attachCancel != nil && m.resume == nil && m.picker == nil && m.models == nil && m.ask == nil {
+		// esc while an attach is pending backs out of it, and does
+		// nothing else: the child never takes the view over later. The
+		// list it was opened from gives the keys back, and the overlay of
+		// a narrow screen closes with it: an overlay left on the screen
+		// without the keys would let enter answer a card under it.
+		m.cancelAttach()
+		m.side.focused, m.side.overlay, m.dirty = false, false, true
+		return nil
+	}
+	m.roCursor()
 	switch {
 	case m.resume != nil:
 		return m.resumeOutcome(m.resume.key(act, msg, m.resume.rowsFit(max(m.w-4, 1), max(m.h-2, 1))))
 	case m.picker != nil:
-		return m.pickerKey(act)
+		return m.pickerKey(pickAct(act, msg))
 	case m.models != nil:
-		return m.modelsKey(act)
+		return m.modelsKey(pickAct(act, msg))
 	case m.ask != nil:
-		return m.askKey(act)
+		return m.askKey(pickAct(act, msg))
+	case m.side.focused || m.side.overlay:
+		// The overlay of the agents on a narrow screen is modal: while it
+		// is shown it has the keys, whatever else said that it has them.
+		if cmd, ok := m.sidebarKey(act, msg); ok {
+			return cmd
+		}
 	case m.menuOpen() && m.card == nil && !m.ended:
 		if cmd, ok := m.menuKey(act); ok {
 			return cmd
 		}
-	case m.side.focused:
-		if cmd, ok := m.sidebarKey(act); ok {
-			return cmd
-		}
 	case act == actChildren:
-		if m.sidebarAvailable() {
-			m.side.hidden, m.side.focused, m.dirty = false, true, true
-			m.syncSidebar()
+		m.vim.keys = ""
+		switch {
+		case m.sidebarAvailable():
+			m.side.hidden, m.side.wanted, m.side.focused, m.dirty = false, true, true, true
+		case m.sideRows() > 0 && m.w < sidebarMinScreen:
+			// Too narrow for the sidebar: the same list in the middle.
+			m.side.overlay, m.side.focused, m.dirty = true, true, true
 		}
+		m.syncSidebar()
 		return nil
 	}
-	if m.find != nil {
+	if m.find != nil && m.find.typing {
 		if cmd, ok := m.searchKey(act, msg); ok {
 			return cmd
 		}
@@ -1263,26 +1375,28 @@ func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	switch act {
 	case actTranscript:
+		m.vim.keys = ""
 		return m.enterLines()
 	case actSearch:
-		return m.openSearch()
-	case actInterrupt:
-		return m.interrupt()
+		if !m.vim.normal || m.lines.on || m.card != nil || m.ended || m.ro != nil {
+			return m.openSearch()
+		}
+	case actQuit:
+		return m.ctrlC()
 	case actExpand:
 		m.expand()
 		return nil
-	case actQuit:
-		if !m.comp.Empty() {
-			// The completion of a mention cleared away stops with it, so
-			// that an answer still on its way opens no popup.
-			m.comp.Reset()
-			m.dirty = true
-			return m.composerChanged()
-		}
-		return m.quit()
 	case actEOF:
-		if m.comp.Empty() {
+		// ctrl+d edits nothing once the conversation has ended: a draft
+		// left in the composer then does not keep it from quitting. In
+		// normal mode it scrolls (normalKey); an answer typed into a card
+		// keeps it from quitting as a draft does.
+		if m.ended || m.comp.Empty() && (m.card == nil || m.card.other.Empty()) && (!m.vim.normal || m.card != nil || m.ro != nil) {
 			return m.quit()
+		}
+	case actHome, actEnd:
+		if m.jumpKey(act, msg) {
+			return nil
 		}
 	case actPageUp, actPageDown:
 		n := max(m.h/2, 1)
@@ -1293,43 +1407,122 @@ func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 		m.dirty = true
 		return nil
 	}
+	if m.ro != nil {
+		return m.readOnlyKey(act, msg)
+	}
 	if m.card != nil {
 		return m.cardKey(act, msg)
 	}
 	if m.ended {
-		return nil
+		return m.endedKey(msg)
+	}
+	if m.vim.normal {
+		return m.normalKey(act, msg)
 	}
 	return m.composerKey(act, msg)
 }
 
-// composerKey handles a key of the composer: enter sends, or runs a
-// command of the view, and ctrl+s steers the text into the running turn
-// (sendText); the others edit. A / typed into the empty composer
-// opens the palette, and every change of the text keeps the palette and
-// the completion of an @ mention in step with it (composerChanged).
+// ctrlC is ctrl+c outside what it closes: while a turn runs it interrupts
+// it, the draft kept, and a second one within escWindow drops the queued
+// messages too; when nothing runs it clears a draft, and quits on an
+// empty one, but not within quitGuard after an interrupt. A view that has
+// ended quits at once, but not within quitGuard after an interrupt
+// either: its conversation may have ended between the two.
+func (m *Model) ctrlC() tea.Cmd {
+	now := m.now()
+	if m.ro == nil && !m.ended && (m.busy() || !m.escAt.IsZero() && now.Sub(m.escAt) <= escWindow) {
+		return m.interrupt()
+	}
+	if m.ro == nil && (!m.comp.Empty() || m.vim.stash != nil) {
+		if m.vim.stash != nil {
+			m.restoreDraft()
+		} else {
+			m.vim.pushUndo(m.comp.snap())
+			// The completion of a mention cleared away stops with it, so
+			// that an answer still on its way opens no popup.
+			m.comp.Reset()
+		}
+		m.dirty = true
+		return m.composerChanged()
+	}
+	if !m.stopAt.IsZero() && now.Sub(m.stopAt) < quitGuard {
+		return nil
+	}
+	return m.quit()
+}
+
+// endedKey handles a key of a view whose conversation has ended: k goes
+// up into the transcript, / searches it, ? lists the keys; nothing is
+// typed.
+func (m *Model) endedKey(msg tea.KeyPressMsg) tea.Cmd {
+	switch typed(msg) {
+	case "k":
+		return m.enterLines()
+	case "/":
+		return m.openSearch()
+	case "?":
+		m.openKeys()
+	}
+	return nil
+}
+
+// pickAct is the action of a key in a picker or a dialog without a query
+// to type: h, j, k and l move as the arrows do.
+func pickAct(act action, msg tea.KeyPressMsg) action {
+	if act != actNone {
+		return act
+	}
+	switch typed(msg) {
+	case "h":
+		return actLeft
+	case "j":
+		return actDown
+	case "k":
+		return actUp
+	case "l":
+		return actRight
+	}
+	return act
+}
+
+// composerKey handles a key of the composer in insert mode (and enter
+// and ctrl+s in normal mode): enter sends, or runs a command of the view,
+// and ctrl+s steers the text into the running turn (sendText); esc goes
+// to normal mode (vim.go); the others edit. A / typed into the empty
+// composer opens the palette, and every change of the text keeps the
+// palette and the completion of an @ mention in step with it
+// (composerChanged). A sent draft begins a new one, in insert mode; a
+// command line of : gives the draft it put aside back.
 func (m *Model) composerKey(act action, msg tea.KeyPressMsg) tea.Cmd {
 	before := m.comp
 	w := m.composerWidth()
 	switch act {
+	case actInterrupt:
+		m.toNormal()
+		return m.composerChanged()
 	case actSend, actSteer:
 		text, images := m.comp.message()
 		if strings.TrimSpace(text) == "" && len(images) == 0 {
 			return nil
 		}
+		m.edited()
 		d := m.delivery(act == actSteer)
+		var cmd tea.Cmd
 		if len(images) > 0 {
 			// A message with images goes to the harness as it is, even one
-			// whose text names a command of the view.
+			// whose text names a command of the view; it names its chips.
 			m.scroll.ScrollToBottom()
-			cmd := m.sendText(text, images, d)
-			m.closeMenus()
-			m.comp.Reset()
-			m.dirty = true
-			return cmd
+			cmd = m.sendText(text, images, d)
 		}
 		m.closeMenus()
 		m.comp.Reset()
+		m.vim.normal = false
+		m.vim.forget()
+		m.restoreDraft()
 		m.dirty = true
+		if len(images) > 0 {
+			return cmd
+		}
 		return m.runText(text, d)
 	case actImage:
 		return m.pasteClipboard()
@@ -1371,6 +1564,13 @@ func (m *Model) composerKey(act action, msg tea.KeyPressMsg) tea.Cmd {
 	}
 	if m.comp.s == before.s && m.comp.cur == before.cur {
 		return nil
+	}
+	if m.comp.s != before.s {
+		m.edited()
+	}
+	if m.vim.stash != nil && m.comp.Empty() {
+		// The command line of : was deleted: the draft comes back.
+		m.restoreDraft()
 	}
 	m.dirty = true
 	return m.composerChanged()
@@ -1444,12 +1644,25 @@ func typed(msg tea.KeyPressMsg) string {
 	return msg.Text
 }
 
-// cardKey handles a key while the card of a request has the keys. While
-// its answer is on its way the card takes none: the answer sent stays the
-// one shown.
+// cardKey handles a key while the card of a request has the keys: h, j,
+// k and l move as the arrows do, enter answers, and in the field of an
+// answer of one's own every letter is typed, and esc goes back to the
+// choices. While its answer is on its way the card takes none: the answer
+// sent stays the one shown.
 func (m *Model) cardKey(act action, msg tea.KeyPressMsg) tea.Cmd {
 	c := m.card
 	if c.sent || (act == actNone && typed(msg) == "") {
+		return nil
+	}
+	if !c.onField() {
+		act = pickAct(act, msg)
+	} else if act == actInterrupt {
+		act = actUp
+	}
+	if (act == actSend || act == actSpace && !c.onField()) && c.guarded(m.now()) {
+		// An enter or a space typed for the composer just as the card
+		// came answers nothing; a space typed into the field of an
+		// answer of one's own is text.
 		return nil
 	}
 	m.dirty = true
@@ -1541,11 +1754,25 @@ func (m *Model) mouse(msg tea.MouseMsg) tea.Cmd {
 		m.dismissToast(i)
 		return nil
 	}
+	if m.help != nil {
+		// The list of every key closes with a click outside it.
+		if res.Outside {
+			m.help, m.dirty = nil, true
+		}
+		return nil
+	}
 	if m.picker != nil || m.models != nil || m.ask != nil || m.resume != nil {
 		return m.overlayClick(res)
 	}
+	if m.side.overlay {
+		return m.agentsClick(res)
+	}
 	if m.menuOpen() && m.card == nil {
 		return m.menuClick(res)
+	}
+	if res.Target == keyJump {
+		m.jumpBottom()
+		return nil
 	}
 	if m.inTranscript(ev, res) {
 		return m.pressTranscript(ev, res)
@@ -1555,6 +1782,9 @@ func (m *Model) mouse(msg tea.MouseMsg) tea.Cmd {
 	m.clearSelection()
 	if i, ok := sideRowOf(res.Target); ok {
 		return m.openChild(i)
+	}
+	if i, ok := agentRowOf(res.Target); ok {
+		return m.openSideAgent(i)
 	}
 	if m.card != nil && !m.card.sent {
 		if res.Target == keyField {
@@ -1606,9 +1836,9 @@ func (m *Model) overlayClick(res widget.Result) tea.Cmd {
 	return nil
 }
 
-// composerWidth is the width of the composer's text: the screen less the
-// border, the padding and the prompt mark.
-func (m *Model) composerWidth() int { return max(m.mainWidth()-6, 1) }
+// composerWidth is the width of the composer's text: the main column less
+// the padding on both sides and the prompt mark.
+func (m *Model) composerWidth() int { return max(m.mainWidth()-4, 1) }
 
 // tree builds the element tree of a frame and its overlays: the
 // transcript, the card of a waiting request, the list of the queued and
@@ -1622,36 +1852,59 @@ func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 	st := m.styles
 	m.tr.setSize(m.mainWidth(), m.h)
 	tr := &widget.Element{Key: keyTranscript, Scroll: m.scroll, Items: m.tr, H: widget.Fill(1), Pad: widget.PadXY(1, 0)}
-	var kids []*widget.Element
-	if m.nested {
-		kids = append(kids, m.headerElement())
+	if m.ro != nil {
+		if note := m.agentNote(); note != "" {
+			tr = m.noteElement(note)
+		}
 	}
-	kids = append(kids, tr)
+	kids := []*widget.Element{tr}
+	if j := m.jumpElement(); j != nil && tr.Scroll != nil {
+		kids = append(kids, j)
+	}
 	if m.card != nil {
 		kids = append(kids, m.card.element(m.mainWidth()-4, m.h/2, st))
 	}
-	switch {
-	case m.find != nil:
+	if m.find != nil {
 		kids = append(kids, m.searchElement())
-	case m.lines.on:
-		kids = append(kids, m.linesElement())
 	}
 	if q := m.queueElement(); q != nil {
 		kids = append(kids, q)
 	}
-	kids = append(kids, m.composerElement())
+	if m.ro != nil {
+		// An agent's view takes no message: its bar in place of the
+		// composer and the status bar.
+		kids = append(kids, m.agentBar())
+	} else {
+		kids = append(kids, m.composerElement(), statusBar(&m.st, m.o.Place, m.modeWord(), m.mainWidth(), m.compacting || m.compactItem != "", m.progress(), st))
+	}
+	// The reading column, the status bar under it, across the area beside the sidebar.
+	col := widget.Col(kids...)
+	col.W, col.H = widget.Fixed(m.mainWidth()), widget.Fill(1)
+	area := widget.RowOf(col)
+	area.W, area.H, area.Justify = widget.Fill(1), widget.Fill(1), widget.AlignCenter
+	kids = []*widget.Element{area}
 	if m.sidebarShown() {
-		main := widget.Col(kids...)
-		main.W, main.H = widget.Fill(1), widget.Fill(1)
-		body := widget.RowOf(main, m.sidebarElement(sidebarWidth(m.w), m.h-1))
+		h := m.h
+		if m.nested {
+			h--
+		}
+		body := widget.RowOf(area, m.sidebarElement(sidebarWidth(m.w), h))
 		body.H = widget.Fill(1)
 		kids = []*widget.Element{body}
 	}
-	kids = append(kids, statusBar(&m.st, m.o.Place, m.w, m.compacting || m.compactItem != "", st))
+	if m.nested {
+		header := m.headerElement()
+		if m.ro != nil {
+			header = m.agentHeader()
+		}
+		kids = append([]*widget.Element{header}, kids...)
+	}
 	root := widget.Col(kids...)
 	root.W, root.H = widget.Fill(1), widget.Fill(1)
 	var overlays []widget.Overlay
 	switch {
+	case m.help != nil:
+		overlays = append(overlays, widget.Overlay{El: m.help.element(max(m.w, 1), max(m.h, 1), st), Modal: true})
 	case m.resume != nil:
 		overlays = append(overlays, widget.Overlay{El: m.resume.element(max(m.w-4, 1), max(m.h-2, 1), st), Modal: true})
 	case m.picker != nil:
@@ -1660,6 +1913,8 @@ func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 		overlays = append(overlays, widget.Overlay{El: m.models.element(m.w-4, m.h-2, st), Modal: true})
 	case m.ask != nil:
 		overlays = append(overlays, widget.Overlay{El: m.ask.element(m.w-4, st), Modal: true})
+	case m.side.overlay:
+		overlays = append(overlays, m.agentsOverlay())
 	default:
 		if o, ok := m.menuOverlay(); ok {
 			m.menuAt = [2]int{o.X, o.Y}
@@ -1672,31 +1927,55 @@ func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 	return root, overlays
 }
 
-// composerElement is the composer in its box: the prompt mark and the
-// text, at most a third of the screen high with the box.
+// composerElement is the composer: the next message of the user, drawn as
+// the messages sent are, the prompt mark and the text on the band of the
+// raised ground where the theme has one; a rule over it where it has
+// none, else a blank line, and a blank line under it. It names no keys:
+// the list of every key does (? and f1). The text is at most a third of
+// the screen high with the lines over and under it. The mark stands in
+// the column of the transcript's rail, so the next message starts where
+// the turns above it start.
 func (m *Model) composerElement() *widget.Element {
 	st := m.styles
 	w := m.composerWidth()
-	maxLines := max(m.h/3-2, 1)
-	lines := m.comp.height(w, maxLines)
+	lines := m.comp.height(w, composerMaxLines(m.h))
 	placeholder := ui.AI("placeholder")
 	switch {
+	case m.ended && m.lost:
+		placeholder = ui.AI("placeholder-lost")
 	case m.ended:
 		placeholder = ui.AI("placeholder-ended")
 	case m.busy():
 		placeholder = ui.AI("placeholder-busy")
 	}
-	text := m.comp.element(keyComposerText, w, lines, placeholder, st.ink, st.muted, st.accent, st.mode2027)
+	band := st.userGround
+	band.Link = ""
+	on := func(s screen.Style) screen.Style {
+		if band.Bg.Kind != 0 {
+			s.Bg = band.Bg
+		}
+		return s
+	}
+	text := m.comp.element(keyComposerText, w, lines, placeholder, on(st.ink), on(st.comment), on(st.accent), st.mode2027)
 	mark := st.accent
 	if m.card != nil || m.ended {
-		mark = st.muted
+		mark = st.comment
 	}
-	row := widget.RowOf(gutter(st.theme.Glyph(ui.GlyphPrompt), mark), text)
-	box := widget.Col(row)
+	row := widget.RowOf(gutter(st.theme.Glyph(ui.GlyphPrompt), on(mark)), text)
+	under := &widget.Element{H: widget.Fixed(1)}
+	row.Style = band
+	over := &widget.Element{H: widget.Fixed(1)}
+	if band.Bg.Kind == 0 {
+		over = ruleElement(st)
+		over.Pad = widget.Insets{}
+	}
+	box := widget.Col(over, row, under)
 	box.Key = keyComposer
-	box.Border = widget.BorderRounded
-	box.BorderStyle = st.muted
 	box.Pad = widget.PadXY(1, 0)
 	box.H = widget.Fixed(lines + 2)
 	return box
 }
+
+// composerMaxLines is the most lines the composer's text takes on a screen
+// h high: a third of it, less the lines over and under it.
+func composerMaxLines(h int) int { return max(h/3-2, 1) }

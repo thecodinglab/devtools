@@ -24,6 +24,9 @@
     "error": {
       "$ref": "#/definitions/TurnError"
     },
+    "threadId": {
+      "type": "string"
+    },
     "turnId": {
       "type": "string"
     },

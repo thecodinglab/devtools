@@ -419,13 +419,14 @@ type Host struct {
 	seq       uint64
 	subs      map[*conv.Sub]struct{}
 	running   map[string]bool
-	awaitTurn bool       // a message or a command was sent with nothing running; its turn has not started
-	claim     *baseClaim // the claim of the Send that began from idle and takes its turn's base, until its part in deliver (turnbase.go)
-	drops     uint64     // the Interrupts that cancelled the queue: a call that waits behind a claim since before one is dropped (claimWait)
-	inflight  int        // calls of Send in progress
-	controls  int        // control calls in progress (local.control); a switch waits for them as for inflight
-	started   uint64     // the turn starts folded in, which only grows: a control call tells a start meanwhile (endControl)
-	taken     []takenMsg // the messages a switch took back from the outgoing driver, for the next (switch.go)
+	bgAgents  map[string]bool // the item ids of the background agents that run past their turn (agents.go)
+	awaitTurn bool            // a message or a command was sent with nothing running; its turn has not started
+	claim     *baseClaim      // the claim of the Send that began from idle and takes its turn's base, until its part in deliver (turnbase.go)
+	drops     uint64          // the Interrupts that cancelled the queue: a call that waits behind a claim since before one is dropped (claimWait)
+	inflight  int             // calls of Send in progress
+	controls  int             // control calls in progress (local.control); a switch waits for them as for inflight
+	started   uint64          // the turn starts folded in, which only grows: a control call tells a start meanwhile (endControl)
+	taken     []takenMsg      // the messages a switch took back from the outgoing driver, for the next (switch.go)
 	recent    []harness.TurnRef
 	turns     *ledger // what became of the turn of every ref (turns.go)
 	ended     bool
@@ -506,6 +507,7 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		ownerDone:   make(chan struct{}),
 		subs:        map[*conv.Sub]struct{}{},
 		running:     map[string]bool{},
+		bgAgents:    map[string]bool{},
 		turns:       newLedger(),
 		imageMax:    queuedImageMax,
 		stopping:    make(chan struct{}),
@@ -1134,6 +1136,7 @@ func (h *Host) stop() {
 	}
 	// 3. The last state, to every view, and the record.
 	h.do(context.Background(), func() {
+		h.closeRunning(h.cur) // before the end, so that every view gets it and the item log has it
 		h.ended = true
 		if o := h.turns.harnessEnded(); o != nil {
 			h.noteLastTurn(o) // written with the status ended
@@ -1265,8 +1268,19 @@ func (h *Host) liveEnded(l *live) {
 }
 
 // fromLive routes one event of l: to the hidden turn of a switch that
-// asked l for a summary, or folded in.
+// asked l for a summary, or folded in. A snapshot of an item the
+// conversation holds already is folded in even then: no item of the
+// hidden turn is one, and the item is the conversation's own, shown to
+// the views, such as the card of a background agent that ends while the
+// summary is written (agents.go), which closeRunning would otherwise
+// take for cut by the switch.
 func (h *Host) fromLive(l *live, ev harness.Event) {
+	if l.hidden != nil && ev.Item != nil {
+		if _, ok := h.st.Find(ev.Item.ID); ok {
+			h.apply(l, ev)
+			return
+		}
+	}
 	if l.hidden != nil {
 		select {
 		case l.hidden <- ev:
@@ -1278,10 +1292,22 @@ func (h *Host) fromLive(l *live, ev harness.Event) {
 }
 
 // apply folds one event of the harness of l in and passes it on.
+//
+// An item's final snapshot goes into the item log once: one the state
+// holds already, final too, is not logged again (sameFinal). An item may
+// come after its turn has ended, a background agent's (agents.go): it is
+// folded in as any other, and changes neither the ledger's turn, which
+// takes the final message from agent items alone, nor the status.
 func (h *Host) apply(l *live, ev harness.Event) {
+	var prev harness.Item
+	var found bool
 	if ev.Item != nil {
+		prev, found = h.st.Find(ev.Item.ID)
 		it := h.stampStarted(*ev.Item)
 		ev.Item = &it
+		if h.noteAgent(it) {
+			h.keepAwake()
+		}
 	}
 	h.st.Apply(ev)
 	if o := h.turns.apply(l.seg, ev); o != nil {
@@ -1308,7 +1334,9 @@ func (h *Host) apply(l *live, ev harness.Event) {
 		h.writeRecord()
 		h.notifyParent() // the record holds the turn's outcome now
 	case ev.Item != nil && ev.Item.State != harness.ItemRunning:
-		h.logItem(l, *ev.Item)
+		if !sameFinal(prev, found, *ev.Item) {
+			h.logItem(l, *ev.Item)
+		}
 	case ev.Notice != nil && ev.Notice.Ref != "":
 		// The driver dropped a message it held: its turn never starts.
 		h.seen(ev.Notice.Ref)
@@ -1539,11 +1567,13 @@ func cutBytes(s string, n int) string {
 }
 
 // keepAwake makes the keep-awake lock follow the work of the
-// conversation: a working status, or a hidden turn that runs while the
-// status shows none (a switch's summary, which may take SummaryWait). It
-// runs on the owner goroutine, after either changes, and never blocks.
+// conversation: a working status, or work that runs while the status
+// shows none: a hidden turn (a switch's summary, which may take
+// SummaryWait) or a background agent past its turn (bgAgents, agents.go).
+// It runs on the owner goroutine, after any of them changes, and never
+// blocks.
 func (h *Host) keepAwake() {
-	h.awake.set(h.st.Status == conv.Working || h.hidden)
+	h.awake.set(h.st.Status == conv.Working || h.hidden || len(h.bgAgents) > 0)
 }
 
 // writeRecord writes the record, stamped now.

@@ -1,7 +1,7 @@
 size 160x48 cursor 0,0 hidden
 |
  › How did the parser do?|
-|
+ │|
  ● Results|
 |
    The parser now handles include lines and the spec is complete.|
@@ -13,18 +13,18 @@ size 160x48 cursor 0,0 hidden
    small │ 1.2ms  │ 0.8ms|
    large │ 140ms  │ 61ms|
 |
-   · fewer allocations|
-   · one pass|
-     · nested item|
+   • fewer allocations|
+   • one pass|
+     • nested item|
 |
-   go|
-    // Parse reads a config.|
-    func Parse(src string) (*Config, error) {|
-        if src == "" {|
-            return nil, errEmpty|
-        }|
-        return parse(src, 0)|
-    }|
+     go|
+     // Parse reads a config.|
+     func Parse(src string) (*Config, error) {|
+         if src == "" {|
+             return nil, errEmpty|
+         }|
+         return parse(src, 0)|
+     }|
 |
    ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
 |
@@ -43,11 +43,14 @@ size 160x48 cursor 0,0 hidden
 |
 |
 |
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.                                                                                            │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5 · high effort                                         ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+ › Write a message|
+|
+ insert  ○ idle  Claude Code  claude-opus-5-5  high effort                                       ━━────── 21% context  12.3k tokens  $0.42  devtools/feature-ai|
 styles
+1 1 1 p4
+1 3 22 bold
+2 1 1 p8
 3 1 1 p4
 3 3 7 bold
 5 7 6 bold
@@ -57,23 +60,41 @@ styles
 7 3 1 italic p8
 7 5 53 italic p8
 9 3 4 bold
+9 9 1 p8
 9 11 6 bold
+9 18 1 p8
 9 20 5 bold
-18 3 2 p8
-19 4 24 p8
-20 4 4 p4
-20 9 5 bold
-20 19 6 italic p4
-20 29 6 italic p4
-20 37 5 italic p4
-21 8 2 p4
-21 18 2 bold
-22 12 6 p4
-22 19 3 p3
-24 8 6 p4
-24 15 5 bold
-24 26 1 p3
-45 2 1 p4
-47 10 11 bold
-47 94 2 p4
-47 140 19 p8
+10 3 22 p8
+11 9 1 p8
+11 18 1 p8
+12 9 1 p8
+12 18 1 p8
+14 3 1 p8
+15 3 1 p8
+16 3 3 p8
+18 5 2 p8
+19 5 24 p8
+20 5 4 p4
+20 10 5 bold
+20 20 6 italic p4
+20 30 6 italic p4
+20 38 5 italic p4
+21 9 2 p4
+21 19 2 bold
+22 13 6 p4
+22 20 3 p3
+24 9 6 p4
+24 16 5 bold
+24 27 1 p3
+27 3 156 p8
+44 1 158 p8
+45 1 1 p4
+45 3 15 p8
+47 7 10 p8
+47 17 11 bold
+47 28 2 p8
+47 45 13 p8
+47 97 2 p4
+47 99 6 p8
+47 117 16 p8
+47 138 21 p8

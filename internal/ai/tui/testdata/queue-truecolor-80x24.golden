@@ -1,9 +1,9 @@
 size 80x24 cursor 0,0 hidden
 |
  › Write a parser for the config format.|
-|
+ ▸ ● writing|
+ │|
  ● Reading the format first.|
-|
 |
 |
 |
@@ -19,15 +19,18 @@ size 80x24 cursor 0,0 hidden
   ▸ steered Keep the old parser as a fallback.|
   ○ queued  Then add tests for every error the parser reports, with the line …|
   ○ queued  Commit it.|
-╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.     │|
-╰──────────────────────────────────────────────────────────────────────────────╯|
- ● working · Claude Code · claude-opus-5-5      ──────── 21% context · 2 queued|
+|
+ › Queue a message for after this turn|
+|
+ ● working 0s  Claude Code  claude-opus-5-5      ━━────── 21% context  2 queued|
 styles
-0 1 78 on #30323a
-1 1 1 #a6a8b0 on #30323a
+1 1 1 p4 on #30323a
 1 2 77 on #30323a
-3 1 1 #a6a8b0
+2 1 1 p8
+2 3 2 p4
+2 5 7 p8
+3 1 1 p8
+4 1 1 #a6a8b0
 17 2 1 p4
 17 4 7 p4
 17 12 34 #a6a8b0
@@ -37,16 +40,18 @@ styles
 19 2 1 #a6a8b0
 19 4 6 #a6a8b0
 19 12 10 #a6a8b0
-20 0 80 #a6a8b0
-21 0 1 #a6a8b0
-21 2 1 p4
-21 4 70 #a6a8b0
-21 79 1 #a6a8b0
-22 0 80 #a6a8b0
+21 1 1 p4 on #30323a
+21 2 1 on #30323a
+21 3 35 p8 on #30323a
+21 38 41 on #30323a
 23 1 9 p4
 23 10 3 #a6a8b0
-23 13 11 bold #e6e7eb
-23 24 3 #a6a8b0
-23 48 2 p4
-23 50 21 #a6a8b0
+23 13 2 p8
+23 15 11 bold #e6e7eb
+23 26 2 p8
+23 28 15 #a6a8b0
+23 49 2 p4
+23 51 6 p8
+23 57 12 #a6a8b0
+23 69 2 p8
 23 71 8 #ec8a3f

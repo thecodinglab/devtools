@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -127,7 +128,16 @@ func TestAClickOnACardHeaderStillTogglesTheCard(t *testing.T) {
 	userSaid(c, "u1", "Run the tests.")
 	item(c, harness.Item{ID: "c1", Type: harness.ItemCommand, State: harness.ItemDone, Command: "go test ./internal/config",
 		Output: "ok  \tdevtools/internal/config\t0.31s\n", ExitCode: &zero, Duration: 1400 * time.Millisecond})
+	item(c, harness.Item{ID: "a1", Type: harness.ItemAgent, State: harness.ItemDone, Text: "The tests pass."})
 	feed(m)
+	// The card is a step of the turn: a click on the fold line opens the
+	// fold, which shows it.
+	fx, fy := cellOf(t, m, ui.AI("fold-steps", "1"))
+	mouse(m, widget.Press, fx, fy)
+	mouse(m, widget.Release, fx, fy)
+	if !m.tr.foldOpen(anonTurn + "u1") {
+		t.Fatalf("the click on the fold line did not open it:\n%s", screenText(m))
+	}
 	x, y := cellOf(t, m, "go test ./internal/config")
 
 	// The press alone opens nothing: the release without motion does.
@@ -226,7 +236,12 @@ func TestADragPastTheBottomScrollsAtMostOneStepPerFrame(t *testing.T) {
 	// The selection followed to the last row shown.
 	text := m.p.SelectedText()
 	rows := strings.Split(screenText(m), "\n")
-	last := strings.TrimSpace(rows[r.Y+r.H-1])
+	// the last row with text: a row of the rail alone, between two
+	// messages, has none a selection takes
+	last := ""
+	for y := r.Y + r.H - 1; y >= r.Y && last == ""; y-- {
+		last = strings.Trim(rows[y], " │")
+	}
 	if !strings.HasSuffix(text, last) {
 		t.Errorf("the selection %q does not end with the last row %q", text, last)
 	}
@@ -257,8 +272,8 @@ func TestTheKeyboardSelectsLinesAndYCopiesThem(t *testing.T) {
 	if !m.lines.on || m.p.SelectedText() != "Gamma three." {
 		t.Fatalf("alt+up put the cursor on %q (%+v)", m.p.SelectedText(), m.lines)
 	}
-	if !strings.Contains(screenText(m), ui.AI("hint-transcript")) {
-		t.Errorf("the bar of the cursor is not shown:\n%s", screenText(m))
+	if !strings.Contains(screenText(m), ui.AI("mode", "transcript")) {
+		t.Errorf("the status bar does not name the transcript's mode:\n%s", screenText(m))
 	}
 	// up passes the blank row between the paragraphs
 	press(t, m, keyUp)
@@ -275,37 +290,45 @@ func TestTheKeyboardSelectsLinesAndYCopiesThem(t *testing.T) {
 	if got, ok := clipboardOf(t, cmd); !ok || got != "Alpha one.\nBeta two.\nGamma three." {
 		t.Fatalf("y copied %q (%v)", got, ok)
 	}
-	if !toastSays(m, ui.AI("copied", "3")) || m.lines.on {
+	// y ends the selection; the cursor stays where it is, on one line.
+	if !toastSays(m, ui.AI("copied", "3")) || !m.lines.on || m.lines.extend {
 		t.Fatalf("after y the cursor is %+v, the notices %+v", m.lines, m.toasts)
 	}
-	if _, ok := m.p.Selection(); ok {
-		t.Fatal("the selection of the cursor stayed after it left")
+	if got := m.p.SelectedText(); got != "Alpha one." {
+		t.Fatalf("after y the cursor selects %q", got)
 	}
 
-	// v, then up, then enter: from the user's message down to the first
-	// paragraph; the y typed while the cursor is out goes to the composer.
-	press(t, m, keyAltUp)
-	press(t, m, keyUp)
-	press(t, m, keyUp)
+	// v, then up, then y: from the user's message down to the first
+	// paragraph.
 	press(t, m, tea.KeyPressMsg{Code: 'v', Text: "v"})
 	press(t, m, keyUp)
 	if got := m.p.SelectedText(); got != "List three things.\nAlpha one." {
 		t.Fatalf("v and up selected %q", got)
 	}
-	_, cmd = m.Update(keyEnter)
+	_, cmd = m.Update(tea.KeyPressMsg{Code: 'y', Text: "y"})
 	if got, ok := clipboardOf(t, cmd); !ok || got != "List three things.\nAlpha one." {
-		t.Fatalf("enter copied %q (%v)", got, ok)
+		t.Fatalf("y copied %q (%v)", got, ok)
 	}
-	if len(convCalls(c, "Send")) != 0 {
-		t.Fatal("enter in the transcript sent a message")
-	}
-	// esc leaves without copying or interrupting
+	// enter on a row that is no card's copies nothing and sends nothing,
+	// with text in the composer or not, and the cursor stays.
 	press(t, m, keyAltUp)
+	m.comp.Insert("draft")
+	_, cmd = m.Update(keyEnter)
+	if _, ok := clipboardOf(t, cmd); ok || !m.lines.on {
+		t.Fatalf("enter on a message copied it, or left the cursor (%+v)", m.lines)
+	}
+	exec(t, m, cmd)
+	if len(convCalls(c, "Send")) != 0 || m.comp.Text() != "draft" {
+		t.Fatalf("enter in the transcript sent a message: the composer has %q", m.comp.Text())
+	}
+	m.comp.Reset()
+	// esc leaves for the composer's normal mode without copying or
+	// interrupting; i there types again.
 	_, cmd = m.Update(keyEsc)
 	if m.lines.on || cmd != nil || len(convCalls(c, "Interrupt")) != 0 {
 		t.Fatalf("esc: the cursor is %+v, the command %v", m.lines, cmd != nil)
 	}
-	typeText(t, m, "y")
+	typeText(t, m, "iy")
 	if m.comp.Text() != "y" {
 		t.Fatalf("the composer has %q", m.comp.Text())
 	}
@@ -458,5 +481,152 @@ func TestASecondClickOnTheDisclosureMarkClosesTheCardAgain(t *testing.T) {
 	mouse(m, widget.Press, px+1, py)
 	if got, ok := clipboardOf(t, mouse(m, widget.Release, px+1, py)); !ok || got != "parser" {
 		t.Fatalf("a double click in text copied %q (%v)", got, ok)
+	}
+}
+
+func TestTheLineCursorOpensCardsAndJumpsBetweenCardsAndPrompts(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 80, 40, nil)
+	zero := 0
+	userSaid(c, "u1", "Fix the lexer.")
+	item(c, harness.Item{ID: "c1", Type: harness.ItemCommand, State: harness.ItemDone, Command: "go test ./lexer", Output: "ok  \tlexer\t0.2s\n", ExitCode: &zero})
+	item(c, harness.Item{ID: "a1", Type: harness.ItemAgent, State: harness.ItemDone, Text: "The lexer passes."})
+	userSaid(c, "u2", "Now the parser.")
+	item(c, harness.Item{ID: "c2", Type: harness.ItemCommand, State: harness.ItemDone, Command: "go test ./parser", Output: "ok  \tparser\t0.4s\n", ExitCode: &zero})
+	item(c, harness.Item{ID: "a2", Type: harness.ItemAgent, State: harness.ItemDone, Text: "The parser passes."})
+	feed(m)
+	m.tr.openFolds() // the cards are steps: both turns show them
+	m.View()
+	key := func(r rune) tea.KeyPressMsg { return tea.KeyPressMsg{Code: r, Text: string(r)} }
+	at := func(want string, line int) {
+		t.Helper()
+		if !m.lines.on || m.lines.key != want || m.lines.line != line {
+			t.Fatalf("the cursor is on %+v, want %s line %d; it selects %q", m.lines, want, line, m.p.SelectedText())
+		}
+	}
+
+	press(t, m, tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
+	at("a2", m.lines.line)
+	press(t, m, key('['))
+	at("c2", 0)
+	if got := m.p.SelectedText(); !strings.Contains(got, "go test ./parser") {
+		t.Errorf("[ selected %q, not the card's header", got)
+	}
+	// the fold lines are cards too
+	press(t, m, key('['))
+	at(keyFold+anonTurn+"u2", 0)
+	press(t, m, key('['))
+	at("c1", 0)
+	press(t, m, key('['))
+	at(keyFold+anonTurn+"u1", 0)
+	press(t, m, key('['))
+	at(keyFold+anonTurn+"u1", 0) // no card before the first: the cursor stays
+	press(t, m, key(']'))
+	at("c1", 0)
+	press(t, m, key('3'))
+	press(t, m, key(']'))
+	at("c2", 0) // a count goes that many cards on, and stops at the last
+	press(t, m, key('{'))
+	at("u2", 1) // the band of a message starts under a blank line
+	if got := m.p.SelectedText(); got != "Now the parser." {
+		t.Errorf("{ selected %q", got)
+	}
+	press(t, m, key('{'))
+	at("u1", 1)
+	press(t, m, key('}'))
+	at("u2", 1)
+	press(t, m, key('2'))
+	press(t, m, key(']'))
+	at("c2", 0)
+
+	// enter opens the card under the cursor and copies nothing; down goes
+	// into its body, and space there closes it with the cursor back on
+	// the header; ctrl+o opens it again; outside the cursor ctrl+o opens
+	// or closes the fold of the newest turn.
+	_, cmd := m.Update(keyEnter)
+	if _, ok := clipboardOf(t, cmd); ok {
+		t.Fatal("enter on a card copied")
+	}
+	if !m.tr.entries["c2"].expanded || !m.lines.on {
+		t.Fatalf("enter did not open the card (%+v)", m.lines)
+	}
+	m.View()
+	press(t, m, keyDown)
+	if m.lines.key != "c2" || m.lines.line == 0 {
+		t.Fatalf("down did not go into the open card's body: %+v", m.lines)
+	}
+	press(t, m, keySpace)
+	if m.tr.entries["c2"].expanded {
+		t.Fatal("space in the card's body did not close it")
+	}
+	at("c2", 0)
+	press(t, m, keyCtrlO)
+	if !m.tr.entries["c2"].expanded {
+		t.Fatal("ctrl+o did not open the card under the cursor")
+	}
+	m.View()
+	press(t, m, keyDown)
+	press(t, m, key('['))
+	at("c2", 0) // [ in a card's body goes to its own header
+	if len(convCalls(c, "Send")) != 0 {
+		t.Fatal("a key of the cursor sent a message")
+	}
+	press(t, m, keyEsc)
+	if m.lines.on {
+		t.Fatal("esc did not leave the cursor")
+	}
+	press(t, m, keyCtrlO)
+	if m.tr.foldOpen(anonTurn+"u2") || m.rowIndex("c2") >= 0 || !m.tr.foldOpen(anonTurn+"u1") {
+		t.Fatal("ctrl+o outside the cursor did not close the fold of the newest turn")
+	}
+}
+
+// The line cursor reads a capped panel end to end: j and k scroll it
+// before they leave it, a move into it from above starts at its top and
+// one from below at its bottom.
+func TestTheLineCursorScrollsTheCappedPanelsOfOutputAndDiffs(t *testing.T) {
+	var out []string
+	for i := range 40 {
+		out = append(out, fmt.Sprintf("out %02d", i+1))
+	}
+	for _, c := range []struct {
+		name        string
+		it          harness.Item
+		first, last string
+	}{
+		{"output", harness.Item{ID: "c1", Type: harness.ItemCommand, State: harness.ItemDone, Command: "seq", Output: strings.Join(out, "\n") + "\n"}, "out 01", "out 40"},
+		{"diff", diffItem(), "Parse reads a config", "continue"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conv := aitest.NewConversation(fakeState(harness.Claude))
+			m := newModel(t, conv, 80, 24, nil)
+			userSaid(conv, "u1", "Show it.")
+			item(conv, c.it)
+			feed(m)
+			openCard(m, c.it.ID)
+			m.View()
+			seen := func(s string) bool { return strings.Contains(screenText(m), s) }
+			if seen(c.first) == seen(c.last) {
+				t.Fatalf("the panel is not capped, or shows neither end:\n%s", screenText(m))
+			}
+			press(t, m, keyEsc)
+			first, last := false, false
+			for range 120 {
+				typeText(t, m, "k")
+				m.View()
+				first = first || seen(c.first)
+			}
+			for range 120 {
+				typeText(t, m, "j")
+				m.View()
+				last = last || seen(c.last)
+				if !m.lines.on {
+					break
+				}
+			}
+			if !first || !last {
+				t.Fatalf("k and j showed the first line %v, the last %v:\n%s", first, last, screenText(m))
+			}
+		})
 	}
 }

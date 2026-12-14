@@ -124,15 +124,15 @@ func (p *harnessPicker) element(w, h int, st *styles) *widget.Element {
 	col := widget.Col()
 	col.Key = keyPicker
 	col.Border = widget.BorderRounded
-	col.BorderStyle = st.accent
+	col.BorderStyle = st.comment
 	col.Title = ui.AI("picker-title")
 	col.TitleStyle = st.strong
 	col.Pad = widget.PadXY(1, 0)
 	col.W = widget.Fixed(min(w, max(w*2/3, 48), 72))
 
-	// the rows that fit inside the border over the hint and the listing
-	// line, a window around the highlight when not all do
-	fixed := 2 + 1 // the border and the hint
+	// the rows that fit inside the border over the listing line, a window
+	// around the highlight when not all do
+	fixed := 2 // the border
 	if p.listing {
 		fixed++
 	}
@@ -147,7 +147,6 @@ func (p *harnessPicker) element(w, h int, st *styles) *widget.Element {
 	if p.listing {
 		col.Children = append(col.Children, line(widget.Label(ui.AI("picker-listing"), st.muted)))
 	}
-	col.Children = append(col.Children, line(widget.Label(ui.AI("hint-picker"), st.muted)))
 	return col
 }
 
@@ -181,6 +180,7 @@ func (p *harnessPicker) rowElement(i int, r pickRow, st *styles) *widget.Element
 		kids = []*widget.Element{lead, m}
 	}
 	row := widget.RowOf(kids...)
+	st.selectRow(row, on)
 	row.Key = keyPickerRow + strconv.Itoa(i)
 	return row
 }
@@ -244,7 +244,7 @@ func (a *switchAsk) element(w int, st *styles) *widget.Element {
 		buttons.Children = append(buttons.Children, b)
 	}
 	text := widget.Text(widget.Span{Text: ui.AI("ask-text"), Style: st.ink})
-	col := widget.Col(text, line(buttons), line(widget.Label(ui.AI("hint-ask"), st.muted)))
+	col := widget.Col(text, line(buttons))
 	col.Key = keyAsk
 	col.Border = widget.BorderRounded
 	col.BorderStyle = st.warning
@@ -260,7 +260,7 @@ func (a *switchAsk) element(w int, st *styles) *widget.Element {
 // highlighted one.
 func buttonStyle(on bool, st *styles) screen.Style {
 	if !on {
-		return st.muted
+		return st.ink
 	}
 	if st.theme.HasGround(ui.GroundRaised) {
 		return widget.RoleStyle(st.theme, ui.RoleStrong, ui.GroundRaised)

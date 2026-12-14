@@ -301,6 +301,9 @@
         "null"
       ]
     },
+    "threadId": {
+      "type": "string"
+    },
     "turnId": {
       "type": "string"
     }

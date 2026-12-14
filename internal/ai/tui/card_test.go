@@ -12,6 +12,7 @@ import (
 
 	"devtools/internal/ai/aitest"
 	"devtools/internal/ai/harness"
+	"devtools/internal/ui"
 )
 
 // askCard pushes a request to a view of a fake conversation at 80x24 and
@@ -38,7 +39,7 @@ func buttonInCard(t *testing.T, m *Model, i int) (string, bool) {
 		t.Fatalf("no card on screen:\n%s", strings.Join(rows, "\n"))
 	}
 	r, ok := m.p.Rect(keyCard + keyButton + itoa(i))
-	if !ok || r.H < 1 || r.Y < card.Y+1 || r.Y+r.H > card.Y+card.H-1 || r.Y >= len(rows) {
+	if !ok || r.H < 1 || r.Y < card.Y+1 || r.Y+r.H > card.Y+card.H || r.Y >= len(rows) {
 		return "", false
 	}
 	return rows[r.Y], true
@@ -56,7 +57,7 @@ func TestTheDecisionsOfALongApprovalStayOnScreen(t *testing.T) {
 	m, c := askCard(t, harness.Request{ID: "a1", Kind: harness.RequestApproval, Title: "Run a command", Text: numbered(15), Decisions: []string{"accept", "decline"}})
 	for i, d := range []string{"accept", "decline"} {
 		row, ok := buttonInCard(t, m, i)
-		if !ok || !strings.Contains(row, d) {
+		if !ok || !strings.Contains(row, ui.AIDecision(d)) {
 			t.Fatalf("the decision %q is not on screen:\n%s", d, screenText(m))
 		}
 	}
@@ -96,6 +97,7 @@ func TestASecretAnswerIsMaskedOnScreen(t *testing.T) {
 	m, c := askCard(t, harness.Request{ID: "q1", Kind: harness.RequestQuestion, Questions: []harness.Question{
 		{ID: "key", Text: "Which key?", Other: true, Secret: true, Options: []harness.Option{{Label: "none"}}},
 	}})
+	press(t, m, keyDown) // to the field: h, j, k and l choose among the options
 	typeText(t, m, "hunter2")
 	if !m.card.onField() {
 		t.Fatal("typing did not go to the field")
@@ -166,7 +168,7 @@ func TestSendsAndInterruptsReachTheConversationInTheOrderOfTheKeys(t *testing.T)
 	m := newModel(t, c, 80, 24, nil)
 	typeText(t, m, "hello")
 	var cmds []tea.Cmd
-	for _, k := range []tea.KeyPressMsg{keyEnter, keyEsc, keyEsc} {
+	for _, k := range []tea.KeyPressMsg{keyEnter, keyCtrlC, keyCtrlC} {
 		_, cmd := m.Update(k)
 		if cmd == nil {
 			t.Fatalf("%v started no call", k)

@@ -41,6 +41,8 @@ const (
 	GlyphSelected              // the selected row of a list, in the gutter
 	GlyphTee                   // a feature worktree under its project, with another below it
 	GlyphElbow                 // the last feature worktree under its project
+	GlyphMeter                 // the filled part of a meter, beside GlyphDividerH as its empty part
+	GlyphBullet                // an item of a list in text
 	glyphCount
 )
 
@@ -70,6 +72,8 @@ var utf8Glyphs = [glyphCount]string{
 	GlyphSelected: "▌", // U+258C
 	GlyphTee:      "├", // U+251C
 	GlyphElbow:    "└", // U+2514
+	GlyphMeter:    "━", // U+2501
+	GlyphBullet:   "•", // U+2022
 }
 
 // glyphStandIns are, by glyph, the one-cell glyphs drawn in place of one of
@@ -91,6 +95,7 @@ var glyphStandIns = [glyphCount][]string{
 	GlyphEnter:    {"↵"},      // U+21B5
 	GlyphControl:  {"^"},
 	GlyphSelected: {"▐"}, // U+2590
+	GlyphBullet:   {"·"}, // U+00B7
 }
 
 // consoleBaseline is what ConsoleBaseline admits beyond ASCII: the glyphs
@@ -132,4 +137,6 @@ var asciiGlyphs = [glyphCount]string{
 	GlyphSelected: ">",
 	GlyphTee:      "|",
 	GlyphElbow:    "`",
+	GlyphMeter:    "=",
+	GlyphBullet:   "-",
 }

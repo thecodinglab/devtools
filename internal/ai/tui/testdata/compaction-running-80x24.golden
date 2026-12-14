@@ -1,10 +1,11 @@
 size 80x24 cursor 0,0 hidden
 |
  › Why does the parser test fail?|
-|
+ │|
  ● The test feeds a tab where the lexer expects spaces.|
 |
  › /compact|
+ ▸ ● thinking|
 |
  ── Compacting the conversation… ──────────────────────────────────────────────|
 |
@@ -18,15 +19,30 @@ size 80x24 cursor 0,0 hidden
 |
 |
 |
+ ──────────────────────────────────────────────────────────────────────────────|
+ › Queue a message for after this turn|
 |
-╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.     │|
-╰──────────────────────────────────────────────────────────────────────────────╯|
- ● working · compacting · Claude Code · claude-opus-5-5    ──────── 21% context|
+ ● working 0s  compacting  Claude Code  claude-opus-5-5    ━━────── 21% context|
 styles
+1 1 1 p4
+1 3 30 bold
+2 1 1 p8
 3 1 1 p4
-21 2 1 p4
+5 1 1 p4
+5 3 8 bold
+6 1 1 p8
+6 3 2 p4
+6 5 8 p8
+8 1 2 p8
+8 33 46 p8
+20 1 78 p8
+21 1 1 p4
+21 3 35 p8
 23 1 9 p4
-23 13 10 p4
-23 26 11 bold
+23 13 2 p8
+23 15 10 p4
+23 25 2 p8
+23 27 11 bold
+23 38 2 p8
 23 59 2 p4
+23 61 6 p8

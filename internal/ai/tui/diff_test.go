@@ -164,7 +164,7 @@ func TestAGitDiffOfATurnIsReadFileByFile(t *testing.T) {
 	item(c, harness.Item{ID: "f1", Type: harness.ItemFileChange, State: harness.ItemDone,
 		Files: []harness.File{{Path: "internal/a.go", Op: harness.FileUpdate, Diff: turnDiff}}})
 	feed(m)
-	m.expand()
+	openCard(m, "f1")
 	text := screenText(m)
 	for _, want := range []string{"docs/new.md", "1 + # New", "2 + text", "2 + var x = 2", "2   - var x = 1"} {
 		if !strings.Contains(text, want) {
@@ -223,7 +223,7 @@ func TestANoNewlineNoteKeepsAReplacementSideBySide(t *testing.T) {
 	item(c, harness.Item{ID: "f1", Type: harness.ItemFileChange, State: harness.ItemDone,
 		Files: []harness.File{{Path: "notes.txt", Op: harness.FileUpdate, Diff: diff}}})
 	feed(m)
-	m.expand()
+	openCard(m, "f1")
 	text := screenText(m)
 	row := lineWith(text, "- the old last line")
 	if !strings.Contains(row, "│2 + the new last line") {
@@ -237,7 +237,7 @@ func TestANoNewlineNoteKeepsAReplacementSideBySide(t *testing.T) {
 	// Unified, the note stays under the line it is about.
 	m = newModel(t, c, 80, 24, nil)
 	feed(m)
-	m.expand()
+	openCard(m, "f1")
 	text = screenText(m)
 	if !noteFollows(text, "- the old last line") {
 		t.Errorf("unified, the note does not follow its line:\n%s", text)
@@ -326,7 +326,7 @@ func diffScene(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
 	userSaid(c, "u1", "Let Parse take options.")
 	item(c, diffItem())
 	feed(m)
-	m.expand()
+	openCard(m, "f1")
 }
 
 func TestTheScreenOfADiffAt80ColumnsIsUnified(t *testing.T) {
@@ -376,9 +376,9 @@ func TestTheScreenOfANewFileIsAllAddedAndHighlighted(t *testing.T) {
 		item(c, harness.Item{ID: "w1", Type: harness.ItemFileChange, State: harness.ItemDone,
 			Files: []harness.File{{Path: "cmd/hello/main.go", Op: harness.FileAdd, Diff: newFile}}})
 		feed(m)
-		m.expand()
+		openCard(m, "w1")
 		text := screenText(m)
-		if row := lineWith(text, "1 + package main"); strings.Contains(row, "│") || !strings.HasPrefix(row, "       1 + ") {
+		if row := lineWith(text, "1 + package main"); strings.Contains(row, "│") || !strings.HasPrefix(unmargined(m, row), "       1 + ") {
 			t.Errorf("a new file is not drawn unified: %q\n%s", row, text)
 		}
 		for i, want := range []string{"1 + package main", "6 + func main() {", "8 + }"} {
@@ -405,8 +405,7 @@ func TestAResizeAcross120ColumnsSwitchesTheDiffLayoutAndKeepsTheAnchor(t *testin
 			Text: "Step " + itoa(i) + " of the work, which takes a line or two to tell about."})
 	}
 	feed(m)
-	m.selected = "f1"
-	m.expand()
+	openCard(m, "f1")
 	m.scroll.ScrollTo("f1")
 	m.dirty = true
 	unified := screenText(m)
@@ -423,7 +422,7 @@ func TestAResizeAcross120ColumnsSwitchesTheDiffLayoutAndKeepsTheAnchor(t *testin
 		if side != (w >= sideBySideFrom) {
 			t.Errorf("%d: at %d columns the diff is side by side: %v\n%s", i, w, side, text)
 		}
-		if !strings.Contains(text, "Edit internal/config/parse.go") {
+		if !strings.Contains(text, header("Edit", "internal/config/parse.go")) {
 			t.Errorf("%d: the card left the top:\n%s", i, text)
 		}
 	}

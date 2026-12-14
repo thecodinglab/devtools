@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -25,8 +24,10 @@ import (
 //     commentary for commentary and partial_answer (none: unknown);
 //   - reasoning: reasoning, the summary, or the raw content without one;
 //   - commandExecution: command; fileChange: file_change; mcpToolCall:
-//     mcp; dynamicToolCall: tool; collabAgentToolCall: subagent;
-//     webSearch: web_search; plan: plan; contextCompaction: compaction;
+//     mcp; dynamicToolCall: tool; collabAgentToolCall: subagent, with
+//     the agent it addresses as Run and its collab tool as Tool
+//     (agents.go); webSearch: web_search; plan: plan; contextCompaction:
+//     compaction;
 //   - exitedReviewMode: agent, Phase final, its review as the text: the
 //     findings of a review (Session.Review), which end the review's turn
 //     as its final message, so that the host's final_message is the
@@ -96,8 +97,13 @@ func (s *Session) onItem(n itemNote, completed bool) {
 		}
 		return
 	}
+	if n.Item.Type == itemSubAgentActivity && s.onActivity(n.Item) {
+		return
+	}
 	it := mapItem(n.Item, n.TurnID, completed)
 	switch {
+	case it.Type == harness.ItemSubagent:
+		s.onCollab(&it)
 	case it.Type == harness.ItemUser:
 		it.Text = t.userText(it.ID, it.Text)
 	case it.Type == harness.ItemCompaction:
@@ -344,10 +350,13 @@ func mapItem(c threadItem, turnID string, completed bool) harness.Item {
 		}
 		it.Result = strings.Join(texts, resultJoin)
 	case "collabAgentToolCall":
-		it.Agent = c.Tool
+		// Agent is the child's name, which only the session knows
+		// (Session.onCollab); the tool stays visible as Tool.
+		it.Tool, it.Run = c.Tool, collabRun(c)
 		if c.Prompt != nil {
 			it.Text = *c.Prompt
 		}
+		collabResult(&it, c)
 	case "webSearch":
 		it.Query = c.Query
 	case "imageView":
@@ -440,7 +449,8 @@ type openRequest struct {
 	kind      harness.RequestKind
 	method    string
 	rawID     json.RawMessage // the id as Codex sent it, for the answer
-	turn      string          // the turn it belongs to, "" when unknown
+	thread    string          // the thread it comes from, "" when unknown: the session's own or a child's
+	turn      string          // the turn of that thread it belongs to, "" when unknown
 	questions []harness.Question
 	decisions []string                   // as the Request shows them
 	raw       map[string]json.RawMessage // an approval's decision as Codex spelt it, by the name shown
@@ -472,6 +482,11 @@ var (
 //     the driver, and counted.
 //   - mcpServer/elicitation/request, from an MCP server, is shown with the
 //     actions of an MCP elicitation (provisional: none arrived in P0).
+//
+// A request of a child thread is shown the same way, since Codex waits for
+// its answer, and is answered on the same connection; it keeps its
+// thread, so that only the end of its own thread's turn closes it
+// (closeRequests, Session.onChildTurn).
 func (s *Session) onServerRequest(m rpcMessage, line []byte) {
 	id := requestKey(m.ID)
 	decode := func(v any) bool {
@@ -482,7 +497,7 @@ func (s *Session) onServerRequest(m rpcMessage, line []byte) {
 		}
 		return true
 	}
-	req := &openRequest{method: m.Method, rawID: append(json.RawMessage(nil), m.ID...)}
+	req := &openRequest{method: m.Method, rawID: append(json.RawMessage(nil), m.ID...), thread: requestThread(m.Method, m.Params)}
 	ev := harness.Request{ID: id}
 	switch m.Method {
 	case requestUserInput:
@@ -628,17 +643,14 @@ func (s *Session) refuse(id json.RawMessage, msg string) {
 	}
 }
 
-// closeRequests resolves the requests of a turn that has ended: an answer
-// after the end of its turn has nowhere to go. A request Codex resolves
-// itself is gone by then (serverRequest/resolved comes before
-// turn/completed). mu is held.
+// closeRequests resolves the requests of a turn of the session's own
+// thread that has ended: an answer after the end of its turn has nowhere
+// to go. A request Codex resolves itself is gone by then
+// (serverRequest/resolved comes before turn/completed). A child thread's
+// request stays open, whatever its turn id: its own thread's turn goes on.
+// mu is held.
 func (s *Session) closeRequests(t *turn) {
-	for _, id := range slices.Sorted(maps.Keys(s.requests)) {
-		if t.is(s.requests[id].turn) {
-			delete(s.requests, id)
-			s.emit(harness.Event{Resolved: &harness.Resolved{ID: id}})
-		}
-	}
+	s.resolveWhere(func(r *openRequest) bool { return !s.foreign(r.thread) && t.is(r.turn) })
 }
 
 // answer returns the result that answers the request:

@@ -1,8 +1,9 @@
 size 80x24 cursor 0,0 hidden
 |
  › Why does the parser test fail?|
-|
+ │|
  ● The test feeds a tab where the lexer expects spaces.|
+|
 |
 |
 |
@@ -17,45 +18,44 @@ size 80x24 cursor 0,0 hidden
         │  internal/ai/harness/claude/testda…ext-interrupt-tools.events.golden │|
         │  internal/ai/conv/                                                   │|
         │  internal/ai/tui/testdata/my notes/palette and completion.md         │|
-        │  tab or enter inserts, esc closes                                    │|
         ╰──────────────────────────────────────────────────────────────────────╯|
-╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › Compare it with @int                                                       │|
-╰──────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5            ──────── 21% context · $0.42|
+|
+ › Compare it with @int|
+|
+ ○ idle  Claude Code  claude-opus-5-5               ━━────── 21% context  $0.42|
 styles
-0 1 78 on #30323a
-1 1 1 #a6a8b0 on #30323a
+1 1 1 p4 on #30323a
 1 2 77 on #30323a
+2 1 1 p8
 3 1 1 p4
-12 8 72 #a6a8b0
-13 8 1 #a6a8b0
-13 9 1 p4
-13 79 1 #a6a8b0
-14 8 1 #a6a8b0
+13 8 72 p8
+14 8 1 p8
 14 9 1 p4
-14 11 32 bold #e6e7eb
-14 79 1 #a6a8b0
-15 8 1 #a6a8b0
-15 9 1 p4
-15 79 1 #a6a8b0
-16 8 1 #a6a8b0
+14 79 1 p8
+15 8 1 p8
+15 9 1 p4 on #30323a
+15 10 1 on #30323a
+15 11 32 bold #e6e7eb on #30323a
+15 43 36 on #30323a
+15 79 1 p8
+16 8 1 p8
 16 9 1 p4
-16 79 1 #a6a8b0
-17 8 1 #a6a8b0
+16 79 1 p8
+17 8 1 p8
 17 9 1 p4
-17 79 1 #a6a8b0
-18 8 1 #a6a8b0
-18 11 32 #a6a8b0
-18 79 1 #a6a8b0
-19 8 72 #a6a8b0
-20 0 80 #a6a8b0
-21 0 1 #a6a8b0
-21 2 1 p4
-21 79 1 #a6a8b0
-22 0 80 #a6a8b0
-23 1 9 #a6a8b0
-23 10 11 bold #e6e7eb
-23 21 3 #a6a8b0
-23 51 2 p4
-23 53 26 #a6a8b0
+17 79 1 p8
+18 8 1 p8
+18 9 1 p4
+18 79 1 p8
+19 8 72 p8
+21 1 1 p4 on #30323a
+21 2 77 on #30323a
+23 1 8 p8
+23 9 11 bold #e6e7eb
+23 20 2 p8
+23 22 15 #a6a8b0
+23 52 2 p4
+23 54 6 p8
+23 60 12 #a6a8b0
+23 72 2 p8
+23 74 5 #a6a8b0

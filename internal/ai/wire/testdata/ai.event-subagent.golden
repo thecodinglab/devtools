@@ -1,0 +1,29 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 17,
+    "kind": "harness",
+    "harness": {
+      "seq": 42,
+      "at": "2026-01-01T00:00:00Z",
+      "kind": "item",
+      "item": {
+        "id": "toolu_task1",
+        "turn": "t2",
+        "type": "subagent",
+        "state": "running",
+        "text": "Find where the parser is",
+        "agent": "Explore",
+        "run": {
+          "kind": "task",
+          "id": "a3f9c2e1",
+          "model": "claude-haiku-5-5",
+          "background": true,
+          "tokens": 5200,
+          "tools": 4,
+          "last": "Grep"
+        }
+      }
+    }
+  }
+}

@@ -13,29 +13,31 @@ size 80x24 cursor 0,0 hidden
 |
 |
 |
-╭─ Codex asks for approval ────────────────────────────────────────────────────╮|
-│ Run a command                                                                │|
-│ git push --force origin main                                                 │|
-│  accept   acceptForSession   decline   cancel                                │|
-│ left and right choose, enter answers, esc interrupts                         │|
-╰──────────────────────────────────────────────────────────────────────────────╯|
-╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.     │|
-╰──────────────────────────────────────────────────────────────────────────────╯|
- ◆ needs you · Codex · gpt-6-sol             ──────── 86% context · 9.0k tokens|
+|
+|
+ ▎ Codex asks for approval|
+ ▎ Run a command|
+ ▎ git push --force origin main|
+ ▎  Allow   Allow for this session   Decline   Cancel|
+ ──────────────────────────────────────────────────────────────────────────────|
+ › Queue a message for after this turn|
+|
+ ◆ needs you  Codex  gpt-6-sol                ━━━━━━━─ 86% context  9.0k tokens|
 styles
-14 0 80 p3
-15 0 1 p3
-15 2 13 bold
-15 79 1 p3
-16 0 1 p3
-16 79 1 p3
-17 0 1 p3
-17 11 18 bold reverse
-17 79 1 p3
-18 0 1 p3
-18 79 1 p3
-19 0 80 p3
+16 1 1 p3
+16 3 23 bold p3
+17 1 1 p3
+17 3 13 bold
+18 1 1 p3
+19 1 1 p3
+19 11 24 bold reverse
+20 1 78 p8
+21 1 1 p8
+21 3 35 p8
 23 1 11 p3
-23 15 5 bold
-23 45 7 p3
+23 12 2 p8
+23 14 5 bold
+23 19 2 p8
+23 46 7 p3
+23 53 1 p8
+23 66 13 p8

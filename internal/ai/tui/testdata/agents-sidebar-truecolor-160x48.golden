@@ -1,0 +1,185 @@
+size 160x48 cursor 0,0 hidden
+                                                                                                                        │ Agents|
+ › Find who calls lex, update the tokens and draft the notes.                                                           │|
+ ▸ ● thinking                                                                                                           │  ● release-notes|
+ ● Agent  Explore: find the callers of lex ▸                                                   14 tools  1m 12s  › open │    running  3m 10s|
+ │        Grep "lex(" internal/                                                                                         │ ▌● Explore: watch the benchmarks|
+ ✓ Agent  general-purpose: update the token table ▸                                            31 tools  2m 03s  › open │    running  40s  Bash go test -bench…|
+ ✗ Agent  Plan: plan the parser rewrite ▸                                                            failed 12s  › open │  ● Explore: find the callers of lex|
+ │   the agent stopped: the model refused the request                                                                   │    running  1m 12s  Grep "lex(" inte…|
+ ● Agent  Explore: watch the benchmarks ▸                                              3 tools  background  40s  › open │  ✗ Plan: plan the parser rewrite|
+ │        Bash go test -bench . ./internal/lex                                                                          │    failed  12s|
+ ● Workflow release-notes ▸                                                                              3m 10s  › open │  ✓ general-purpose: update the token…|
+ │                                                                                                                      │    done  2m 03s  31 tools|
+ ● Two agents are still at work; the benchmarks run in the background.                                                  │|
+                                                                                                                        │ Spawned|
+                                                                                                                        │|
+                                                                                                                        │  ● Port the lexer to the new tokens|
+                                                                                                                        │    working  Claude Code|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+                                                                                                                        │|
+ › Queue a message for after this turn                                                                                  │|
+                                                                                                                        │|
+ insert  ○ idle  Claude Code  claude-opus-5-5  high effort                    ━━────── 21% context  12.3k tokens  $0.42 │|
+styles
+0 120 1 p4
+0 122 6 bold #e6e7eb
+1 1 1 p4 on #30323a
+1 2 117 on #30323a
+1 120 1 p4
+2 1 1 p8
+2 3 2 p4
+2 5 8 p8
+2 120 1 p4
+2 122 2 p4
+3 1 1 p4
+3 3 5 bold #e6e7eb
+3 43 1 p8
+3 95 8 p8
+3 105 6 p8
+3 113 6 p4
+3 120 1 p4
+3 122 1 #a6a8b0
+3 125 7 p4
+3 132 8 p8
+4 1 1 p8
+4 10 21 p8
+4 120 1 p4
+4 122 2 p4 on #30323a
+4 124 1 on #30323a
+4 125 29 bold #e6e7eb on #30323a
+4 154 5 on #30323a
+5 1 1 p4
+5 3 5 bold #e6e7eb
+5 50 1 p8
+5 95 8 p8
+5 105 6 p8
+5 113 6 p4
+5 120 1 p4
+5 122 1 #a6a8b0 on #30323a
+5 123 2 on #30323a
+5 125 7 p4 on #30323a
+5 132 27 p8 on #30323a
+6 1 1 p1
+6 3 5 bold #e6e7eb
+6 40 1 p8
+6 101 10 p1
+6 113 6 p4
+6 120 1 p4
+6 122 2 p4
+7 1 1 p8
+7 5 48 p1
+7 120 1 p4
+7 122 1 #a6a8b0
+7 125 7 p4
+7 132 27 p8
+8 1 1 p4
+8 3 5 bold #e6e7eb
+8 40 1 p8
+8 87 19 p8
+8 108 3 p8
+8 113 6 p4
+8 120 1 p4
+8 122 1 p4
+8 123 1 p1
+9 1 1 p8
+9 10 36 p8
+9 120 1 p4
+9 122 1 #a6a8b0
+9 125 6 p1
+9 131 5 p8
+10 1 1 p4
+10 3 8 bold #e6e7eb
+10 26 1 p8
+10 105 6 p8
+10 113 6 p4
+10 120 1 p4
+10 122 2 p4
+11 1 1 p8
+11 120 1 p4
+11 122 1 #a6a8b0
+11 125 4 p4
+11 129 18 p8
+12 1 1 p4
+12 120 1 p4
+13 120 1 p4
+13 122 7 bold #e6e7eb
+14 120 1 p4
+15 120 1 p4
+15 122 2 p4
+16 120 1 p4
+16 122 1 #a6a8b0
+16 125 7 p4
+16 132 13 p8
+17 120 1 p4
+18 120 1 p4
+19 120 1 p4
+20 120 1 p4
+21 120 1 p4
+22 120 1 p4
+23 120 1 p4
+24 120 1 p4
+25 120 1 p4
+26 120 1 p4
+27 120 1 p4
+28 120 1 p4
+29 120 1 p4
+30 120 1 p4
+31 120 1 p4
+32 120 1 p4
+33 120 1 p4
+34 120 1 p4
+35 120 1 p4
+36 120 1 p4
+37 120 1 p4
+38 120 1 p4
+39 120 1 p4
+40 120 1 p4
+41 120 1 p4
+42 120 1 p4
+43 120 1 p4
+44 120 1 p4
+45 1 1 p4 on #30323a
+45 2 1 on #30323a
+45 3 35 p8 on #30323a
+45 38 81 on #30323a
+45 120 1 p4
+46 120 1 p4
+47 1 6 #a6a8b0
+47 7 10 p8
+47 17 11 bold #e6e7eb
+47 28 2 p8
+47 30 15 #a6a8b0
+47 45 13 p8
+47 78 2 p4
+47 80 6 p8
+47 86 12 #a6a8b0
+47 98 16 p8
+47 114 5 #a6a8b0
+47 120 1 p4

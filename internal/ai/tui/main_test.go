@@ -90,6 +90,17 @@ func exec(t *testing.T, m *Model, cmd tea.Cmd) {
 	}
 }
 
+// openCard opens the card of item id, and first the fold of its turn when
+// that hides the card (fold.go), as a click on the fold line and one on
+// the card's header do.
+func openCard(m *Model, id string) {
+	if key := m.tr.foldOf(id); key != "" {
+		m.tr.setFold(key, true)
+	}
+	m.tr.toggle(id)
+	m.dirty = true
+}
+
 // press sends one key to the model and runs what it starts.
 func press(t *testing.T, m *Model, k tea.KeyPressMsg) {
 	t.Helper()
@@ -116,6 +127,7 @@ var (
 	keyAltEnter   = tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt}
 	keyEsc        = tea.KeyPressMsg{Code: tea.KeyEscape}
 	keyCtrlO      = tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl}
+	keyCtrlC      = tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}
 	keyDown       = tea.KeyPressMsg{Code: tea.KeyDown}
 	keyUp         = tea.KeyPressMsg{Code: tea.KeyUp}
 	keyRight      = tea.KeyPressMsg{Code: tea.KeyRight}

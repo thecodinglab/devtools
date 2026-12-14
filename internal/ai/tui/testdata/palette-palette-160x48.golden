@@ -1,7 +1,7 @@
 size 160x48 cursor 0,0 hidden
 |
  › Why does the parser test fail?|
-|
+ │|
  ● The test feeds a tab where the lexer expects spaces.|
 |
 |
@@ -32,37 +32,63 @@ size 160x48 cursor 0,0 hidden
 |
 |
 |
+|
 ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│  /harness          [claude|codex] [model] Switch to another harness, or choose one and its model │|
-│  /model            [model] [effort] Set the model and the effort of the next turns               │|
-│  /compact          Compact the conversation's context                                            │|
-│▌ /resume           Resume another conversation                                                   │|
-│  /clear            [name] Start a new session with empty context                                 │|
-│  /review           Review a pull request                                                         │|
-│  /deploy           <env> Deploy the app to an environment                                        │|
-│  /rea:trace (MCP)  Trace a call through the binary                                               │|
-│  up and down choose, enter takes, esc closes                                                     │|
+│  /harness [claude|codex] [model]  Switch to another harness, or choose one and its model         │|
+│  /model [model] [effort]          Set the model and the effort of the next turns                 │|
+│  /compact                         Compact the conversation's context                             │|
+│▌ /resume                          Resume another conversation                                    │|
+│  /keys                            List every key                                                 │|
+│  /q                               Quit, or go back from a view in place                          │|
+│  /clear [name]                    Start a new session with empty context                         │|
+│  /review                          Review a pull request                                          │|
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯|
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › /                                                                                                                                                          │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5 · high effort                                         ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+ › /|
+|
+ insert  ○ idle  Claude Code  claude-opus-5-5  high effort                                       ━━────── 21% context  12.3k tokens  $0.42  devtools/feature-ai|
 styles
+1 1 1 p4
+1 3 30 bold
+2 1 1 p8
 3 1 1 p4
-34 1 1 p4
-34 21 23 p4
+34 0 100 p8
+35 0 1 p8
 35 1 1 p4
-35 21 17 p4
+35 11 23 p8
+35 99 1 p8
+36 0 1 p8
 36 1 1 p4
+36 9 17 p8
+36 99 1 p8
+37 0 1 p8
 37 1 1 p4
-37 3 7 bold
+37 99 1 p8
+38 0 1 p8
 38 1 1 p4
-38 21 7 p4
+38 3 7 bold
+38 99 1 p8
+39 0 1 p8
 39 1 1 p4
+39 99 1 p8
+40 0 1 p8
 40 1 1 p4
-40 21 6 p4
+40 99 1 p8
+41 0 1 p8
 41 1 1 p4
-45 2 1 p4
-47 10 11 bold
-47 94 2 p4
-47 140 19 p8
+41 9 7 p8
+41 99 1 p8
+42 0 1 p8
+42 1 1 p4
+42 99 1 p8
+43 0 100 p8
+44 1 158 p8
+45 1 1 p4
+47 7 10 p8
+47 17 11 bold
+47 28 2 p8
+47 45 13 p8
+47 97 2 p4
+47 99 6 p8
+47 117 16 p8
+47 138 21 p8

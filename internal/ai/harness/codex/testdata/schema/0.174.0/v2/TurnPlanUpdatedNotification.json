@@ -38,6 +38,9 @@
       },
       "type": "array"
     },
+    "threadId": {
+      "type": "string"
+    },
     "turnId": {
       "type": "string"
     }

@@ -5,7 +5,10 @@ package cli
 // (internal/ai/host) and its view (internal/ai/tui) in one process: the
 // host starts the harness, holds the conversation's lock and record, and
 // the view draws it on this terminal. When the view ends (ctrl+c, ctrl+d)
-// the host stops and the harness with it; devtools ai resume <id> starts a
+// the host stops and the harness with it. A harness that ends by itself
+// (it crashed, or exited) ends the host, but not the view: it stays, saying
+// how the conversation ended, until the user quits it; a SIGTERM, and a
+// hangup inside a pane, end it with the host. devtools ai resume <id> starts a
 // new host of the same conversation later. When the terminal goes away
 // outside a devtools pane (a hangup, or EIO and EOF on the terminal), the
 // host goes headless instead: it ends the view, moves the process's
@@ -20,8 +23,8 @@ package cli
 // starting a host: the view talks to that host over its endpoint
 // (wire.Remote). Ending such a view (ctrl+c, ctrl+d, the terminal gone)
 // only closes its connection; the host goes on, and the command prints
-// how to resume. A host that ends while it is viewed ends the view. A
-// conversation whose host has no endpoint (its socket path would be too
+// how to resume. A host that ends while it is viewed leaves the view open,
+// saying so, until the user quits it. A conversation whose host has no endpoint (its socket path would be too
 // long) cannot be attached to and is reported open elsewhere.
 //
 // devtools ai resume without an id shows the conversation picker of the
@@ -399,8 +402,11 @@ func aiLive(o host.Options) (string, bool) {
 //
 // Ending the view closes the connection only: the host goes on, and the
 // command says so and how to resume, unless the terminal is gone. A host
-// that ends while it is viewed ends the view, which says that the
-// conversation has ended. A hangup or a SIGTERM ends the view as a
+// that ends while it is viewed leaves the view open, saying how the
+// conversation ended, until the user quits; the command then says that it
+// has ended, or, when the connection broke without the host saying so
+// (tui.Result.Lost), that it was lost and the conversation may go on. A
+// hangup or a SIGTERM ends the view as a
 // terminal that is gone does; inside a pane the view still reports the
 // conversation's status (OSC 7501) and its title, as every view does, so
 // the pane is an agent of the kind ai.
@@ -449,9 +455,12 @@ func (a *app) runAIRemote(id, socket string) (picked *index.Result, attached boo
 	if res.Gone || hungUp.Load() {
 		return nil, true, nil
 	}
-	if res.Ended {
+	switch {
+	case res.Lost:
+		a.say(ui.AI("lost", id))
+	case res.Ended:
 		a.say(ui.AI("ended"))
-	} else {
+	default:
 		a.say(ui.AI("goes-on", id))
 	}
 	fmt.Fprintln(a.stdout, ui.AI("resume-hint", id))
@@ -483,6 +492,25 @@ func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
 		case <-ctx.Done():
 		}
 	}
+	// A SIGTERM stops the host, and so does a hangup inside a pane; the
+	// view, which stays open once its conversation has ended until the
+	// user quits, ends with them. A hangup outside a pane makes the host
+	// go headless instead, which ends the view through OnHeadless. One
+	// subscription takes them, from before anything else, and hands each
+	// to the host as well (Options.Signals): one that comes before the
+	// host starts waits for it, and cuts its start short as any signal
+	// during the start does, instead of reaching the view alone while the
+	// host starts its harness and waits through the handshake.
+	sigs := make(chan os.Signal, 4)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigs)
+	relayDone := make(chan struct{})
+	defer close(relayDone)
+	var stopped atomic.Bool
+	o.Signals = aiRelaySignals(sigs, o.InPane, func() {
+		stopped.Store(true)
+		endView()
+	}, relayDone)
 	defer a.aiTools(&o)()
 	h, err := aiStart(o)
 	if err != nil {
@@ -547,11 +575,39 @@ func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
 	if res.Gone {
 		return nil, nil
 	}
-	if res.Ended {
+	if res.Ended || stopped.Load() {
 		a.say(ui.AI("ended"))
 	}
 	fmt.Fprintln(a.stdout, ui.AI("resume-hint", h.ID()))
 	return res.Picked, runErr
+}
+
+// aiRelaySignals hands every signal of in to the channel it returns, the
+// host's (host.Options.Signals), which holds as many as the host's own
+// subscription would and drops one more as signal.Notify does, and calls
+// stop for a SIGTERM, and for a hangup when inPane, so that the view ends
+// with the host; a hangup outside a pane is the host's alone, which goes
+// headless. It relays until done is closed, past the view's end: a host
+// gone headless still takes a SIGTERM.
+func aiRelaySignals(in <-chan os.Signal, inPane bool, stop func(), done <-chan struct{}) <-chan os.Signal {
+	out := make(chan os.Signal, 4)
+	go func() {
+		for {
+			select {
+			case s := <-in:
+				select {
+				case out <- s:
+				default:
+				}
+				if s == syscall.SIGTERM || inPane {
+					stop()
+				}
+			case <-done:
+				return
+			}
+		}
+	}()
+	return out
 }
 
 // aiSidebar gives a view its children sidebar: the live children of its

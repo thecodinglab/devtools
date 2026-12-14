@@ -1,6 +1,9 @@
 package harness
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // Item is a full snapshot of one thing in a turn: a message, a piece of
 // reasoning, a tool call and its result. Every Item event replaces what
@@ -65,6 +68,10 @@ type Item struct {
 
 	// Agent names the subagent of a subagent item.
 	Agent string `json:"agent,omitempty"`
+	// Run is what the harness reports of the agent of a subagent item, the
+	// zero value for every other item. It is a value of comparable fields
+	// so that a snapshot copies it whole and == tells a change.
+	Run AgentRun `json:"run,omitzero"`
 
 	// Duration is how long the item ran, once it has ended; for a running
 	// item it is the elapsed time of the last heartbeat (claude
@@ -204,6 +211,17 @@ func (s *Items) Get(id string) (Item, bool) {
 	return it, ok
 }
 
+// Delete forgets an item, which the turn's end then leaves alone: a
+// driver takes out of its turn the item of an agent that runs on in the
+// background (AgentRun.Background), whose end the harness tells later.
+func (s *Items) Delete(id string) {
+	if _, ok := s.byID[id]; !ok {
+		return
+	}
+	delete(s.byID, id)
+	s.order = slices.DeleteFunc(s.order, func(o string) bool { return o == id })
+}
+
 // EndTurn returns the items still running as interrupted snapshots, for
 // the driver to emit before the Turn event that ends the turn, and forgets
 // every item of the turn.
@@ -215,3 +233,44 @@ func (s *Items) EndTurn() []Item {
 	s.order, s.byID = nil, nil
 	return CloseRunningItems(items)
 }
+
+// AgentRun is what a harness reports of the agent behind a subagent item.
+// The agent's own transcript is not in the conversation: a view reads it on
+// demand (conv.AgentReader), from where the harness keeps it, by ID.
+type AgentRun struct {
+	// Kind tells what ID names.
+	Kind AgentKind `json:"kind,omitempty"`
+	// ID names the agent to its harness: claude's agentId of an Agent
+	// call, the runId of a Workflow call, codex's thread id of the child
+	// an agent tool call spawned or addressed. "" until the harness says.
+	ID string `json:"id,omitempty"`
+	// Model is the model the agent runs on, when the harness says.
+	Model string `json:"model,omitempty"`
+	// Background is set for an agent that runs on after the call that
+	// started it returned (claude's async_launched): its item stays
+	// running past its turn's end, until the harness reports its end.
+	Background bool `json:"background,omitempty"`
+	// Tokens and Tools are the tokens the agent used and the tools it
+	// called so far, 0 when the harness did not say.
+	Tokens int64 `json:"tokens,omitempty"`
+	Tools  int   `json:"tools,omitempty"`
+	// Last is what the agent does now or did last, on one line (claude's
+	// last_tool_name or progress summary), at most MaxAgentLast bytes.
+	Last string `json:"last,omitempty"`
+}
+
+// AgentKind is the kind of agent of an AgentRun.
+type AgentKind string
+
+const (
+	// AgentTask is one subagent (claude's Agent or Task tool).
+	AgentTask AgentKind = "task"
+	// AgentWorkflow is a run of many agents in phases (claude's Workflow
+	// tool); ID is its runId.
+	AgentWorkflow AgentKind = "workflow"
+	// AgentThread is a codex child thread; ID is its thread id.
+	AgentThread AgentKind = "thread"
+)
+
+// MaxAgentLast bounds AgentRun.Last.
+const MaxAgentLast = 200

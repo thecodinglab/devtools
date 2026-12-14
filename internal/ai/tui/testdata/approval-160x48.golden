@@ -37,30 +37,33 @@ size 160x48 cursor 0,0 hidden
 |
 |
 |
-╭─ Codex asks for approval ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ Run a command                                                                                                                                                │|
-│ git push --force origin main                                                                                                                                 │|
-│  accept   acceptForSession   decline   cancel                                                                                                                │|
-│ left and right choose, enter answers, esc interrupts                                                                                                         │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.                                                                                     │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ◆ needs you · Codex · gpt-6-sol · medium effort                                                       ──────── 86% context · 9.0k tokens · devtools/feature-ai|
+|
+|
+ ▎ Codex asks for approval|
+ ▎ Run a command|
+ ▎ git push --force origin main|
+ ▎  Allow   Allow for this session   Decline   Cancel|
+ ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
+ › Queue a message for after this turn|
+|
+ insert  ◆ needs you  Codex  gpt-6-sol  medium effort                                                    ━━━━━━━─ 86% context  9.0k tokens  devtools/feature-ai|
 styles
-38 0 160 p3
-39 0 1 p3
-39 2 13 bold
-39 159 1 p3
-40 0 1 p3
-40 159 1 p3
-41 0 1 p3
-41 11 18 bold reverse
-41 159 1 p3
-42 0 1 p3
-42 159 1 p3
-43 0 160 p3
-47 1 11 p3
-47 15 5 bold
-47 103 7 p3
-47 140 19 p8
+40 1 1 p3
+40 3 23 bold p3
+41 1 1 p3
+41 3 13 bold
+42 1 1 p3
+43 1 1 p3
+43 11 24 bold reverse
+44 1 158 p8
+45 1 1 p8
+45 3 35 p8
+47 7 2 p8
+47 9 11 p3
+47 20 2 p8
+47 22 5 bold
+47 27 2 p8
+47 38 15 p8
+47 105 7 p3
+47 112 1 p8
+47 125 34 p8

@@ -57,6 +57,9 @@
     }
   },
   "properties": {
+    "threadId": {
+      "type": "string"
+    },
     "tokenUsage": {
       "$ref": "#/definitions/ThreadTokenUsage"
     },

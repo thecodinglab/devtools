@@ -87,6 +87,9 @@
   "properties": {
     "status": {
       "$ref": "#/definitions/ThreadStatus"
+    },
+    "threadId": {
+      "type": "string"
     }
   },
   "required": [

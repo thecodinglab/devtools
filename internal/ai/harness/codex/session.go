@@ -100,8 +100,17 @@ type Session struct {
 	// carries it. The turn that message starts holds the block (carried)
 	// for the user item Codex echoes it in.
 	catchUp string
-	ended   bool
-	closing bool // Close has half-closed stdin, so an exit is expected
+	// children holds what the driver knows of the child threads of the
+	// session's agents, by thread id (agents.go).
+	children map[string]*child
+	ended    bool
+	closing  bool // Close has half-closed stdin, so an exit is expected
+
+	// late holds the ids of the read-only calls whose callers gave up
+	// after their lines may have gone out (abandon), and their methods, so
+	// that an answer that comes after all is dropped as theirs: at most
+	// maxLate, the oldest forgotten first. mu guards it.
+	late map[int64]string
 
 	closeOnce  sync.Once
 	killed     atomic.Bool // the driver killed the harness; its exit is no crash
@@ -418,6 +427,9 @@ func (s *Session) read() {
 		var long *harness.LineTooLongError
 		if errors.As(err, &long) {
 			s.notice(harness.NoticeWarn, harness.NoticeLineTooLong, err.Error())
+			s.mu.Lock()
+			s.failReads(err)
+			s.mu.Unlock()
 			s.handled.Add(1)
 			continue
 		}
@@ -617,15 +629,32 @@ func (s *Session) badFrame(line []byte, err error) {
 // driver knows it, and the error of one whose params do not decode. The
 // notifications of ignoredNotes, like any other the driver does not know,
 // are reported unknown.
+//
+// A notification of a child thread (foreign) is known, and never reaches
+// the session's own turn, status, usage or items: the driver keeps what
+// the spawn cards use of a child's thread/started, status and turns, and
+// drops the rest (agents.go).
 func (s *Session) onNotification(m rpcMessage) (bool, error) {
 	decode := func(v any) error { return json.Unmarshal(m.Params, v) }
 	switch m.Method {
 	case noteThreadStarted:
-		// thread/start and thread/resume answer with the same thread.
+		// thread/start and thread/resume answer with the session's own
+		// thread; any other is a child's.
+		var n threadStartedNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		if s.foreign(n.Thread.ID) {
+			s.onChildStarted(n.Thread)
+		}
 	case noteThreadStatus:
 		var n statusNote
 		if err := decode(&n); err != nil {
 			return true, err
+		}
+		if s.foreign(n.ThreadID) {
+			s.onChildStatus(n.ThreadID, n.Status)
+			break
 		}
 		s.onStatus(n.Status)
 	case noteTurnStarted:
@@ -633,17 +662,28 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		if err := decode(&n); err != nil {
 			return true, err
 		}
+		if s.foreign(n.ThreadID) {
+			s.onChildTurn(n.ThreadID, n.Turn, false)
+			break
+		}
 		s.onTurnStarted(n.Turn)
 	case noteTurnCompleted:
 		var n turnNote
 		if err := decode(&n); err != nil {
 			return true, err
 		}
+		if s.foreign(n.ThreadID) {
+			s.onChildTurn(n.ThreadID, n.Turn, true)
+			break
+		}
 		s.onTurnCompleted(n.Turn)
 	case noteTurnDiff:
 		var n diffNote
 		if err := decode(&n); err != nil {
 			return true, err
+		}
+		if s.foreign(n.ThreadID) {
+			break
 		}
 		if t := s.cur; t != nil && t.is(n.TurnID) {
 			t.diff = n.Diff
@@ -655,6 +695,9 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		if err := decode(&n); err != nil {
 			return true, err
 		}
+		if s.foreign(n.ThreadID) {
+			break
+		}
 		s.resumed()
 		s.onPlan(n)
 	case noteCompacted:
@@ -662,11 +705,17 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		if err := decode(&n); err != nil {
 			return true, err
 		}
+		if s.foreign(n.ThreadID) {
+			break
+		}
 		s.onCompacted(n)
 	case noteItemStarted, noteItemCompleted:
 		var n itemNote
 		if err := decode(&n); err != nil {
 			return true, err
+		}
+		if s.foreign(n.ThreadID) {
+			break
 		}
 		s.resumed()
 		s.onItem(n, m.Method == noteItemCompleted)
@@ -675,12 +724,18 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		if err := decode(&n); err != nil {
 			return true, err
 		}
+		if s.foreign(n.ThreadID) {
+			break
+		}
 		s.resumed()
 		s.delta(n.ItemID, deltaField(m.Method), n.Delta)
 	case noteTokenUsage:
 		var n tokenUsageNote
 		if err := decode(&n); err != nil {
 			return true, err
+		}
+		if s.foreign(n.ThreadID) {
+			break
 		}
 		s.onTokenUsage(n.TokenUsage)
 	case noteRequestResolved:
@@ -696,6 +751,9 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		var n errorNote
 		if err := decode(&n); err != nil {
 			return true, err
+		}
+		if s.foreign(n.ThreadID) {
+			break // a child's error ends a child's turn, which is no part of the conversation
 		}
 		text := n.Error.Message
 		if d := n.Error.AdditionalDetails; d != nil && *d != "" {
@@ -715,6 +773,9 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		var n mcpStatusNote
 		if err := decode(&n); err != nil {
 			return true, err
+		}
+		if n.ThreadID != nil && s.foreign(*n.ThreadID) {
+			break // a child thread starts servers of its own; their failures are not the conversation's
 		}
 		s.onMCPStatus(n)
 	default:
@@ -1587,8 +1648,10 @@ func (s *Session) Command(ctx context.Context, name, args string) error {
 // 0.174.0, six searches sent at once with one token gave one answer with
 // its matches and five empty ones; with no token, or one token each, all
 // six had their matches. A search whose prefix is stale meanwhile runs to
-// its end, and its caller, which has stopped waiting, drops it. A ctx that
-// has ended already sends nothing (callWait).
+// its end; its caller, which has stopped waiting, has taken the call back
+// so that its answer is dropped (callRead). A ctx that has ended already
+// sends nothing, and one that ends before the writer took the search
+// leaves it unsent.
 func (s *Session) Complete(ctx context.Context, prefix string) ([]string, error) {
 	s.mu.Lock()
 	cwd := s.info.Cwd
@@ -1596,7 +1659,7 @@ func (s *Session) Complete(ctx context.Context, prefix string) ([]string, error)
 	if cwd == "" {
 		return nil, errors.New("codex: completing files needs the session's cwd, and it has none")
 	}
-	raw, err := s.callWait(ctx, methodFuzzySearch, fuzzySearchParams{Query: prefix, Roots: []string{cwd}}, nil)
+	raw, err := s.callRead(ctx, methodFuzzySearch, fuzzySearchParams{Query: prefix, Roots: []string{cwd}})
 	if err != nil {
 		return nil, err
 	}

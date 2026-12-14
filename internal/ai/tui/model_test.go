@@ -14,6 +14,7 @@ import (
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
 	"devtools/internal/ui"
+	"devtools/internal/widget"
 )
 
 // A rig is a view over a conversation for the tests of the keys, run twice:
@@ -188,7 +189,7 @@ func TestTypingDuringATurnQueuesAndShowsTheCount(t *testing.T) {
 	})
 }
 
-func TestEscInterruptsAndASecondEscDropsTheQueue(t *testing.T) {
+func TestCtrlCInterruptsAndASecondCtrlCDropsTheQueue(t *testing.T) {
 	eachRig(t, func(t *testing.T, r *rig) {
 		clk := newClock()
 		r.m.now = clk.now
@@ -199,16 +200,27 @@ func TestEscInterruptsAndASecondEscDropsTheQueue(t *testing.T) {
 		r.queue(conv.Queued{Ref: "ref-2", Text: "second"})
 		waitUntil(t, r.m, "the queue", func() bool { return len(r.m.st.Queue) == 1 })
 
+		// esc never interrupts: it only leaves insert mode
 		press(t, r.m, keyEsc)
+		press(t, r.m, keyEsc)
+		if n := len(r.calls(harness.CallInterrupt)); n != 0 || !r.m.vim.normal {
+			t.Fatalf("esc interrupted the turn %d times, normal mode %v", n, r.m.vim.normal)
+		}
+
+		typeText(t, r.m, "ikept")
+		press(t, r.m, keyCtrlC)
 		calls := r.waitCalls(t, harness.CallInterrupt, 1)
 		if calls[0].CancelQueued {
-			t.Fatalf("the first esc dropped the queue")
+			t.Fatalf("the first ctrl+c dropped the queue")
+		}
+		if got := r.m.comp.Text(); got != "kept" {
+			t.Fatalf("the interrupt changed the draft to %q", got)
 		}
 		clk.advance(time.Second)
-		press(t, r.m, keyEsc)
+		press(t, r.m, keyCtrlC)
 		calls = r.waitCalls(t, harness.CallInterrupt, 2)
 		if !calls[1].CancelQueued {
-			t.Fatalf("the second esc kept the queue")
+			t.Fatalf("the second ctrl+c kept the queue")
 		}
 		r.queue()
 		waitUntil(t, r.m, "the empty queue", func() bool {
@@ -216,11 +228,36 @@ func TestEscInterruptsAndASecondEscDropsTheQueue(t *testing.T) {
 			return len(r.m.st.Queue) == 0 && !strings.Contains(rows[len(rows)-1], "queued") && strings.Contains(strings.Join(rows, "\n"), "dropped")
 		})
 
-		// An esc long after the last is a first one again.
+		// A ctrl+c long after the last is a first one again.
 		clk.advance(3 * time.Second)
-		press(t, r.m, keyEsc)
+		press(t, r.m, keyCtrlC)
 		if calls := r.waitCalls(t, harness.CallInterrupt, 3); calls[2].CancelQueued {
-			t.Fatalf("an esc after the window dropped the queue")
+			t.Fatalf("a ctrl+c after the window dropped the queue")
+		}
+	})
+}
+
+func TestCtrlCOnAnIdleViewClearsTheDraftAndThenQuitsButNotRightAfterAnInterrupt(t *testing.T) {
+	eachRig(t, func(t *testing.T, r *rig) {
+		clk := newClock()
+		r.m.now = clk.now
+		r.startTurn(t)
+		press(t, r.m, keyCtrlC)
+		r.waitCalls(t, harness.CallInterrupt, 1)
+		r.push(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnInterrupted}})
+		r.status(conv.Idle)
+		waitUntil(t, r.m, "the idle view", func() bool { return !r.m.busy() })
+
+		if r.m.Update(keyCtrlC); r.m.quitting {
+			t.Fatal("a ctrl+c right after an interrupt quit the view")
+		}
+		clk.advance(max(escWindow, quitGuard) + time.Millisecond)
+		typeText(t, r.m, "draft")
+		if r.m.Update(keyCtrlC); r.m.quitting || !r.m.comp.Empty() {
+			t.Fatalf("the first ctrl+c on a draft quit %v or kept %q", r.m.quitting, r.m.comp.Text())
+		}
+		if r.m.Update(keyCtrlC); !r.m.quitting {
+			t.Fatal("a ctrl+c on an empty idle view did not quit")
 		}
 	})
 }
@@ -277,10 +314,15 @@ func TestAnApprovalDialogOffersExactlyTheHarnessesOptions(t *testing.T) {
 			if !ok {
 				break
 			}
-			got = append(got, strings.TrimSpace(string([]rune(rows[rect.Y])[rect.X:rect.X+rect.W])))
+			row := []rune(rows[rect.Y])
+			got = append(got, strings.TrimSpace(string(row[rect.X:min(rect.X+rect.W, len(row))])))
 		}
-		if !slices.Equal(got, decisions) {
-			t.Fatalf("the dialog offers %q, want %q", got, decisions)
+		var want []string
+		for _, d := range decisions {
+			want = append(want, ui.AIDecision(d))
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("the dialog offers %q, want %q", got, want)
 		}
 		s := screenText(r.m)
 		for _, d := range []string{"allow", "deny", "Yes", "No"} {
@@ -297,24 +339,35 @@ func TestAnApprovalDialogOffersExactlyTheHarnessesOptions(t *testing.T) {
 	})
 }
 
-func TestCtrlOExpandsAToolCard(t *testing.T) {
+// ctrl+o opens the fold of the newest turn, which shows its tool card; a
+// click on the card's header opens the card, and a second ctrl+o folds
+// the turn away again, the card with it.
+func TestCtrlOOpensTheFoldOfTheNewestTurn(t *testing.T) {
 	eachRig(t, func(t *testing.T, r *rig) {
 		code := 0
+		r.push(harness.Event{Item: &harness.Item{ID: "u1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: "Run the tests."}})
 		r.push(harness.Event{Item: &harness.Item{
-			ID: "c1", Type: harness.ItemCommand, State: harness.ItemDone, Command: "go test ./...",
+			ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemDone, Command: "go test ./...",
 			Output: "ok  \tdevtools/internal/ui\t0.4s\nok  \tdevtools/internal/widget\t1.2s\n", ExitCode: &code, Duration: 2 * time.Second,
 		}})
-		waitUntil(t, r.m, "the tool card", func() bool { return strings.Contains(screenText(r.m), "go test ./...") })
-		if s := screenText(r.m); strings.Contains(s, "devtools/internal/widget") {
-			t.Fatalf("the card is open before ctrl+o:\n%s", s)
+		r.push(harness.Event{Item: &harness.Item{ID: "a1", Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal, Text: "The tests pass."}})
+		waitUntil(t, r.m, "the fold line", func() bool { return strings.Contains(screenText(r.m), ui.AI("fold-steps", "1")) })
+		if s := screenText(r.m); strings.Contains(s, "go test ./...") || !strings.Contains(s, "The tests pass.") {
+			t.Fatalf("the turn does not show its result alone before ctrl+o:\n%s", s)
 		}
 		press(t, r.m, keyCtrlO)
+		if s := screenText(r.m); !strings.Contains(s, "go test ./...") || strings.Contains(s, "devtools/internal/widget") {
+			t.Fatalf("ctrl+o did not open the fold with the card closed in it:\n%s", s)
+		}
+		x, y := cellOf(t, r.m, "go test ./...")
+		mouse(r.m, widget.Press, x, y)
+		mouse(r.m, widget.Release, x, y)
 		if s := screenText(r.m); !strings.Contains(s, "devtools/internal/widget") {
-			t.Fatalf("ctrl+o did not open the card:\n%s", s)
+			t.Fatalf("a click on the header did not open the card:\n%s", s)
 		}
 		press(t, r.m, keyCtrlO)
-		if s := screenText(r.m); strings.Contains(s, "devtools/internal/widget") {
-			t.Fatalf("a second ctrl+o did not close the card:\n%s", s)
+		if s := screenText(r.m); strings.Contains(s, "go test ./...") || strings.Contains(s, "devtools/internal/widget") {
+			t.Fatalf("a second ctrl+o did not fold the turn away:\n%s", s)
 		}
 	})
 }
@@ -640,7 +693,8 @@ func within(t *testing.T, m *Model, cmd tea.Cmd) {
 func TestAnswersAndInterruptsAreNotHeldBehindASwitchThatWaits(t *testing.T) {
 	c := aitest.NewConversation(fakeState(harness.Claude))
 	h := &heldSwitch{Conversation: c, release: make(chan struct{})}
-	m := newModel(t, h, 80, 24, nil)
+	clk := newClock()
+	m := newModel(t, h, 80, 24, clk)
 	runTurn(t, c, m)
 	command(t, m, "/harness codex")
 	_, sw := m.Update(keyEnter) // wait for the turn
@@ -650,6 +704,9 @@ func TestAnswersAndInterruptsAreNotHeldBehindASwitchThatWaits(t *testing.T) {
 	switched := make(chan tea.Msg, 1)
 	go func() { switched <- sw() }()
 
+	// The approval comes a while after the typing: enter answers it at once
+	// (card.guard).
+	clk.advance(typedWithin + time.Millisecond)
 	c.PushHarness(harness.Event{Request: &harness.Request{ID: "a1", Kind: harness.RequestApproval, Text: "rm -rf build", Decisions: []string{"accept", "decline"}}})
 	feed(m)
 	_, cmd := m.Update(keyEnter)
@@ -657,7 +714,7 @@ func TestAnswersAndInterruptsAreNotHeldBehindASwitchThatWaits(t *testing.T) {
 	if a := convCalls(c, "Answer"); len(a) != 1 || a[0].Answer.Decision != "accept" {
 		t.Fatalf("the answer did not reach the conversation while the switch waits: %+v", a)
 	}
-	_, cmd = m.Update(keyEsc)
+	_, cmd = m.Update(keyCtrlC)
 	within(t, m, cmd)
 	if n := len(convCalls(c, "Interrupt")); n != 1 {
 		t.Fatalf("the interrupt did not reach the conversation while the switch waits")
@@ -763,24 +820,24 @@ func TestASecondEscDropsTheMessageHeldBehindASwitchThatWaits(t *testing.T) {
 	go func() { switched <- sw() }()
 
 	// A message sent while the switch waits is held behind it, and both
-	// escs go past it.
+	// ctrl+cs go past it.
 	typeText(t, m, "held")
 	_, send := m.Update(keyEnter)
 	sent := make(chan tea.Msg, 1)
 	go func() { sent <- send() }()
-	_, cmd := m.Update(keyEsc)
+	_, cmd := m.Update(keyCtrlC)
 	within(t, m, cmd)
 	clk.advance(time.Second)
-	_, cmd = m.Update(keyEsc)
+	_, cmd = m.Update(keyCtrlC)
 	within(t, m, cmd)
 	if calls := convCalls(c, "Interrupt"); len(calls) != 2 || !calls[1].CancelQueued {
-		t.Fatalf("the escs made %+v", calls)
+		t.Fatalf("the ctrl+cs made %+v", calls)
 	}
 	if !toastSays(m, ui.AI("queue-dropped")) {
-		t.Fatalf("the second esc does not say that the queue was dropped: %+v", m.toasts)
+		t.Fatalf("the second ctrl+c does not say that the queue was dropped: %+v", m.toasts)
 	}
 
-	// A message sent after the second esc is not dropped by it.
+	// A message sent after the second ctrl+c is not dropped by it.
 	typeText(t, m, "after")
 	_, later := m.Update(keyEnter)
 	sentLater := make(chan tea.Msg, 1)
@@ -795,7 +852,7 @@ func TestASecondEscDropsTheMessageHeldBehindASwitchThatWaits(t *testing.T) {
 		texts = append(texts, call.Input.Text)
 	}
 	if !slices.Equal(texts, []string{"after"}) {
-		t.Fatalf("after the switch the conversation got %q, want only the message sent after the second esc", texts)
+		t.Fatalf("after the switch the conversation got %q, want only the message sent after the second ctrl+c", texts)
 	}
 	if m.pending != 0 || toastSays(m, "Not sent") {
 		t.Fatalf("the dropped message is still pending (%d) or a failure: %+v", m.pending, m.toasts)
@@ -1004,11 +1061,11 @@ func TestTheQueuedMessagesAreListedAboveTheComposerAndASecondEscDropsThem(t *tes
 			t.Fatalf("the list at %+v is not right above the composer at %+v", list, box)
 		}
 
-		press(t, r.m, keyEsc)
+		press(t, r.m, keyCtrlC)
 		clk.advance(time.Second)
-		press(t, r.m, keyEsc)
+		press(t, r.m, keyCtrlC)
 		if calls := r.waitCalls(t, harness.CallInterrupt, 2); !calls[1].CancelQueued {
-			t.Fatalf("the second esc kept the queue")
+			t.Fatalf("the second ctrl+c kept the queue")
 		}
 		r.queue()
 		waitUntil(t, r.m, "the list gone", func() bool { return queueRows(r.m) == nil && len(r.m.st.Queue) == 0 })
@@ -1368,9 +1425,10 @@ func TestARunningCardOfAViewThatAttachedLateCountsFromTheItemsStart(t *testing.T
 	c := aitest.NewConversation(st)
 	m := newModel(t, c, 80, 24, clk)
 	feed(m)
+	m.tr.setFold("t1", true) // the card is a step of the turn: its fold shows it
 	card := func() string {
 		for _, row := range strings.Split(screenText(m), "\n") {
-			if strings.Contains(row, "Run sleep 30") {
+			if strings.Contains(row, header("Run", "sleep 30")) {
 				return row
 			}
 		}
@@ -1392,5 +1450,195 @@ func TestARunningCardOfAViewThatAttachedLateCountsFromTheItemsStart(t *testing.T
 	m.Update(tickMsg{})
 	if row := card(); !strings.HasSuffix(row, " 10s") {
 		t.Fatalf("after an update the card says %q", row)
+	}
+}
+
+func TestEnterAndSpaceTypedForTheComposerDoNotAnswerACardThatJustCame(t *testing.T) {
+	approval := func(id string) *harness.Request {
+		return &harness.Request{ID: id, Kind: harness.RequestApproval, Title: "Run a command", Text: "git push --force origin main",
+			Decisions: []string{"accept", "decline"}}
+	}
+	t.Run("typing just before", func(t *testing.T) {
+		clk := newClock()
+		c := aitest.NewConversation(fakeState(harness.Claude))
+		m := newModel(t, c, 80, 24, clk)
+		typeText(t, m, "push it")
+		clk.advance(600 * time.Millisecond)
+		c.PushHarness(harness.Event{Request: approval("a1")})
+		feed(m)
+		clk.advance(100 * time.Millisecond)
+		press(t, m, keySpace)
+		press(t, m, keyEnter)
+		if a := convCalls(c, "Answer"); len(a) != 0 {
+			t.Fatalf("a key typed 100ms after the card came answered it: %+v", a)
+		}
+		if m.comp.Text() != "push it" || m.card == nil || m.card.sent {
+			t.Fatalf("the draft is %q, the card %+v", m.comp.Text(), m.card)
+		}
+		// The arrows work meanwhile; once the guard is over, enter answers
+		// with the button they chose.
+		press(t, m, keyRight)
+		clk.advance(cardGuard - 100*time.Millisecond)
+		press(t, m, keyEnter)
+		if a := convCalls(c, "Answer"); len(a) != 1 || a[0].Answer.Decision != "decline" {
+			t.Fatalf("enter after the guard answered %+v", a)
+		}
+		if m.comp.Text() != "push it" {
+			t.Errorf("the draft became %q", m.comp.Text())
+		}
+	})
+	t.Run("typing long before", func(t *testing.T) {
+		clk := newClock()
+		c := aitest.NewConversation(fakeState(harness.Claude))
+		m := newModel(t, c, 80, 24, clk)
+		typeText(t, m, "push it")
+		clk.advance(typedWithin + time.Millisecond)
+		c.PushHarness(harness.Event{Request: approval("a1")})
+		feed(m)
+		press(t, m, keyEnter)
+		if a := convCalls(c, "Answer"); len(a) != 1 || a[0].Answer.Decision != "accept" {
+			t.Fatalf("enter on a card that came a while after the typing answered %+v", a)
+		}
+	})
+	t.Run("a message sent just before", func(t *testing.T) {
+		clk := newClock()
+		c := aitest.NewConversation(fakeState(harness.Claude))
+		m := newModel(t, c, 80, 24, clk)
+		clk.advance(5 * time.Second)
+		typeText(t, m, "go")
+		clk.advance(2 * time.Second)
+		press(t, m, keyEnter) // sends: the enter counts as typing
+		clk.advance(300 * time.Millisecond)
+		c.PushHarness(harness.Event{Request: &harness.Request{ID: "q1", Kind: harness.RequestQuestion, Questions: []harness.Question{
+			{ID: "x", Text: "Which one?", Options: []harness.Option{{Label: "First"}, {Label: "Second"}}},
+		}}})
+		feed(m)
+		clk.advance(cardGuard - time.Millisecond)
+		press(t, m, keyEnter)
+		press(t, m, keySpace)
+		if a := convCalls(c, "Answer"); len(a) != 0 {
+			t.Fatalf("an enter inside the guard answered the question: %+v", a)
+		}
+		clk.advance(time.Millisecond)
+		press(t, m, keySpace)
+		if a := convCalls(c, "Answer"); len(a) != 1 || a[0].Answer.Answers["x"][0] != "First" {
+			t.Fatalf("space after the guard answered %+v", a)
+		}
+	})
+}
+
+func TestTheClipboardAndThePaletteStartTheGuardOfACardAsTypingDoes(t *testing.T) {
+	approval := &harness.Request{ID: "a1", Kind: harness.RequestApproval, Title: "Run a command", Text: "git push --force origin main",
+		Decisions: []string{"accept", "decline"}}
+	// guarded checks that enter and space do nothing on the card that
+	// came 100ms ago, and that enter takes its first button once the
+	// guard is over.
+	guarded := func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		t.Helper()
+		c.PushHarness(harness.Event{Request: approval})
+		feed(m)
+		clk.advance(100 * time.Millisecond)
+		press(t, m, keySpace)
+		press(t, m, keyEnter)
+		if a := convCalls(c, aitest.ConvAnswer); len(a) != 0 {
+			t.Fatalf("a key 100ms after the card came answered it: %+v", a)
+		}
+		clk.advance(cardGuard - 100*time.Millisecond)
+		press(t, m, keyEnter)
+		if a := convCalls(c, aitest.ConvAnswer); len(a) != 1 || a[0].Answer.Decision != "accept" {
+			t.Fatalf("enter after the guard answered %+v", a)
+		}
+	}
+	t.Run("text from the clipboard", func(t *testing.T) {
+		clk := newClock()
+		c := aitest.NewConversation(fakeState(harness.Claude))
+		m := newModel(t, c, 80, 24, clk)
+		m.o.Clipboard = fakeClipboard{types: []string{"UTF8_STRING"}, data: map[string][]byte{"UTF8_STRING": []byte("push it")}}
+		clk.advance(5 * time.Second)
+		_, cmd := m.Update(keyCtrlV)
+		clk.advance(2 * time.Second) // a slow clipboard
+		exec(t, m, cmd)
+		if m.comp.Text() != "push it" {
+			t.Fatalf("the clipboard's text became %q", m.comp.Text())
+		}
+		clk.advance(300 * time.Millisecond)
+		guarded(t, c, m, clk)
+	})
+	t.Run("a command sent from the palette", func(t *testing.T) {
+		clk := newClock()
+		st := fakeState(harness.Claude)
+		st.Session.Commands = []harness.Command{{Name: "lint-docs", Description: "Lint the docs"}}
+		c := aitest.NewConversation(st)
+		m := newModel(t, c, 100, 30, clk)
+		typeText(t, m, "/lint")
+		if m.pal == nil {
+			t.Fatal("the palette is not open")
+		}
+		clk.advance(2 * time.Second) // a pause before enter
+		press(t, m, keyEnter)
+		if sent := convCalls(c, aitest.ConvSend); len(sent) != 1 || sent[0].Input.Text != "/lint-docs" {
+			t.Fatalf("the palette sent %+v", sent)
+		}
+		clk.advance(300 * time.Millisecond)
+		guarded(t, c, m, clk)
+	})
+}
+
+func TestASecondCtrlCAfterTheConversationEndedBetweenThePressesDoesNotQuit(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 80, 24, nil)
+	clk := newClock()
+	m.now = clk.now
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnStarted}})
+	feed(m)
+	if !m.busy() {
+		t.Fatal("the turn does not run")
+	}
+	press(t, m, keyCtrlC)
+	if n := len(convCalls(c, "Interrupt")); n != 1 {
+		t.Fatalf("ctrl+c interrupted %d times", n)
+	}
+	c.End()
+	feed(m)
+	if !m.ended {
+		t.Fatal("the view did not end")
+	}
+	clk.advance(time.Second)
+	if m.Update(keyCtrlC); m.quitting {
+		t.Fatal("a ctrl+c right after an interrupt quit the view that ended between them")
+	}
+	clk.advance(quitGuard)
+	if m.Update(keyCtrlC); !m.quitting {
+		t.Fatal("a ctrl+c long after the interrupt did not quit the view that ended")
+	}
+}
+
+func TestCtrlDDoesNotQuitOverAnAnswerOrAQueryBeingTyped(t *testing.T) {
+	m, _ := askCard(t, harness.Request{ID: "q1", Kind: harness.RequestQuestion, Questions: []harness.Question{
+		{ID: "x", Text: "Which branch?", Other: true, Options: []harness.Option{{Label: "main"}}},
+	}})
+	press(t, m, keyDown)
+	typeText(t, m, "feature")
+	if !m.comp.Empty() || m.card.other.Text() != "feature" {
+		t.Fatalf("the answer %q, the composer %q", m.card.other.Text(), m.comp.Text())
+	}
+	press(t, m, keyMsg(t, "ctrl+d"))
+	if m.quitting || m.card == nil || m.card.other.Text() != "feature" {
+		t.Fatalf("ctrl+d over a typed answer: quit %v, the answer %v", m.quitting, m.card != nil)
+	}
+	// Over the choices with the answer typed, too.
+	press(t, m, keyUp)
+	press(t, m, keyMsg(t, "ctrl+d"))
+	if m.quitting {
+		t.Fatal("ctrl+d over the choices of a card with a typed answer quit")
+	}
+
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m = newModel(t, c, 80, 24, nil)
+	press(t, m, keyCtrlR)
+	typeText(t, m, "needle")
+	press(t, m, keyMsg(t, "ctrl+d"))
+	if m.quitting || m.find == nil || m.find.field.Text() != "needle" {
+		t.Fatalf("ctrl+d over a typed query: quit %v, the search %v", m.quitting, m.find != nil)
 	}
 }

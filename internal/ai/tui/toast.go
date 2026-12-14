@@ -148,7 +148,7 @@ func (m *Model) toastElement() *widget.Element {
 	}
 	col.Key = keyToasts
 	col.Border = widget.BorderRounded
-	col.BorderStyle = st.muted
+	col.BorderStyle = st.comment
 	col.Pad = widget.PadXY(1, 0)
 	col.W = widget.Fixed(min(width+4, max(m.w/2, 24), m.w))
 	return col

@@ -1,0 +1,6 @@
+{
+  "t": "err",
+  "id": 23,
+  "code": "no-transcript",
+  "text": "host: the item \"msg1\" is no subagent: no transcript for this agent"
+}

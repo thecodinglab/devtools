@@ -339,7 +339,7 @@ func (t *Threads) Read(ctx context.Context, threadID string) (thread Thread, ite
 		return Thread{}, nil, false, err
 	}
 	var turns []threadTurn
-	cut, err = t.pageTurns(ctx, threadID, sortAscending, func(page []threadTurn) bool {
+	cut, err = pageTurns(ctx, t.call, threadID, sortAscending, func(page []threadTurn) bool {
 		turns = append(turns, page...)
 		return false
 	})
@@ -366,7 +366,7 @@ func (t *Threads) ReadNewest(ctx context.Context, threadID string, enough func([
 	// pages holds the pages read, newest first, each in the order of the
 	// conversation.
 	var pages [][]threadTurn
-	cut, err = t.pageTurns(ctx, threadID, sortDescending, func(page []threadTurn) bool {
+	cut, err = pageTurns(ctx, t.call, threadID, sortDescending, func(page []threadTurn) bool {
 		page = slices.Clone(page)
 		slices.Reverse(page)
 		pages = append(pages, page)
@@ -396,28 +396,35 @@ func (t *Threads) Thread(ctx context.Context, threadID string) (Thread, error) {
 	return r.Thread.thread(), nil
 }
 
+// caller makes one call of an app-server and decodes its result into
+// result: Threads.call on the lister's own app-server, Session.decodeCall
+// on a session's (AgentTranscript). A line longer than the reader's bound
+// fails the calls that wait with a *harness.LineTooLongError in both.
+type caller func(ctx context.Context, method string, params, result any) error
+
 // pageTurns pages the turns of the thread with thread/turns/list in the
-// direction dir, giving each page to fn, until fn returns true, the pages
-// end, or a bound of a Read stops it (see Read): maxReadPages pages, or
-// maxReadBytes of answers. A page longer than the line bound is asked again
-// one turn at a time, and so is every page after it; a single turn longer
-// than the bound is given without its items. cut reports that the pages
-// did not reach the last turn in dir, or that a turn lost its items.
-func (t *Threads) pageTurns(ctx context.Context, threadID, dir string, fn func([]threadTurn) bool) (cut bool, err error) {
+// direction dir, through call, giving each page to fn, until fn returns
+// true, the pages end, or a bound of a Read stops it (see Read):
+// maxReadPages pages, or maxReadBytes of answers. A page longer than the
+// line bound is asked again one turn at a time, and so is every page after
+// it; a single turn longer than the bound is given without its items. cut
+// reports that the pages did not reach the last turn in dir, or that a
+// turn lost its items.
+func pageTurns(ctx context.Context, call caller, threadID, dir string, fn func([]threadTurn) bool) (cut bool, err error) {
 	var (
 		cursor *string
 		kept   int
 		limit  = readTurnPage
 	)
 	for range maxReadPages {
-		page, n, err := t.turnsPage(ctx, threadID, cursor, limit, dir, itemsFull)
+		page, n, err := turnsPage(ctx, call, threadID, cursor, limit, dir, itemsFull)
 		var long *harness.LineTooLongError
 		if errors.As(err, &long) {
 			if limit > 1 {
 				limit = 1
 				continue
 			}
-			page, n, err = t.turnsPage(ctx, threadID, cursor, 1, dir, itemsNotLoaded)
+			page, n, err = turnsPage(ctx, call, threadID, cursor, 1, dir, itemsNotLoaded)
 			cut = true
 		}
 		if err != nil {
@@ -442,10 +449,10 @@ func (t *Threads) pageTurns(ctx context.Context, threadID, dir string, fn func([
 // turnsPage asks thread/turns/list for limit turns of the thread from
 // cursor in the direction dir, and returns the page and the bytes of its
 // answer.
-func (t *Threads) turnsPage(ctx context.Context, threadID string, cursor *string, limit int, dir, view string) (threadTurnsResponse, int, error) {
+func turnsPage(ctx context.Context, call caller, threadID string, cursor *string, limit int, dir, view string) (threadTurnsResponse, int, error) {
 	var raw json.RawMessage
 	params := threadTurnsParams{ThreadID: threadID, Limit: limit, SortDirection: dir, ItemsView: view, Cursor: cursor}
-	if err := t.call(ctx, methodThreadTurns, params, &raw); err != nil {
+	if err := call(ctx, methodThreadTurns, params, &raw); err != nil {
 		return threadTurnsResponse{}, 0, err
 	}
 	var page threadTurnsResponse

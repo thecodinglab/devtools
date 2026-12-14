@@ -1,8 +1,9 @@
 size 80x24 cursor 0,0 hidden
 |
  › Hello.|
-|
+ │|
  ● Hello. What should we work on?|
+|
 |
 |
 |
@@ -11,7 +12,6 @@ size 80x24 cursor 0,0 hidden
     ╭─ Model of Codex ─────────────────────────────────────────────────────╮|
     │   ● gpt-6-sol    low  medium  high  in use                           │|
     │ ▌   gpt-6-astra  high                                                │|
-    │ arrows choose the model and the effort, enter sets, esc closes       │|
     ╰──────────────────────────────────────────────────────────────────────╯|
 |
 |
@@ -19,45 +19,43 @@ size 80x24 cursor 0,0 hidden
 |
 |
 |
-╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.            │|
-╰──────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Codex · gpt-6-sol · medium effort  ──────── 86% context · 9.0k tokens|
+|
+ › Write a message|
+|
+ ○ idle  Codex  gpt-6-sol  medium effort      ━━━━━━━─ 86% context  9.0k tokens|
 styles
-0 1 78 on #30323a
-1 1 1 #a6a8b0 on #30323a
+1 1 1 p4 on #30323a
 1 2 77 on #30323a
+2 1 1 p8
 3 1 1 p4
-9 4 3 p4
-9 7 14 bold #e6e7eb
-9 21 55 p4
-10 4 1 p4
-10 6 1 p4
-10 8 1 p4
-10 22 5 #a6a8b0
-10 27 8 p4
-10 35 6 bold #e6e7eb
-10 42 6 #a6a8b0
-10 75 1 p4
-11 4 1 p4
+10 4 3 p8
+10 7 14 bold #e6e7eb
+10 21 55 p8
+11 4 1 p8
 11 6 1 p4
 11 8 1 p4
-11 10 11 bold #e6e7eb
-11 22 6 #a6a8b0
-11 75 1 p4
-12 4 1 p4
-12 6 62 #a6a8b0
-12 75 1 p4
-13 4 72 p4
-20 0 80 #a6a8b0
-21 0 1 #a6a8b0
-21 2 1 p4
-21 4 63 #a6a8b0
-21 79 1 #a6a8b0
-22 0 80 #a6a8b0
-23 1 9 #a6a8b0
-23 10 5 bold #e6e7eb
-23 15 3 #a6a8b0
-23 27 16 #a6a8b0
-23 45 7 #ec8a3f
-23 52 27 #a6a8b0
+11 22 5 #a6a8b0
+11 27 8 p4
+11 35 6 bold #e6e7eb
+11 42 6 #a6a8b0
+11 75 1 p8
+12 4 1 p8
+12 6 1 p4
+12 8 1 p4
+12 10 11 bold #e6e7eb
+12 22 6 #a6a8b0
+12 75 1 p8
+13 4 72 p8
+21 1 1 p4 on #30323a
+21 2 1 on #30323a
+21 3 15 p8 on #30323a
+21 18 61 on #30323a
+23 1 8 p8
+23 9 5 bold #e6e7eb
+23 14 2 p8
+23 16 9 #a6a8b0
+23 25 15 p8
+23 46 7 #ec8a3f
+23 53 1 p8
+23 54 12 #a6a8b0
+23 66 13 p8

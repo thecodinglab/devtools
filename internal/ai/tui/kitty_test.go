@@ -462,7 +462,7 @@ func kittyTerminal(kittyToo bool) func(seen string, in io.Writer) {
 func TestAReplayThroughTheGhosttyEngineMatchesTheCanvasWithPlaceholders(t *testing.T) {
 	c := aitest.NewConversation(fakeState(harness.Claude))
 	v := runPtyView(t, c, 80, 24, kittyTerminal(true))
-	v.settled(t, "Enter sends it", 100*time.Millisecond)
+	v.settled(t, "Write a message", 100*time.Millisecond)
 	userImages(c, "u1", "Replay me.", sunset(t))
 	out := v.settled(t, "a=T", 300*time.Millisecond)
 	if !strings.Contains(out, string(kitty.Placeholder)) {
@@ -492,7 +492,7 @@ func TestAReplayThroughTheGhosttyEngineMatchesTheCanvasWithPlaceholders(t *testi
 func TestAStaticImageIsNotWrittenAgainOnEveryFrame(t *testing.T) {
 	c := aitest.NewConversation(fakeState(harness.Claude))
 	v := runPtyView(t, c, 80, 24, kittyTerminal(false))
-	v.settled(t, "Enter sends it", 100*time.Millisecond)
+	v.settled(t, "Write a message", 100*time.Millisecond)
 	userImages(c, "u1", "Still.", sunset(t))
 	before := v.settled(t, upperHalf, 300*time.Millisecond)
 	// A key that changes the composer paints a frame: it writes the
@@ -639,7 +639,7 @@ func TestAFreeIsNeverWrittenBeforeTheTransmitOfItsImage(t *testing.T) {
 func TestQuittingFreesEveryImageBeforeLeavingTheAlternateScreen(t *testing.T) {
 	c := aitest.NewConversation(fakeState(harness.Claude))
 	v := runPtyView(t, c, 80, 24, kittyTerminal(true))
-	v.settled(t, "Enter sends it", 100*time.Millisecond)
+	v.settled(t, "Write a message", 100*time.Millisecond)
 	userImages(c, "u1", "Free me.", sunset(t))
 	out := v.settled(t, "a=T", 300*time.Millisecond)
 	sub := regexp.MustCompile("\x1b_G[^;]*a=T[^;]*").FindString(out)

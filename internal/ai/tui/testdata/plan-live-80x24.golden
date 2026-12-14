@@ -1,16 +1,14 @@
 size 80x24 cursor 0,0 hidden
 |
  › The parser fails on tabs. Fix it.|
-|
-   Plan|
-   ✓ Read the lexer|
-   ● Taking a tab as whitespace|
-   ○ Add a test with tabs and spaces mixed|
-   ○ Run go test ./internal/config|
- ▸ ● Run go test ./internal/config|
-|
-|
-|
+ ▾ ● Run go test ./internal/config|
+ │|
+ ● Plan|
+ │ ✓ Read the lexer|
+ │ ● Taking a tab as whitespace|
+ │ ○ Add a test with tabs and spaces mixed|
+ │ ○ Run go test ./internal/config|
+ ● Run    go test ./internal/config ▸|
 |
 |
 |
@@ -19,19 +17,39 @@ size 80x24 cursor 0,0 hidden
 |
 |
 |
-╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › Enter queues for after this turn, ctrl+s steers it in. Esc interrupts.     │|
-╰──────────────────────────────────────────────────────────────────────────────╯|
- ● working · Claude Code · claude-opus-5-5         ──────── 21% context · $0.42|
+|
+|
+ ──────────────────────────────────────────────────────────────────────────────|
+ › Queue a message for after this turn|
+|
+ ● working 0s  Claude Code  claude-opus-5-5         ━━────── 21% context  $0.42|
 styles
-3 3 4 bold
-4 3 1 p4
+1 1 1 p4
+1 3 33 bold
+2 1 1 p8
+2 3 2 p4
+2 5 29 p8
+3 1 1 p8
+4 1 1 p4
+4 3 4 bold
+5 1 1 p8
 5 3 1 p4
-5 5 26 bold
-7 9 25 p4
-8 3 1 p4
-8 5 3 bold
-21 2 1 p4
+6 1 1 p8
+6 3 1 p4
+6 5 26 bold
+7 1 1 p8
+8 1 1 p8
+8 9 25 p4
+9 1 1 p4
+9 3 3 bold
+9 36 1 p8
+20 1 78 p8
+21 1 1 p4
+21 3 35 p8
 23 1 9 p4
-23 13 11 bold
-23 51 2 p4
+23 13 2 p8
+23 15 11 bold
+23 26 2 p8
+23 52 2 p4
+23 54 6 p8
+23 72 2 p8

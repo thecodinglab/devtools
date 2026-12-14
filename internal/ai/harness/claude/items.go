@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"devtools/internal/ai/harness"
 )
@@ -20,6 +23,13 @@ import (
 //     mcp item, anything else a tool item. Its tool_result, with the
 //     structured tool_use_result at the top level of the same user frame,
 //     ends it.
+//   - an Agent call (Task in older versions) and a Workflow call are a
+//     subagent item: Agent the agent's type, Text its task (a workflow's
+//     name), Input the call's input, Run what claude tells of the agent.
+//     A result that launched the agent in the background leaves it
+//     running past its turn, and claude's task frames end it (agents.go);
+//     the agent's own messages are read from claude's files on demand
+//     (transcripts.go), never mapped here.
 //   - TodoWrite, TaskCreate and TaskUpdate are no tool items: the
 //     checklist they write is the turn's one plan item, "<turn id>/plan",
 //     whose Steps every such call of the turn updates in place. The list
@@ -234,6 +244,28 @@ func compactTrigger(s string) harness.CompactTrigger {
 // textSeparator joins the text blocks of one message into its agent item.
 const textSeparator = "\n\n"
 
+// The tools whose calls run agents, and are subagent items: Agent starts
+// one subagent (Task is its older name, and the name system/init lists
+// for it in 2.1.336, whose tool_use blocks say Agent), Workflow a run of
+// many in phases.
+const (
+	agentTool    = "Agent"
+	taskTool     = "Task"
+	workflowTool = "Workflow"
+)
+
+// agentKind returns the kind of agent a tool's calls run, "" for a tool
+// that runs none.
+func agentKind(name string) harness.AgentKind {
+	switch name {
+	case agentTool, taskTool:
+		return harness.AgentTask
+	case workflowTool:
+		return harness.AgentWorkflow
+	}
+	return ""
+}
+
 // toolItem returns the running item of a tool_use block that has just
 // started; its input may still be empty.
 func toolItem(turnID string, b contentBlock) harness.Item {
@@ -243,6 +275,9 @@ func toolItem(turnID string, b contentBlock) harness.Item {
 		it.Type = harness.ItemCommand
 	case b.Name == "Edit" || b.Name == "Write":
 		it.Type = harness.ItemFileChange
+	case agentKind(b.Name) != "":
+		it.Type = harness.ItemSubagent
+		it.Run.Kind = agentKind(b.Name)
 	case strings.HasPrefix(b.Name, "mcp__"):
 		it.Type = harness.ItemMCP
 		it.Server, it.Tool = mcpName(b.Name)
@@ -291,9 +326,186 @@ func fillInput(it *harness.Item, name string, input json.RawMessage) {
 			}
 			it.Files = []harness.File{{Path: in.FilePath, Op: op}}
 		}
+	case harness.ItemSubagent:
+		// The input is kept whole, so that a view shows the agent's
+		// prompt, or the workflow's script, from it.
+		it.Input = compactJSON(input)
+		fillAgent(it, input)
 	default:
 		it.Input = compactJSON(input)
 	}
+}
+
+// fillAgent sets what a subagent item shows of its call's input. An Agent
+// call names its agent's type and its task, in a few words or else by the
+// first line of its prompt, and maybe a model, which its result replaces
+// with the one claude resolved it to. A Workflow call names its workflow
+// in the meta of its script; its result names it too, and that name
+// stands.
+func fillAgent(it *harness.Item, input json.RawMessage) {
+	if it.Run.Kind == harness.AgentWorkflow {
+		var in workflowInput
+		if it.Text == "" && json.Unmarshal(input, &in) == nil {
+			it.Text = in.Name
+			if it.Text == "" {
+				it.Text = scriptName(in.Script)
+			}
+		}
+		return
+	}
+	var in agentInput
+	if json.Unmarshal(input, &in) != nil {
+		return
+	}
+	it.Agent = in.SubagentType
+	it.Text = in.Description
+	if it.Text == "" {
+		it.Text = oneLine(firstLine(in.Prompt), agentTitle)
+	}
+	if it.Run.Model == "" {
+		it.Run.Model = in.Model
+	}
+}
+
+// agentTitle bounds the task a subagent item takes from the first line of
+// its prompt, when its call gave no description.
+const agentTitle = 200
+
+// firstLine returns the first line of s that is not blank.
+func firstLine(s string) string {
+	for line := range strings.Lines(s) {
+		if strings.TrimSpace(line) != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+// scriptHead bounds how far into a workflow's script scriptName looks for
+// its meta, which the script exports first.
+const scriptHead = 4 << 10
+
+// scriptName returns the name a Workflow script gives itself in the meta
+// it exports, `export const meta = { name: 'review', ... }`, "" when its
+// first scriptHead bytes name none. It is a cheap look at the text, not
+// a parse of the script: a name quoted with ', " or ` on one line, after
+// a key name (quoted or not) and a colon, the first after "meta".
+func scriptName(script string) string {
+	head := script[:min(len(script), scriptHead)]
+	i := strings.Index(head, "meta")
+	if i < 0 {
+		return ""
+	}
+	rest := head[i:]
+	for {
+		j := strings.Index(rest, "name")
+		if j < 0 {
+			return ""
+		}
+		before := byte(' ')
+		if j > 0 {
+			before = rest[j-1]
+		}
+		rest = rest[j+len("name"):]
+		if !strings.ContainsRune(" \t\n{,'\"", rune(before)) {
+			continue
+		}
+		v := strings.TrimLeft(rest, "'\"")
+		v = strings.TrimLeft(v, " \t")
+		if !strings.HasPrefix(v, ":") {
+			continue
+		}
+		v = strings.TrimLeft(v[1:], " \t")
+		if v == "" || !strings.ContainsRune("'\"`", rune(v[0])) {
+			return ""
+		}
+		end := strings.IndexByte(v[1:], v[0])
+		if end < 0 || strings.ContainsAny(v[1:1+end], "\n\\") {
+			return ""
+		}
+		return oneLine(v[1:1+end], agentTitle)
+	}
+}
+
+// oneLine folds every run of whitespace and control characters in s to one
+// space, trims it, and cuts it to at most max bytes on a rune boundary:
+// what an agent does now (AgentRun.Last) shows on one line, and a title
+// taken from a prompt or a script is no place for a line break or a
+// terminal's escape either.
+func oneLine(s string, max int) string {
+	var sb strings.Builder
+	space := false
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == utf8.RuneError {
+			space = true
+			continue
+		}
+		if space && sb.Len() > 0 {
+			sb.WriteByte(' ')
+		}
+		space = false
+		if sb.Len()+utf8.RuneLen(r) > max {
+			break
+		}
+		sb.WriteRune(r)
+	}
+	return strings.TrimRight(sb.String(), " ")
+}
+
+// finishAgent ends, or not, a subagent item with the result of its call,
+// and reports whether the call launched its agent in the background, and
+// the id of the agent's task (an agent's agentId, a workflow's taskId),
+// "" when the result names none.
+//
+//   - A launch (async_launched) gives the agent's id (a workflow's runId)
+//     and resolved model, and the workflow's name, and leaves the item
+//     running, marked Background: the agent runs on after the call, and
+//     the task frames tell its end.
+//   - An agent that ran to its end (completed) ends the item done with its
+//     answer, its id and what it used.
+//   - Any other result ends it as finishTool ends a tool: an error fails
+//     it, or, during an interrupt, interrupts it.
+//
+// It only maps; the caller keeps the item where it belongs.
+func finishAgent(it harness.Item, r toolResult, structured json.RawMessage, interrupting bool) (harness.Item, bool, string) {
+	var res agentResult
+	if r.IsError || len(structured) == 0 || structured[0] != '{' || json.Unmarshal(structured, &res) != nil {
+		return finishTool(it, r, structured, interrupting), false, ""
+	}
+	switch {
+	case it.Run.Kind == harness.AgentWorkflow && res.RunID != "":
+		it.Run.ID = res.RunID
+	case res.AgentID != "":
+		it.Run.ID = res.AgentID
+	}
+	if res.ResolvedModel != "" {
+		it.Run.Model = res.ResolvedModel
+	}
+	if res.WorkflowName != "" {
+		it.Text = res.WorkflowName
+	}
+	task := res.TaskID
+	if task == "" {
+		task = res.AgentID
+	}
+	switch res.Status {
+	case agentLaunched:
+		it.Run.Background = true
+		return it, true, task
+	case agentCompleted:
+		it.State = harness.ItemDone
+		it.Run.Tokens = max(res.TotalTokens, 0)
+		it.Run.Tools = max(res.TotalToolUseCount, 0)
+		if res.TotalDurationMS > 0 {
+			it.Duration = time.Duration(res.TotalDurationMS) * time.Millisecond
+		}
+		it.Result = contentText(res.Content)
+		if it.Result == "" {
+			it.Result = contentText(r.Content)
+		}
+		return it, false, task
+	}
+	return finishTool(it, r, structured, interrupting), false, task
 }
 
 // fileResult is the tool_use_result of Edit and Write. originalFile, which
@@ -354,7 +566,7 @@ func finishTool(it harness.Item, r toolResult, structured json.RawMessage, inter
 		if !isString && len(structured) > 0 && json.Unmarshal(structured, &f) == nil {
 			it.Files = []harness.File{fileOf(f, it.Files)}
 		}
-	case harness.ItemMCP, harness.ItemTool:
+	case harness.ItemMCP, harness.ItemTool, harness.ItemSubagent:
 		if !r.IsError {
 			it.Result = text
 		}

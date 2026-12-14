@@ -130,6 +130,7 @@ A headless host keeps running as long as any of these holds:
 - a turn is running
 - a question is waiting
 - a view or a `conversation_wait` is attached
+- a background agent runs past its turn (see "Agent views")
 
 After 30 minutes with none of these it ends. The conversation can still be resumed, so nothing is lost.
 
@@ -191,11 +192,12 @@ The protocol uses the existing framing (`proto.WriteMsg`) with a message family 
 - `ai.switch`
 - `ai.tool`
 - `ai.turn` (how the turn of a ref stands, for `conversation_status` and `conversation_wait`)
-- `ai.cancel` (gives up an `ai.send`, `ai.switch` or control call that still waits in the host, when the context of the call ends)
+- `ai.cancel` (gives up an `ai.send`, `ai.switch`, control call or `ai.agent` that still waits in the host, when the context of the call ends)
 - `ai.model` `{model, effort}` (sets the model and the effort of the next turns; `""` keeps either)
 - `ai.compact` (compacts the harness's context)
 - `ai.command` `{name, args}` (runs one of the harness's own slash commands)
 - `ai.complete` `{prefix}`, replying `{paths}` (the files an `@` mention may complete to)
+- `ai.agent` `{item, sub}`, replying `{doc}` (the transcript of a subagent, read from the harness; see "Agent views")
 
 The last four are the control calls, thin pass-throughs to the running harness session (`SetModel`, `Compact`, `Command`, `Complete` of `conv.Conversation` and of the `Session` of section 4). The host runs them like `ai.send`: off its reader, in the same line as the connection's messages, one at a time and in order. During a switch they wait for its end and reach the new harness; after the end they fail as ended. A harness that does not offer one (its driver returns `errors.ErrUnsupported`) is answered with the code `not-offered`, which the remote view returns as `errors.ErrUnsupported`, so that a view tells "this harness cannot" apart from a failure. The paths of `ai.complete` are cut in the host before they go on the wire: at most 200, each at most 4 KiB, control characters stripped.
 
@@ -248,12 +250,23 @@ With every launcher, the spawn tool waits up to 10 s for the child's `ai.hello` 
 
 A parent's TUI lists its live children in a sidebar, with each child's harness, status and title, however each child was launched.
 - Selecting a child opens a remote view of it in place. That is how a child's question gets answered when the child has no pane.
-- `esc` goes back to the parent.
+- `esc` goes back to the parent once the child's view has nothing open and its composer is out of insert mode. The parent's keys are where they were before: the sidebar or overlay with the same row chosen, or the line cursor on the same card, so a further `esc` never reaches the composer by surprise.
 
 ### Results back to the parent
 
 - `conversation_status` and `conversation_wait` read the child over its endpoint. Both are bound to the turn that the spawn or send started (section 7).
 - With `notify` (P5), a child tells its parent's host each time it finishes a turn (`ai.notify {child, turn}`). The parent checks the child's record and, only while it is idle, queues a short note composed from that record: the child's id, title, turn and status, and its final message cut to 2 KiB in a fence it cannot close, marked untrusted. A busy parent drops the note: one waiting with `conversation_wait` gets the result that way. Notes are never held for later.
+
+### Agent views
+
+The agents a harness runs inside a conversation (claude's `Agent`/`Task` and `Workflow` tools, codex's child threads) are not conversations of devtools. Each shows as a **subagent item**, and its transcript stays where the harness keeps it.
+- **`Item.Run`** (`harness.AgentRun`) is what the driver reports of the agent: its kind (`task`, `workflow` or `thread`), the harness's id of it (claude's `agentId` or a workflow's `runId`, codex's thread id), its model, the tokens it used and the tools it called so far, and its last step on one line (at most 200 bytes). It is a value of comparable fields, so a snapshot copies it whole. The wire cuts its strings like an item's texts.
+- **Background agents** (claude's `async_launched`, `Run.Background`) outlive the call that started them: their item stays running past the end of its turn until the driver reports the agent's end. Such an item is no turn. It never reopens the turn in the ledger nor changes its final message, and it never makes the status working, so the pane, the hub and a parent see the conversation idle. A headless host does not idle out while one runs, and the keep-awake lock outside a pane is held for it. When the harness session ends (a switch, the end of the host), every item still running is closed as interrupted, logged under its segment. While a switch asks the outgoing harness for a summary, the end of an agent it reports still reaches the conversation, and the turn claude starts by itself to take that end in is no summary: the switch takes only the turn of the message it sent.
+- **`harness.AgentTranscripts`** is an optional capability of a `Session`: `AgentTranscript(ctx, run, sub)` reads the agent's transcript, or that of an agent below it (`sub`): one of a workflow's agents, or a nested agent at any depth (the `Run.ID` of a subagent item in a transcript read below it), from the harness's own storage of that session: claude's files under its session's directory, codex's `thread/read`. It finds the transcript from the id alone, never from a path anyone handed it, and refuses an id that is not one. It reads a nested agent only when that storage proves it is below `run`'s: claude keeps every nested agent in `subagents/`, whoever started it, and its `.meta.json` names its parent (`parentAgentId`); the chain of parents, at most 8 long and without a cycle, must lead to the item's agent, or for a workflow to one of its run's agents (whose files lie in the run's directory). Codex reads no agent below a thread. Claude's files are opened from a descriptor of the session's directory, a name at a time with `openat`, every directory on the way a directory and no symlink and the file a regular one, none followed nor waited on: a link, even one to another session's files, leads nowhere, and a fifo in any place holds nothing. It returns an `AgentDoc`: the title, the state, at most 2000 items (the newest, the rest counted as omitted) and for a workflow its phases and at most 1000 agents. Codex pages a child's turns newest first and stops once they fill the 2000; an older page that fails or does not come in time ends the read with the newer ones, and the turns not read count as one omitted. Its reads are taken back when their caller gives up, so an app-server that does not answer a view that reads again and again is left with no calls waiting nor lines queued. An agent without a transcript is `harness.ErrNoTranscript`.
+- **`conv.AgentReader`** is what a view calls: `Agent(ctx, item, sub)`. The view names the subagent item, never a file. The host looks the item up in its state and asks the session that runs the conversation, within 5 s. The item must be a subagent whose agent the harness has named, of the harness that runs now; otherwise the answer is `harness.ErrNoTranscript`. A harness that keeps no transcripts answers `errors.ErrUnsupported`, an ended conversation `conv.ErrEnded`. During a switch the outgoing harness answers while the switch waits for its turn; once it swaps the harness, the read waits for the new one.
+- Over the endpoint it is **`ai.agent`** `{item, sub}`, replying `{doc}`. The host runs it off the connection's reader, at most four at once per connection, and `ai.cancel` gives it up. Each item of the reply is cut to 32 KiB, the names `conv.Fit` leaves whole (cwd, server, tool, file paths) and the files of a change of too many included, then the oldest are dropped and counted as omitted until it fits the wire; an item that cannot be cut (an id past 32 KiB) is left out alone and counted too. The codes `no-transcript` and `not-offered` come back as `harness.ErrNoTranscript` and `errors.ErrUnsupported`, so a remote view tells "no transcript" and "this harness cannot" apart from a failure, as a local one does.
+- **Agent views are read-only.** A view opens one in place, as it opens a child, and reads the transcript again while the agent runs. It neither stops nor messages the agent. `esc` goes back one level, `left` and `right` show the previous or next of its siblings in its place, and a nested agent's card in it, or a workflow's agent in its overview, opens one level deeper, at any depth, where its harness reads it: claude's nested agents, not a workflow started by an agent nor a codex thread's agents, whose cards open and close in place only; the bar settles on the agent's own end when the view above read it last while it still ran (a background agent), and going back reads that view once more; the header is a breadcrumb of the views above (section 8, "Keys").
+- **A transcript never enters the conversation.** It is not in the state, the events, the item log, search or the context a switch or a continued spawn carries. Only the subagent item is, with its `Run`.
 
 ### Machines
 
@@ -433,7 +446,7 @@ Passing it explicitly means a change in the user's own harness defaults changes 
 
 ### What every driver does
 
-- **Closing items:** at the end of a turn, items that are still running become `interrupted`. This is verified necessary for Codex.
+- **Closing items:** at the end of a turn, items that are still running become `interrupted`. This is verified necessary for Codex. A background agent's item is the exception: it runs on until the harness reports the agent's end.
 - **The user's queue** is held by the driver until the turn ends. Nothing queued is written to the harness before then, because Claude takes anything written mid-turn into the running turn (verified).
 - **stderr** goes to a bounded ring buffer, shown as a debug notice.
 - **Unknown frames** are tolerated and counted. They are kept in a ring buffer when `DEVTOOLS_AI_DEBUG` is set.
@@ -826,9 +839,10 @@ In real windows (P1, by hand, 5,000 items at 200 deltas per second) the view kee
 
 | Widget | What it shows |
 | --- | --- |
-| Message block | User and agent messages. Markdown is rendered with headings, lists, quotes, tables, inline code and links. |
+| Message block | User and agent messages, across the whole width beside the sidebar (the reading column has no maximum width). Markdown is rendered with headings, lists, quotes, tables, inline code and links. |
 | Code block | Syntax highlighting with tree-sitter (see "Syntax highlighting" below). The language name of the fence picks the grammar. A block with no grammar is drawn plain. |
-| Tool card | A one-line header with an icon, the tool, its argument, a status (spinner, tick, cross, interrupted) and its duration. Clicking or `ctrl+o` expands it. |
+| Turn | Results first. A turn that ended shows its prompt, one fold line under it, the cards of its agents and workflows (one line each, the way into their views) and its result: the final answer, or for a turn cut short its last message, or for a turn without a message its last item (a failed command, which a view attached after the turn ended sees as well); a failed turn keeps its error row while the view that saw it fail lasts, and then the error row stands for that last item. A fold line keeps up with an item that changes in place (a command that finishes). Everything else of the turn (tool cards, commands, file changes, reasoning, plans, the commentary between tools) is a step in the fold. The fold line says how many steps there are and the base names of the files the turn changed (the first three, then how many more); a turn without steps has none. While a turn runs the fold line is its activity (a spinner and what runs now), its running agents' cards show what they do, and its newest message streams. A fold opens per turn and stays as it was across redraws and resizes; new turns start folded. A click on the fold line, `ctrl+o` for the newest turn, or `enter`/`space` on the turn's prompt or result in the line cursor opens or closes it, and the search opens the fold of its match. An agent's view is folded the same way; a workflow's overview is not. |
+| Tool card | A one-line header with an icon, the tool, its argument, a status (spinner, tick, cross, interrupted) and its duration. A click, or `enter` or `space` on it in the line cursor, expands it. |
 | Command output | ANSI colours kept, using the canvas's SGR reader (`screen/text.go:92`), with a capped height and its own scrolling. |
 | Diff view | Unified diff on narrow screens, side by side from about 120 columns, with highlighted changes within a line. |
 | Plan and todo list | A checklist that updates live. |
@@ -898,7 +912,7 @@ Code is highlighted with tree-sitter in package `internal/syntax`. It is used fo
 ### Composer
 
 - The composer is a multi-line editor of our own, built on `widget`. It grows up to a third of the screen.
-- `enter` sends. `shift+enter` or `alt+enter` starts a new line. `ctrl+j` is pane navigation inside devtools (`client/keys/table.go:59`).
+- The composer has vim's two modes. It starts in insert mode, where keys type, `enter` sends, and `shift+enter` or `alt+enter` starts a new line; `esc` goes to normal mode. Normal mode has vim's motions (`h j k l w b e W B E 0 ^ $ gg G`), operators (`d c y` with a motion, `dd cc yy D C x X s S r p P`), counts (at most 9999), and undo and redo (`u`, `ctrl+r`); a paste is one change to undo in normal mode, and a put that would make the draft hold more than eight images, or a counted put of more than 1 MiB, changes nothing; `i a I A o O` go back to insert mode. The cursor is a bar in insert mode and a block in normal mode, and the status bar names the mode. `k` on the first line goes up into the transcript (see Keys), `:` opens the palette over the draft, which comes back after the command or at once on `esc`, and `:q` quits. `ctrl+j` is pane navigation inside devtools (`client/keys/table.go:59`).
 - `@` completes paths.
 - `/` opens the palette.
 - Typing while a turn runs queues the message; `ctrl+s` steers.
@@ -908,8 +922,20 @@ Code is highlighted with tree-sitter in package `internal/syntax`. It is used fo
 
 ### Interrupt
 
-- `esc` interrupts the turn.
-- A second `esc` also drops the queued messages.
+- `esc` never interrupts.
+- `ctrl+c` interrupts the turn and keeps the draft; a second `ctrl+c` within two seconds also drops the queued messages.
+- When nothing runs, `ctrl+c` clears the draft, and on an empty draft it quits, but never within two seconds of an interrupt. `ctrl+d` quits on an empty draft in insert mode, never over an answer or a search query being typed; a second `ctrl+c` within two seconds of an interrupt does not quit even when the conversation ended between the two.
+
+### Keys
+
+- No view shows key hints. `f1`, `?` in a normal mode, and `/keys` (or `:keys`) list every key in one place, by group: modes, composer insert, composer normal, transcript, folds, search, agents, questions, pickers and commands. A test presses every listed key where it is listed.
+- **Transcript mode.** `k` on the composer's first line, or `alt+up`, puts a line cursor in the transcript, its normal mode. `j` `k` move it, `ctrl+d` `ctrl+u` by half a page, `ctrl+f` `ctrl+b` by a page, `gg` `G` to the ends, `{` `}` between prompts and `[` `]` between cards and fold lines, each with a count. `enter`, `l` or `o` opens or closes the card under it, or enters it when it is an agent's; `space` and `ctrl+o` open or close it; on a prompt, a result or a fold line they open or close the turn's fold. `zo` `zc` `za` open, close or toggle the fold of the turn under the cursor, `zR` `zM` all of them. `v` or `V` and `shift+up/down` select lines and `y` copies them, into the register too as whole lines (`p` puts them under the draft's line). In an open card the line cursor reads its capped panel of output or diff end to end: `j` `k` scroll the panel before they leave it, and a panel entered from above shows its first lines, from below its last. When a newer message folds away the row under the cursor, the cursor goes onto its turn's fold line and keeps the keys. A paste while the transcript or the agents' list has the keys edits nothing. `i a I A` go to the composer in insert mode; `h`, `esc`, or `j` past the last row go back to its normal mode.
+- `/` in a normal mode (`ctrl+r` in insert mode) searches the transcript. `enter` hands the keys to the transcript with the cursor on the match, and `n` `N` move to the next and previous match with the cursor following.
+- `ctrl+t` shows or hides the list of the conversation's agents and children (the sidebar, or an overlay on a narrow screen, which moves into the sidebar with its choice when the screen grows wide enough); `j` `k` `gg` `G` choose, `enter` or `l` opens the one chosen, and `esc` or `h` gives the keys back. Back from an agent opened there the list has the keys again, as the sidebar or the overlay, whichever the width allows then.
+- Cards of questions and approvals take `h j k l` as the arrows; `enter` answers, not within 400 ms of the card's arrival, and letters typed into an answer of one's own are typed; `esc` in that field goes back to the choices (in a child's view too, before a second `esc` goes back to the parent). Pickers without a query take `j` `k`; those with a query, and the palette, take `ctrl+n` `ctrl+p`.
+- An agent's view is read-only (section 2, "Agent views"): no composer, and the keys are always the line cursor's, which starts on the first row (in a workflow's overview, the first agent). `esc` or `h` goes back, `left`/`right` show its siblings (`ctrl+f` `ctrl+b` page its transcript), and `enter` on a nested agent's card enters it where its harness reads it.
+- The mouse still works everywhere, and nothing needs it.
+- **After the end the view stays open.** The transcript ends with a row that says how: the conversation ended, the harness exited unexpectedly, or a remote view lost its connection, which may go on in its host (`wire.Remote.Lost` tells that from an end the host said). The composer says so too, and `ctrl+d` quits.
 
 ### Tests
 

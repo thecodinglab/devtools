@@ -1,43 +1,68 @@
 size 80x24 cursor 0,0 hidden
 |
  › Why does the parser test fail?|
-|
+ │|
  ● The test feeds a tab where the lexer expects spaces.|
 |
 |
 |
 |
 |
+|
 ╭──────────────────────────────────────────────────────────────────────────────╮|
-│  /harness          [claude|codex] [model] Switch to another harness, or cho… │|
-│  /model            [model] [effort] Set the model and the effort of the nex… │|
-│  /compact          Compact the conversation's context                        │|
-│▌ /resume           Resume another conversation                               │|
-│  /clear            [name] Start a new session with empty context             │|
-│  /review           Review a pull request                                     │|
-│  /deploy           <env> Deploy the app to an environment                    │|
-│  /rea:trace (MCP)  Trace a call through the binary                           │|
-│  up and down choose, enter takes, esc closes                                 │|
+│  /harness [claude|codex] [model]  Switch to another harness, or choose one … │|
+│  /model [model] [effort]          Set the model and the effort of the next … │|
+│  /compact                         Compact the conversation's context         │|
+│▌ /resume                          Resume another conversation                │|
+│  /keys                            List every key                             │|
+│  /q                               Quit, or go back from a view in place      │|
+│  /clear [name]                    Start a new session with empty context     │|
+│  /review                          Review a pull request                      │|
 ╰──────────────────────────────────────────────────────────────────────────────╯|
-╭──────────────────────────────────────────────────────────────────────────────╮|
-│ › /                                                                          │|
-╰──────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5            ──────── 21% context · $0.42|
+ ──────────────────────────────────────────────────────────────────────────────|
+ › /|
+|
+ ○ idle  Claude Code  claude-opus-5-5               ━━────── 21% context  $0.42|
 styles
+1 1 1 p4
+1 3 30 bold
+2 1 1 p8
 3 1 1 p4
-10 1 1 p4
-10 21 23 p4
+10 0 80 p8
+11 0 1 p8
 11 1 1 p4
-11 21 17 p4
+11 11 23 p8
+11 79 1 p8
+12 0 1 p8
 12 1 1 p4
+12 9 17 p8
+12 79 1 p8
+13 0 1 p8
 13 1 1 p4
-13 3 7 bold
+13 79 1 p8
+14 0 1 p8
 14 1 1 p4
-14 21 7 p4
+14 3 7 bold
+14 79 1 p8
+15 0 1 p8
 15 1 1 p4
+15 79 1 p8
+16 0 1 p8
 16 1 1 p4
-16 21 6 p4
+16 79 1 p8
+17 0 1 p8
 17 1 1 p4
-21 2 1 p4
-23 10 11 bold
-23 51 2 p4
+17 9 7 p8
+17 79 1 p8
+18 0 1 p8
+18 1 1 p4
+18 79 1 p8
+19 0 80 p8
+20 1 78 p8
+21 1 1 p4
+23 1 8 p8
+23 9 11 bold
+23 20 2 p8
+23 52 2 p4
+23 54 6 p8
+23 72 2 p8

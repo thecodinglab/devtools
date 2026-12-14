@@ -122,6 +122,11 @@ type Options struct {
 	// imgs is the image store of the view a child shown in place belongs
 	// to, which it shares; nil for a view of its own.
 	imgs *imageStore
+	// quitAtEnd makes the view quit as the conversation ends, instead of
+	// staying with its last row: the measurement of the frames
+	// (frames_test.go) ends its view so, as no key reaches a terminal it
+	// does not own and its context would take bubbletea's kill path.
+	quitAtEnd bool
 }
 
 // PickOptions says what the conversation picker of Pick searches, and
@@ -150,16 +155,23 @@ type PickOptions struct {
 type Result struct {
 	// Gone: the terminal went away.
 	Gone bool
-	// Ended: the conversation ended (its host stopped).
+	// Ended: the conversation ended (its host stopped) while the view
+	// showed it; the view stayed until the user quit.
 	Ended bool
+	// Lost: with Ended, the conversation ended for the view without the
+	// host saying so: the connection of a view to a host of its own
+	// broke, and the conversation may go on there.
+	Lost bool
 	// Picked is the conversation chosen in the conversation picker: of
 	// /resume, which ends the view with it, or of Pick. nil when none was
 	// chosen (esc, ctrl+c, the terminal gone).
 	Picked *index.Result
 }
 
-// Run shows the view until the user quits, the conversation ends or the
-// terminal goes away. ctx ends it early.
+// Run shows the view until the user quits or the terminal goes away. A
+// conversation that ends does not end it: the view stays, its transcript
+// on screen and a last row saying how it ended (progress.go), until the
+// user quits. ctx ends it early.
 func Run(ctx context.Context, o Options) (Result, error) {
 	term := newTerminal()
 	look := ui.ThemeOptions{Tokens: o.Tokens, UTF8: utf8Locale(o.Env), Colors: 16}
@@ -177,7 +189,7 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if fm, ok := final.(*Model); ok && fm != nil {
 		m = fm
 	}
-	res := Result{Gone: m.gone || term.isGone(), Ended: m.ended, Picked: m.picked}
+	res := Result{Gone: m.gone || term.isGone(), Ended: m.ended, Lost: m.ended && m.lost, Picked: m.picked}
 	return res, programError(ctx, err, res.Gone)
 }
 

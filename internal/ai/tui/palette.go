@@ -14,15 +14,16 @@ import (
 	"devtools/internal/widget"
 )
 
-// The command palette (section 8): a / typed into the empty composer
-// opens it over the composer. It lists the view's own commands
-// (viewCommands), then the commands the harness reported in its session
-// info, those of a name the view takes left out, and keeps the rows whose
-// name holds what follows the slash, in order (fuzzyRank). The composer
-// keeps the keys that edit, so its text is the palette's filter; up and
-// down (tab and shift+tab too) move, enter takes the highlighted command,
-// and esc closes the palette and keeps the text. A text that is no longer
-// a slash and one word (a space starts the arguments) closes it too.
+// The command palette (section 8): a / typed into the empty composer, or
+// : in normal mode (vim.go), opens it over the composer. It lists the
+// view's own commands (viewCommands), then the commands the harness
+// reported in its session info, those of a name the view takes left out,
+// and keeps the rows whose name holds what follows the slash, in order
+// (fuzzyRank). The composer keeps the keys that edit, so its text is the
+// palette's filter; up and down, ctrl+p and ctrl+n move, tab completes the
+// highlighted command into the text (paletteComplete), enter takes it, and
+// esc closes the palette and keeps the text. A text that is no longer a
+// slash and one word (a space starts the arguments) closes it too.
 //
 // A command that needs an argument (its hint is in angle brackets, as
 // claude writes <model>) is inserted with a space after it, for the
@@ -118,7 +119,9 @@ func foreignText(s string, n int) string {
 }
 
 // fuzzyRank reports whether every rune of q appears in name in order,
-// ignoring case, and ranks the match, lower first: a prefix, then a run
+// ignoring case, and ranks the match, lower first: the name itself as
+// typed (so that a completed name keeps its row highlighted, a name that
+// differs from it in case only after it), a prefix, then a run
 // of q elsewhere by how early it starts, then the scattered ones by how
 // short a stretch of name they span. An empty q matches every name alike.
 func fuzzyRank(name, q string) (int, bool) {
@@ -126,6 +129,9 @@ func fuzzyRank(name, q string) (int, bool) {
 		return 0, true
 	}
 	n, l := []rune(strings.ToLower(name)), []rune(strings.ToLower(q))
+	if name == q {
+		return -1, true
+	}
 	if i := strings.Index(string(n), string(l)); i == 0 {
 		return 0, true
 	} else if i > 0 {
@@ -214,14 +220,20 @@ func (m *Model) paletteKey(act action) tea.Cmd {
 	n := len(m.paletteRowsNow())
 	p.sel = max(min(p.sel, n-1), 0)
 	switch act {
-	case actUp, actBackTab:
+	case actUp:
 		p.move(-1, n)
-	case actDown, actTab:
+	case actDown:
 		p.move(1, n)
+	case actTab:
+		return m.paletteComplete(p.sel)
 	case actSend:
 		return m.paletteChoose(p.sel)
 	case actInterrupt, actQuit:
 		m.pal = nil
+		if m.vim.stash != nil {
+			// A command line of : given up: the draft comes back.
+			m.restoreDraft()
+		}
 	}
 	return nil
 }
@@ -249,24 +261,52 @@ func (p *palette) move(d, n int) {
 	p.sel = (p.sel + d + n) % n
 }
 
+// paletteComplete puts the name of row i in the composer in place of what
+// was typed, as a shell completes a word, and runs nothing. A command that
+// needs an argument gets the space after it too, which closes the palette
+// for the argument to be typed; any other keeps the palette open on its
+// row, its name ranking first (fuzzyRank), for enter to run it or a space
+// to start its arguments; the cursor goes after it. The draft stays the
+// same (composer.Replace). With no row there the text stays as it is.
+func (m *Model) paletteComplete(i int) tea.Cmd {
+	rows := m.paletteRowsNow()
+	if i < 0 || i >= len(rows) {
+		return nil
+	}
+	text := "/" + rows[i].name
+	if rows[i].needsArgs() {
+		text += " "
+	}
+	m.edited()
+	m.comp.Replace(text)
+	return m.composerChanged()
+}
+
 // paletteChoose takes row i: a command that needs an argument is inserted
 // for it, any other runs as if typed. With no row there, the text runs as
-// typed, as enter would without the palette.
+// typed, as enter would without the palette. Either changes or sends the
+// draft, as enter on the composer does: a card that comes now is guarded
+// (card.guard). A command line of : gives the draft it put aside back once
+// its command has run.
 func (m *Model) paletteChoose(i int) tea.Cmd {
 	rows := m.paletteRowsNow()
 	m.pal = nil
 	m.dirty = true
+	m.edited()
 	text := m.comp.Text()
 	if i >= 0 && i < len(rows) {
 		text = "/" + rows[i].name
 		if rows[i].needsArgs() {
-			m.comp.Reset()
-			m.comp.Insert(text + " ")
+			m.comp.Replace(text + " ")
 			return m.composerChanged()
 		}
 	}
 	m.comp.Reset()
-	return m.runText(text, harness.Queue)
+	cmd := m.runText(text, harness.Queue)
+	if m.comp.Empty() {
+		m.restoreDraft()
+	}
+	return cmd
 }
 
 // paletteRowOf returns the index of the row a key of the hit map names.
@@ -289,13 +329,17 @@ func (m *Model) paletteOverlay() widget.Overlay {
 	box := m.composerBox()
 	rows := m.paletteRowsNow()
 	p := m.pal
-	n := min(len(rows), paletteRows, max(box.Y-3, 1))
+	n := min(len(rows), paletteRows, max(box.Y-2, 1))
 	p.fit(len(rows), n)
 	nameW := 0
 	for _, r := range rows[p.top : p.top+n] {
-		nameW = max(nameW, ui.Width(r.label)+1)
+		nameW = max(nameW, ui.Width(r.label)+1+ui.Width(r.args)+min(len(r.args), 1))
 	}
-	nameW = min(nameW, 32)
+	// The usage takes at most half of the row inside the border, after the
+	// highlight bar, and never more than 40 cells; what it does takes the
+	// rest.
+	width := max(min(box.W, paletteMaxWidth), 1)
+	nameW = max(min(nameW, 40, (width-2-2)/2), 1)
 	col := widget.Col()
 	for i := p.top; i < p.top+n; i++ {
 		col.Children = append(col.Children, m.paletteRow(i, rows[i], nameW))
@@ -303,21 +347,20 @@ func (m *Model) paletteOverlay() widget.Overlay {
 	if n == 0 {
 		col.Children = append(col.Children, line(padded(widget.Label(ui.AI("palette-none"), st.muted))))
 	}
-	col.Children = append(col.Children, line(padded(widget.Label(ui.AI("hint-palette"), st.muted))))
 	h := len(col.Children) + 2
 	col.Key = keyPalette
 	col.Border = widget.BorderRounded
-	col.BorderStyle = st.muted
-	col.W = widget.Fixed(max(min(box.W, paletteMaxWidth), 1))
+	col.BorderStyle = st.comment
+	col.W = widget.Fixed(width)
 	col.H = widget.Fixed(h)
 	// PlaceAt hangs the overlay below its anchor's row: one row above
 	// the palette's top puts its bottom right above the box.
 	return widget.Overlay{El: col, Place: widget.PlaceAt, X: box.X, Y: box.Y - h - 1, Modal: true}
 }
 
-// paletteRow is row i of the palette: the highlight bar, the command's
-// name with its slash, then its argument hint and what it does, cut to
-// the row.
+// paletteRow is row i of the palette: the highlight bar, the command as
+// it is typed (its name with its slash, then its argument hint), then what
+// it does, cut to the row.
 func (m *Model) paletteRow(i int, e paletteEntry, nameW int) *widget.Element {
 	st := m.styles
 	on := i == m.pal.sel
@@ -327,18 +370,20 @@ func (m *Model) paletteRow(i int, e paletteEntry, nameW int) *widget.Element {
 	}
 	lead := widget.Label(bar, st.accent)
 	lead.W = widget.Fixed(2)
-	label := widget.Label("/"+e.label, name)
-	label.W = widget.Fixed(nameW + 1)
-	var spans []widget.Span
+	// The command as it is typed: its name, then its arguments.
+	usage := []widget.Span{{Text: "/" + e.label, Style: name}}
 	if e.args != "" {
-		spans = append(spans, widget.Span{Text: e.args + " ", Style: st.accent})
+		usage = append(usage, widget.Span{Text: " " + e.args, Style: st.comment})
 	}
-	spans = append(spans, widget.Span{Text: e.desc, Style: st.muted})
-	desc := widget.Text(spans...)
+	label := widget.Text(usage...)
+	label.Truncate = true
+	label.W = widget.Fixed(nameW + 1)
+	desc := widget.Text(widget.Span{Text: e.desc, Style: st.muted})
 	desc.Truncate = true
 	desc.W = widget.Fill(1)
 	desc.Pad = widget.Insets{Left: 1, Right: 1}
 	row := widget.RowOf(lead, label, desc)
+	st.selectRow(row, on)
 	row.Key = keyPaletteRow + strconv.Itoa(i)
 	return row
 }

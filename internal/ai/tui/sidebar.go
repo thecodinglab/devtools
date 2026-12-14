@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"devtools/internal/screen"
 	"errors"
 	"io"
 	"strconv"
@@ -28,12 +29,19 @@ import (
 // sidebarMinScreen wide, on the right of the transcript, the card and the
 // composer, above the status bar.
 //
-// ctrl+t gives the sidebar the keys: up and down choose, enter opens the
-// child chosen, esc gives the keys back to the composer, and ctrl+t again
-// hides the sidebar and gives them back; ctrl+t on a hidden sidebar shows
+// ctrl+t gives the sidebar the keys: j and k (and up and down) choose, gg
+// and G the first and the last row, enter and l open the child chosen,
+// esc and h give the keys back to the composer, and ctrl+t again hides the
+// sidebar and gives them back; ctrl+t on a hidden sidebar shows
 // it again with the keys. Hidden is the user's choice and stays across
 // polls, resizes and children coming and going, apart from the keys. A
 // click on a row opens that child at once.
+//
+// Above the children the sidebar lists the agents of the conversation, its
+// subagents and workflows (agentview.go), those that run first; ctrl+t
+// shows it for them even while no child is listed, and enter on one opens
+// its view. On a screen too narrow for the sidebar ctrl+t opens the same
+// list as an overlay in the middle of the screen instead.
 //
 // Opening a child attaches to it through Options.Attach, which the CLI
 // makes a remote conversation over the child's endpoint, so that tui
@@ -44,9 +52,13 @@ import (
 // conversation. One attach is pending at a time: a second one, esc and
 // ctrl+t cancel it (esc does nothing else then), and its answer, a
 // conversation included, is dropped and closed when it comes, so a child
-// never takes the view over after the user has backed out. esc, and
-// ctrl+c or ctrl+d with an empty composer, go back to the parent and
-// close the child's connection; the child goes on. A child that ends
+// never takes the view over after the user has backed out. esc in its
+// composer's normal mode, and a quit of the child (ctrl+c or ctrl+d on an
+// empty draft, :q), go back to the parent and close the child's
+// connection; the child goes on. Back in the parent, the keys are where
+// they were when the child was opened (backFromChild): the sidebar or the
+// overlay with the child's row chosen, or the line cursor of the
+// transcript. A child that ends
 // while it is shown says so (its status bar and composer say ended, and
 // a question it asked is gone) and stays shown until esc. An attach that
 // fails is a notice in the parent's view.
@@ -56,7 +68,9 @@ import (
 // Attach, so a grandchild's question is answered from the child's view;
 // esc goes back one level at a time: it closes what the innermost view
 // has open (a dialog, the sidebar's keys, a pending attach, a child of
-// its own) before it leaves that view.
+// its own) and takes its composer out of insert mode before it leaves
+// that view; back in the parent the keys are where they were
+// (focusBack).
 //
 // The nested Model runs on bubbletea's goroutine like the parent's: the
 // commands it returns are wrapped so that their messages come back as
@@ -85,8 +99,8 @@ const attachWait = 10 * time.Second
 // conversations live that an ai-spawn line may allow one conversation
 // (config.MaxAISpawnChildren; 16 by default), so that every child a
 // supported limit lets live is listed and can be chosen. A longer list,
-// which no limit allows, is cut, never held whole, and the hint counts
-// the children cut too.
+// which no limit allows, is cut, never held whole, and the line under the
+// list counts the children cut too.
 const maxChildren = config.MaxAISpawnChildren
 
 // sidebarMinScreen is the narrowest screen that shows the sidebar: below
@@ -139,6 +153,7 @@ type attachedMsg struct {
 	id   string
 	conv conv.Conversation
 	err  error
+	swap bool // an agent's view that replaces the one shown (agentview.go)
 }
 
 // childMsg is a message of the nested Model of the child shown, gen the
@@ -156,6 +171,11 @@ type sidebar struct {
 	hidden  bool
 	sel     int
 	selID   string
+	// wanted: ctrl+t showed the sidebar, which lists the agents too
+	// (agentview.go) and shows by itself only while children are
+	// listed; overlay: the list is the overlay of a narrow screen
+	// instead, which has the keys while it is open.
+	wanted, overlay bool
 }
 
 // childView is the child shown in place of the parent's conversation.
@@ -164,6 +184,63 @@ type childView struct {
 	id   string
 	conv conv.Conversation
 	m    *Model
+	back focusBack
+}
+
+// focusBack is where the keys were when a child or an agent's view was
+// opened, for going back to it: the sidebar, or its overlay, with the row
+// of id chosen; the line cursor of the transcript, which stays where it
+// was while the child is shown; or neither (a click on a card), and then
+// the line cursor goes onto the card of the item card.
+type focusBack struct {
+	side, overlay, lines bool
+	sel, card            string
+}
+
+// focusNow is where the keys are as a child of the item or the
+// conversation id is opened from them.
+func (m *Model) focusNow(id string) focusBack {
+	return focusBack{side: m.side.focused, overlay: m.side.overlay, lines: m.lines.on, sel: m.side.selID, card: id}
+}
+
+// backFromChild goes back from the child shown to this view (leaveChild),
+// and gives the keys back to where they were when it was opened
+// (focusBack), so that the next esc does there what it did before.
+func (m *Model) backFromChild() {
+	cv := m.child
+	m.leaveChild()
+	if cv == nil {
+		return
+	}
+	b := cv.back
+	switch {
+	case b.side && m.sideRows() > 0:
+		// The sidebar, or its overlay when the screen is too narrow for
+		// it now, whichever had the keys before: the screen may have
+		// changed its width meanwhile.
+		if !m.sidebarAvailable() {
+			m.side.overlay = true
+		} else {
+			m.side.hidden, m.side.wanted = false, true
+		}
+		m.side.focused = true
+		m.side.sel = m.sideIndex(b.sel, m.side.sel)
+		m.syncSidebar()
+	case b.lines && m.lines.on:
+		if m.rowIndex(m.lines.key) < 0 {
+			m.leaveLines()
+			m.enterLines()
+		}
+	case m.rowIndex(b.card) >= 0:
+		m.closeSearch()
+		m.lines = lineMode{on: true, key: b.card}
+		m.vim.keys = ""
+		m.selectLines()
+		if i := m.rowIndex(b.card); i >= 0 {
+			m.showLine(i, 0)
+		}
+	}
+	m.dirty = true
 }
 
 // connSet holds the conversations attaches opened that the view has not
@@ -279,12 +356,7 @@ func (m *Model) listedChildren(msg childrenMsg) tea.Cmd {
 		m.children = append([]Child(nil), kids...)
 		m.dirty = true
 	}
-	m.side.sel = 0
-	for i, c := range m.children {
-		if c.ID == m.side.selID {
-			m.side.sel = i
-		}
-	}
+	m.side.sel = m.sideIndex(m.side.selID, 0)
 	m.syncSidebar()
 	return m.pollChildren(childrenEvery)
 }
@@ -306,56 +378,97 @@ func sameChildren(a, b []Child) bool {
 // child is listed, the screen is wide enough, and no child is shown in
 // place.
 func (m *Model) sidebarAvailable() bool {
-	return len(m.children) > 0 && m.w >= sidebarMinScreen && m.child == nil
+	return m.sideRows() > 0 && m.w >= sidebarMinScreen && m.child == nil
 }
 
 // sidebarShown reports whether the frame has the sidebar: it can, and the
 // user has not hidden it.
 func (m *Model) sidebarShown() bool {
-	return m.sidebarAvailable() && !m.side.hidden
+	return m.sidebarAvailable() && !m.side.hidden && (len(m.children) > 0 || m.side.wanted)
 }
 
 // syncSidebar keeps the sidebar's choice within its rows, and takes the
-// keys from a sidebar that is not shown.
+// keys from a sidebar that is not shown. The overlay of a narrow screen
+// that has grown wide enough for the sidebar moves into it, with its
+// choice and the keys: the reading column beside the sidebar is no
+// longer the middle of the screen the overlay is set in.
 func (m *Model) syncSidebar() {
-	if !m.sidebarShown() {
+	if m.side.overlay && (m.sideRows() == 0 || m.child != nil) {
+		m.side.overlay, m.dirty = false, true
+	}
+	if m.side.overlay && m.sidebarAvailable() {
+		m.side.overlay, m.side.hidden, m.side.wanted, m.dirty = false, false, true, true
+	}
+	if !m.sidebarShown() && !m.side.overlay {
 		if m.side.focused {
 			m.side.focused, m.dirty = false, true
 		}
 		return
 	}
-	m.side.sel = min(max(m.side.sel, 0), len(m.children)-1)
-	m.side.selID = m.children[m.side.sel].ID
+	m.side.sel = min(max(m.side.sel, 0), m.sideRows()-1)
+	m.side.selID = m.sideRowID(m.side.sel)
 }
 
-// mainWidth is the width of the conversation beside the sidebar: the
-// screen less the sidebar when it is shown.
-func (m *Model) mainWidth() int {
+// areaWidth is the width of the area of the conversation beside the
+// sidebar: the screen less the sidebar when it is shown.
+func (m *Model) areaWidth() int {
 	if m.sidebarShown() {
 		return max(m.w-sidebarWidth(m.w), 1)
 	}
 	return m.w
 }
 
-// sidebarKey handles a key while the sidebar has the keys: up and down
-// (tab and shift+tab too) choose, enter opens the child chosen, esc gives
-// the keys back, and ctrl+t hides the sidebar and gives them back; both
-// cancel an attach still pending. ctrl+c and ctrl+d are the view's, and
-// handled reports false for them; every other key does nothing.
-func (m *Model) sidebarKey(act action) (cmd tea.Cmd, handled bool) {
+// mainWidth is the width of the reading column: the transcript, the card
+// of a request, the queue and the composer, the whole area beside the
+// sidebar.
+func (m *Model) mainWidth() int { return m.areaWidth() }
+
+// sidebarKey handles a key while the sidebar has the keys: j and k, up
+// and down (tab and shift+tab too) choose, gg and G the first and the
+// last row, enter and l open the child chosen, esc and h give the keys
+// back, and ctrl+t hides the sidebar and gives them back; both cancel an
+// attach still pending. ctrl+c and ctrl+d are the view's, and handled
+// reports false for them; every other key does nothing.
+func (m *Model) sidebarKey(act action, msg tea.KeyPressMsg) (cmd tea.Cmd, handled bool) {
+	if act == actNone {
+		keys := m.vim.keys + typed(msg)
+		m.vim.keys = ""
+		switch keys {
+		case "g":
+			m.vim.keys = keys
+			return nil, true
+		case "gg", "G":
+			m.side.sel = 0
+			if keys == "G" {
+				m.side.sel = m.sideRows() - 1
+			}
+			m.syncSidebar()
+			m.dirty = true
+			return nil, true
+		case "h":
+			act = actInterrupt
+		case "l":
+			act = actSend
+		default:
+			act = pickAct(act, msg)
+		}
+	}
 	switch act {
 	case actInterrupt:
 		m.cancelAttach()
-		m.side.focused = false
+		m.side.focused, m.side.overlay = false, false
 	case actChildren:
 		m.cancelAttach()
-		m.side.focused, m.side.hidden = false, true
+		if !m.side.overlay {
+			m.side.hidden, m.side.wanted = true, false
+		}
+		m.side.focused, m.side.overlay = false, false
 	case actUp, actBackTab:
 		m.side.sel = max(m.side.sel-1, 0)
 	case actDown, actTab:
-		m.side.sel = min(m.side.sel+1, len(m.children)-1)
+		m.side.sel = min(m.side.sel+1, m.sideRows()-1)
 	case actSend:
-		return m.openChild(m.side.sel), true
+		return m.openSideRow(m.side.sel), true
 	case actQuit, actEOF:
 		return nil, false
 	default:
@@ -376,7 +489,7 @@ func (m *Model) openChild(i int) tea.Cmd {
 	if i < 0 || i >= len(m.children) || m.child != nil {
 		return nil
 	}
-	m.side.sel = i
+	m.side.sel = len(m.agents) + i
 	m.syncSidebar()
 	m.dirty = true
 	if f == nil {
@@ -425,7 +538,7 @@ func (m *Model) cancelAttach() {
 // child shown already, the view ending), whose conversation is closed
 // then; a failure is a notice.
 func (m *Model) attached(msg attachedMsg) tea.Cmd {
-	if msg.seq != m.attachSeq || m.attachCancel == nil || m.child != nil || m.quitting {
+	if msg.seq != m.attachSeq || m.attachCancel == nil || (m.child != nil) != msg.swap || m.quitting {
 		if msg.conv != nil {
 			m.conns.drop(msg.conv)
 		}
@@ -436,6 +549,9 @@ func (m *Model) attached(msg attachedMsg) tea.Cmd {
 	if msg.err != nil {
 		m.toast(ui.AI("not-attached", msg.err.Error()), toastError)
 		return nil
+	}
+	if a, ok := msg.conv.(*agentConv); ok {
+		return m.showAgent(msg.id, a)
 	}
 	return m.showChild(msg.id, msg.conv)
 }
@@ -460,28 +576,35 @@ func (m *Model) showChild(id string, c conv.Conversation) tea.Cmd {
 	if m.mode2027 {
 		cm.mode2027, cm.p.Mode2027, cm.styles.mode2027 = true, true, true
 	}
+	m.handDown(cm, id)
 	poll := cm.pollChildren(0)
 	if m.pace == nil {
 		cm.pace, cm.ticking, poll = nil, true, nil
 	}
 	cm.w, cm.h = m.w, m.h
 	m.childGen++
-	m.child = &childView{gen: m.childGen, id: id, conv: c, m: cm}
-	m.side.focused = false
+	m.child = &childView{gen: m.childGen, id: id, conv: c, m: cm, back: m.focusNow("")}
+	m.side.focused, m.side.overlay = false, false
 	m.dirty = true
 	return m.wrapChild(m.childGen, tea.Batch(cm.waitEvents(), cm.ensureTick(), poll))
 }
 
 // leaveChild goes back to the parent's conversation: the child's Model
-// ends and its connection is closed.
+// ends and its connection is closed, an agent's view its own reads (never
+// the conversation it reads from). An agent's view on its way to replace
+// it (a sibling) is cancelled. An agent's view that read the end of an
+// agent whose card here still runs has this view's transcript read once
+// more (settleCard).
 func (m *Model) leaveChild() {
 	if m.child == nil {
 		return
 	}
+	m.cancelAttach()
 	cv := m.child
 	m.child = nil
 	cv.m.Close()
 	m.conns.drop(cv.conv)
+	m.settleCard(cv)
 	m.syncSidebar()
 	m.dirty = true
 }
@@ -505,7 +628,7 @@ func (m *Model) childMessage(msg childMsg) tea.Cmd {
 	}
 	switch c := msg.msg.(type) {
 	case tea.QuitMsg:
-		m.leaveChild()
+		m.backFromChild()
 		return nil
 	case clipMsg:
 		return m.setClipboard(string(c))
@@ -551,20 +674,36 @@ func (m *Model) wrapChild(gen uint64, cmd tea.Cmd) tea.Cmd {
 	}
 }
 
-// childKey handles a key while a child is shown: esc, and ctrl+c or
-// ctrl+d with an empty composer, go back to the parent unless the child
-// has something open that takes them first (holdsEsc), so that each esc
-// goes back one level; every other key is the child's.
+// childKey handles a key while a child is shown: esc goes back to the
+// parent unless the child has something open that takes it first
+// (holdsEsc), so that each esc goes back one level; in an agent's view h
+// does too, and ctrl+c and ctrl+d, which stop nothing there. Every other
+// key is the child's, whose quit goes back as well (childMessage).
 func (m *Model) childKey(msg tea.KeyPressMsg) tea.Cmd {
 	c := m.child.m
 	if !c.holdsEsc() {
-		switch bindings[msg.String()] {
+		act := bindings[msg.String()]
+		if c.ro != nil && act == actNone && typed(msg) == "h" {
+			act = actInterrupt
+		}
+		switch act {
 		case actInterrupt:
-			m.leaveChild()
+			m.backFromChild()
 			return nil
-		case actQuit, actEOF:
-			if c.comp.Empty() {
-				m.leaveChild()
+		case actLeft, actRight:
+			if k := msg.String(); c.ro != nil && (k == "left" || k == "right") {
+				// An agent's view: its sibling before or after it, in
+				// its place. ctrl+b and ctrl+f, which move left and right
+				// in a field, page its transcript.
+				dir := 1
+				if k == "left" {
+					dir = -1
+				}
+				return m.sibling(dir)
+			}
+		case actQuit:
+			if c.ro != nil {
+				m.backFromChild()
 				return nil
 			}
 		}
@@ -573,41 +712,51 @@ func (m *Model) childKey(msg tea.KeyPressMsg) tea.Cmd {
 }
 
 // holdsEsc reports whether the view has something open that esc closes
-// before it goes back a level: a picker, a dialog, the palette or a
-// completion of the composer (while they have the keys), the search bar, the line cursor of the
-// transcript, its sidebar's keys, an attach pending, or a child of its
-// own shown.
+// before it goes back a level: the list of every key, a picker, a dialog,
+// the palette or a completion of the composer (while they have the keys),
+// the search bar, its sidebar's keys, an attach pending, a child of its
+// own shown, or keys of a command typed so far; and in a view with a
+// composer, the line cursor of the transcript, or the composer in insert
+// mode while it has the keys, whose esc goes to normal mode, or the field of
+// an answer of one's own on a card, whose esc goes to its choices. In an
+// agent's view the line cursor is where the keys always are, and holds
+// esc only while it extends a selection.
 func (m *Model) holdsEsc() bool {
-	return m.resume != nil || m.picker != nil || m.models != nil || m.ask != nil || m.menuOpen() && m.card == nil && !m.ended ||
-		m.find != nil || m.lines.on || m.child != nil || m.side.focused || m.attachCancel != nil
+	if m.help != nil || m.resume != nil || m.picker != nil || m.models != nil || m.ask != nil || m.menuOpen() && m.card == nil && !m.ended ||
+		m.find != nil || m.child != nil || m.side.focused || m.attachCancel != nil || m.vim.keys != "" {
+		return true
+	}
+	if m.ro != nil {
+		return m.lines.extend
+	}
+	return m.lines.on || !m.vim.normal && m.card == nil && !m.ended || m.card != nil && m.card.onField() && !m.ended
 }
 
 // sidebarElement builds the sidebar w wide and h high: a row of two lines
 // for each child that fits (the title, then the status and the harness),
 // the chosen one marked while the sidebar has the keys, a line that counts
-// the children it has no room for, and the hints. The rows that fit are
+// the children it has no room for. The rows that fit are
 // counted with that line taken off when the list does not fit whole, so a
 // row is always drawn with both its lines.
 func (m *Model) sidebarElement(w, h int) *widget.Element {
 	st := m.styles
 	col := widget.Col()
-	col.Key = keySidebar
-	col.Border = widget.BorderRounded
-	col.BorderStyle = st.muted
-	col.TitleStyle = st.strong
-	if m.side.focused {
-		col.BorderStyle = st.accent
-	}
-	col.Title = ui.AI("children-title")
-	col.Pad = widget.PadXY(1, 0)
-	col.W = widget.Fixed(w)
+	title := st.strong
+	title.Attrs |= screen.Bold
+	// the title and a blank line take the two lines a border took
+	col.Children = append(col.Children, widget.Label(ui.AI("children-title"), title), &widget.Element{H: widget.Fixed(1)})
+	col.Pad = widget.Insets{Left: 1, Right: 1}
+	col.W = widget.Fill(1)
 	col.H = widget.Fill(1)
-	hints := []string{ui.AI("hint-children")}
-	if m.side.focused {
-		hints = []string{ui.AI("hint-children-focused"), ui.AI("hint-children-hide")}
+	if len(m.agents) > 0 {
+		// The agents of the conversation and its children, each under a
+		// heading of its own (agentview.go).
+		rows, _ := m.sideList(h, st)
+		col.Children = append(rows, &widget.Element{H: widget.Fill(1)})
+		return m.sidebarEdge(w, col)
 	}
-	lines := h - 2 - len(hints) // inside the border, less the hints
-	fit := max(lines/2, 1)      // two lines a row
+	lines := h - 2         // under the title
+	fit := max(lines/2, 1) // two lines a row
 	listed := max(m.childrenListed, len(m.children))
 	if listed > fit {
 		fit = max((lines-1)/2, 1) // and the line of the children left out
@@ -618,24 +767,44 @@ func (m *Model) sidebarElement(w, h int) *widget.Element {
 	}
 	last := min(first+fit, len(m.children))
 	for i := first; i < last; i++ {
-		col.Children = append(col.Children, m.childRow(i, st))
+		col.Children = append(col.Children, m.childRow(i, m.side.focused && i == m.side.sel, st))
 	}
 	if more := listed - (last - first); more > 0 {
-		col.Children = append(col.Children, widget.Label(ui.AI("children-more", strconv.Itoa(more)), st.muted))
+		col.Children = append(col.Children, widget.Label(ui.AI("children-more", strconv.Itoa(more)), st.comment))
 	}
 	col.Children = append(col.Children, &widget.Element{H: widget.Fill(1)})
-	for _, hint := range hints {
-		col.Children = append(col.Children, widget.Label(hint, st.muted))
-	}
-	return col
+	return m.sidebarEdge(w, col)
 }
 
-// childRow is the row of child i: the mark of the chosen one and the
-// title, then the status's glyph and word and the harness, each line cut
-// to the sidebar.
-func (m *Model) childRow(i int, st *styles) *widget.Element {
+// sidebarEdge is the sidebar w wide: col, the line down its left edge
+// before it.
+func (m *Model) sidebarEdge(w int, col *widget.Element) *widget.Element {
+	st := m.styles
+	// A line down its left edge sets the sidebar off the conversation, in
+	// the accent while the sidebar has the keys.
+	edge := st.comment
+	if m.side.focused {
+		edge = st.accent
+	}
+	glyph := st.theme.Glyph(ui.GlyphDividerV)
+	divider := &widget.Element{W: widget.Fixed(1), Draw: func(c *screen.Canvas) {
+		_, hh := c.Size()
+		for y := range hh {
+			c.Set(0, y, screen.Cell{S: glyph, W: 1, Style: edge})
+		}
+	}}
+	out := widget.RowOf(divider, col)
+	out.Key = keySidebar
+	out.W = widget.Fixed(w)
+	out.H = widget.Fill(1)
+	return out
+}
+
+// childRow is the row of child i: the mark of the chosen one, the
+// status's glyph and the title, then the status's word and the harness,
+// each line cut to the sidebar; the chosen one on the raised ground.
+func (m *Model) childRow(i int, on bool, st *styles) *widget.Element {
 	c := m.children[i]
-	on := m.side.focused && i == m.side.sel
 	bar, title := " ", st.ink
 	if on {
 		bar, title = st.theme.Glyph(ui.GlyphSelected), st.strong
@@ -645,18 +814,23 @@ func (m *Model) childRow(i int, st *styles) *widget.Element {
 		name = ui.AI("untitled")
 	}
 	lead := widget.Label(bar, st.accent)
-	lead.W = widget.Fixed(2)
+	lead.W = widget.Fixed(1)
+	glyph, word, style := statusLook(c.Status, st)
+	// The status's glyph leads the title, as a state leads a card of
+	// the transcript: which child wants the reader shows down the column.
+	mark := widget.Label(glyph, style)
+	mark.W = widget.Fixed(2)
 	t := widget.Label(name, title)
 	t.W = widget.Fill(1)
-	glyph, word, style := statusLook(c.Status, st)
-	sep := " " + st.theme.Glyph(ui.GlyphPad) + " "
+	t.Truncate = true
 	status := &widget.Element{Spans: []widget.Span{
-		{Text: glyph + " " + word, Style: style},
-		{Text: sep + ui.AI("harness", string(c.Harness)), Style: st.muted},
+		{Text: word, Style: style},
+		{Text: "  " + ui.AI("harness", string(c.Harness)), Style: st.comment},
 	}, Truncate: true, W: widget.Fill(1)}
 	pad := widget.Label(" ", st.muted)
-	pad.W = widget.Fixed(2)
-	row := widget.Col(widget.RowOf(lead, t), widget.RowOf(pad, status))
+	pad.W = widget.Fixed(3)
+	row := widget.Col(widget.RowOf(lead, mark, t), widget.RowOf(pad, status))
+	st.selectRow(row, on)
 	row.Key = keySideRow + strconv.Itoa(i)
 	return row
 }
@@ -693,9 +867,10 @@ func sideRowOf(key string) (int, bool) {
 }
 
 // headerElement is the line over a child shown in place: the child's
-// title, the parent's, and how to go back. The child's title and the
-// parent's each have a budget of their own (headerBudgets), so a long
-// title of one never pushes the other off the line.
+// title, the parent's, and, while a view above waits for an answer, that
+// it does. The child's title and the parent's each have a budget of their
+// own (headerBudgets), so a long title of one never pushes the other off
+// the line.
 func (m *Model) headerElement() *widget.Element {
 	st := m.styles
 	name := m.st.Title
@@ -706,18 +881,24 @@ func (m *Model) headerElement() *widget.Element {
 	if strings.TrimSpace(parent) == "" {
 		parent = ui.AI("untitled")
 	}
-	sep := " " + st.theme.Glyph(ui.GlyphPad) + " "
-	hint := ui.AI("hint-child")
+	sep := "  "
+	waits := ""
+	if m.waiting {
+		// The card of a view above waits for an answer, off screen.
+		waits = ui.AI("needs-you")
+	}
 	title, of := ui.AI("child-title", name), sep+ui.AI("child-of", parent)
-	tw, pw := headerBudgets(ui.Width(title), ui.Width(of), m.w-2-2-ui.Width(hint))
+	tw, pw := headerBudgets(ui.Width(title), ui.Width(of), m.w-2-2-ui.Width(waits))
 	left := widget.Label(title, st.strong)
 	left.W = widget.Fixed(tw)
 	mid := widget.Label(of, st.muted)
 	mid.W = widget.Fixed(pw)
 	fill := &widget.Element{W: widget.Fill(1)}
-	right := widget.Label(hint, st.muted)
 	gap := &widget.Element{W: widget.Fixed(2)}
-	row := widget.RowOf(left, mid, fill, gap, right)
+	row := widget.RowOf(left, mid, fill, gap)
+	if waits != "" {
+		row.Children = append(row.Children, widget.Label(waits, st.warning))
+	}
 	row.Key = keyChildHeader
 	row.H = widget.Fixed(1)
 	row.Pad = widget.PadXY(1, 0)

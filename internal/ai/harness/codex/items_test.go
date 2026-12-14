@@ -45,8 +45,25 @@ func TestEveryItemTypeMapsOneToOne(t *testing.T) {
 			harness.Item{Type: harness.ItemMCP, State: harness.ItemFailed, Server: "devtools", Tool: "sleep", Input: `{"seconds":30}`, Err: "timed out awaiting tools/call after 20s", Duration: 20 * time.Second}},
 		{"a dynamic tool", `{"type":"dynamicToolCall","id":"d1","tool":"lookup","arguments":{"q":1},"status":"completed","contentItems":[{"type":"inputText","text":"found"}],"success":true,"durationMs":null}`, true,
 			harness.Item{Type: harness.ItemTool, State: harness.ItemDone, Tool: "lookup", Input: `{"q":1}`, Result: "found"}},
-		{"a subagent", `{"type":"collabAgentToolCall","id":"s1","tool":"spawnAgent","status":"inProgress","prompt":"look around","senderThreadId":"t","receiverThreadIds":[],"agentsStates":{}}`, false,
-			harness.Item{Type: harness.ItemSubagent, State: harness.ItemRunning, Agent: "spawnAgent", Text: "look around"}},
+		{"a spawn before its child", `{"type":"collabAgentToolCall","id":"s1","tool":"spawnAgent","status":"inProgress","prompt":"look around","senderThreadId":"t","receiverThreadIds":[],"model":null,"reasoningEffort":null,"agentsStates":{}}`, false,
+			harness.Item{Type: harness.ItemSubagent, State: harness.ItemRunning, Tool: "spawnAgent", Text: "look around", Run: harness.AgentRun{Kind: harness.AgentThread}}},
+		{"a spawn with its child", `{"type":"collabAgentToolCall","id":"s1","tool":"spawnAgent","status":"completed","prompt":"look around","senderThreadId":"t","receiverThreadIds":["` + childOne + `"],"model":"gpt-6-luna","reasoningEffort":"low",` +
+			`"agentsStates":{"` + childOne + `":{"status":"pendingInit","message":null}}}`, true,
+			harness.Item{Type: harness.ItemSubagent, State: harness.ItemDone, Tool: "spawnAgent", Text: "look around", Run: harness.AgentRun{Kind: harness.AgentThread, ID: childOne, Model: "gpt-6-luna"}}},
+		{"a wait whose agent completed", `{"type":"collabAgentToolCall","id":"s2","tool":"wait","status":"completed","prompt":null,"senderThreadId":"t","receiverThreadIds":["` + childOne + `","` + childTwo + `"],"model":null,"reasoningEffort":null,` +
+			`"agentsStates":{"` + childOne + `":{"status":"completed","message":"Found three callers."},"` + childTwo + `":{"status":"errored","message":"not this one"}}}`, true,
+			harness.Item{Type: harness.ItemSubagent, State: harness.ItemDone, Tool: "wait", Result: "Found three callers.", Run: harness.AgentRun{Kind: harness.AgentThread, ID: childOne}}},
+		{"a wait whose agent errored", `{"type":"collabAgentToolCall","id":"s3","tool":"wait","status":"completed","prompt":null,"senderThreadId":"t","receiverThreadIds":["` + childTwo + `"],"model":null,"reasoningEffort":null,` +
+			`"agentsStates":{"` + childTwo + `":{"status":"errored","message":"the sandbox refused it"}}}`, true,
+			harness.Item{Type: harness.ItemSubagent, State: harness.ItemDone, Tool: "wait", Err: "the sandbox refused it", Run: harness.AgentRun{Kind: harness.AgentThread, ID: childTwo}}},
+		{"a message to a running agent", `{"type":"collabAgentToolCall","id":"s4","tool":"sendInput","status":"inProgress","prompt":"also check the tests","senderThreadId":"t","receiverThreadIds":["` + childOne + `"],"model":null,"reasoningEffort":null,` +
+			`"agentsStates":{"` + childOne + `":{"status":"running","message":"Reading lex.go"}}}`, false,
+			harness.Item{Type: harness.ItemSubagent, State: harness.ItemRunning, Tool: "sendInput", Text: "also check the tests", Run: harness.AgentRun{Kind: harness.AgentThread, ID: childOne}}},
+		{"a close that names its agent only in its states", `{"type":"collabAgentToolCall","id":"s5","tool":"closeAgent","status":"completed","prompt":null,"senderThreadId":"t","receiverThreadIds":[],"model":null,"reasoningEffort":null,` +
+			`"agentsStates":{"` + childTwo + `":{"status":"shutdown","message":null}}}`, true,
+			harness.Item{Type: harness.ItemSubagent, State: harness.ItemDone, Tool: "closeAgent", Run: harness.AgentRun{Kind: harness.AgentThread, ID: childTwo}}},
+		{"an agent's activity", `{"type":"subAgentActivity","id":"a1","kind":"completed","agentThreadId":"` + childOne + `","agentPath":"/root/scout","model":null,"reasoningEffort":null}`, true,
+			harness.Item{Type: harness.ItemTool, State: harness.ItemDone, Tool: "subAgentActivity"}},
 		{"a web search", `{"type":"webSearch","id":"w1","query":"codex app-server"}`, true,
 			harness.Item{Type: harness.ItemWebSearch, State: harness.ItemDone, Query: "codex app-server"}},
 		{"a plan", `{"type":"plan","id":"pl1","text":"1. read\n2. write"}`, false,

@@ -484,13 +484,36 @@ func (m *Model) pasted(msg clipboardMsg) tea.Cmd {
 		m.toast(ui.AI("clipboard-failed", msg.err.Error()), toastError)
 		return nil
 	}
-	if m.ended || m.card != nil {
+	if m.ended || m.card != nil || m.lines.on || m.side.focused {
+		// The keys went elsewhere meanwhile: nothing is edited.
 		return nil
 	}
-	if len(msg.paths) > 0 {
-		return m.addChips(msg.paths)
+	// What the clipboard gave changes the draft as typing does: a card
+	// that comes now is guarded (card.guard).
+	m.edited()
+	return m.pasteEdit(func() tea.Cmd {
+		if len(msg.paths) > 0 {
+			return m.addChips(msg.paths)
+		}
+		m.comp.Insert(msg.text)
+		m.dirty = true
+		return m.composerChanged()
+	})
+}
+
+// pasteEdit makes the change to the draft of a paste, or of what the
+// clipboard gave, with edit: in normal mode it is one change for u to
+// undo, and the cursor stays on a character; in insert mode it is part of
+// what is typed there.
+func (m *Model) pasteEdit(edit func() tea.Cmd) tea.Cmd {
+	if !m.vim.normal {
+		return edit()
 	}
-	m.comp.Insert(msg.text)
-	m.dirty = true
-	return m.composerChanged()
+	before := m.comp.snap()
+	cmd := edit()
+	if m.comp.s != before.s {
+		m.vim.pushUndo(before)
+		m.comp.settle()
+	}
+	return cmd
 }

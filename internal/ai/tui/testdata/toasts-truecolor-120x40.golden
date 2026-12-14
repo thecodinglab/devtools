@@ -1,10 +1,10 @@
 size 120x40 cursor 0,0 hidden
                                                             ╭──────────────────────────────────────────────────────────╮|
  › Fix the failing test.                                    │ ✗ The turn failed: the API refused the request           │|
-                                                            │ … Claude Code retries a failed request (attempt 3 of     │|
+ │                                                          │ … Claude Code retries a failed request (attempt 3 of     │|
  ● Reading the test first.                                  │   10): overloaded                                        │|
                                                             │ ▸ Switching to Codex…                                    │|
-                                                            ╰──────────────────────────────────────────────────────────╯|
+ ✗ The turn failed: the API refused the request             ╰──────────────────────────────────────────────────────────╯|
 |
 |
 |
@@ -35,41 +35,45 @@ size 120x40 cursor 0,0 hidden
 |
 |
 |
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.                                                    │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Claude Code · claude-opus-5-5 · high effort ──────── 21% context · 12.3k tokens · $0.42 · devtools/feature-ai|
+|
+ › Write a message|
+|
+ insert  ○ idle  Claude Code  claude-opus-5-5  high effort                    ━━────── 21% context  12.3k tokens  $0.42|
 styles
-0 1 59 on #30323a
-0 60 60 #a6a8b0
-1 1 1 #a6a8b0 on #30323a
+0 60 60 p8
+1 1 1 p4 on #30323a
 1 2 58 on #30323a
-1 60 1 #a6a8b0
+1 60 1 p8
 1 62 1 p1
 1 64 44 p1
-1 119 1 #a6a8b0
-2 60 1 #a6a8b0
+1 119 1 p8
+2 1 1 p8
+2 60 1 p8
 2 62 1 #ec8a3f
 2 64 50 #ec8a3f
-2 119 1 #a6a8b0
+2 119 1 p8
 3 1 1 p4
-3 60 1 #a6a8b0
+3 60 1 p8
 3 64 15 #ec8a3f
-3 119 1 #a6a8b0
-4 60 1 #a6a8b0
+3 119 1 p8
+4 60 1 p8
 4 62 1 p4
-4 119 1 #a6a8b0
-5 60 60 #a6a8b0
-36 0 120 #a6a8b0
-37 0 1 #a6a8b0
-37 2 1 p4
-37 4 63 #a6a8b0
-37 119 1 #a6a8b0
-38 0 120 #a6a8b0
-39 1 9 #a6a8b0
-39 10 11 bold #e6e7eb
-39 21 3 #a6a8b0
-39 39 14 #a6a8b0
-39 54 2 p4
-39 56 44 #a6a8b0
-39 100 19 p8
+4 119 1 p8
+5 1 1 p1
+5 3 44 p1
+5 60 60 p8
+37 1 1 p4 on #30323a
+37 2 1 on #30323a
+37 3 15 p8 on #30323a
+37 18 101 on #30323a
+39 1 6 #a6a8b0
+39 7 10 p8
+39 17 11 bold #e6e7eb
+39 28 2 p8
+39 30 15 #a6a8b0
+39 45 13 p8
+39 78 2 p4
+39 80 6 p8
+39 86 12 #a6a8b0
+39 98 16 p8
+39 114 5 #a6a8b0

@@ -74,6 +74,7 @@ func (s *Session) startTurn(id, ref string) *turn {
 		id: id, ref: ref, msgs: map[string]*message{}, blocks: map[int]string{},
 		streamed: map[string][]byte{},
 	}
+	s.selfTurn = false
 	s.emit(harness.Event{Turn: &harness.Turn{ID: id, Ref: harness.TurnRef(ref), Phase: harness.TurnStarted}})
 	return s.cur
 }
@@ -81,11 +82,13 @@ func (s *Session) startTurn(id, ref string) *turn {
 // running returns the running turn. Content that arrives while none runs
 // belongs to the message claude runs next: the first pending one when its
 // command_lifecycle "started" did not come first. Content with no message
-// pending, which no recording shows, gets a turn of its own without a
-// ref, so that no item is left outside a turn. mu is held.
+// pending gets a turn of its own without a ref, so that no item is left
+// outside a turn: so does the content after a background agent's end
+// (selfTurn), which claude takes in with a turn it starts by itself
+// before any message of the driver's. mu is held.
 func (s *Session) running() *turn {
 	if s.cur == nil {
-		if len(s.pending) > 0 {
+		if len(s.pending) > 0 && !s.selfTurn {
 			return s.promote(0)
 		}
 		return s.startTurn(s.ids(), "")
@@ -164,9 +167,10 @@ func (s *Session) delta(t *turn, id string, field harness.DeltaField, text strin
 }
 
 // handle handles one line of stdout. Frames the driver does not know, or
-// knows and leaves alone (system/status, hooks, tasks, thinking_tokens),
-// are counted and, under DEVTOOLS_AI_DEBUG, kept; a line that is not the
-// JSON it should be is shown as a notice. Neither ends the session.
+// knows and leaves alone (system/status, hooks, thinking_tokens, a
+// subagent's own messages), are counted and, under DEVTOOLS_AI_DEBUG,
+// kept; a line that is not the JSON it should be is shown as a notice.
+// Neither ends the session.
 func (s *Session) handle(line []byte) {
 	if len(line) == 0 {
 		return
@@ -176,9 +180,12 @@ func (s *Session) handle(line []byte) {
 		s.badFrame(line, err)
 		return
 	}
-	// The frames of a subagent (Task) carry the tool_use id of the Task
-	// call; subagent items come with a later phase, so they are counted
-	// and left alone. tool_progress uses the field for its own purpose.
+	// The frames of a subagent carry the tool_use id of its Agent call.
+	// The call's item shows the agent from its result and the task frames
+	// (agents.go), and a view reads the agent's messages from claude's
+	// files (AgentTranscript), so these are counted and left alone: they
+	// never start, join or end a turn. tool_progress uses the field for
+	// its own purpose.
 	if h.ParentToolUseID != nil && *h.ParentToolUseID != "" && h.Type != "tool_progress" {
 		s.frames.Known(h.kind() + " (subagent)")
 		return
@@ -246,6 +253,15 @@ func (s *Session) dispatch(h head, line []byte) (bool, error) {
 				return true, err
 			}
 			s.onCommandsChanged(f)
+		case "task_started", "task_progress", "task_updated", "task_notification":
+			var f taskFrame
+			if err := decode(&f); err != nil {
+				return true, err
+			}
+			s.onTask(h.Subtype, f)
+		case "background_tasks_changed":
+			// The list of the tasks that run, which the task frames
+			// tell one by one already.
 		default:
 			return false, nil
 		}
@@ -539,6 +555,9 @@ func (s *Session) startTool(t *turn, b contentBlock) {
 	if _, ok := t.items.Get(b.ID); ok || b.ID == "" {
 		return
 	}
+	if _, ok := s.agents[b.ID]; ok {
+		return // an agent launched in the background, out of its turn
+	}
 	it := toolItem(t.id, b)
 	t.items.Put(it)
 	s.emitItem(it)
@@ -689,6 +708,10 @@ func (s *Session) onUser(f userFrame) {
 		}
 		it, ok := t.items.Get(r.ToolUseID)
 		if !ok {
+			continue
+		}
+		if it.Type == harness.ItemSubagent {
+			s.endAgentCall(t, it, r, structured)
 			continue
 		}
 		it = finishTool(it, r, structured, t.interrupting)
@@ -962,12 +985,23 @@ func (s *Session) onLifecycle(f lifecycleFrame) {
 // driver took the turn for: the turn then ends without its ref, and the
 // message's own turn comes later. A result without user_message_uuids
 // (null) covers every pending message, which only the older recordings
-// without uuids need. A result while no turn runs ends the turn of the
-// first message it lists.
+// without uuids need, but for the result of a turn claude started by
+// itself (selfStarted), which covers none: its null says that no message
+// of the driver's ran in it, and a message the driver had written stays
+// pending for the turn claude runs it in. A result while no turn runs ends
+// the turn of the first message it lists.
 func (s *Session) onResult(r resultFrame) {
 	usage := s.usage(r)
 	listed := func(ref string) bool {
-		return r.UserMessageUUIDs == nil || slices.Contains(r.UserMessageUUIDs, ref)
+		if r.UserMessageUUIDs == nil {
+			return !r.selfStarted()
+		}
+		return slices.Contains(r.UserMessageUUIDs, ref)
+	}
+	if r.selfStarted() {
+		// The turn claude started for a background agent's end has run,
+		// whichever turn its content joined.
+		s.selfTurn = false
 	}
 	t := s.cur
 	if t == nil {
@@ -995,6 +1029,7 @@ func (s *Session) onResult(r resultFrame) {
 	for _, it := range t.items.EndTurn() {
 		s.emitItem(it)
 	}
+	s.forgetTasks() // of the items the turn's end forgot
 	ref := t.ref
 	if ref != "" && !listed(ref) {
 		ref = ""

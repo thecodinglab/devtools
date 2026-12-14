@@ -1,0 +1,66 @@
+size 120x40 cursor 0,0 hidden
+|
+ › Run the tests of the parser.|
+ ▸ ● Run go test ./parser/...|
+ │|
+ ● Running them now.|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+ › Queue a message for after this turn|
+|
+ ● working 2m 14s  Run go test ./parser/...  Claude Code  claude-opus-5-5     ━━────── 21% context  12.3k tokens  $0.42|
+styles
+1 1 1 p4 on #30323a
+1 2 117 on #30323a
+2 1 1 p8
+2 3 2 p4
+2 5 24 p8
+3 1 1 p8
+4 1 1 p4
+37 1 1 p4 on #30323a
+37 2 1 on #30323a
+37 3 35 p8 on #30323a
+37 38 81 on #30323a
+39 1 9 p4
+39 10 7 #a6a8b0
+39 17 2 p8
+39 19 24 #a6a8b0
+39 43 2 p8
+39 45 11 bold #e6e7eb
+39 56 2 p8
+39 58 15 #a6a8b0
+39 78 2 p4
+39 80 6 p8
+39 86 12 #a6a8b0
+39 98 16 p8
+39 114 5 #a6a8b0

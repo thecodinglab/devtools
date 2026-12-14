@@ -8,6 +8,9 @@
     "itemId": {
       "type": "string"
     },
+    "threadId": {
+      "type": "string"
+    },
     "turnId": {
       "type": "string"
     }

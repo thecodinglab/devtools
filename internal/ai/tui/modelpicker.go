@@ -197,13 +197,13 @@ func (p *modelPicker) element(w, h int, st *styles) *widget.Element {
 	col := widget.Col()
 	col.Key = keyModels
 	col.Border = widget.BorderRounded
-	col.BorderStyle = st.accent
+	col.BorderStyle = st.comment
 	col.Title = ui.AI("model-title", string(p.harness))
 	col.TitleStyle = st.strong
 	col.Pad = widget.PadXY(1, 0)
 	col.W = widget.Fixed(min(w, max(w*2/3, 72), 96))
 
-	fixed := 2 + 1 // the border and the hint
+	fixed := 2 // the border
 	if p.listing || len(p.rows) == 0 {
 		fixed++
 	}
@@ -226,7 +226,6 @@ func (p *modelPicker) element(w, h int, st *styles) *widget.Element {
 	case len(p.rows) == 0:
 		col.Children = append(col.Children, line(widget.Label(ui.AI("model-none"), st.muted)))
 	}
-	col.Children = append(col.Children, line(widget.Label(ui.AI("hint-model"), st.muted)))
 	return col
 }
 

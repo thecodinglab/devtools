@@ -1,0 +1,83 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Find who calls lex, update the tokens and draft the notes.|
+ ▸ ● thinking|
+ ● Agent  Explore: find the callers of lex ▸           14 tools  1m 15s  › open|
+ │        Grep "lex(" internal/|
+ ✓ Agent  general-purpose: update the token table ▾    31 tools  2m 03s  › open|
+ │   Add the three new tokens to the table in internal/lex/tokens.go.|
+ │   The table now has ARROW, PIPE and SPREAD, each with its test.|
+ ✗ Agent  Plan: plan the parser rewrite ▸                    failed 12s  › open|
+ │   the agent stopped: the model refused the request|
+ ● Agent  Explore: watch the benchmarks ▸      3 tools  background  43s  › open|
+ │        Bash go test -bench . ./internal/lex|
+ ● Workflow release-notes ▸                                      3m 13s  › open|
+ │|
+ ● Two agents are still at work; the benchmarks run in the background.|
+|
+|
+|
+|
+|
+|
+ › Write a message|
+|
+ ○ idle  Claude Code  claude-opus-5-5               ━━────── 21% context  $0.42|
+styles
+1 1 1 p4 on #30323a
+1 2 77 on #30323a
+2 1 1 p8
+2 3 2 p4
+2 5 8 p8
+3 1 1 p4
+3 3 5 bold #e6e7eb
+3 43 1 p8
+3 55 8 p8
+3 65 6 p8
+3 73 6 p4
+4 1 1 p8
+4 10 21 p8
+5 1 1 p4
+5 3 5 bold #e6e7eb
+5 50 1 p8
+5 55 8 p8
+5 65 6 p8
+5 73 6 p4
+6 1 1 p8
+6 5 64 #a6a8b0
+7 1 1 p8
+8 1 1 p1
+8 3 5 bold #e6e7eb
+8 40 1 p8
+8 61 10 p1
+8 73 6 p4
+9 1 1 p8
+9 5 48 p1
+10 1 1 p4
+10 3 5 bold #e6e7eb
+10 40 1 p8
+10 47 19 p8
+10 68 3 p8
+10 73 6 p4
+11 1 1 p8
+11 10 36 p8
+12 1 1 p4
+12 3 8 bold #e6e7eb
+12 26 1 p8
+12 65 6 p8
+12 73 6 p4
+13 1 1 p8
+14 1 1 p4
+21 1 1 p4 on #30323a
+21 2 1 on #30323a
+21 3 15 p8 on #30323a
+21 18 61 on #30323a
+23 1 8 p8
+23 9 11 bold #e6e7eb
+23 20 2 p8
+23 22 15 #a6a8b0
+23 52 2 p4
+23 54 6 p8
+23 60 12 #a6a8b0
+23 72 2 p8
+23 74 5 #a6a8b0

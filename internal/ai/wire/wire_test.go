@@ -98,7 +98,38 @@ func examples() []example {
 			Code string `json:"code"`
 			Text string `json:"text"`
 		}{}},
-	}, controlExamples()...)
+	}, append(controlExamples(), agentExamples()...)...)
+}
+
+// agentExamples are the examples of ai.agent, its reply, the err of an
+// item without a transcript, and an event of a subagent item with what
+// its harness reports of the agent. The transcripts are made up.
+func agentExamples() []example {
+	sub := harness.Item{ID: "toolu_task1", Turn: "t2", Type: harness.ItemSubagent, State: harness.ItemRunning,
+		Text: "Find where the parser is", Agent: "Explore",
+		Run: harness.AgentRun{Kind: harness.AgentTask, ID: "a3f9c2e1", Model: "claude-haiku-5-5", Background: true, Tokens: 5200, Tools: 4, Last: "Grep"}}
+	return []example{
+		{"ai.agent", proto.Request(21, Agent{Item: "toolu_task1"}), &Agent{}},
+		{"ai.agent-sub", proto.Request(22, Agent{Item: "toolu_wf1", Sub: "w2"}), &Agent{}},
+		{"ai.agent-reply", proto.OKReply(21, AgentReply{Doc: harness.AgentDoc{Title: "Find where the parser is", State: harness.ItemDone, Omitted: 3,
+			Items: []harness.Item{
+				{ID: "c4", Type: harness.ItemCommand, State: harness.ItemDone, Command: "rg -l parse", Output: "parse/parse.go\n"},
+				{ID: "m5", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal, Text: "It is in parse/parse.go."},
+			}}}), &AgentReply{}},
+		{"ai.agent-reply-workflow", proto.OKReply(22, AgentReply{Doc: harness.AgentDoc{Title: "review", State: harness.ItemRunning,
+			Phases: []string{"Find", "Check"},
+			Agents: []harness.WorkflowAgent{
+				{ID: "w1", Label: "find", Phase: "Find", Type: "Explore", Model: "claude-haiku-5-5", State: harness.ItemDone,
+					Tokens: 9100, Tools: 6, Duration: 42 * time.Second, Result: "Three call sites."},
+				{ID: "w2", Label: "check", Phase: "Check", State: harness.ItemRunning},
+			}}}), &AgentReply{}},
+		{"ai.agent-no-transcript", proto.ErrReply(23, CodeNoTranscript, "host: the item \"msg1\" is no subagent: no transcript for this agent"), &struct {
+			Code string `json:"code"`
+			Text string `json:"text"`
+		}{}},
+		{"ai.event-subagent", proto.Encode(Event{Event: conv.Event{Seq: 17, Kind: conv.KindHarness, Harness: &harness.Event{
+			Seq: 42, At: at, Kind: harness.KindItem, Item: &sub}}}), &Event{}},
+	}
 }
 
 // controlExamples are the examples of the control calls: ai.model,
@@ -698,6 +729,7 @@ func TestTheEndOfTheContextOfACallThatMayWaitInTheHostSendsAiCancelForIt(t *test
 		func(ctx context.Context) error { return c.Compact(ctx) },
 		func(ctx context.Context) error { return c.Command(ctx, "review", "") },
 		func(ctx context.Context) error { _, err := c.Complete(ctx, "x"); return err },
+		func(ctx context.Context) error { _, err := c.Agent(ctx, "toolu_task1", ""); return err },
 	} {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)

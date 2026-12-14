@@ -18,8 +18,9 @@ import (
 // The composer: a multi-line editor of its own. Text is kept as a string
 // with the cursor at a byte offset on a grapheme cluster boundary, and is
 // laid out by the canvas's own measurement (screen.FirstCluster): a
-// newline starts a line, and a line wider than the composer breaks between
-// clusters, so the cursor's cell is always known. It grows with its text
+// newline starts a line, and a line wider than the composer breaks after
+// its last word that fits (layout), between clusters only within a word
+// wider than the line, so the cursor's cell is always known. It grows with its text
 // up to a third of the screen and scrolls inside beyond that, keeping the
 // cursor in view. Enter is the model's (it sends); shift+enter and
 // alt+enter insert a newline; ctrl+j is the pane navigation of devtools and
@@ -48,6 +49,10 @@ var cmdResume = "/resume"
 // context (Model.compact).
 var cmdModel, cmdCompact = "/model", "/compact"
 
+// cmdKeys opens the list of every key (keys.go), as f1 does; cmdQuit
+// quits, as ctrl+d on an empty draft does (:q in normal mode).
+var cmdKeys, cmdQuit = "/keys", "/q"
+
 // viewCommand is one of the view's own commands as the palette lists it:
 // its name as typed, with the slash, what it does, and the arguments it
 // takes ("" when none); all of them may be run without arguments.
@@ -62,6 +67,8 @@ func viewCommands() []viewCommand {
 		{name: cmdModel, desc: ui.AI("palette-model"), args: ui.AI("palette-model-args")},
 		{name: cmdCompact, desc: ui.AI("palette-compact")},
 		{name: cmdResume, desc: ui.AI("palette-resume")},
+		{name: cmdKeys, desc: ui.AI("palette-keys")},
+		{name: cmdQuit, desc: ui.AI("palette-quit")},
 	}
 }
 
@@ -82,6 +89,17 @@ func (m *Model) runText(text string, d harness.Delivery) tea.Cmd {
 	}
 	if args, ok := slashCommand(cmdModel, text); ok {
 		return m.slashModel(args)
+	}
+	if args, ok := slashCommand(cmdKeys, text); ok {
+		if len(args) > 0 {
+			m.toast(ui.AI("keys-usage"), toastNotice)
+			return nil
+		}
+		m.openKeys()
+		return nil
+	}
+	if _, ok := slashCommand(cmdQuit, text); ok {
+		return m.quit()
 	}
 	if args, ok := slashCommand(cmdCompact, text); ok {
 		if len(args) > 0 {
@@ -125,7 +143,7 @@ func (m *Model) compact() tea.Cmd {
 // compaction the harness reports (an automatic one ends it too: the
 // context was compacted), or else the end of the turn the /compact ran
 // as, since a harness that has nothing to compact may report no item; a
-// /compact that failed, and one a second esc dropped with the queue
+// /compact that failed, and one a second ctrl+c dropped with the queue
 // before it ran, end it as well. A compaction item that runs keeps it
 // said whatever started it.
 //
@@ -252,8 +270,14 @@ type composer struct {
 const secretMask = "*"
 
 // vline is one visual line: the bytes of s it shows, from start to end
-// (a newline that ends it is not included), and its width in cells.
-type vline struct{ start, end, w int }
+// (a newline that ends it is not included), and its width in cells. A
+// tail line is the empty line after spaces that hang at the end of the
+// text (layout): it holds the cursor after them, and up and down never go
+// there.
+type vline struct {
+	start, end, w int
+	tail          bool
+}
 
 // clean makes typed or pasted text safe for the editor: CR LF and CR
 // become a newline (or a space in a single-line field), a tab four
@@ -289,6 +313,14 @@ func (c *composer) Empty() bool { return c.s == "" }
 func (c *composer) Reset() {
 	c.s, c.cur, c.top, c.want, c.chips = "", 0, 0, -1, nil
 	c.draft++
+}
+
+// Replace puts t in place of the text, the cursor after it, as a
+// completion does: the draft stays the same, so that what is on its way
+// to it (a paste) still comes, and so do its chips.
+func (c *composer) Replace(t string) {
+	c.s, c.cur, c.top = "", 0, 0
+	c.Insert(t)
 }
 
 // Insert inserts t at the cursor and moves the cursor after it.
@@ -411,12 +443,17 @@ func (c *composer) vertical(w, d int) bool {
 		c.want = col
 	}
 	to := row + d
-	if to < 0 || to >= len(lines) {
+	if to < 0 || to >= len(lines) || lines[to].tail {
 		return false
 	}
 	l := lines[to]
+	end := l.end
+	if to+1 < len(lines) && lines[to+1].start == l.end && end > l.start {
+		// the end of a line the next continues is the next's start
+		end = c.prev(end)
+	}
 	at, x := l.start, 0
-	for at < l.end {
+	for at < end {
 		n, cw := c.cluster(at)
 		if x+cw > c.want {
 			break
@@ -428,32 +465,70 @@ func (c *composer) vertical(w, d int) bool {
 	return true
 }
 
-// layout breaks the text into visual lines of at most w cells.
+// layout breaks the text into visual lines for an area w cells wide, of
+// at most w-1 cells each: the cursor after a line's last cell keeps a
+// cell of its own, since the terminal's never goes past the area. A line
+// breaks after the spaces that follow its last word, so a word that does
+// not fit starts the next line whole; spaces at the start of a line of
+// text (indentation) are no place to break. The spaces a line breaks at
+// that do not fit hang past its end: they are on the line, take none of
+// its cells (w), and are not drawn, the cursor on any of them in the cell
+// after the line; whatever follows them starts the next line, a cluster
+// of no width too. When the text ends with such spaces, a tail line
+// follows for the cursor after them. A word wider than the line, and
+// every text of a secret field (whose spaces would show), breaks between
+// clusters.
 func (c *composer) layout(w int) []vline {
-	w = max(w, 1)
+	w = max(w-1, 1)
 	var lines []vline
 	cur := vline{}
+	// brk is the offset after the spaces that follow a word of cur, -1
+	// before one, and brkW the cells of cur up to there; word reports a
+	// cluster of cur that is no space, hung spaces hanging past its end.
+	brk, brkW, word, hung := -1, 0, false, false
 	for at := 0; at < len(c.s); {
 		if c.s[at] == '\n' {
 			lines = append(lines, cur)
 			at++
 			cur = vline{start: at, end: at}
+			brk, word, hung = -1, false, false
 			continue
 		}
 		n, cw := c.cluster(at)
-		if cur.w+cw > w && cur.end > cur.start {
-			lines = append(lines, cur)
-			cur = vline{start: at, end: at}
+		space := n == 1 && c.s[at] == ' ' && !c.secret // a space, no mark on it
+		if space && word && cur.w+cw > w {
+			at += n
+			cur.end, brk, brkW, hung = at, at, cur.w, true
+			continue
+		}
+		for (cur.w+cw > w || hung) && cur.end > cur.start {
+			if brk > cur.start {
+				lines = append(lines, vline{start: cur.start, end: brk, w: brkW})
+				cur = vline{start: brk, end: cur.end, w: cur.w - brkW}
+			} else {
+				lines = append(lines, cur)
+				cur = vline{start: at, end: at}
+			}
+			brk, word, hung = -1, cur.end > cur.start, false
 		}
 		at += n
 		cur.end, cur.w = at, cur.w+cw
+		if !space {
+			word = true
+		} else if word {
+			brk, brkW = at, cur.w
+		}
 	}
-	return append(lines, cur)
+	lines = append(lines, cur)
+	if hung {
+		lines = append(lines, vline{start: cur.end, end: cur.end, tail: true})
+	}
+	return lines
 }
 
 // cursorAt is the visual line and the column of the cursor. A cursor at
-// the end of a full line that the next one continues is at the start of
-// the next.
+// the end of a line that the next one continues is at the start of the
+// next; one among the spaces hanging past a line's end is at its end.
 func (c *composer) cursorAt(lines []vline) (row, col int) {
 	for i, l := range lines {
 		last := i == len(lines)-1
@@ -463,7 +538,7 @@ func (c *composer) cursorAt(lines []vline) (row, col int) {
 		if c.cur == l.end && !last && lines[i+1].start == l.end {
 			continue
 		}
-		return i, c.cells(l.start, c.cur)
+		return i, min(c.cells(l.start, c.cur), l.w)
 	}
 	return len(lines) - 1, lines[len(lines)-1].w
 }

@@ -20,8 +20,12 @@ var keyCtrlR = tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl}
 // by step as the messages would.
 func searchFor(t *testing.T, m *Model, q string) {
 	t.Helper()
-	if m.find == nil {
-		press(t, m, keyCtrlR)
+	if m.find == nil || !m.find.typing {
+		if m.vim.normal && !m.lines.on {
+			press(t, m, keyMsg(t, "/"))
+		} else {
+			press(t, m, keyCtrlR)
+		}
 	}
 	for m.find.field.Text() != "" {
 		press(t, m, tea.KeyPressMsg{Code: tea.KeyBackspace})
@@ -73,6 +77,9 @@ func TestSearchFindsMatchesInCollapsedCardsAndOpensTheCurrentOne(t *testing.T) {
 	manyMessages(c, 20)
 	item(c, harness.Item{ID: "a9", Type: harness.ItemAgent, State: harness.ItemDone, Text: "The **needle** is in `config/a.toml`."})
 	feed(m)
+	if m.rowIndex("c1") >= 0 {
+		t.Fatal("the card is shown before the search: it is a step of a folded turn")
+	}
 
 	searchFor(t, m, "needle")
 	if m.find.total != 3 || m.find.cur != "a9" || m.find.pos != 3 {
@@ -85,11 +92,14 @@ func TestSearchFindsMatchesInCollapsedCardsAndOpensTheCurrentOne(t *testing.T) {
 		t.Errorf("the bar does not say where the search is:\n%s", screenText(m))
 	}
 
-	// enter: the next older match, in the closed card, which opens and
-	// comes into view with its output.
-	press(t, m, keyEnter)
+	// up: the next older match, in the closed card, which opens and comes
+	// into view with its output.
+	press(t, m, keyUp)
 	if m.find.cur != "c1" || !m.tr.entries["c1"].expanded {
-		t.Fatalf("enter moved to %q, the card open %v", m.find.cur, m.tr.entries["c1"].expanded)
+		t.Fatalf("up moved to %q, the card open %v", m.find.cur, m.tr.entries["c1"].expanded)
+	}
+	if !m.tr.foldOpen(anonTurn + "u1") {
+		t.Fatal("the search did not open the fold that hid the card")
 	}
 	screen := screenText(m)
 	if !strings.Contains(screen, "the needle sits here") || currentMark(m) != "needle" {
@@ -107,9 +117,9 @@ func TestSearchFindsMatchesInCollapsedCardsAndOpensTheCurrentOne(t *testing.T) {
 		t.Fatalf("the user's message is not in view:\n%s", screenText(m))
 	}
 	// older again goes round to the newest; shift+enter back
-	press(t, m, keyEnter)
+	press(t, m, keyUp)
 	if m.find.cur != "a9" {
-		t.Fatalf("enter past the oldest went to %q", m.find.cur)
+		t.Fatalf("up past the oldest went to %q", m.find.cur)
 	}
 	press(t, m, keyShiftEnter)
 	if m.find.cur != "u1" {
@@ -117,8 +127,9 @@ func TestSearchFindsMatchesInCollapsedCardsAndOpensTheCurrentOne(t *testing.T) {
 	}
 	// esc closes the bar and takes the marks away; nothing is sent
 	press(t, m, keyEsc)
-	if m.find != nil || currentMark(m) != "" || strings.Contains(screenText(m), ui.AI("hint-search")) {
-		t.Fatalf("esc left the search open:\n%s", screenText(m))
+	screen = screenText(m)
+	if _, bar := m.p.Rect(keySearch); m.find != nil || currentMark(m) != "" || bar {
+		t.Fatalf("esc left the search open:\n%s", screen)
 	}
 	if len(convCalls(c, "Send"))+len(convCalls(c, "Interrupt")) != 0 {
 		t.Fatal("the search reached the conversation")
@@ -199,7 +210,7 @@ func TestSearchOver5000ItemsTakesNoFrameLongerThanItsBudget(t *testing.T) {
 	}
 	// Moving older a whole round comes back to where it began.
 	for range want {
-		press(t, m, keyEnter)
+		press(t, m, keyUp)
 	}
 	if m.find.cur != "u4998" || m.find.k != 1 {
 		t.Fatalf("a round of %d moves ended at %q, match %d", want, m.find.cur, m.find.k)
@@ -272,9 +283,9 @@ func TestTheCurrentMatchOfASideBySideDiffIsTheOneCounted(t *testing.T) {
 		t.Fatalf("the newest match, on the added line, is not the current one:\n%s", screenText(m))
 	}
 	// Older: the context line, whose two copies are one match.
-	press(t, m, keyEnter)
+	press(t, m, keyUp)
 	if m.find.pos != 1 {
-		t.Fatalf("enter moved to match %d", m.find.pos)
+		t.Fatalf("up moved to match %d", m.find.pos)
 	}
 	if got := currentMark(m); got != "needle" {
 		t.Fatalf("the current mark is %q", got)
@@ -304,5 +315,37 @@ func TestSearchingOneLetterInALongUnbrokenLineIsQuick(t *testing.T) {
 	m.View()
 	if took > 500*time.Millisecond {
 		t.Fatalf("the key and its frame took %v", took)
+	}
+}
+
+// n and N on the only match show it again after its fold was closed.
+func TestNShowsTheOnlyMatchAgainAfterItsFoldWasClosed(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 80, 24, nil)
+	userSaid(c, "u1", "Fix the lexer.")
+	item(c, harness.Item{ID: "m1", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseCommentary, Text: "Looking for the needle first."})
+	item(c, harness.Item{ID: "a1", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal, Text: "Done."})
+	feed(m)
+	m.View()
+	if m.tr.foldOf("m1") == "" {
+		t.Fatal("the commentary is not a step")
+	}
+	searchFor(t, m, "needle")
+	press(t, m, keyEnter)
+	m.View()
+	if !m.lines.on || m.lines.key != "m1" {
+		t.Fatalf("enter put the cursor on %+v", m.lines)
+	}
+	for _, k := range []string{"n", "N"} {
+		typeText(t, m, "zc")
+		m.View()
+		if m.rowIndex("m1") >= 0 {
+			t.Fatal("zc did not close the fold")
+		}
+		typeText(t, m, k)
+		m.View()
+		if m.rowIndex("m1") < 0 || m.lines.key != "m1" {
+			t.Fatalf("%s did not show the match again: the cursor %+v", k, m.lines)
+		}
 	}
 }

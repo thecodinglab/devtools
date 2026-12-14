@@ -1,8 +1,9 @@
 size 120x40 cursor 0,0 hidden
 |
  › Hello.|
-|
+ │|
  ● Hello. What should we work on?|
+|
 |
 |
 |
@@ -19,7 +20,6 @@ size 120x40 cursor 0,0 hidden
                      ╭─ Model of Codex ──────────────────────────────────────────────────────────╮|
                      │   ● gpt-6-sol    low  medium  high  in use                                │|
                      │ ▌   gpt-6-astra  high                                                     │|
-                     │ arrows choose the model and the effort, enter sets, esc closes            │|
                      ╰───────────────────────────────────────────────────────────────────────────╯|
 |
 |
@@ -35,46 +35,44 @@ size 120x40 cursor 0,0 hidden
 |
 |
 |
-╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ › Write a message. Enter sends it, shift+enter starts a new line.                                                    │|
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
- ○ idle · Codex · gpt-6-sol · medium effort                    ──────── 86% context · 9.0k tokens · devtools/feature-ai|
+|
+ › Write a message|
+|
+ insert  ○ idle  Codex  gpt-6-sol  medium effort                 ━━━━━━━─ 86% context  9.0k tokens  devtools/feature-ai|
 styles
-0 1 118 on #30323a
-1 1 1 #a6a8b0 on #30323a
+1 1 1 p4 on #30323a
 1 2 117 on #30323a
+2 1 1 p8
 3 1 1 p4
-17 21 3 p4
-17 24 14 bold #e6e7eb
-17 38 60 p4
-18 21 1 p4
-18 23 1 p4
-18 25 1 p4
-18 39 5 #a6a8b0
-18 44 8 p4
-18 52 6 bold #e6e7eb
-18 59 6 #a6a8b0
-18 97 1 p4
-19 21 1 p4
+18 21 3 p8
+18 24 14 bold #e6e7eb
+18 38 60 p8
+19 21 1 p8
 19 23 1 p4
 19 25 1 p4
-19 27 11 bold #e6e7eb
-19 39 6 #a6a8b0
-19 97 1 p4
-20 21 1 p4
-20 23 62 #a6a8b0
-20 97 1 p4
-21 21 77 p4
-36 0 120 #a6a8b0
-37 0 1 #a6a8b0
-37 2 1 p4
-37 4 63 #a6a8b0
-37 119 1 #a6a8b0
-38 0 120 #a6a8b0
-39 1 9 #a6a8b0
-39 10 5 bold #e6e7eb
-39 15 3 #a6a8b0
-39 27 16 #a6a8b0
-39 63 7 #ec8a3f
-39 70 30 #a6a8b0
-39 100 19 p8
+19 39 5 #a6a8b0
+19 44 8 p4
+19 52 6 bold #e6e7eb
+19 59 6 #a6a8b0
+19 97 1 p8
+20 21 1 p8
+20 23 1 p4
+20 25 1 p4
+20 27 11 bold #e6e7eb
+20 39 6 #a6a8b0
+20 97 1 p8
+21 21 77 p8
+37 1 1 p4 on #30323a
+37 2 1 on #30323a
+37 3 15 p8 on #30323a
+37 18 101 on #30323a
+39 1 6 #a6a8b0
+39 7 10 p8
+39 17 5 bold #e6e7eb
+39 22 2 p8
+39 24 9 #a6a8b0
+39 33 15 p8
+39 65 7 #ec8a3f
+39 72 1 p8
+39 73 12 #a6a8b0
+39 85 34 p8

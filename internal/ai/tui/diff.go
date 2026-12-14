@@ -322,7 +322,10 @@ func (t *transcript) diffElements(e *entry) []*widget.Element {
 		if f.MovePath != "" {
 			name += " " + st.theme.Glyph(ui.GlyphRight) + " " + f.MovePath
 		}
-		d.els = append(d.els, widget.Label(name, st.strong))
+		// The header of the card names a single file already.
+		if len(files) > 1 || f.MovePath != "" {
+			d.els = append(d.els, widget.Label(name, st.strong))
+		}
 		if f.Diff == "" {
 			continue
 		}

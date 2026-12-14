@@ -47,7 +47,7 @@ func TestTheScreenOfColouredCommandOutputInACappedPanel(t *testing.T) {
 		item(c, harness.Item{ID: "c1", Type: harness.ItemCommand, State: harness.ItemFailed, Command: "go test ./... | tee /tmp/test.log",
 			Output: colouredOutput(), ExitCode: &one})
 		feed(m)
-		m.expand()
+		openCard(m, "c1")
 		text := screenText(m)
 		// the panel is capped at 12 rows, a third of the screen at most,
 		// and shows the end of the output
@@ -86,7 +86,7 @@ func TestStreamedOutputIsConvertedOnlyWhereItGrew(t *testing.T) {
 	m := newModel(t, c, 80, 24, nil)
 	item(c, harness.Item{ID: "c1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "go test ./...", Output: "=== RUN   TestA\n"})
 	feed(m)
-	m.expand()
+	openCard(m, "c1")
 	m.View()
 	e := m.tr.entries["c1"]
 	if e == nil || e.out == nil {
@@ -136,7 +136,7 @@ func TestTheOutputPanelFollowsWhileTheCommandRunsAndStaysWhereTheReaderScrolled(
 	userSaid(c, "u1", "Run it.")
 	item(c, harness.Item{ID: "c1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "./count.sh", Output: numberedLines(1, 30)})
 	feed(m)
-	m.expand()
+	openCard(m, "c1")
 	text := screenText(m)
 	pn := m.tr.entries["c1"].outPanel
 	r, ok := m.p.Rect("c1" + keyOutput)
