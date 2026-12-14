@@ -40,13 +40,13 @@ size 160x48 cursor 0,0 hidden
                                                                                                                         │|
                                                                                                                         │|
                                                                                                                         │|
-                                                                                                                        │|
-                                                                                                                        │|
- ● 3 agents in the background                                                                                           │|
+  ● release-notes                                                                                               3m 10s  │|
+  ● Explore: watch the benchmarks  Bash go test -bench . ./internal/lex                                            40s  │|
+  ● Explore: find the callers of lex  Grep "lex(" internal/                                                     1m 12s  │|
                                                                                                                         │|
  › Queue a message for after this turn                                                                                  │|
                                                                                                                         │|
- insert  ○ idle  Claude Code  claude-opus-5-5  high effort                    ━━────── 21% context  12.3k tokens  $0.42 │|
+ insert  ● working  Claude Code  claude-opus-5-5  high effort                 ━━────── 21% context  12.3k tokens  $0.42 │|
 styles
 0 120 1 p4
 0 122 6 bold #e6e7eb
@@ -162,10 +162,16 @@ styles
 38 120 1 p4
 39 120 1 p4
 40 120 1 p4
+41 2 1 p4
+41 112 6 p8
 41 120 1 p4
+42 2 1 p4
+42 33 38 p8
+42 115 3 p8
 42 120 1 p4
-43 1 2 p4
-43 3 26 #a6a8b0
+43 2 1 p4
+43 36 23 p8
+43 112 6 p8
 43 120 1 p4
 44 120 1 p4
 45 1 1 p4 on #30323a
@@ -175,11 +181,13 @@ styles
 45 120 1 p4
 46 120 1 p4
 47 1 6 #a6a8b0
-47 7 10 p8
-47 17 11 bold #e6e7eb
-47 28 2 p8
-47 30 15 #a6a8b0
-47 45 13 p8
+47 7 2 p8
+47 9 9 p4
+47 18 2 p8
+47 20 11 bold #e6e7eb
+47 31 2 p8
+47 33 15 #a6a8b0
+47 48 13 p8
 47 78 2 p4
 47 80 6 p8
 47 86 12 #a6a8b0

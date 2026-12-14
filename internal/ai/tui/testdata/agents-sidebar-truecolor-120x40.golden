@@ -32,13 +32,13 @@ size 120x40 cursor 0,0 hidden
                                                                                           │|
                                                                                           │|
                                                                                           │|
-                                                                                          │|
-                                                                                          │|
- ● 3 agents in the background                                                             │|
+  ● release-notes                                                                 3m 10s  │|
+  ● Explore: watch the benchmarks  Bash go test -bench . ./internal/lex              40s  │|
+  ● Explore: find the callers of lex  Grep "lex(" internal/                       1m 12s  │|
                                                                                           │|
  › Queue a message for after this turn                                                    │|
                                                                                           │|
- ○ idle  Claude Code  claude-opus-5-5           ━━────── 21% context  12.3k tokens  $0.42 │|
+ ● working  Claude Code  claude-opus-5-5        ━━────── 21% context  12.3k tokens  $0.42 │|
 styles
 0 90 1 p4
 0 92 6 bold #e6e7eb
@@ -145,10 +145,16 @@ styles
 30 90 1 p4
 31 90 1 p4
 32 90 1 p4
+33 2 1 p4
+33 82 6 p8
 33 90 1 p4
+34 2 1 p4
+34 33 38 p8
+34 85 3 p8
 34 90 1 p4
-35 1 2 p4
-35 3 26 #a6a8b0
+35 2 1 p4
+35 36 23 p8
+35 82 6 p8
 35 90 1 p4
 36 90 1 p4
 37 1 1 p4 on #30323a
@@ -157,10 +163,11 @@ styles
 37 38 51 on #30323a
 37 90 1 p4
 38 90 1 p4
-39 1 8 p8
-39 9 11 bold #e6e7eb
-39 20 2 p8
-39 22 15 #a6a8b0
+39 1 9 p4
+39 10 2 p8
+39 12 11 bold #e6e7eb
+39 23 2 p8
+39 25 15 #a6a8b0
 39 48 2 p4
 39 50 6 p8
 39 56 12 #a6a8b0

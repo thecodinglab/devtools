@@ -18,7 +18,7 @@ size 80x24 cursor 0,0 hidden
 |
 |
 |
- ● writing  0s|
+|
  ──────────────────────────────────────────────────────────────────────────────|
  › Queue a message for after this turn|
 |
@@ -38,8 +38,6 @@ styles
 12 12 19 bold reverse
 12 69 1 p3
 13 10 60 p3
-19 1 2 p4
-19 10 2 p8
 20 1 78 p8
 21 1 1 p4
 21 3 35 p8

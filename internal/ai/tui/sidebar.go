@@ -189,18 +189,19 @@ type childView struct {
 
 // focusBack is where the keys were when a child or an agent's view was
 // opened, for going back to it: the sidebar, or its overlay, with the row
-// of id chosen; the line cursor of the transcript, which stays where it
+// of id chosen; the running agents over the composer (strip), with the
+// agent of the item card chosen; the line cursor of the transcript, which stays where it
 // was while the child is shown; or neither (a click on a card), and then
 // the line cursor goes onto the card of the item card.
 type focusBack struct {
-	side, overlay, lines bool
-	sel, card            string
+	side, overlay, strip, lines bool
+	sel, card                   string
 }
 
 // focusNow is where the keys are as a child of the item or the
 // conversation id is opened from them.
 func (m *Model) focusNow(id string) focusBack {
-	return focusBack{side: m.side.focused, overlay: m.side.overlay, lines: m.lines.on, sel: m.side.selID, card: id}
+	return focusBack{side: m.side.focused, overlay: m.side.overlay, strip: m.strip.focused, lines: m.lines.on, sel: m.side.selID, card: id}
 }
 
 // backFromChild goes back from the child shown to this view (leaveChild),
@@ -226,6 +227,11 @@ func (m *Model) backFromChild() {
 		m.side.focused = true
 		m.side.sel = m.sideIndex(b.sel, m.side.sel)
 		m.syncSidebar()
+	case b.strip && m.stripShown():
+		// The running agents, the agent's row chosen while it still
+		// runs, else the row it had.
+		m.strip.focused, m.strip.selID = true, b.card
+		m.syncStrip()
 	case b.lines && m.lines.on:
 		if m.rowIndex(m.lines.key) < 0 {
 			m.leaveLines()
@@ -463,6 +469,14 @@ func (m *Model) sidebarKey(act action, msg tea.KeyPressMsg) (cmd tea.Cmd, handle
 			m.side.hidden, m.side.wanted = true, false
 		}
 		m.side.focused, m.side.overlay = false, false
+	case actAgents:
+		// The running agents over the composer take the keys, when any
+		// run.
+		if m.stripShown() {
+			m.cancelAttach()
+			m.focusStrip()
+		}
+		return nil, true
 	case actUp, actBackTab:
 		m.side.sel = max(m.side.sel-1, 0)
 	case actDown, actTab:
@@ -714,7 +728,7 @@ func (m *Model) childKey(msg tea.KeyPressMsg) tea.Cmd {
 // holdsEsc reports whether the view has something open that esc closes
 // before it goes back a level: the list of every key, a picker, a dialog,
 // the palette or a completion of the composer (while they have the keys),
-// the search bar, its sidebar's keys, an attach pending, a child of its
+// the search bar, its sidebar's keys or its running agents', an attach pending, a child of its
 // own shown, or keys of a command typed so far; and in a view with a
 // composer, the line cursor of the transcript, or the composer in insert
 // mode while it has the keys, whose esc goes to normal mode, or the field of
@@ -723,7 +737,7 @@ func (m *Model) childKey(msg tea.KeyPressMsg) tea.Cmd {
 // esc only while it extends a selection.
 func (m *Model) holdsEsc() bool {
 	if m.help != nil || m.resume != nil || m.picker != nil || m.models != nil || m.ask != nil || m.menuOpen() && m.card == nil && !m.ended ||
-		m.find != nil || m.child != nil || m.side.focused || m.attachCancel != nil || m.vim.keys != "" {
+		m.find != nil || m.child != nil || m.side.focused || m.strip.focused || m.attachCancel != nil || m.vim.keys != "" {
 		return true
 	}
 	if m.ro != nil {

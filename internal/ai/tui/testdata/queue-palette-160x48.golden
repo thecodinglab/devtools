@@ -39,7 +39,7 @@ size 160x48 cursor 0,0 hidden
 |
 |
 |
- ● writing  0s|
+|
   ▸ steered Keep the old parser as a fallback.|
   ○ queued  Then add tests for every error the parser reports, with the line and the column of each, and a table of the cases so that a new case is one line.|
   ○ queued  Commit it.|
@@ -55,8 +55,6 @@ styles
 3 3 2 p4
 3 5 7 p8
 4 1 1 p8
-40 1 2 p4
-40 10 2 p8
 41 2 1 p4
 41 4 7 p4
 44 1 158 p8

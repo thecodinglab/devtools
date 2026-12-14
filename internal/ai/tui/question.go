@@ -322,7 +322,33 @@ func (c *card) questionBody(w, room int, st *styles) (*widget.Element, string) {
 	body := widget.Text(inline(text, st.strong, st)...)
 	body.MinH = 1
 	col := widget.Col(body)
+	// The labels stand in one column and the descriptions in the next, each
+	// wrapped whole to its width, so that every word of them can be read;
+	// the field of an answer of one's own takes the column of the
+	// descriptions. inner is the width inside the card: w less its edge and
+	// its padding (element).
+	inner := max(w-1, 1)
+	labels := make([]string, 0, len(q.Options)+2)
+	for _, o := range q.Options {
+		labels = append(labels, o.Label)
+	}
+	if c.hasField() {
+		labels = append(labels, ui.AI("other"))
+	}
+	if q.Multi {
+		labels = append(labels, ui.AI("answer"))
+	}
+	lw := 1
+	for _, l := range labels {
+		lw = max(lw, ui.Width(l))
+	}
+	lw = min(lw, max(inner/3, 12))
+	dw := max(inner-buttonLead-lw-buttonGap, 1)
 	var buttons []*widget.Element
+	var heights []int
+	add := func(b *widget.Element, h int) {
+		buttons, heights = append(buttons, b), append(heights, h)
+	}
 	for i, o := range q.Options {
 		mark := ui.GlyphIdle
 		if q.Multi && c.picked[i] {
@@ -330,28 +356,27 @@ func (c *card) questionBody(w, room int, st *styles) (*widget.Element, string) {
 		} else if !q.Multi && i == c.sel {
 			mark = ui.GlyphWorking
 		}
-		buttons = append(buttons, c.button(i, mark, o.Label, o.Description, st))
+		add(c.button(i, mark, o.Label, o.Description, lw, dw, st))
 	}
 	if c.hasField() {
-		buttons = append(buttons, c.field(w, st))
+		add(c.field(lw, dw, st))
 	}
 	if q.Multi {
-		buttons = append(buttons, c.button(c.submitIndex(), ui.GlyphEnter, ui.AI("answer"), "", st))
+		add(c.button(c.submitIndex(), ui.GlyphEnter, ui.AI("answer"), "", lw, dw, st))
 	}
 	// the buttons that fit under a line of the text; when not all do, a
 	// window of them that holds the highlighted one, and a line that says
-	// how many more there are
-	hidden := 0
-	if fit := room - 1; len(buttons) > fit {
-		n := max(fit-1, 1)
-		c.top = max(min(c.top, c.sel, len(buttons)-n), c.sel-n+1, 0)
-		hidden = len(buttons) - n
-		buttons = buttons[c.top : c.top+n]
-	} else {
-		c.top = 0
-	}
-	for _, b := range buttons {
+	// how many more lines the buttons left out take
+	first, last := buttonWindow(heights, c.top, c.sel, room-1)
+	c.top = first
+	for _, b := range buttons[first:last] {
 		col.Children = append(col.Children, line(b))
+	}
+	hidden := 0
+	for i, h := range heights {
+		if i < first || i >= last {
+			hidden += h
+		}
 	}
 	if hidden > 0 {
 		col.Children = append(col.Children, line(moreLines(hidden, st)))
@@ -359,9 +384,55 @@ func (c *card) questionBody(w, room int, st *styles) (*widget.Element, string) {
 	return col, title
 }
 
-// button is one line of a question card: the highlight bar, a mark, the
-// label and its description. Its key ends in the button's index.
-func (c *card) button(i int, mark ui.Glyph, label, desc string, st *styles) *widget.Element {
+// The columns of a button of a question card: the highlight bar and the
+// mark before the label, and the gap between the label and its
+// description.
+const (
+	buttonLead = 4
+	buttonGap  = 2
+)
+
+// buttonWindow is the buttons of heights shown in lines lines, from first
+// to last (not included): all of them when they fit, else a window that
+// holds the highlighted one, sel, with a line left for the count of the
+// rest, as near to the window shown before, from top, as it can be. A
+// highlighted button taller than the lines is shown alone, cut by the card.
+func buttonWindow(heights []int, top, sel, lines int) (first, last int) {
+	total := 0
+	for _, h := range heights {
+		total += h
+	}
+	if total <= lines {
+		return 0, len(heights)
+	}
+	room := max(lines-1, 1)
+	sel = min(max(sel, 0), len(heights)-1)
+	first = min(max(top, 0), sel)
+	used := 0
+	for i := first; i <= sel; i++ {
+		used += heights[i]
+	}
+	for first < sel && used > room {
+		used -= heights[first]
+		first++
+	}
+	last = sel + 1
+	for last < len(heights) && used+heights[last] <= room {
+		used += heights[last]
+		last++
+	}
+	for first > 0 && used+heights[first-1] <= room {
+		first--
+		used += heights[first]
+	}
+	return first, last
+}
+
+// button is one button of a question card, and the lines it takes: the
+// highlight bar down its lines, a mark, the label in a column lw wide and
+// its description in one dw wide beside it, each wrapped. Its key ends in
+// the button's index.
+func (c *card) button(i int, mark ui.Glyph, label, desc string, lw, dw int, st *styles) (*widget.Element, int) {
 	on := i == c.sel
 	bar := " "
 	lstyle, mstyle := st.ink, st.muted
@@ -372,31 +443,47 @@ func (c *card) button(i int, mark ui.Glyph, label, desc string, st *styles) *wid
 	if mark == ui.GlyphDone {
 		mstyle = st.accent
 	}
-	children := []*widget.Element{
-		widget.Label(bar, st.accent), gutter(st.theme.Glyph(mark), mstyle), widget.Label(label, lstyle),
-	}
-	children[0].W = widget.Fixed(2)
+	ls := []widget.Span{{Text: label, Style: lstyle}}
+	h := max(len(widget.WrapSpans(ls, lw)), 1)
+	var ds []widget.Span
 	if desc != "" {
-		d := widget.Label(desc, st.muted)
-		d.W = widget.Fill(1)
-		d.Pad = widget.Insets{Left: 2}
-		children = append(children, d)
+		ds = []widget.Span{{Text: desc, Style: st.muted}}
+		h = max(h, len(widget.WrapSpans(ds, dw)))
+	}
+	b := widget.Text(widget.Span{Text: strings.TrimSuffix(strings.Repeat(bar+"\n", h), "\n"), Style: st.accent})
+	b.W = widget.Fixed(2)
+	l := widget.Text(ls...)
+	l.W = widget.Fixed(lw)
+	children := []*widget.Element{b, gutter(st.theme.Glyph(mark), mstyle), l}
+	if ds != nil {
+		d := widget.Text(ds...)
+		d.W = widget.Fixed(dw)
+		children = append(children, buttonSpace(), d)
 	}
 	row := widget.RowOf(children...)
 	row.Key = keyCard + keyButton + strconv.Itoa(i)
-	return row
+	row.H = widget.Fixed(h)
+	return row, h
 }
 
-// field is the line of the free-text field: "Other" and what was typed
-// (masked for a secret question), or the hint while it is empty.
-func (c *card) field(w int, st *styles) *widget.Element {
+// buttonSpace is the gap between the label of a button and what follows it.
+func buttonSpace() *widget.Element {
+	return &widget.Element{W: widget.Fixed(buttonGap), H: widget.Fixed(1)}
+}
+
+// field is the line of the free-text field: "Other" in the column of the
+// labels, and what was typed (masked for a secret question), or the hint
+// while it is empty, in the column of the descriptions. The gap before
+// the text is an element of its own, not the text's padding: the cursor
+// is put from where the text element was painted (cursorCell), which a
+// padding would move off the text.
+func (c *card) field(lw, dw int, st *styles) (*widget.Element, int) {
 	i := c.fieldIndex()
-	row := c.button(i, ui.GlyphPrompt, ui.AI("other"), "", st)
+	row, h := c.button(i, ui.GlyphPrompt, ui.AI("other"), "", lw, dw, st)
 	c.other.secret = c.question().Secret
-	text := c.other.element(keyField, max(w-16, 1), 1, ui.AI("other-hint"), st.ink, st.comment, st.ink, st.mode2027)
-	text.Pad = widget.Insets{Left: 2}
-	row.Children = append(row.Children, text)
-	return row
+	text := c.other.element(keyField, dw, 1, ui.AI("other-hint"), st.ink, st.comment, st.ink, st.mode2027)
+	row.Children = append(row.Children, buttonSpace(), text)
+	return row, h
 }
 
 // decisionBody is the body of an approval or an elicitation and its

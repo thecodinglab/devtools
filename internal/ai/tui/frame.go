@@ -63,6 +63,8 @@ const (
 	keySideAgentRow  = "sidebar/agent/" // and the agent's index among the sidebar's agents
 	keyAgents        = "agents"         // the overlay of the agents and the children on a narrow screen
 	keyAgentBar      = "agent/bar"      // the bar of an agent's view, in place of the composer
+	keyStrip         = "strip"          // the running agents over the composer (agentstrip.go)
+	keyStripRow      = "strip/row/"     // and the agent's index among those that run
 	keySearch        = "search"
 	keySearchField   = "search/field"
 	keyLines         = "lines"
@@ -73,7 +75,7 @@ const (
 	keyComplete      = "complete"
 	keyCompleteRow   = "complete/row/" // and the path's index
 	keyJump          = "jump/bottom"   // the pill that counts the rows below and goes to them
-	keyWorking       = "working"       // the working line over the composer, which holds the pill
+	keyPill          = "pill"          // the line over the composer that holds the pill
 	keyTurnFail      = "turn/failed/"  // and the row's number: the row of a failed turn
 	keyEnded         = "ended"         // the last row of a conversation that has ended
 	keyFold          = "turn/fold/"    // and the turn's key: the fold line of a turn
@@ -171,17 +173,16 @@ func (m *Model) ensureTick() tea.Cmd {
 	return tea.Tick(tickEvery, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
-// animating reports whether anything on screen changes with time: the
-// time of the running turn too, which the working line counts while it
-// knows when the turn began, and the line's blinking mark while it shows,
-// whether or not anything of the transcript runs.
+// animating reports whether anything on screen changes with time: what
+// runs in the transcript, the toasts that leave, and the times of the
+// running agents over the composer.
 func (m *Model) animating() bool {
 	if m.ended {
 		// nothing runs on in a conversation that has ended, however its
 		// last items were left
 		return m.toastsLeave()
 	}
-	return m.tr.running() || m.toastsLeave() || m.agentRuns() || m.elapsedSecs() >= 0 || m.working()
+	return m.tr.running() || m.toastsLeave() || m.agentRuns() || m.stripShown()
 }
 
 // render lays the frame out, paints it and keeps its string. It is the

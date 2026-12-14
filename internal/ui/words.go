@@ -757,7 +757,6 @@ func Message(kind string, args ...string) string {
 //	status-ended   none: the status of an ended conversation
 //	activity-thinking, activity-writing   none: what a running turn does, in the status bar, while no tool of it runs
 //	new-below      the number of rows that came below the part of the transcript in view: the pill over the composer
-//	background-agents  the number of agents and workflows that run outside the turn: the working line over the composer
 //	ended-crash    the harness's name, the reason ("" when the harness gave none): the last row of a conversation whose harness ended unexpectedly
 //	ended-clean, ended-lost   none: the last row of a conversation that ended, and of a view whose connection to it was lost
 //	thinking, compacted, plan                           transcript labels
@@ -910,8 +909,6 @@ func AI(kind string, args ...string) string {
 		return "writing"
 	case "new-below":
 		return count(arg(0)) + " new"
-	case "background-agents":
-		return plural(arg(0), "agent", "agents") + " in the background"
 	case "ended-crash":
 		if r := strings.TrimSpace(oneLine(arg(1))); r != "" {
 			return harnessName(arg(0)) + " exited unexpectedly: " + r
@@ -1552,7 +1549,7 @@ var aiHints = map[string][][2]string{
 		{"i a I A", "to insert"}, {"h esc", "back"}},
 	"keys-folds":     {{"zo zc za", "open, close, toggle"}, {"zR zM", "open, close all"}, {"ctrl+o", "last turn, or the row"}},
 	"keys-search":    {{"/", "search"}, {"enter", "to the match"}, {"up/down", "older, newer"}, {"n N", "next, previous match"}, {"esc", "close"}},
-	"keys-agents":    {{"ctrl+t", "the list"}, {"j k", "choose"}, {"gg G", "first, last"}, {"enter l", "open"}, {"h esc", "close; back"}, {"left/right", "sibling agents"}},
+	"keys-agents":    {{"ctrl+t", "the list"}, {"ctrl+g", "the running agents"}, {"j k", "choose"}, {"gg G", "first, last"}, {"enter l", "open"}, {"h esc", "close; back"}, {"left/right", "sibling agents"}},
 	"keys-questions": {{"h l j k", "choose"}, {"space", "select one of several"}, {"enter", "answer"}},
 	"keys-pickers": {{"j k", "choose"}, {"h l", "effort of /model"}, {"ctrl+n ctrl+p", "choose, with a query"}, {"up/down", "choose"},
 		{"tab", "scope of /resume"}, {"enter", "take"}, {"esc", "close"}},

@@ -31,7 +31,7 @@ size 120x40 cursor 0,0 hidden
 |
 |
 |
- ● writing  0s|
+|
   ▸ steered Keep the old parser as a fallback.|
   ○ queued  Then add tests for every error the parser reports, with the line and the column of each, and a table of t…|
   ○ queued  Commit it.|
@@ -47,8 +47,6 @@ styles
 3 3 2 p4
 3 5 7 p8
 4 1 1 p8
-32 1 2 p4
-32 10 2 p8
 33 2 1 p4
 33 4 7 p4
 36 1 118 p8

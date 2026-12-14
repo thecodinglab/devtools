@@ -1,43 +1,43 @@
 size 120x40 cursor 0,0 hidden
 ╭─ Keys ───────────────────────────────────────────────────────────────────────────────────────────────────────────────╮|
-│ Modes                                  Composer: normal                       Folds                                  │|
-│ esc            to normal; close        h l          left, right               zo zc za  open, close, toggle          │|
-│ i a I A o O    normal to insert        j k          down, up a line           zR zM     open, close all              │|
-│ k              top line: transcript    w b e        word, back, end           ctrl+o    last turn, or the row        │|
-│ alt+up         to the transcript       W B E        the same over blanks                                             │|
-│ ? f1           this list               0 ^ $        start, text, end          Search                                 │|
-│ ctrl+c         stop, clear or quit     gg G         first, last line          /        search                        │|
-│ ctrl+c ctrl+c  drop the queue too      x X          delete a character        enter    to the match                  │|
-│ ctrl+d         quit, empty draft       dd D         delete line, to end       up/down  older, newer                  │|
-│ :q             quit                    dw de db d$  delete a motion           n N      next, previous match          │|
-│                                        cw ce cc C   change a motion           esc      close                         │|
-│ Composer: insert                       s S          change char, line                                                │|
-│ enter            send, or queue        rx           replace with x            Agents                                 │|
-│ ctrl+s           steer into the turn   yy yw y$     copy a motion             ctrl+t      the list                   │|
-│ shift/alt+enter  new line              p P          put after, before         j k         choose                     │|
-│ /                commands              u ctrl+r     undo, redo                gg G        first, last                │|
-│ @                mention a file        3w 2dd       counts                    enter l     open                       │|
-│ ctrl+v           paste an image        enter        send                      h esc       close; back                │|
-│ home/end         line start, end       :            commands                  left/right  sibling agents             │|
-│ ctrl+u           delete to start       /            search                                                           │|
-│ alt+d            delete to end                                                Questions                              │|
-│ ctrl+w           delete a word         Transcript                             h l j k  choose                        │|
-│ ctrl+r           search                j k            down, up a line         space    select one of several         │|
-│                                        ctrl+d ctrl+u  half a page             enter    answer                        │|
-│                                        ctrl+f ctrl+b  a page                                                         │|
-│                                        pgup/pgdown    a page, anywhere        Pickers                                │|
-│                                        gg G           top, bottom             j k            choose                  │|
-│                                        { }            prompts                 h l            effort of /model        │|
-│                                        [ ]            cards and folds         ctrl+n ctrl+p  choose, with a query    │|
-│                                        enter l o      open, enter an agent    up/down        choose                  │|
-│                                        space          open or close           tab            scope of /resume        │|
-│                                        V v            select lines            enter          take                    │|
-│                                        y              copy                    esc            close                   │|
-│                                        i a I A        to insert                                                      │|
-│                                        h esc          back                    Commands                               │|
-│                                                                               ctrl+n ctrl+p  choose                  │|
-│                                                                               tab            complete                │|
-│                                                                               enter          run or fill in          │|
+│ Modes                                  Composer: normal                       Search                                 │|
+│ esc            to normal; close        h l          left, right               /        search                        │|
+│ i a I A o O    normal to insert        j k          down, up a line           enter    to the match                  │|
+│ k              top line: transcript    w b e        word, back, end           up/down  older, newer                  │|
+│ alt+up         to the transcript       W B E        the same over blanks      n N      next, previous match          │|
+│ ? f1           this list               0 ^ $        start, text, end          esc      close                         │|
+│ ctrl+c         stop, clear or quit     gg G         first, last line                                                 │|
+│ ctrl+c ctrl+c  drop the queue too      x X          delete a character        Agents                                 │|
+│ ctrl+d         quit, empty draft       dd D         delete line, to end       ctrl+t      the list                   │|
+│ :q             quit                    dw de db d$  delete a motion           ctrl+g      the running agents         │|
+│                                        cw ce cc C   change a motion           j k         choose                     │|
+│ Composer: insert                       s S          change char, line         gg G        first, last                │|
+│ enter            send, or queue        rx           replace with x            enter l     open                       │|
+│ ctrl+s           steer into the turn   yy yw y$     copy a motion             h esc       close; back                │|
+│ shift/alt+enter  new line              p P          put after, before         left/right  sibling agents             │|
+│ /                commands              u ctrl+r     undo, redo                                                       │|
+│ @                mention a file        3w 2dd       counts                    Questions                              │|
+│ ctrl+v           paste an image        enter        send                      h l j k  choose                        │|
+│ home/end         line start, end       :            commands                  space    select one of several         │|
+│ ctrl+u           delete to start       /            search                    enter    answer                        │|
+│ alt+d            delete to end                                                                                       │|
+│ ctrl+w           delete a word         Transcript                             Pickers                                │|
+│ ctrl+r           search                j k            down, up a line         j k            choose                  │|
+│                                        ctrl+d ctrl+u  half a page             h l            effort of /model        │|
+│                                        ctrl+f ctrl+b  a page                  ctrl+n ctrl+p  choose, with a query    │|
+│                                        pgup/pgdown    a page, anywhere        up/down        choose                  │|
+│                                        gg G           top, bottom             tab            scope of /resume        │|
+│                                        { }            prompts                 enter          take                    │|
+│                                        [ ]            cards and folds         esc            close                   │|
+│                                        enter l o      open, enter an agent                                           │|
+│                                        space          open or close           Commands                               │|
+│                                        V v            select lines            ctrl+n ctrl+p  choose                  │|
+│                                        y              copy                    tab            complete                │|
+│                                        i a I A        to insert               enter          run or fill in          │|
+│                                        h esc          back                    esc            close                   │|
+│                                                                                                                      │|
+│                                        Folds                                                                         │|
+│                                        zo zc za  open, close, toggle                                                 │|
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
 styles
 0 0 3 p8
@@ -46,12 +46,12 @@ styles
 1 0 1 p8
 1 2 5 bold p4
 1 41 16 bold p4
-1 80 5 bold p4
+1 80 6 bold p4
 1 119 1 p8
 2 0 1 p8
 2 2 3 bold #e6e7eb
 2 41 3 bold #e6e7eb
-2 80 8 bold #e6e7eb
+2 80 1 bold #e6e7eb
 2 119 1 p8
 3 0 1 p8
 3 2 11 bold #e6e7eb
@@ -61,36 +61,36 @@ styles
 4 0 1 p8
 4 2 1 bold #e6e7eb
 4 41 5 bold #e6e7eb
-4 80 6 bold #e6e7eb
+4 80 7 bold #e6e7eb
 4 119 1 p8
 5 0 1 p8
 5 2 6 bold #e6e7eb
 5 41 5 bold #e6e7eb
+5 80 3 bold #e6e7eb
 5 119 1 p8
 6 0 1 p8
 6 2 4 bold #e6e7eb
 6 41 5 bold #e6e7eb
-6 80 6 bold p4
+6 80 3 bold #e6e7eb
 6 119 1 p8
 7 0 1 p8
 7 2 6 bold #e6e7eb
 7 41 4 bold #e6e7eb
-7 80 1 bold #e6e7eb
 7 119 1 p8
 8 0 1 p8
 8 2 13 bold #e6e7eb
 8 41 3 bold #e6e7eb
-8 80 5 bold #e6e7eb
+8 80 6 bold p4
 8 119 1 p8
 9 0 1 p8
 9 2 6 bold #e6e7eb
 9 41 4 bold #e6e7eb
-9 80 7 bold #e6e7eb
+9 80 6 bold #e6e7eb
 9 119 1 p8
 10 0 1 p8
 10 2 2 bold #e6e7eb
 10 41 11 bold #e6e7eb
-10 80 3 bold #e6e7eb
+10 80 6 bold #e6e7eb
 10 119 1 p8
 11 0 1 p8
 11 41 10 bold #e6e7eb
@@ -99,70 +99,71 @@ styles
 12 0 1 p8
 12 2 16 bold p4
 12 41 3 bold #e6e7eb
+12 80 4 bold #e6e7eb
 12 119 1 p8
 13 0 1 p8
 13 2 5 bold #e6e7eb
 13 41 2 bold #e6e7eb
-13 80 6 bold p4
+13 80 7 bold #e6e7eb
 13 119 1 p8
 14 0 1 p8
 14 2 6 bold #e6e7eb
 14 41 8 bold #e6e7eb
-14 80 6 bold #e6e7eb
+14 80 5 bold #e6e7eb
 14 119 1 p8
 15 0 1 p8
 15 2 15 bold #e6e7eb
 15 41 3 bold #e6e7eb
-15 80 3 bold #e6e7eb
+15 80 10 bold #e6e7eb
 15 119 1 p8
 16 0 1 p8
 16 2 1 bold #e6e7eb
 16 41 8 bold #e6e7eb
-16 80 4 bold #e6e7eb
 16 119 1 p8
 17 0 1 p8
 17 2 1 bold #e6e7eb
 17 41 6 bold #e6e7eb
-17 80 7 bold #e6e7eb
+17 80 9 bold p4
 17 119 1 p8
 18 0 1 p8
 18 2 6 bold #e6e7eb
 18 41 5 bold #e6e7eb
-18 80 5 bold #e6e7eb
+18 80 7 bold #e6e7eb
 18 119 1 p8
 19 0 1 p8
 19 2 8 bold #e6e7eb
 19 41 1 bold #e6e7eb
-19 80 10 bold #e6e7eb
+19 80 5 bold #e6e7eb
 19 119 1 p8
 20 0 1 p8
 20 2 6 bold #e6e7eb
 20 41 1 bold #e6e7eb
+20 80 5 bold #e6e7eb
 20 119 1 p8
 21 0 1 p8
 21 2 5 bold #e6e7eb
-21 80 9 bold p4
 21 119 1 p8
 22 0 1 p8
 22 2 6 bold #e6e7eb
 22 41 10 bold p4
-22 80 7 bold #e6e7eb
+22 80 7 bold p4
 22 119 1 p8
 23 0 1 p8
 23 2 6 bold #e6e7eb
 23 41 3 bold #e6e7eb
-23 80 5 bold #e6e7eb
+23 80 3 bold #e6e7eb
 23 119 1 p8
 24 0 1 p8
 24 41 13 bold #e6e7eb
-24 80 5 bold #e6e7eb
+24 80 3 bold #e6e7eb
 24 119 1 p8
 25 0 1 p8
 25 41 13 bold #e6e7eb
+25 80 13 bold #e6e7eb
 25 119 1 p8
 26 0 1 p8
 26 41 11 bold #e6e7eb
-26 80 7 bold p4
+26 80 7 bold #e6e7eb
 26 119 1 p8
 27 0 1 p8
 27 41 4 bold #e6e7eb
@@ -170,23 +171,22 @@ styles
 27 119 1 p8
 28 0 1 p8
 28 41 3 bold #e6e7eb
-28 80 3 bold #e6e7eb
+28 80 5 bold #e6e7eb
 28 119 1 p8
 29 0 1 p8
 29 41 3 bold #e6e7eb
-29 80 13 bold #e6e7eb
+29 80 3 bold #e6e7eb
 29 119 1 p8
 30 0 1 p8
 30 41 9 bold #e6e7eb
-30 80 7 bold #e6e7eb
 30 119 1 p8
 31 0 1 p8
 31 41 5 bold #e6e7eb
-31 80 3 bold #e6e7eb
+31 80 8 bold p4
 31 119 1 p8
 32 0 1 p8
 32 41 3 bold #e6e7eb
-32 80 5 bold #e6e7eb
+32 80 13 bold #e6e7eb
 32 119 1 p8
 33 0 1 p8
 33 41 1 bold #e6e7eb
@@ -194,18 +194,18 @@ styles
 33 119 1 p8
 34 0 1 p8
 34 41 7 bold #e6e7eb
+34 80 5 bold #e6e7eb
 34 119 1 p8
 35 0 1 p8
 35 41 5 bold #e6e7eb
-35 80 8 bold p4
+35 80 3 bold #e6e7eb
 35 119 1 p8
 36 0 1 p8
-36 80 13 bold #e6e7eb
 36 119 1 p8
 37 0 1 p8
-37 80 3 bold #e6e7eb
+37 41 5 bold p4
 37 119 1 p8
 38 0 1 p8
-38 80 5 bold #e6e7eb
+38 41 8 bold #e6e7eb
 38 119 1 p8
 39 0 120 p8

@@ -187,7 +187,7 @@ func (m *Model) showAgent(id string, a *agentConv) tea.Cmd {
 	m.handDown(cm, id)
 	m.childGen++
 	m.child = &childView{gen: m.childGen, id: id, conv: a, m: cm, back: back}
-	m.side.focused, m.side.overlay = false, false
+	m.side.focused, m.side.overlay, m.strip.focused = false, false, false
 	m.dirty = true
 	return m.wrapChild(m.childGen, tea.Batch(cm.waitEvents(), cm.ensureTick()))
 }
@@ -627,6 +627,7 @@ func (m *Model) listAgents() {
 	}
 	m.side.sel = m.sideIndex(m.side.selID, m.side.sel)
 	m.syncSidebar()
+	m.syncStrip()
 }
 
 // agentRow is the row of agent i of the sidebar's list: the mark of the

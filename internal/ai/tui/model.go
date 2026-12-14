@@ -89,13 +89,15 @@ const (
 	actSteer
 	actImage
 	actKeys
+	actAgents
 )
 
 // bindings are the keys of the view, by bubbletea's names. ctrl+j, and
 // ctrl+h, ctrl+k and ctrl+l with it, move the focus between the panes of
 // devtools and are never bound; ctrl+s sends the composer's text into the
 // running turn (queue.go). ctrl+t gives the keys to the children sidebar
-// and back (sidebar.go). alt+up puts the line cursor in the transcript,
+// and back (sidebar.go), ctrl+g to the running agents over the composer
+// (agentstrip.go). alt+up puts the line cursor in the transcript,
 // where shift+up and shift+down extend a selection (select.go), ctrl+r
 // opens the search (search.go), ctrl+v attaches the clipboard's image
 // to the message, or inserts its text (chips.go), and f1 opens the list of
@@ -113,7 +115,7 @@ var bindings = map[string]action{
 	"pgup": actPageUp, "pgdown": actPageDown, "tab": actTab, "shift+tab": actBackTab, "space": actSpace,
 	"ctrl+t": actChildren, "alt+up": actTranscript, "ctrl+r": actSearch,
 	"shift+up": actSelectUp, "shift+down": actSelectDown, "ctrl+s": actSteer,
-	"ctrl+v": actImage, "f1": actKeys,
+	"ctrl+v": actImage, "f1": actKeys, "ctrl+g": actAgents,
 }
 
 // op names a call into the conversation whose result comes back as a
@@ -267,6 +269,7 @@ type Model struct {
 	childrenListed int  // the children the last poll listed, those cut to maxChildren too
 	childrenFailed bool // the last poll failed, and said so
 	side           sidebar
+	strip          agentStrip         // the running agents over the composer (agentstrip.go)
 	child          *childView         // the child shown in place, nil for the parent
 	childGen       uint64             // the generation of the last child shown
 	attachSeq      uint64             // the number of the last attach
@@ -277,14 +280,9 @@ type Model struct {
 	nested bool
 	parent string
 
-	// The progress of the turn that runs (progress.go): the turn the view
-	// follows, when it began as far as the view can tell (zero while it
-	// cannot), whether the view saw it begin, and the whole seconds the
-	// last frame showed (-1 for none), which the tick compares.
-	turnID    string
-	turnSince time.Time
-	turnSeen  bool
-	lineSecs  int64
+	// stripSecs are the seconds the running agents over the composer had
+	// run at the last frame (agentstrip.go), which the tick compares.
+	stripSecs int64
 	// seenRows is the reach of the transcript (transcript.reach) at the
 	// last frame that followed its bottom: the rows past it came while the
 	// reader was scrolled up, and the pill over the composer counts them,
@@ -382,7 +380,6 @@ func New(o Options, look ui.ThemeOptions, t ui.Theme) *Model {
 	m.id = m.st.ID
 	m.ended = m.st.Status == conv.Ended
 	m.tr.sync(&m.st)
-	m.syncTurn()
 	m.listAgents()
 	// A compaction that runs already says so: its start is among the
 	// events the snapshot holds, which the view skips.
@@ -746,7 +743,6 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 		m.tr.linkRail()
 	}
 	m.keepLines()
-	m.syncTurn()
 	m.listAgents()
 	if m.models != nil && (resync || session) {
 		// The marks of the model and the effort in use follow the session.
@@ -762,7 +758,6 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 		m.endRow(connLost(m.conv, m.st.Status))
 		m.ended = true
 		m.st.Status = conv.Ended
-		m.syncTurn()
 		// A request of an ended conversation can no longer be answered:
 		// its card goes, so no key or click reaches it.
 		m.card = nil
@@ -832,7 +827,9 @@ func (m *Model) harnessEvent(ev harness.Event, touched map[string]bool) {
 	case ev.Turn != nil:
 		m.noteTurn(ev.Turn)
 		if ev.Turn.Phase == harness.TurnStarted {
-			m.turnStarted(ev.Turn.ID)
+			// The conversation goes on: an exit noted before it was
+			// not its end.
+			m.forgetExit()
 		}
 		if ev.Turn.Phase != harness.TurnEnded {
 			return
@@ -904,20 +901,16 @@ func (m *Model) syncCard() {
 }
 
 // tick moves the animation on: the spinners and elapsed times of running
-// cards, the toasts whose time is up, and the working line, which repaints
-// when its blinking mark or the second of the turn's time changed.
+// cards, the toasts whose time is up, and the running agents over the
+// composer, which repaint when a second of their times changed.
 func (m *Model) tick() {
 	if m.expireToasts(m.now()) {
 		m.dirty = true
 	}
-	mark := spinner[m.tr.frame%len(spinner)]
 	if m.tr.tick() || m.agentRuns() {
 		m.dirty = true
 	}
-	if m.working() && spinner[m.tr.frame%len(spinner)] != mark {
-		m.dirty = true
-	}
-	if m.elapsedSecs() != m.lineSecs {
+	if m.stripShown() && m.runningSecs() != m.stripSecs {
 		m.dirty = true
 	}
 }
@@ -1333,10 +1326,11 @@ func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 		// a narrow screen closes with it: an overlay left on the screen
 		// without the keys would let enter answer a card under it.
 		m.cancelAttach()
-		m.side.focused, m.side.overlay, m.dirty = false, false, true
+		m.side.focused, m.side.overlay, m.strip.focused, m.dirty = false, false, false, true
 		return nil
 	}
 	m.roCursor()
+	m.syncStrip() // a list no longer shown (the conversation ended) has no keys
 	switch {
 	case m.resume != nil:
 		return m.resumeOutcome(m.resume.key(act, msg, m.resume.rowsFit(max(m.w-4, 1), max(m.h-2, 1))))
@@ -1352,10 +1346,17 @@ func (m *Model) key(msg tea.KeyPressMsg) tea.Cmd {
 		if cmd, ok := m.sidebarKey(act, msg); ok {
 			return cmd
 		}
+	case m.strip.focused:
+		if cmd, ok := m.stripKey(act, msg); ok {
+			return cmd
+		}
 	case m.menuOpen() && m.card == nil && !m.ended:
 		if cmd, ok := m.menuKey(act); ok {
 			return cmd
 		}
+	case act == actAgents:
+		m.focusStrip()
+		return nil
 	case act == actChildren:
 		m.vim.keys = ""
 		switch {
@@ -1790,6 +1791,9 @@ func (m *Model) mouse(msg tea.MouseMsg) tea.Cmd {
 	if i, ok := agentRowOf(res.Target); ok {
 		return m.openSideAgent(i)
 	}
+	if i, ok := stripRowOf(res.Target); ok {
+		return m.openStripAgent(i)
+	}
 	if m.card != nil && !m.card.sent {
 		if res.Target == keyField {
 			m.card.sel, m.dirty = m.card.fieldIndex(), true
@@ -1862,7 +1866,7 @@ func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 		}
 	}
 	kids := []*widget.Element{tr}
-	if j := m.workingElement(); j != nil && tr.Scroll != nil {
+	if j := m.pillElement(); j != nil && tr.Scroll != nil {
 		kids = append(kids, j)
 	}
 	if m.card != nil {
@@ -1870,6 +1874,9 @@ func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 	}
 	if m.find != nil {
 		kids = append(kids, m.searchElement())
+	}
+	if s := m.stripElement(); s != nil {
+		kids = append(kids, s)
 	}
 	if q := m.queueElement(); q != nil {
 		kids = append(kids, q)
@@ -1879,7 +1886,7 @@ func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 		// composer and the status bar.
 		kids = append(kids, m.agentBar())
 	} else {
-		kids = append(kids, m.composerElement(), statusBar(&m.st, m.o.Place, m.modeWord(), m.mainWidth(), m.compacting || m.compactItem != "", st))
+		kids = append(kids, m.composerElement(), statusBar(&m.st, m.barStatus(), m.o.Place, m.modeWord(), m.mainWidth(), m.compacting || m.compactItem != "", st))
 	}
 	// The reading column, the status bar under it, across the area beside the sidebar.
 	col := widget.Col(kids...)

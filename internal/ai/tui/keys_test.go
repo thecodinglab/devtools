@@ -542,9 +542,9 @@ func TestEveryListedKeyActsWhereItIsListed(t *testing.T) {
 			{
 				m := mode.setup(t)
 				before := keyState(m)
-				_, cmd := m.Update(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl})
+				_, cmd := m.Update(tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl})
 				if cmd != nil || keyState(m) != before {
-					t.Fatalf("ctrl+g, bound to nothing, did something in this place")
+					t.Fatalf("ctrl+y, bound to nothing, did something in this place")
 				}
 			}
 			for _, h := range ui.AIHints("keys-" + group) {

@@ -13,14 +13,14 @@ import (
 
 // The status bar, the last line of the screen: on the left the mode of
 // the keys (insert, normal, transcript or visual; vim.go), the status of
-// the conversation (working, needs you, idle; what works, and for how
-// long, is on the working line over the composer, progress.go), "compacting" while a
-// compaction was asked for or runs, the harness, the model and its
-// effort, which follow a switch of harness at once (sessionLook) and a
-// /model once the session reports it; on the right the context meter, the
-// tokens, the cost where the harness reports one (Claude Code), the
-// messages queued (listed above the composer, queue.go), and the worktree
-// or directory. When the line is too narrow for all of them the least
+// the conversation (working, needs you, idle; working too while an agent
+// runs, barStatus, which the agents over the composer list,
+// agentstrip.go), "compacting" while a compaction was asked for or runs,
+// the harness, the model and its effort, which follow a switch of
+// harness at once (sessionLook) and a /model once the session reports
+// it; on the right the context meter, the tokens, the cost where the
+// harness reports one (Claude Code), the messages queued (listed above the
+// composer, queue.go), and the worktree or directory. When the line is too narrow for all of them the least
 // important part goes first (the place, the word of insert mode, the effort,
 // the tokens, the cost, the model, the gauge, the harness, compacting), so
 // any other mode, the status and the count of queued messages stay as long
@@ -41,11 +41,12 @@ type barPart struct {
 	keep  int
 }
 
-// statusBar builds the status bar of s at width w; mode is the word of
+// statusBar builds the status bar of s at width w, which says status
+// (Model.barStatus: working too while an agent runs); mode is the word of
 // the mode of the keys, in bold strong but for insert; place names the
 // worktree or the directory, compacting says that a compaction was asked
 // for or runs (compactState), which the bar says after the status.
-func statusBar(s *conv.State, place, mode string, w int, compacting bool, st *styles) *widget.Element {
+func statusBar(s *conv.State, status conv.Status, place, mode string, w int, compacting bool, st *styles) *widget.Element {
 	var parts []barPart
 	add := func(right bool, keep int, spans ...widget.Span) {
 		if len(spans) == 0 || spans[0].Text == "" {
@@ -61,7 +62,7 @@ func statusBar(s *conv.State, place, mode string, w int, compacting bool, st *st
 		ms.Attrs |= screen.Bold
 	}
 	add(false, keep, widget.Span{Text: mode, Style: ms})
-	glyph, word, style := statusLook(s.Status, st)
+	glyph, word, style := statusLook(status, st)
 	add(false, 9, widget.Span{Text: glyph + " " + word, Style: style})
 	if compacting {
 		add(false, 8, widget.Span{Text: ui.AI("status-compacting"), Style: st.accent})

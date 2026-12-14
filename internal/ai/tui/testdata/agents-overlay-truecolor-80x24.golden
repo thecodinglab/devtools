@@ -18,11 +18,11 @@ size 80x24 cursor 0,0 hidden
 │  ✓ general-purpose: update the token table                                   │|
 │    done  2m 03s  31 tools                                                    │|
 ╰──────────────────────────────────────────────────────────────────────────────╯|
- ● 3 agents in the background|
+  ● Explore: find the callers of lex  Grep "lex(" internal/             1m 12s|
 |
  › Queue a message for after this turn|
 |
- ○ idle  Claude Code  claude-opus-5-5               ━━────── 21% context  $0.42|
+ ● working  Claude Code  claude-opus-5-5            ━━────── 21% context  $0.42|
 styles
 1 1 1 p4 on #30323a
 1 2 77 on #30323a
@@ -89,16 +89,18 @@ styles
 17 9 18 p8
 17 79 1 p8
 18 0 80 p8
-19 1 2 p4
-19 3 26 #a6a8b0
+19 2 1 p4
+19 36 23 p8
+19 72 6 p8
 21 1 1 p4 on #30323a
 21 2 1 on #30323a
 21 3 35 p8 on #30323a
 21 38 41 on #30323a
-23 1 8 p8
-23 9 11 bold #e6e7eb
-23 20 2 p8
-23 22 15 #a6a8b0
+23 1 9 p4
+23 10 2 p8
+23 12 11 bold #e6e7eb
+23 23 2 p8
+23 25 15 #a6a8b0
 23 52 2 p4
 23 54 6 p8
 23 60 12 #a6a8b0

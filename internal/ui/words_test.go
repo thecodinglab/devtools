@@ -573,7 +573,7 @@ func TestEveryUpgradeKindHasWords(t *testing.T) {
 // aiKinds is every kind of AI with the arguments of an example.
 var aiKinds = map[string][]string{
 	"placeholder": nil, "placeholder-busy": nil, "placeholder-ended": nil, "placeholder-lost": nil,
-	"activity-thinking": nil, "activity-writing": nil, "new-below": {"3"}, "background-agents": {"2"},
+	"activity-thinking": nil, "activity-writing": nil, "new-below": {"3"},
 	"ended-crash": {"claude", "exit status 2"}, "ended-clean": nil, "ended-lost": nil,
 	"lost":    {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
 	"harness": {"claude"}, "effort": {"high"}, "context": {"42"}, "queued": {"2"}, "status-ended": nil,
@@ -712,8 +712,6 @@ func TestEveryAIKindHasWords(t *testing.T) {
 		{AI("turn-failed", "rate limited"), "The turn failed: rate limited"},
 		{AI("turn-failed", " "), "The turn failed"},
 		{AI("new-below", "1204"), "1,204 new"},
-		{AI("background-agents", "1"), "1 agent in the background"},
-		{AI("background-agents", "3"), "3 agents in the background"},
 	} {
 		if c.got != c.want {
 			t.Errorf("got %q, want %q", c.got, c.want)

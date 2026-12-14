@@ -349,7 +349,12 @@ func disclosureMark(glyph string, st *styles) *widget.Element {
 		MinW:    3,
 		Measure: func(int) int { return 1 },
 		Draw: func(c *screen.Canvas) {
-			w, _ := c.Size()
+			// Every cell is the element's to write (widget.Element.Draw):
+			// the canvas is not cleared between frames, so a cell left
+			// alone keeps what an earlier frame drew there, such as the
+			// ground of the line cursor.
+			w, h := c.Size()
+			c.Fill(screen.Rect{W: w, H: h}, screen.Cell{S: " ", W: 1})
 			widget.DrawText(c, 1, 0, w, glyph, st.comment, st.mode2027)
 		},
 	}
@@ -456,7 +461,8 @@ func openMark(id string, st *styles) *widget.Element {
 		MinW:    w,
 		Measure: func(int) int { return 1 },
 		Draw: func(c *screen.Canvas) {
-			cw, _ := c.Size()
+			cw, ch := c.Size()
+			c.Fill(screen.Rect{W: cw, H: ch}, screen.Cell{S: " ", W: 1}) // every cell, as disclosureMark's
 			widget.DrawText(c, 2, 0, cw, text, st.accent, st.mode2027)
 		},
 	}

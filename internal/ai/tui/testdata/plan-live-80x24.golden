@@ -18,7 +18,7 @@ size 80x24 cursor 0,0 hidden
 |
 |
 |
- ● Run go test ./internal/config  0s|
+|
  ──────────────────────────────────────────────────────────────────────────────|
  › Queue a message for after this turn|
 |
@@ -44,8 +44,6 @@ styles
 10 1 1 p4
 10 3 3 bold
 10 36 1 p8
-19 1 2 p4
-19 32 2 p8
 20 1 78 p8
 21 1 1 p4
 21 3 35 p8

@@ -14,10 +14,10 @@ size 80x24 cursor 0,0 hidden
 |
  ▎ Targets|
  ▎ Which platforms should the release build?|
- ▎   ✓ macOS  arm64 and amd64|
- ▎   ○ Linux  glibc and musl|
+ ▎   ✓ macOS    arm64 and amd64|
+ ▎   ○ Linux    glibc and musl|
  ▎   ✓ Windows|
- ▎ ▌ › Other  FreeBSD|
+ ▎ ▌ › Other    FreeBSD|
  ▎   ⏎ Answer|
  ──────────────────────────────────────────────────────────────────────────────|
  › Queue a message for after this turn|
