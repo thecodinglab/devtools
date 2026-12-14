@@ -45,7 +45,7 @@ func newScripted(by map[index.ScopeKind]index.Results) *scripted {
 	return &scripted{by: by, held: make(chan chan struct{}, 16)}
 }
 
-func (s *scripted) search(ctx context.Context, query string, scope index.ScopeKind, cursor string) (index.Results, error) {
+func (s *scripted) search(ctx context.Context, query string, scope index.ScopeKind, cursor string, archived bool) (index.Results, error) {
 	s.mu.Lock()
 	s.calls = append(s.calls, searchCall{query: query, scope: scope, ctx: ctx})
 	hold := s.hold
@@ -768,7 +768,7 @@ type paged struct {
 	queries []string
 }
 
-func (s *paged) search(ctx context.Context, query string, scope index.ScopeKind, cursor string) (index.Results, error) {
+func (s *paged) search(ctx context.Context, query string, scope index.ScopeKind, cursor string, archived bool) (index.Results, error) {
 	s.mu.Lock()
 	s.cursors = append(s.cursors, cursor)
 	s.queries = append(s.queries, string(scope)+":"+query)
@@ -875,7 +875,7 @@ type lingering struct {
 	cleaned atomic.Bool
 }
 
-func (s *lingering) search(ctx context.Context, query string, scope index.ScopeKind, cursor string) (index.Results, error) {
+func (s *lingering) search(ctx context.Context, query string, scope index.ScopeKind, cursor string, archived bool) (index.Results, error) {
 	select {
 	case s.started <- struct{}{}:
 	default:

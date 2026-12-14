@@ -97,6 +97,12 @@ type ClaudeSession struct {
 	// FirstPrompt is the first prompt the user typed, if the head window
 	// holds it, folded and cut as Title is.
 	FirstPrompt string
+	// Empty is set for a session that holds no message: a file read
+	// whole, well-formed, in which neither the user nor the assistant
+	// said anything (a session left before its first prompt, or that ran
+	// commands alone). The listing leaves it out. A file larger than the
+	// two windows is never Empty.
+	Empty bool
 	// Modified and Size are the file's, as it was parsed.
 	Modified time.Time
 	Size     int64
@@ -453,6 +459,7 @@ func (p *lightResult) session(path string, info fs.FileInfo) ClaudeSession {
 	if p.wellFormed {
 		s.Title, s.titleFrom = p.title()
 		s.Cwd, s.Branch, s.FirstPrompt = p.cwd, p.branch, p.firstPrompt
+		s.Empty = p.whole && !p.messages
 	}
 	return s
 }
@@ -517,6 +524,11 @@ type lightResult struct {
 	customTitle, aiTitle, lastPrompt, summary, firstPrompt string
 	cwd, branch                                            string
 
+	// messages is set once a line held a message of the main thread: a
+	// prompt of the user's or an answer of the assistant. whole is set
+	// when the parse read the whole file, not two windows of it.
+	messages, whole bool
+
 	// What the parse did, for the tests: the bytes it read, the lines it
 	// decoded, the lines it skipped by their type alone, the lines a
 	// window edge cut, and the lines that were not a record.
@@ -560,6 +572,7 @@ func lightParse(r io.ReaderAt, size int64) (*lightResult, error) {
 			return nil, err
 		}
 		p.window(buf, false, false)
+		p.whole = true
 		return p, nil
 	}
 	head, err := readSection(r, 0, claudeWindow, p)
@@ -670,6 +683,16 @@ func (p *lightResult) line(b []byte) {
 		if p.firstPrompt == "" && rec.Type == "user" {
 			if text, ok := rec.prompt(); ok && !systemText(text) {
 				p.firstPrompt = oneLine(text, titleMax)
+			}
+		}
+		if !p.messages {
+			// A session that holds nothing but commands and the records
+			// Claude writes itself (a command's output, an interrupt) has
+			// no message; a prompt of images or documents alone is one.
+			if rec.Type == "assistant" {
+				p.messages = !rec.IsSidechain
+			} else if text, ok := rec.prompt(); ok && !systemText(text) || rec.attached() {
+				p.messages = true
 			}
 		}
 	}
@@ -1658,4 +1681,18 @@ func brief(input json.RawMessage) string {
 	}
 	slices.Sort(keys)
 	return oneLine(strings.Join(keys, ", "), briefMax)
+}
+
+// attached reports whether a user record of the main thread holds an
+// image or a document the user attached: a message without text.
+func (r *record) attached() bool {
+	if r.Type != "user" || r.IsSidechain || r.IsMeta || r.IsCompactSummary {
+		return false
+	}
+	for _, b := range r.blocks() {
+		if b.Type == "image" || b.Type == "document" {
+			return true
+		}
+	}
+	return false
 }

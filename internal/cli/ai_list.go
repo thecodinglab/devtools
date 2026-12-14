@@ -84,9 +84,9 @@ const (
 // aiListFlags are the flags list and search share. dirSet says that
 // --dir was given, even as "", which a variable that is not set gives.
 type aiListFlags struct {
-	scope, dir, harness            string
-	live, asJSON, machines, dirSet bool
-	limit                          int
+	scope, dir, harness                      string
+	live, asJSON, machines, dirSet, archived bool
+	limit                                    int
 }
 
 func (f *aiListFlags) register(cmd *cobra.Command) {
@@ -97,17 +97,19 @@ func (f *aiListFlags) register(cmd *cobra.Command) {
 	cmd.Flags().IntVar(&f.limit, "limit", index.DefaultLimit, "the most conversations shown, at most "+strconv.Itoa(index.MaxLimit))
 	cmd.Flags().BoolVar(&f.asJSON, "json", false, "print one JSON document")
 	cmd.Flags().BoolVar(&f.machines, "machines", false, "also search the machines of the config's machine lines, in every directory (not their Codex threads)")
+	cmd.Flags().BoolVar(&f.archived, "archived", false, "list the archived conversations instead (devtools ai archive), of this machine only")
 }
 
-const aiListUsage = "devtools ai list [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--json]"
+const aiListUsage = "devtools ai list [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--archived] [--json]"
 
 func aiListCommand(a *app) *cobra.Command {
 	var f aiListFlags
 	cmd := &cobra.Command{
-		Use:   "list [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--json]",
+		Use:   "list [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--archived] [--json]",
 		Short: "List the conversations of Claude Code, Codex and devtools ai",
 		Long: "List the conversations of this machine, newest first: those of devtools ai and the\n" +
-			"sessions Claude Code and Codex keep themselves, each once. Inside a worktree the\n" +
+			"sessions Claude Code and Codex keep themselves, each once, but those without a\n" +
+			"message and those archived (--archived lists the archive). Inside a worktree the\n" +
 			"default scope is the worktree, elsewhere the current directory. --machines also asks\n" +
 			"the machines of the config's machine lines, in every directory.",
 		Args: usageNoArgs("usage: " + aiListUsage),
@@ -122,9 +124,9 @@ func aiListCommand(a *app) *cobra.Command {
 
 func aiSearchCommand(a *app) *cobra.Command {
 	var f aiListFlags
-	usage := "usage: devtools ai search <query> [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--json]"
+	usage := "usage: devtools ai search <query> [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--archived] [--json]"
 	cmd := &cobra.Command{
-		Use:   "search <query> [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--json]",
+		Use:   "search <query> [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--archived] [--json]",
 		Short: "Search the conversations of Claude Code, Codex and devtools ai by their text",
 		Long: "Search the conversations of this machine for the text, case-insensitively, in their\n" +
 			"titles and messages; the words of the query are searched as one text. The scopes\n" +
@@ -250,6 +252,7 @@ func (f aiListFlags) query(text, cwd string, roots []string) (index.Query, index
 		Cwd:      cwd,
 		Harness:  h,
 		LiveOnly: f.live,
+		Archived: archiveFilter(f.archived),
 		Limit:    f.limit,
 	}, resolved, nil
 }
@@ -260,6 +263,10 @@ func (f aiListFlags) query(text, cwd string, roots []string) (index.Query, index
 // config as well (aiAskMachines), at the same time as this machine's
 // index, and merges their pages with this machine's.
 func (a *app) aiList(f aiListFlags, text string) error {
+	if f.machines && f.archived {
+		// Another machine answers from its history: its archive is its own.
+		return words(ui.AI("machines-archive"))
+	}
 	if f.machines {
 		// Another machine searches every directory: the scopes of this
 		// one mean nothing there, so this machine's is all too. --dir is
@@ -281,6 +288,8 @@ func (a *app) aiList(f aiListFlags, text string) error {
 	if err != nil {
 		return err
 	}
+	// Only a command that will run cleans up.
+	aiCleanupDue()
 	var machines []string
 	ask := proto.AISearch{Text: text, Harness: f.harness, LiveOnly: f.live, Limit: f.limit}
 	if f.machines {
@@ -956,4 +965,13 @@ func (a *app) aiSearchAnswer(q proto.AISearch) error {
 	}
 	_, err = a.stdout.Write(append(b, '\n'))
 	return err
+}
+
+// archiveFilter is the index's filter of the archive for --archived: the
+// archive alone, else the history without it.
+func archiveFilter(archived bool) index.ArchiveFilter {
+	if archived {
+		return index.ArchiveOnly
+	}
+	return index.ArchiveHide
 }

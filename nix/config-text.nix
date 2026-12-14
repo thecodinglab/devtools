@@ -7,7 +7,8 @@
 # `machine`, `bind` and `unbind`, `color`, `ssh-agent` and
 # `ssh-agent-fallback` (each when set), `ai-spawn` (when set, an attribute
 # set of depth, perConversation and perMachine, integers, and perMinute, an
-# integer written as a fourth number, or null or absent for none). Every
+# integer written as a fourth number, or null or absent for none),
+# `ai-cleanup` (when set, an integer of days). Every
 # line ends with a newline;
 # no option set gives the empty text. The grammar is the one of
 # internal/config (4.6); the values are checked by the module's assertions
@@ -20,6 +21,7 @@
 , sshAgent ? null
 , sshAgentFallback ? null
 , aiSpawn ? null
+, aiCleanupDays ? null
 }:
 let
   sortedLines = set: f: map (name: f name set.${name}) (builtins.attrNames set);
@@ -55,7 +57,16 @@ let
         )
       ];
 
+  aiCleanupLines = if aiCleanupDays == null then [ ] else [ "ai-cleanup ${toString aiCleanupDays}" ];
+
   lines =
-    multiplexerLines ++ rootLines ++ machineLines ++ bindingLines ++ colorLines ++ sshAgentLines ++ aiSpawnLines;
+    multiplexerLines
+    ++ rootLines
+    ++ machineLines
+    ++ bindingLines
+    ++ colorLines
+    ++ sshAgentLines
+    ++ aiSpawnLines
+    ++ aiCleanupLines;
 in
 builtins.concatStringsSep "" (map (line: line + "\n") lines)

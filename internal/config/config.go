@@ -73,6 +73,9 @@ const (
 	MaxAISpawnRate     = 600
 )
 
+// MaxAICleanupDays bounds the ai-cleanup line: a hundred years.
+const MaxAICleanupDays = 36500
+
 type Config struct {
 	Roots     []string
 	Bookmarks []Bookmark
@@ -91,6 +94,13 @@ type Config struct {
 	// local file replaces one of the main file, and a later line of one
 	// file an earlier one.
 	AISpawn *AISpawn
+
+	// AICleanupDays is the `ai-cleanup <days>` line: the conversations of
+	// devtools ai that have not changed for that many days, and are
+	// neither running nor archived, are removed. 0, without a line or with
+	// `ai-cleanup 0`, removes none. A line of the local file replaces one
+	// of the main file, and a later line of one file an earlier one.
+	AICleanupDays int
 
 	// The directives of 4.6, in file order, the main file before the local
 	// one. Line is the line number inside the file the line came from.
@@ -122,7 +132,7 @@ func LocalPath(path string) string {
 
 // Load reads path and then LocalPath(path), with the same grammar, into one
 // Config. List directives append, so the lines of the local file come after
-// those of the main file; a `multiplexer`, `ssh-agent` or `ai-spawn` line
+// those of the main file; a `multiplexer`, `ssh-agent`, `ai-spawn` or `ai-cleanup` line
 // of the local file replaces one of the main file. A missing file is no error. A malformed line or an
 // unknown directive in either file is a fatal error that names the file and
 // the line, and so is a machine named twice, within a file or across both.
@@ -210,6 +220,15 @@ func (p *parser) parse(path, content string) error {
 				return err
 			}
 			cfg.AISpawn = a
+		case "ai-cleanup":
+			if len(fields) != 1 {
+				return fmt.Errorf("%s:%d: ai-cleanup requires one number of days", path, n)
+			}
+			days, err := strconv.Atoi(fields[0])
+			if err != nil || days < 0 || days > MaxAICleanupDays {
+				return fmt.Errorf("%s:%d: ai-cleanup %q is not a whole number of days from 0 to %d", path, n, fields[0], MaxAICleanupDays)
+			}
+			cfg.AICleanupDays = days
 		case "machine":
 			if err := p.machine(path, n, fields); err != nil {
 				return err

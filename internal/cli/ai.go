@@ -122,12 +122,13 @@ func aiCommand(a *app) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			aiCleanupDue()
 			return a.runAI(host.Options{Harness: h, Model: model, Cwd: cwd}, strings.Join(args, " "))
 		},
 	}
 	cmd.Flags().StringVar(&name, "harness", string(harness.Claude), "the harness: claude or codex")
 	cmd.Flags().StringVar(&model, "model", "", "the model (default: the harness's own)")
-	cmd.AddCommand(aiResumeCommand(a), aiListCommand(a), aiSearchCommand(a), aiReadCommand(a), aiMCPCommand(a), aiHostCommand(a), aiSearchAnswerCommand(a))
+	cmd.AddCommand(aiResumeCommand(a), aiListCommand(a), aiSearchCommand(a), aiReadCommand(a), aiArchiveCommand(a), aiUnarchiveCommand(a), aiCleanupCommand(a), aiMCPCommand(a), aiHostCommand(a), aiSearchAnswerCommand(a))
 	return cmd
 }
 
@@ -149,6 +150,7 @@ func aiResumeCommand(a *app) *cobra.Command {
 				if !aiTerminal() {
 					return words(ui.Message("notty", "ai"))
 				}
+				aiCleanupDue()
 				return a.aiResumePicked()
 			}
 			id := args[0]
@@ -193,6 +195,7 @@ func (a *app) aiResumePicked() error {
 	home, _ := os.UserHomeDir()
 	res, err := aiPick(context.Background(), tui.PickOptions{
 		Search:  aiSearch(ix, cwd),
+		Archive: aiArchiver(ix.Dir),
 		Scopes:  scopes,
 		Default: def,
 		Home:    home,
@@ -227,11 +230,16 @@ func aiPickScopes(roots []string, cwd string) ([]index.ScopeKind, index.ScopeKin
 // the `codex app-server` it started. The machines scope asks the machines
 // of the config too (aiSearchMachines).
 func aiSearch(ix *index.Index, cwd string) tui.SearchFunc {
-	return func(ctx context.Context, query string, scope index.ScopeKind, cursor string) (index.Results, error) {
+	return func(ctx context.Context, query string, scope index.ScopeKind, cursor string, archived bool) (index.Results, error) {
 		ctx, cancel := context.WithTimeout(ctx, aiListTimeout)
 		defer cancel()
-		q := index.Query{Text: query, Scope: index.Scope{Kind: scope}, Cwd: cwd, Limit: index.MaxLimit, Cursor: cursor}
-		if scope == index.ScopeMachines {
+		q := index.Query{Text: query, Scope: index.Scope{Kind: scope}, Cwd: cwd, Limit: index.MaxLimit, Cursor: cursor, Archived: archiveFilter(archived)}
+		if scope == index.ScopeMachines && archived {
+			// The archive is this machine's: another machine answers from
+			// its history, so the machines scope of the archive is all.
+			q.Scope.Kind = index.ScopeAll
+		}
+		if q.Scope.Kind == index.ScopeMachines {
 			return aiSearchMachines(ctx, ix, q)
 		}
 		return ix.List(ctx, q)
@@ -445,6 +453,7 @@ func (a *app) runAIRemote(id, socket string) (picked *index.Result, attached boo
 	}
 	if ix, err := a.aiIndex(); err == nil && cwd != "" {
 		view.Search = aiSearch(ix, cwd)
+		view.Archive = aiArchiver(ix.Dir)
 		view.Scopes, view.DefaultScope = aiPickScopes(ix.Roots, cwd)
 		view.Home, _ = os.UserHomeDir()
 	}
@@ -544,6 +553,7 @@ func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
 	// index it says that it cannot search.
 	if ix, err := a.aiIndex(); err == nil && cwd != "" {
 		view.Search = aiSearch(ix, cwd)
+		view.Archive = aiArchiver(ix.Dir)
 		view.Scopes, view.DefaultScope = aiPickScopes(ix.Roots, cwd)
 		view.Home, _ = os.UserHomeDir()
 	}

@@ -598,3 +598,73 @@ func TestAiSpawnRefusesZeroNegativeAndMissingFields(t *testing.T) {
 		t.Errorf("a bad local line: err = %v, want it to name %s:1", err, LocalPath(path))
 	}
 }
+
+// ai-cleanup takes a number of days from 0 to MaxAICleanupDays; a later
+// line, and a line of the local file, replaces an earlier one, and no
+// line is 0, which removes nothing.
+func TestAiCleanupLineIsParsed(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "root ~/dev\n"))
+	if err != nil || cfg.AICleanupDays != 0 {
+		t.Fatalf("without a line: AICleanupDays = %d, %v; want 0", cfg.AICleanupDays, err)
+	}
+	path := writeConfig(t, "ai-cleanup 30\n")
+	cfg, err = Load(path)
+	if err != nil || cfg.AICleanupDays != 30 {
+		t.Fatalf("AICleanupDays = %d, %v; want 30", cfg.AICleanupDays, err)
+	}
+	for line, want := range map[string]int{
+		"ai-cleanup 0":                      0,
+		"ai-cleanup 7\nai-cleanup 0":        0,
+		"ai-cleanup 7\nai-cleanup\t90":      90,
+		"ai-cleanup 36500":                  MaxAICleanupDays,
+		"  ai-cleanup   14  \nroot ~/dev\n": 14,
+	} {
+		cfg, err := Load(writeConfig(t, line+"\n"))
+		if err != nil || cfg.AICleanupDays != want {
+			t.Errorf("%q: AICleanupDays = %d, %v; want %d", line, cfg.AICleanupDays, err, want)
+		}
+	}
+	// The local file replaces the main file's line, even with 0.
+	write(t, LocalPath(path), "ai-cleanup 0\n")
+	cfg, err = Load(path)
+	if err != nil || cfg.AICleanupDays != 0 {
+		t.Errorf("with a local 0: AICleanupDays = %d, %v; want 0", cfg.AICleanupDays, err)
+	}
+	write(t, LocalPath(path), "ai-cleanup 5\n")
+	cfg, err = Load(path)
+	if err != nil || cfg.AICleanupDays != 5 {
+		t.Errorf("with a local line: AICleanupDays = %d, %v; want the local 5", cfg.AICleanupDays, err)
+	}
+	// A main file's line stands when the local file has none.
+	write(t, LocalPath(path), "root ~/local\n")
+	cfg, err = Load(path)
+	if err != nil || cfg.AICleanupDays != 30 {
+		t.Errorf("with a local file without a line: AICleanupDays = %d, %v; want 30", cfg.AICleanupDays, err)
+	}
+}
+
+func TestAiCleanupRefusesNegativeTooLargeAndMalformedDays(t *testing.T) {
+	for line, want := range map[string]string{
+		"ai-cleanup":                      "requires one number of days",
+		"ai-cleanup 1 2":                  "requires one number of days",
+		"ai-cleanup -1":                   `"-1" is not a whole number of days`,
+		"ai-cleanup 36501":                `"36501" is not a whole number of days`,
+		"ai-cleanup 1000000":              `"1000000" is not a whole number of days`,
+		"ai-cleanup 7.5":                  `"7.5" is not a whole number of days`,
+		"ai-cleanup 1e3":                  `"1e3" is not a whole number of days`,
+		"ai-cleanup thirty":               `"thirty" is not a whole number of days`,
+		"ai-cleanup 99999999999999999999": "is not a whole number of days",
+	} {
+		path := writeConfig(t, "# cleanup\n\n"+line+"\n")
+		_, err := Load(path)
+		if err == nil || !strings.HasPrefix(err.Error(), path+":3: ") || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: err = %v, want %s:3: ... %s", line, err, path, want)
+		}
+	}
+	// A bad line of the local file names the local file.
+	path := writeConfig(t, "ai-cleanup 30\n")
+	write(t, LocalPath(path), "ai-cleanup -5\n")
+	if _, err := Load(path); err == nil || !strings.HasPrefix(err.Error(), LocalPath(path)+":1: ") {
+		t.Errorf("a bad local line: err = %v, want it to name %s:1", err, LocalPath(path))
+	}
+}

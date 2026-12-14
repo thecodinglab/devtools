@@ -199,7 +199,7 @@ var aiFlags = map[string]bool{"--harness": true, "--model": true}
 // reports no status to a pane: it is no agent of the pane it may run in.
 // devtools ai search-answer, the server's answer to another machine's
 // search, runs no host at all.
-var aiCommands = map[string]bool{"list": true, "search": true, "read": true, "mcp": true, "host": true, "search-answer": true}
+var aiCommands = map[string]bool{"list": true, "search": true, "read": true, "archive": true, "unarchive": true, "cleanup": true, "mcp": true, "host": true, "search-answer": true}
 
 // firstArgs returns at most n arguments after argv[0].
 func firstArgs(args []string, n int) []string {

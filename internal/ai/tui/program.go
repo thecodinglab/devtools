@@ -84,6 +84,8 @@ type Options struct {
 	Scopes       []index.ScopeKind
 	DefaultScope index.ScopeKind
 	Home         string
+	// Archive is ctrl+x of that picker, as PickOptions has it.
+	Archive ArchiveFunc
 	// Children lists the live conversations a conversation spawned, for
 	// the children sidebar (sidebar.go): the view polls it for Conv's id
 	// on a goroutine every childrenEvery while it runs, each poll bounded
@@ -134,6 +136,9 @@ type Options struct {
 type PickOptions struct {
 	// Search searches the conversations; Pick refuses a nil one.
 	Search SearchFunc
+	// Archive archives a conversation, or takes it out of the archive, for
+	// ctrl+x; nil makes ctrl+x a notice that nothing can be archived here.
+	Archive ArchiveFunc
 	// Scopes are the scopes tab steps through, in order (PickScopes),
 	// and Default the one the picker opens on; an empty Scopes is all
 	// only, and a Default not among them the first.

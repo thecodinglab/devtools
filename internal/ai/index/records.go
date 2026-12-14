@@ -63,7 +63,17 @@ func (l *listing) records(ctx context.Context) ([]candidate, map[string]string, 
 			continue
 		}
 		c := candidate{Result: l.recordResult(r, live[r.ID])}
+		if l.archiveKeys == nil {
+			l.archiveKeys = map[string][]string{}
+		}
+		l.archiveKeys[r.ID] = store.ArchiveKeys(r)
 		if l.q.LiveOnly && !c.Live {
+			continue
+		}
+		// A conversation that never had a message is no part of the
+		// history, once nothing has it open: one open now is listed, as
+		// the conversation a view or an agent is in.
+		if !c.Live && l.ix.Dir.Empty(r) {
 			continue
 		}
 		switch {

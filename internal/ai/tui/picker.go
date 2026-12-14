@@ -91,11 +91,16 @@ const maxPickRows = 20 * index.MaxLimit
 const searchCleanupWait = 15 * time.Second
 
 // SearchFunc searches the conversations for query in scope, the page
-// after cursor ("" is the first); it is Index.List with the caller's cwd
-// and Query.Cursor, and it heeds ctx, which the picker cancels when a
+// after cursor ("" is the first), in the archive when archived is set and
+// in the history otherwise; it is Index.List with the caller's cwd, its
+// Query.Cursor and its Query.Archived, and it heeds ctx, which the picker cancels when a
 // newer search replaces it. It should return only once what it started
 // has ended: the end of its program waits for it (searchGroup).
-type SearchFunc func(ctx context.Context, query string, scope index.ScopeKind, cursor string) (index.Results, error)
+type SearchFunc func(ctx context.Context, query string, scope index.ScopeKind, cursor string, archived bool) (index.Results, error)
+
+// ArchiveFunc puts the conversation r into the archive (archived true) or
+// takes it out (false); it heeds ctx.
+type ArchiveFunc func(ctx context.Context, r index.Result, archived bool) error
 
 // searchGroup tracks the searches the pickers of one program run, so that
 // the program's end can wait for them. Once wait has been called no
@@ -195,6 +200,9 @@ const (
 // convPicker is the state of the conversation picker.
 type convPicker struct {
 	search   SearchFunc
+	archive  ArchiveFunc        // ctrl+x; nil when nothing can be archived
+	archived bool               // the picker shows the archive, not the history
+	moved    map[index.Ref]bool // where ctrl+x put each result it archived or took out: in the archive (true) or not
 	scopes   []index.ScopeKind
 	scope    int // the index of the current scope in scopes
 	query    composer
@@ -322,6 +330,7 @@ func (p *convPicker) more() tea.Cmd {
 // answers as canceled without searching.
 func (p *convPicker) fetch(ctx context.Context, cursor string, more bool) tea.Cmd {
 	gen, query, scope, search, group := p.gen, strings.TrimSpace(p.query.Text()), p.current(), p.search, p.group
+	archived := p.archived
 	return func() tea.Msg {
 		msg := pickResultsMsg{p: p, gen: gen, more: more}
 		if search == nil {
@@ -332,7 +341,7 @@ func (p *convPicker) fetch(ctx context.Context, cursor string, more bool) tea.Cm
 			return msg
 		}
 		defer group.leave()
-		msg.res, msg.err = search(ctx, query, scope, cursor)
+		msg.res, msg.err = search(ctx, query, scope, cursor, archived)
 		return msg
 	}
 }
@@ -352,7 +361,8 @@ func (p *convPicker) results(msg pickResultsMsg) bool {
 			return true
 		}
 		room := maxPickRows - len(p.res.Items)
-		items := msg.res.Items[:min(len(msg.res.Items), max(room, 0))]
+		items := p.keep(msg.res.Items)
+		items = items[:min(len(items), max(room, 0))]
 		p.res.Items = append(p.res.Items, items...)
 		p.res.Next = msg.res.Next
 		// A page of the machines scope asks every machine again, and a
@@ -365,6 +375,7 @@ func (p *convPicker) results(msg pickResultsMsg) bool {
 		return true
 	}
 	p.shown, p.res, p.err = msg.gen, msg.res, msg.err
+	p.res.Items = p.keep(p.res.Items)
 	if p.err != nil {
 		p.res = index.Results{}
 	}
@@ -397,6 +408,91 @@ func remotePick(r index.Result) (words string, lines []string, ok bool) {
 		id = r.Ref.ID
 	}
 	return ui.AI("remote-pick", r.Machine, id), []string{ui.AI("remote-pick-on", r.Machine), ui.AI("remote-pick-run", id)}, true
+}
+
+// archiveWait bounds one ctrl+x: a write of the archive file, which waits
+// at most two seconds for another change of it.
+const archiveWait = 5 * time.Second
+
+// pickArchivedMsg is the answer of ctrl+x on the result ref of picker p:
+// archived says which way it went, err why it failed.
+type pickArchivedMsg struct {
+	p        *convPicker
+	ref      index.Ref
+	archived bool
+	err      error
+}
+
+// toggleArchived is ctrl+x: the highlighted result goes into the archive
+// or, in the archive, back into the history. A result of another machine
+// is that machine's to archive: nothing here archives it.
+func (p *convPicker) toggleArchived() tea.Cmd {
+	r, ok := p.chosen()
+	if !ok {
+		return nil
+	}
+	switch {
+	case p.archive == nil:
+		p.said = []string{ui.AI("no-archive")}
+		return nil
+	case r.Remote:
+		p.said = []string{ui.AI("pick-archive-remote")}
+		return nil
+	}
+	archive, ctx, archived := p.archive, p.ctx, !p.archived
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(ctx, archiveWait)
+		defer cancel()
+		return pickArchivedMsg{p: p, ref: r.Ref, archived: archived, err: archive(ctx, r, archived)}
+	}
+}
+
+// archivedDone takes the answer of ctrl+x: the result leaves the list it
+// no longer belongs to, the highlight staying on the result it was on
+// (the one after, when it was this one), and the footer says what was
+// done, or why it was not. A list that changed between the history and
+// the archive meanwhile is the one the result now belongs to, and keeps
+// it. The picker remembers where the result went, so that the page of a
+// search that read the archive before the change does not show it in the
+// list it left (results).
+func (p *convPicker) archivedDone(msg pickArchivedMsg) {
+	if msg.err != nil {
+		p.said = []string{ui.AI("not-archived", msg.err.Error())}
+		return
+	}
+	if msg.archived {
+		p.said = []string{ui.AI("pick-archived")}
+	} else {
+		p.said = []string{ui.AI("pick-unarchived")}
+	}
+	if p.moved == nil {
+		p.moved = map[index.Ref]bool{}
+	}
+	p.moved[msg.ref] = msg.archived
+	if msg.archived == p.archived {
+		return
+	}
+	var on index.Ref
+	if p.sel >= 0 && p.sel < len(p.res.Items) {
+		on = p.res.Items[p.sel].Ref
+	}
+	p.res.Items = p.keep(p.res.Items)
+	p.sel = max(min(p.sel, len(p.res.Items)-1), 0)
+	if i := slices.IndexFunc(p.res.Items, func(r index.Result) bool { return r.Ref == on }); i >= 0 {
+		p.sel = i
+	}
+}
+
+// keep returns the results of items that belong to the list shown: all
+// but those ctrl+x moved to the other list. It filters in place.
+func (p *convPicker) keep(items []index.Result) []index.Result {
+	if len(p.moved) == 0 {
+		return items
+	}
+	return slices.DeleteFunc(items, func(r index.Result) bool {
+		archived, ok := p.moved[r.Ref]
+		return ok && !r.Remote && archived != p.archived
+	})
 }
 
 // step goes to the next scope (d 1) or the one before (-1), wrapping, and
@@ -432,6 +528,13 @@ func (p *convPicker) key(act action, msg tea.KeyPressMsg, page int) (tea.Cmd, pi
 		return p.step(1), pickNone
 	case actBackTab:
 		return p.step(-1), pickNone
+	case actExpand:
+		// The archive, or back to the history, with the query and the
+		// scope as they are.
+		p.archived = !p.archived
+		return p.start(), pickNone
+	case actArchive:
+		return p.toggleArchived(), pickNone
 	case actUp:
 		p.move(-1)
 		return nil, pickNone
@@ -499,6 +602,9 @@ func (p *convPicker) element(w, h int, st *styles) *widget.Element {
 	col.Border = widget.BorderRounded
 	col.BorderStyle = st.comment
 	col.Title = ui.AI("resume-title")
+	if p.archived {
+		col.Title = ui.AI("archive-title")
+	}
 	col.TitleStyle = st.strong
 	col.Pad = widget.PadXY(1, 0)
 	col.W, col.H = widget.Fixed(w), widget.Fixed(h)
@@ -854,6 +960,7 @@ func newPickModel(ctx context.Context, o PickOptions, look ui.ThemeOptions, t ui
 	m.p = widget.NewPainter(t)
 	m.searches = &searchGroup{}
 	m.picker = newConvPicker(m.ctx, o.Search, m.searches, o.Scopes, o.Default, o.Home, o.Now)
+	m.picker.archive = o.Archive
 	return m
 }
 
@@ -899,6 +1006,11 @@ func (m *pickModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case pickResultsMsg:
 		if msg.p == m.picker && m.picker.results(msg) {
+			m.dirty = true
+		}
+	case pickArchivedMsg:
+		if msg.p == m.picker {
+			m.picker.archivedDone(msg)
 			m.dirty = true
 		}
 	case tea.KeyPressMsg:

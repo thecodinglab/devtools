@@ -798,6 +798,14 @@ func Message(kind string, args ...string) string {
 //	same-harness   the harness's name: the notice of a switch to the harness that runs
 //	switching-already, harness-usage                    notices
 //	resume-title, resume-placeholder, searching   the conversation picker
+//	archive-title  none: the conversation picker showing the archive
+//	pick-archived, pick-unarchived, pick-archive-remote, no-archive   the picker: what ctrl+x did, or why it did nothing
+//	bad-days       the most days: the refusal of devtools ai cleanup --days past them
+//	machines-archive, no-cleanup                        refusals of devtools ai list --archived and devtools ai cleanup
+//	archived, unarchived                                the number of conversations devtools ai archive or unarchive changed
+//	not-archived, not-cleaned                           the reason the archive or a cleanup failed
+//	cleaned, would-clean                                the number of conversations a cleanup removed (or would), its days
+//	cleanup-busy   the number of running conversations a cleanup kept
 //	scope          the scope's kind: worktree, project, directory, all or machines
 //	remote-pick    the machine, the conversation's devtools id ("" for a session of Claude Code or Codex): the notice of a conversation of another machine chosen in the picker
 //	remote-pick-on the machine: the first part of remote-pick, where
@@ -1275,6 +1283,36 @@ func AI(kind string, args ...string) string {
 		return "Give the text to search for: devtools ai search <query>."
 	case "not-a-ref":
 		return oneLine(arg(0)) + " is not a conversation. Use a devtools id, claude:<id> or codex:<id>."
+	case "machines-archive":
+		return "--archived lists the archive of this machine: it does not go with --machines."
+	case "archived":
+		return "Archived " + plural(arg(0), "conversation", "conversations") + "."
+	case "unarchived":
+		return "Took " + plural(arg(0), "conversation", "conversations") + " out of the archive."
+	case "not-archived":
+		return "The archive could not be changed: " + oneLine(arg(0))
+	case "bad-days":
+		return "--days takes a number from 1 to " + count(arg(0)) + "."
+	case "no-cleanup":
+		return "No cleanup period is set: give --days, or put ai-cleanup <days> in the config."
+	case "not-cleaned":
+		return "The conversations could not all be cleaned up: " + oneLine(arg(0))
+	case "cleaned":
+		return "Removed " + plural(arg(0), "conversation", "conversations") + " unchanged for " + plural(arg(1), "day", "days") + "."
+	case "would-clean":
+		return "Would remove " + plural(arg(0), "conversation", "conversations") + " unchanged for " + plural(arg(1), "day", "days") + "."
+	case "cleanup-busy":
+		return "Kept " + plural(arg(0), "running conversation", "running conversations") + "."
+	case "archive-title":
+		return "Archived conversations"
+	case "pick-archived":
+		return "Archived; ctrl+o shows the archive."
+	case "pick-unarchived":
+		return "Back in the history."
+	case "pick-archive-remote":
+		return "A conversation of another machine is archived there."
+	case "no-archive":
+		return "Conversations cannot be archived here."
 	case "no-mode":
 		return "There is no mode " + oneLine(arg(0)) + ". Use summary or transcript."
 	case "bad-from-turn":
@@ -1552,7 +1590,8 @@ var aiHints = map[string][][2]string{
 	"keys-agents":    {{"ctrl+t", "the list"}, {"ctrl+g", "the running agents"}, {"j k", "choose"}, {"gg G", "first, last"}, {"enter l", "open"}, {"h esc", "close; back"}, {"left/right", "sibling agents"}},
 	"keys-questions": {{"h l j k", "choose"}, {"space", "select one of several"}, {"enter", "answer"}},
 	"keys-pickers": {{"j k", "choose"}, {"h l", "effort of /model"}, {"ctrl+n ctrl+p", "choose, with a query"}, {"up/down", "choose"},
-		{"tab", "scope of /resume"}, {"enter", "take"}, {"esc", "close"}},
+		{"tab", "scope of /resume"}, {"ctrl+x", "archive in /resume"}, {"ctrl+o", "the archive of /resume"},
+		{"enter", "take"}, {"esc", "close"}},
 	"keys-commands": {{"ctrl+n ctrl+p", "choose"}, {"tab", "complete"}, {"enter", "run or fill in"}, {"esc", "close"}},
 }
 

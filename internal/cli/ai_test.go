@@ -1198,14 +1198,14 @@ func scriptPicker(t *testing.T, want string, results []index.Result, keys string
 	aiTerminal = func() bool { return true }
 	aiPick = func(ctx context.Context, o tui.PickOptions) (tui.Result, error) {
 		*scopes, *def = o.Scopes, o.Default
-		own, err := o.Search(ctx, "", o.Default, "")
+		own, err := o.Search(ctx, "", o.Default, "", false)
 		if err != nil {
 			t.Errorf("the command's search: %v", err)
 		}
 		if want != "" && !slices.ContainsFunc(own.Items, func(r index.Result) bool { return r.Ref.ID == want }) {
 			t.Errorf("the command's search lists %+v, without %s", own.Items, want)
 		}
-		o.Search = func(ctx context.Context, query string, scope index.ScopeKind, cursor string) (index.Results, error) {
+		o.Search = func(ctx context.Context, query string, scope index.ScopeKind, cursor string, archived bool) (index.Results, error) {
 			return index.Results{Items: results}, nil
 		}
 		in, typing := io.Pipe()
@@ -2625,7 +2625,7 @@ func TestThePickersMachinesScopeAsksTheMachinesWithoutLoginAndMergesThem(t *test
 	}
 	search := aiSearch(ix, w.main)
 
-	res, err := search(context.Background(), "quokka", index.ScopeMachines, "")
+	res, err := search(context.Background(), "quokka", index.ScopeMachines, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2654,7 +2654,7 @@ func TestThePickersMachinesScopeAsksTheMachinesWithoutLoginAndMergesThem(t *test
 	// The other scopes ask no machine.
 	n := len(d.dials)
 	for _, scope := range []index.ScopeKind{index.ScopeWorktree, index.ScopeProject, index.ScopeAll} {
-		if _, err := search(context.Background(), "quokka", scope, ""); err != nil {
+		if _, err := search(context.Background(), "quokka", scope, "", false); err != nil {
 			t.Fatal(err)
 		}
 	}

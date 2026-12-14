@@ -27,16 +27,16 @@ size 120x40 cursor 0,0 hidden
 │                                        ctrl+f ctrl+b  a page                  ctrl+n ctrl+p  choose, with a query    │|
 │                                        pgup/pgdown    a page, anywhere        up/down        choose                  │|
 │                                        gg G           top, bottom             tab            scope of /resume        │|
-│                                        { }            prompts                 enter          take                    │|
-│                                        [ ]            cards and folds         esc            close                   │|
-│                                        enter l o      open, enter an agent                                           │|
-│                                        space          open or close           Commands                               │|
-│                                        V v            select lines            ctrl+n ctrl+p  choose                  │|
-│                                        y              copy                    tab            complete                │|
-│                                        i a I A        to insert               enter          run or fill in          │|
-│                                        h esc          back                    esc            close                   │|
-│                                                                                                                      │|
-│                                        Folds                                                                         │|
+│                                        { }            prompts                 ctrl+x         archive in /resume      │|
+│                                        [ ]            cards and folds         ctrl+o         the archive of /resu…   │|
+│                                        enter l o      open, enter an agent    enter          take                    │|
+│                                        space          open or close           esc            close                   │|
+│                                        V v            select lines                                                   │|
+│                                        y              copy                    Commands                               │|
+│                                        i a I A        to insert               ctrl+n ctrl+p  choose                  │|
+│                                        h esc          back                    tab            complete                │|
+│                                                                               enter          run or fill in          │|
+│                                        Folds                                  esc            close                   │|
 │                                        zo zc za  open, close, toggle                                                 │|
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯|
 styles
@@ -171,39 +171,41 @@ styles
 27 119 1 p8
 28 0 1 p8
 28 41 3 bold #e6e7eb
-28 80 5 bold #e6e7eb
+28 80 6 bold #e6e7eb
 28 119 1 p8
 29 0 1 p8
 29 41 3 bold #e6e7eb
-29 80 3 bold #e6e7eb
+29 80 6 bold #e6e7eb
 29 119 1 p8
 30 0 1 p8
 30 41 9 bold #e6e7eb
+30 80 5 bold #e6e7eb
 30 119 1 p8
 31 0 1 p8
 31 41 5 bold #e6e7eb
-31 80 8 bold p4
+31 80 3 bold #e6e7eb
 31 119 1 p8
 32 0 1 p8
 32 41 3 bold #e6e7eb
-32 80 13 bold #e6e7eb
 32 119 1 p8
 33 0 1 p8
 33 41 1 bold #e6e7eb
-33 80 3 bold #e6e7eb
+33 80 8 bold p4
 33 119 1 p8
 34 0 1 p8
 34 41 7 bold #e6e7eb
-34 80 5 bold #e6e7eb
+34 80 13 bold #e6e7eb
 34 119 1 p8
 35 0 1 p8
 35 41 5 bold #e6e7eb
 35 80 3 bold #e6e7eb
 35 119 1 p8
 36 0 1 p8
+36 80 5 bold #e6e7eb
 36 119 1 p8
 37 0 1 p8
 37 41 5 bold p4
+37 80 3 bold #e6e7eb
 37 119 1 p8
 38 0 1 p8
 38 41 8 bold #e6e7eb

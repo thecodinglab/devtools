@@ -89,6 +89,7 @@ const (
 	actSteer
 	actImage
 	actKeys
+	actArchive
 	actAgents
 )
 
@@ -115,7 +116,7 @@ var bindings = map[string]action{
 	"pgup": actPageUp, "pgdown": actPageDown, "tab": actTab, "shift+tab": actBackTab, "space": actSpace,
 	"ctrl+t": actChildren, "alt+up": actTranscript, "ctrl+r": actSearch,
 	"shift+up": actSelectUp, "shift+down": actSelectDown, "ctrl+s": actSteer,
-	"ctrl+v": actImage, "f1": actKeys, "ctrl+g": actAgents,
+	"ctrl+v": actImage, "f1": actKeys, "ctrl+x": actArchive, "ctrl+g": actAgents,
 }
 
 // op names a call into the conversation whose result comes back as a
@@ -526,6 +527,11 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		}
 	case pickResultsMsg:
 		if m.resume != nil && msg.p == m.resume && m.resume.results(msg) {
+			m.dirty = true
+		}
+	case pickArchivedMsg:
+		if m.resume != nil && msg.p == m.resume {
+			m.resume.archivedDone(msg)
 			m.dirty = true
 		}
 	case tea.KeyPressMsg:
@@ -1102,6 +1108,7 @@ func (m *Model) openResume() tea.Cmd {
 	}
 	m.picker, m.ask = nil, nil
 	m.resume = newConvPicker(m.ctx, m.o.Search, m.searches, m.o.Scopes, m.o.DefaultScope, m.o.Home, m.now)
+	m.resume.archive = m.o.Archive
 	m.dirty = true
 	return m.resume.start()
 }

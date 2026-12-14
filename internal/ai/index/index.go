@@ -105,12 +105,28 @@ type Query struct {
 	// conversations can be live, so the foreign sources are asked only
 	// for a Text that a live conversation may hold in its sessions.
 	LiveOnly bool
+	// Archived says what the listing does with the conversations of the
+	// archive (store.Dir.ReadArchive): the zero value leaves them out.
+	Archived ArchiveFilter
 	// Limit is the most results of the page: 0 is DefaultLimit, more
 	// than MaxLimit is refused.
 	Limit int
 	// Cursor continues the listing after the page whose Next it was.
 	Cursor string
 }
+
+// ArchiveFilter says what a listing does with archived conversations.
+type ArchiveFilter uint8
+
+const (
+	// ArchiveHide leaves the archived conversations out: the history.
+	ArchiveHide ArchiveFilter = iota
+	// ArchiveOnly lists the archived conversations alone: the archive.
+	ArchiveOnly
+	// ArchiveAlso lists every conversation, archived or not: what the
+	// tools of a conversation search.
+	ArchiveAlso
+)
 
 // Result is one conversation of a listing.
 type Result struct {
@@ -141,6 +157,8 @@ type Result struct {
 	Status string
 	// Machine is the machine the conversation ran on.
 	Machine string
+	// Archived is set on a conversation of the archive of this machine.
+	Archived bool
 	// Remote is set on a result of another machine's answer (FromWire):
 	// its conversation is on that machine, Machine, and can be neither
 	// read nor resumed here. A result of this machine's index never has
@@ -275,6 +293,9 @@ func (ix *Index) List(ctx context.Context, q Query) (Results, error) {
 	if q.Harness != "" && !q.Harness.Valid() {
 		return Results{}, fmt.Errorf("%w: no harness %q", ErrBadQuery, q.Harness)
 	}
+	if q.Archived > ArchiveAlso {
+		return Results{}, fmt.Errorf("%w: no archive filter %d", ErrBadQuery, q.Archived)
+	}
 	after, err := decodeCursor(q.Cursor)
 	if err != nil {
 		return Results{}, err
@@ -355,8 +376,33 @@ func (ix *Index) List(ctx context.Context, q Query) (Results, error) {
 			out = append(out, o.Result)
 		}
 	}
+	out = l.archive(out)
 	sortResults(out)
 	return page(out, after, q.Limit, l.notices), nil
+}
+
+// archive marks the results of the archive Archived and keeps those the
+// query's ArchiveFilter asks for. An archive that cannot be read archives
+// nothing, and a notice says so: the history then shows every
+// conversation, and the archive none.
+func (l *listing) archive(rs []Result) []Result {
+	archived, err := l.ix.Dir.ReadArchive()
+	if err != nil {
+		l.notice(SourceDevtools, NoticeFailed, err.Error())
+	}
+	out := rs[:0]
+	for _, r := range rs {
+		if keys, ok := l.archiveKeys[r.Ref.ID]; ok && r.Ref.Source == SourceDevtools {
+			r.Archived = store.Archived(archived, keys)
+		} else {
+			_, r.Archived = archived[r.Ref.String()]
+		}
+		if l.q.Archived == ArchiveHide && r.Archived || l.q.Archived == ArchiveOnly && !r.Archived {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
 }
 
 // sortResults orders results newest first, ties by their Ref's text, so
@@ -444,6 +490,9 @@ type listing struct {
 	q       Query
 	scope   Resolved
 	notices []Notice
+	// archiveKeys are the keys under which each devtools conversation
+	// listed is archived (store.ArchiveKeys), by its id.
+	archiveKeys map[string][]string
 	// keys and worktrees memoize pathKey and the worktree of a cwd: many
 	// sessions share a cwd, and each costs a few system calls.
 	keys      map[string]string
@@ -533,7 +582,7 @@ func (l *listing) claudeSessions(ctx context.Context) []candidate {
 	}
 	var out []candidate
 	for _, f := range found {
-		if !l.inScope(f.s.Cwd) {
+		if !l.inScope(f.s.Cwd) || f.s.Empty {
 			continue
 		}
 		title := f.s.Title

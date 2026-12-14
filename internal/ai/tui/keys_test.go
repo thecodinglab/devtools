@@ -519,7 +519,7 @@ func keyModes() map[string]keyMode {
 		"questions": {setup: question, pre: map[string][]string{"h": {"j"}, "k": {"j"}},
 			setupFor: map[string]func(t *testing.T) *Model{"space": multi}},
 		"pickers": {setup: harnessPicker, pre: map[string][]string{"k": {"j"}, "up": {"down"}, "ctrl+p": {"ctrl+n"}, "h": {"l"}},
-			setupFor: map[string]func(t *testing.T) *Model{"h": modelPicker, "l": modelPicker, "ctrl+n": resume, "ctrl+p": resume, "tab": resume}},
+			setupFor: map[string]func(t *testing.T) *Model{"h": modelPicker, "l": modelPicker, "ctrl+n": resume, "ctrl+p": resume, "tab": resume, "ctrl+x": resume, "ctrl+o": resume}},
 		"commands": {setup: palette, setupFor: map[string]func(t *testing.T) *Model{"tab": completing}},
 	}
 }

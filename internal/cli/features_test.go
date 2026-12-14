@@ -553,6 +553,11 @@ var noMultiplexer = [][]string{
 	// this form refuses its scope before it would dial or read anything
 	{"ai", "search", "parser", "--machines", "--scope", "worktree"},
 	{"ai", "read", "not-a-ref"},
+	// the archive and the cleanup write the state directory; these forms
+	// refuse their ref or argument before they would write anything
+	{"ai", "archive", "not-a-ref"},
+	{"ai", "unarchive", "not-a-ref"},
+	{"ai", "cleanup", "extra"},
 	// the MCP server serves the tools on its standard input and output;
 	// this form refuses its argument before it would read anything
 	{"ai", "mcp", "extra"},
@@ -572,6 +577,9 @@ var directiveRows = map[string]string{
 	// read by devtools ai only, when a conversation spawns another; a
 	// command loads it and goes on, on every backend
 	"ai-spawn": "cfg.root",
+	// read by devtools ai only, for the cleanup of its old conversations; a
+	// command loads it and goes on, on every backend
+	"ai-cleanup": "cfg.root",
 }
 
 func TestFeatureTableCoversEveryCommand(t *testing.T) {

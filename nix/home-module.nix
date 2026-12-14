@@ -159,6 +159,20 @@ in
       };
     };
 
+    ai.cleanupDays = mkOption {
+      type = types.nullOr (types.ints.between 0 36500);
+      default = null;
+      example = 30;
+      description = ''
+        After how many days without a change a conversation of devtools ai
+        is removed, written as the line `ai-cleanup <days>`: its record, its
+        messages and its logs under the state directory, unless it is running
+        or archived. The sessions Claude Code and Codex keep themselves are
+        never removed. null writes no line, and 0 the line `ai-cleanup 0`:
+        both keep every conversation.
+      '';
+    };
+
     ai.spawn = mkOption {
       type = types.nullOr (
         types.submodule {
@@ -281,6 +295,7 @@ in
           sshAgent = if cfg.sshAgent.enable then cfg.sshAgent.socket else null;
           sshAgentFallback = if cfg.sshAgent.enable then cfg.sshAgent.fallback else null;
           aiSpawn = cfg.ai.spawn;
+          aiCleanupDays = cfg.ai.cleanupDays;
         };
       }
 
