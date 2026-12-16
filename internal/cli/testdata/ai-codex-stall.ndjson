@@ -1,5 +1,5 @@
-# An app-server that takes the initialize request of devtools ai list and never answers it, for the
-# test of a list interrupted while it waits. Played under the fake's ignore-eof mode, it neither ends
+# An app-server that takes the initialize request of devtools ai search and never answers it, for the
+# test of a search interrupted while it waits. Played under the fake's ignore-eof mode, it neither ends
 # nor fails when its stdin closes: only a signal ends it, as a stalled Codex would need.
 # {"argv":["codex","app-server"]}
 > {"id":1,"method":"initialize","params":{"clientInfo":{"name":"devtools","version":"dev"},"capabilities":{"experimentalApi":true}}}

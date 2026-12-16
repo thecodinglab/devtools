@@ -19,16 +19,17 @@ import (
 
 // The index proper (section 5 of the plan, "The index"; section 7 for the
 // shapes conversations_search and conversation_read return): devtools's
-// own records, Claude's stored sessions and Codex's threads, merged into
-// one list that is filtered by scope, harness and liveness, searched by
-// text and paged by an opaque cursor.
+// own records, filtered by scope, harness and liveness, searched by text
+// and paged by an opaque cursor.
 //
-// A harness session that a devtools conversation names in a segment is
-// that conversation: it is listed once, as the devtools conversation, and
-// its Harnesses name every harness the conversation ran on. A source that
-// fails (Codex not installed, an app-server that does not answer) gives a
-// Notice and the others are still listed; only a query that cannot be
-// asked, or the end of the caller's ctx, fails a List.
+// The sessions Claude Code and Codex keep themselves are never results.
+// A text search also asks their sources when a conversation the filters
+// kept did not match by its own text and ran a session of that harness: a
+// session that matches finds the conversation that ran it, with the
+// session's snippet. A source that fails (Codex not installed, an
+// app-server that does not answer) gives a Notice and the conversations
+// are still listed; only a query that cannot be asked, or the end of the
+// caller's ctx, fails a List.
 
 // The bounds of a List.
 const (
@@ -43,32 +44,33 @@ const (
 	maxCursor = 1024
 )
 
-// Index lists, searches and reads the conversations of this machine. The
-// zero value of each field but Dir and Home has a default; Dir and Home
-// are always given, so that a test never reads the developer's files.
-// Its methods are safe for concurrent use.
+// Index lists, searches and reads the conversations of devtools ai on
+// this machine. The zero value of each field but Dir and Home has a
+// default; Dir and Home are always given, so that a test never reads the
+// developer's files. Its methods are safe for concurrent use.
 type Index struct {
 	// Dir is the state directory of devtools ai, the source of its own
 	// records, run files and item logs.
 	Dir store.Dir
-	// Home is the home directory Claude's sessions are found under, at
-	// <Home>/.claude/projects.
+	// Home is the home directory the Claude sessions of the conversations
+	// are found under, at <Home>/.claude/projects: a text search reads
+	// them, and a fork finds a session's directory there.
 	Home string
-	// Codex opens the lister of Codex's threads for one List or Read;
-	// nil is CodexApp over proc, a `codex app-server` of the index's own.
+	// Codex opens the lister of Codex's threads for one List, whose text
+	// search reads the Codex threads of the conversations; nil is CodexApp
+	// over proc, a `codex app-server` of the index's own.
 	Codex CodexOpener
-	// SkipCodex keeps Codex out entirely: Codex is never opened, a List
-	// that would have asked it lists the other sources and a Notice of
-	// kind NoticeSkipped says so, and a Read or a Carry that needs it
-	// fails. It is how a machine answers the search of another
-	// (`devtools ai search-answer`), which starts no codex.
+	// SkipCodex keeps Codex out entirely: Codex is never opened, and a
+	// List whose text search would have asked it says so in a Notice of
+	// kind NoticeSkipped. It is how a machine answers the search of
+	// another (`devtools ai search-answer`), which starts no codex.
 	SkipCodex bool
 	// Roots are the workspace roots of the config, absolute, under which
 	// the worktree and project scopes find their projects.
 	Roots []string
-	// Machine names this machine in the results of the foreign sources
-	// (Claude, Codex); a devtools conversation names the machine of its
-	// record. "" is os.Hostname.
+	// Machine names this machine in a Read and in what no record names;
+	// a conversation's result names the machine of its record. "" is
+	// os.Hostname.
 	Machine string
 	// Now is the clock of the time bounds; nil is time.Now.
 	Now func() time.Time
@@ -76,9 +78,6 @@ type Index struct {
 	// readKeep, when positive, is what a Read keeps of a source in place
 	// of readKeep; the tests choose a smaller one.
 	readKeep int64
-	// carryTail, when positive, is what Carry reads of the end of a Claude
-	// session in place of claudeCarryTail; the tests choose a smaller one.
-	carryTail int64
 
 	once   sync.Once
 	claude *Claude
@@ -87,23 +86,19 @@ type Index struct {
 // Query asks List for one page of conversations.
 type Query struct {
 	// Text, when not blank, keeps the conversations whose text holds it,
-	// case-insensitively: devtools's titles and item logs, Claude's
-	// sessions (Claude.Search) and Codex's threads (thread/search, and
-	// thread/list by title). At most 1 KiB.
+	// case-insensitively: their titles and item logs, and the Claude
+	// sessions (Claude.Search) and Codex threads (thread/search, and
+	// thread/list by title) their segments ran. At most 1 KiB.
 	Text string
 	// Scope is the scope, resolved for Cwd by ResolveScope.
 	Scope Scope
 	// Cwd is the caller's working directory, absolute: the worktree and
 	// project scopes, and the default scope, are found from it.
 	Cwd string
-	// Harness, when set, keeps the conversations that ran on it: a
-	// devtools conversation that used it in any segment, and the sessions
-	// of that harness. The other harness's source is asked only for a
-	// Text that a conversation kept may hold in its session there.
+	// Harness, when set, keeps the conversations that used it in any
+	// segment.
 	Harness harness.Name
-	// LiveOnly keeps the conversations a live host runs; only devtools
-	// conversations can be live, so the foreign sources are asked only
-	// for a Text that a live conversation may hold in its sessions.
+	// LiveOnly keeps the conversations a live host runs.
 	LiveOnly bool
 	// Archived says what the listing does with the conversations of the
 	// archive (store.Dir.ReadArchive): the zero value leaves them out.
@@ -152,8 +147,7 @@ type Result struct {
 	// Live is set while a host runs the conversation.
 	Live bool
 	// Status is the host's last status (working, blocked, idle) while
-	// it is live and ended once it is not; "" for the foreign sources,
-	// whose state the index does not know.
+	// it is live and ended once it is not; "" when no host recorded one.
 	Status string
 	// Machine is the machine the conversation ran on.
 	Machine string
@@ -230,7 +224,8 @@ func (ix *Index) now() time.Time {
 	return time.Now()
 }
 
-// machine is the name of this machine in the foreign sources' results.
+// machine is the name of this machine, for the sessions of Claude Code
+// and Codex a text search finds.
 func (ix *Index) machine() string {
 	if ix.Machine != "" {
 		return ix.Machine
@@ -239,8 +234,8 @@ func (ix *Index) machine() string {
 	return h
 }
 
-// ErrCodexSkipped is the error of a Read or a Carry that needs Codex of
-// an index with SkipCodex set.
+// ErrCodexSkipped is the error of opening Codex in an index with
+// SkipCodex set.
 var ErrCodexSkipped = errors.New("index: codex is not asked here")
 
 // skippedCodex is the opener of an index with SkipCodex: it opens
@@ -314,14 +309,16 @@ func (ix *Index) List(ctx context.Context, q Query) (Results, error) {
 	for i := range own {
 		byID[own[i].Ref.ID] = &own[i]
 	}
-	// standalone reports whether the sessions of harness h that no
-	// devtools conversation names are listed: not for a live listing,
-	// nor under the other harness's filter. linked reports whether a
-	// devtools conversation the filters kept, and whose own text did not
-	// match, names a session of h: a text search of h's source can still
-	// find it through that session, so the source is asked for it even
-	// when its own sessions are not listed.
-	standalone := func(h harness.Name) bool { return !q.LiveOnly && (q.Harness == "" || q.Harness == h) }
+	// The sessions Claude Code and Codex keep themselves are never listed:
+	// only the conversations of devtools ai are. wanted reports whether
+	// a devtools conversation the filters kept, and whose own text did
+	// not match, ran the session id of h: a text search of h's source can
+	// still find it through that session, so the source is asked for it
+	// when one is, and spends its bounds on those sessions alone.
+	l.wanted = func(h harness.Name, id string) bool {
+		o := byID[sessions[sessionKey(h, id)]]
+		return o != nil && !o.matched
+	}
 	linked := func(h harness.Name) bool {
 		if q.Text == "" {
 			return false
@@ -334,10 +331,10 @@ func (ix *Index) List(ctx context.Context, q Query) (Results, error) {
 		return false
 	}
 	var foreign []candidate
-	if standalone(harness.Claude) || linked(harness.Claude) {
+	if linked(harness.Claude) {
 		foreign = append(foreign, l.claudeSessions(ctx)...)
 	}
-	if standalone(harness.Codex) || linked(harness.Codex) {
+	if linked(harness.Codex) {
 		if ix.SkipCodex {
 			l.notice(SourceCodex, NoticeSkipped, "")
 		} else {
@@ -350,25 +347,14 @@ func (ix *Index) List(ctx context.Context, q Query) (Results, error) {
 
 	// A foreign session that a devtools conversation names is that
 	// conversation: its match, and its snippet when the conversation's
-	// own text gave none, go to the conversation, and it is not listed
-	// on its own. A session of a conversation that the scope or the
-	// filters left out is left out with it, and one of no conversation
-	// only when its harness's sessions are listed.
+	// own text gave none, go to the conversation. Every other foreign
+	// session is left out.
 	var out []Result
 	for _, c := range foreign {
-		if c.Ref.Valid() != nil {
-			// An id a reference cannot carry: a file name or a thread id
-			// no harness makes, which no Read could address.
-			continue
-		}
 		if id, ok := sessions[sessionKey(c.Harnesses[0], c.Ref.ID)]; ok {
 			if o := byID[id]; o != nil && !o.matched {
 				o.matched, o.Snippet = true, c.Snippet
 			}
-			continue
-		}
-		if standalone(c.Harnesses[0]) {
-			out = append(out, c.Result)
 		}
 	}
 	for _, o := range own {
@@ -497,6 +483,10 @@ type listing struct {
 	// sessions share a cwd, and each costs a few system calls.
 	keys      map[string]string
 	worktrees map[string]string
+	// wanted reports whether a text search of a harness's sessions
+	// looks for the session id: one a conversation kept and not yet
+	// matched ran.
+	wanted func(h harness.Name, id string) bool
 }
 
 func (l *listing) notice(src Source, kind NoticeKind, detail string) {
@@ -536,67 +526,47 @@ func (l *listing) worktree(cwd string) string {
 	return w
 }
 
-// claudeSessions returns Claude's stored sessions in the scope as
-// candidates: every one listed, or with a Text every one its search
-// found, with the snippet. A listing that fails is a NoticeFailed; one
-// that a bound cut, or that skipped files, a NoticeCut.
+// claudeSessions returns the Claude sessions in the scope that a
+// conversation looks for (wanted) and that hold the listing's Text as
+// candidates, with the snippet. A search that fails is a NoticeFailed;
+// one that a bound cut, or that skipped files, a NoticeCut.
 func (l *listing) claudeSessions(ctx context.Context) []candidate {
-	type session struct {
-		s       ClaudeSession
-		snippet string
+	// The search reads only those sessions, so that its bounds, and the
+	// cuts it reports, are spent on them alone; it lists the project
+	// directories of the scope first.
+	keep := func(s ClaudeSession) bool { return l.wanted(harness.Claude, s.ID) && l.inScope(s.Cwd) }
+	res, err := l.ix.claude.Search(ctx, l.q.Text, keep, l.scope.claudeNear())
+	if err != nil {
+		l.notice(SourceClaude, NoticeFailed, err.Error())
+		return nil
 	}
-	var found []session
-	if l.q.Text == "" {
-		list, err := l.ix.claude.List(ctx)
-		if err != nil {
-			l.notice(SourceClaude, NoticeFailed, err.Error())
-			return nil
-		}
-		if list.Truncated {
-			l.notice(SourceClaude, NoticeCut, fmt.Sprintf("more than %d sessions", claudeMaxFiles))
-		}
-		for _, s := range list.Sessions {
-			found = append(found, session{s: s})
-		}
-	} else {
-		// The search reads only the sessions of the scope, so that its
-		// bounds, and the cuts it reports, are those of the scope; it
-		// lists the project directories of the scope first.
-		res, err := l.ix.claude.Search(ctx, l.q.Text, func(s ClaudeSession) bool { return l.inScope(s.Cwd) }, l.scope.claudeNear())
-		if err != nil {
-			l.notice(SourceClaude, NoticeFailed, err.Error())
-			return nil
-		}
-		if res.Truncated {
-			l.notice(SourceClaude, NoticeCut, fmt.Sprintf("more than %d sessions", claudeMaxFiles))
-		}
-		if res.Cut || res.FilesCut > 0 {
-			l.notice(SourceClaude, NoticeCut, fmt.Sprintf("the text search read part of the sessions (%d files cut)", res.FilesCut))
-		}
-		if res.Unlisted > 0 {
-			l.notice(SourceClaude, NoticeCut, fmt.Sprintf("the text search had no time to list %d sessions of other project directories, which may hold some of the scope", res.Unlisted))
-		}
-		for _, h := range res.Hits {
-			found = append(found, session{s: h.Session, snippet: h.Snippet})
-		}
+	if res.Truncated {
+		l.notice(SourceClaude, NoticeCut, fmt.Sprintf("more than %d sessions", claudeMaxFiles))
+	}
+	if res.Cut || res.FilesCut > 0 {
+		l.notice(SourceClaude, NoticeCut, fmt.Sprintf("the text search read part of the sessions (%d files cut)", res.FilesCut))
+	}
+	if res.Unlisted > 0 {
+		l.notice(SourceClaude, NoticeCut, fmt.Sprintf("the text search had no time to list %d sessions of other project directories, which may hold some of the scope", res.Unlisted))
 	}
 	var out []candidate
-	for _, f := range found {
-		if !l.inScope(f.s.Cwd) || f.s.Empty {
+	for _, h := range res.Hits {
+		s := h.Session
+		if !l.inScope(s.Cwd) || s.Empty {
 			continue
 		}
-		title := f.s.Title
+		title := s.Title
 		if title == "" {
-			title = f.s.FirstPrompt
+			title = s.FirstPrompt
 		}
 		out = append(out, candidate{matched: true, Result: Result{
-			Ref:       Ref{Source: SourceClaude, ID: f.s.ID},
+			Ref:       Ref{Source: SourceClaude, ID: s.ID},
 			Harnesses: []harness.Name{harness.Claude},
 			Title:     title,
-			Snippet:   f.snippet,
-			Cwd:       f.s.Cwd,
-			Worktree:  l.worktree(f.s.Cwd),
-			Updated:   f.s.Modified,
+			Snippet:   h.Snippet,
+			Cwd:       s.Cwd,
+			Worktree:  l.worktree(s.Cwd),
+			Updated:   s.Modified,
 			Machine:   l.ix.machine(),
 		}})
 	}

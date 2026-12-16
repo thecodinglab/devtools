@@ -35,8 +35,8 @@ var at = time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 
 const (
 	idA = "devtools:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"
-	idB = "claude:00000000-0000-4000-8000-000000000001"
-	idC = "claude:00000000-0000-4000-8000-000000000002"
+	idB = "devtools:7d3f2a10-5b6c-4e8d-8f9a-0a1b2c3d4e5f"
+	idC = "devtools:c4a9e6b2-1d7f-4a35-b8c0-9e8d7c6b5a43"
 )
 
 // byMachine returns the answer of machine.
@@ -229,10 +229,13 @@ func TestAnErrorReplyOrAResultWithBadRefsIsSkippedOrDropped(t *testing.T) {
 		"bad": {caps: []string{proto.CapAIIndex}, answer: func(req proto.Msg) []proto.Msg {
 			good := conv(idA, at, "Kept")
 			badRef := conv("gemini:x", at, "No such source")
+			// the sessions Claude Code and Codex keep themselves are no
+			// conversations of devtools ai any more
+			foreign := conv("claude:00000000-0000-4000-8000-000000000007", at, "A session of claude")
 			badTime := conv(idB, at, "Bad time")
 			badTime.Updated = "yesterday"
 			escaped := conv(idC, at, "A \x1b]0;title\x07 title")
-			return []proto.Msg{proto.OKReply(req.ID, proto.AISearchResult{Conversations: []proto.AIConversation{badRef, good, badTime, escaped}})}
+			return []proto.Msg{proto.OKReply(req.ID, proto.AISearchResult{Conversations: []proto.AIConversation{badRef, foreign, good, badTime, escaped}})}
 		}},
 	})
 	answers := Search(context.Background(), Options{Dialer: d, Machines: []string{"busy", "odd", "ended", "bad"}}, proto.AISearch{})
@@ -327,9 +330,9 @@ func TestAPagePeerCutShortIsContinuedUpToTheLimit(t *testing.T) {
 	all := []proto.AIConversation{
 		conv(idA, at.Add(5*time.Minute), "one"), conv(idB, at.Add(4*time.Minute), "two"),
 		conv(idC, at.Add(3*time.Minute), "three"),
-		conv("claude:00000000-0000-4000-8000-000000000004", at.Add(2*time.Minute), "four"),
-		conv("claude:00000000-0000-4000-8000-000000000005", at.Add(time.Minute), "five"),
-		conv("claude:00000000-0000-4000-8000-000000000006", at, "six"),
+		conv("devtools:11111111-2222-4333-8444-555555555504", at.Add(2*time.Minute), "four"),
+		conv("devtools:11111111-2222-4333-8444-555555555505", at.Add(time.Minute), "five"),
+		conv("devtools:11111111-2222-4333-8444-555555555506", at, "six"),
 	}
 	cuts := map[string]struct {
 		from, to int
@@ -374,6 +377,62 @@ func TestAPagePeerCutShortIsContinuedUpToTheLimit(t *testing.T) {
 	a = byMachine(t, Search(context.Background(), Options{Dialer: d, Machines: []string{"cut"}}, proto.AISearch{Text: "x", Limit: 5}), "cut")
 	if got := refs(a.Result.Items); !a.Searched() || len(got) != 3 || a.Result.Next == "" {
 		t.Errorf("a continuation that failed gives %v, next %q (%s %q), want the first three and a next", got, a.Result.Next, a.Reason, a.Skipped)
+	}
+	d.allClosed(t)
+}
+
+func TestAPageOfAnOlderPeerHoldingOnlyHarnessSessionsIsContinued(t *testing.T) {
+	// An older devtools still answers with the sessions of Claude Code and
+	// Codex, which are dropped: a page that held only those, first or
+	// between two others, goes on from its next to the conversations
+	// after it, and a next that does not move ends the machine.
+	older := []proto.AIConversation{
+		conv("claude:11111111-2222-4333-8444-555555555507", at.Add(5*time.Minute), "claude"),
+		conv(idA, at.Add(4*time.Minute), "one"),
+		conv("codex:11111111-2222-4333-8444-555555555508", at.Add(3*time.Minute), "codex"),
+		conv(idB, at.Add(2*time.Minute), "two"),
+	}
+	pages := map[string]struct {
+		from, to int
+		next     string
+	}{
+		"":       {0, 1, "after1"},
+		"after1": {1, 2, "after2"},
+		"after2": {2, 3, "after3"},
+		"after3": {3, 4, "after4"},
+		"after4": {4, 4, "after4"},
+	}
+	var asked []string
+	d := newDialer(t, map[string]peer{
+		"older": {caps: []string{proto.CapAIIndex}, answer: func(req proto.Msg) []proto.Msg {
+			var q proto.AISearch
+			if err := req.Decode(&q); err != nil {
+				t.Fatal(err)
+			}
+			asked = append(asked, q.Cursor)
+			p, ok := pages[q.Cursor]
+			if !ok {
+				return []proto.Msg{proto.ErrReply(req.ID, proto.CodeInvalid, "no such cursor")}
+			}
+			return []proto.Msg{proto.OKReply(req.ID, proto.AISearchResult{Conversations: older[p.from:p.to], Next: p.next})}
+		}},
+	})
+	a := byMachine(t, Search(context.Background(), Options{Dialer: d, Machines: []string{"older"}}, proto.AISearch{Text: "x", Limit: 1}), "older")
+	if got, want := refs(a.Result.Items), []string{"older " + idA}; !a.Searched() || !slices.Equal(got, want) || a.Result.Next != "after2" {
+		t.Fatalf("a first page of a Claude session alone gives %v, next %q (%s %q), want %v and the next after it", got, a.Result.Next, a.Reason, a.Skipped, want)
+	}
+	asked = nil
+	a = byMachine(t, Search(context.Background(), Options{Dialer: d, Machines: []string{"older"}}, proto.AISearch{Text: "x", Limit: 1, Cursor: "after2"}), "older")
+	if got, want := refs(a.Result.Items), []string{"older " + idB}; !a.Searched() || !slices.Equal(got, want) {
+		t.Fatalf("a page of a Codex thread between two conversations gives %v (%s %q), want %v", got, a.Reason, a.Skipped, want)
+	}
+	if want := []string{"after2", "after3"}; !slices.Equal(asked, want) {
+		t.Errorf("the machine was asked from %q, want %q", asked, want)
+	}
+	asked = nil
+	a = byMachine(t, Search(context.Background(), Options{Dialer: d, Machines: []string{"older"}}, proto.AISearch{Text: "x", Limit: 2, Cursor: "after3"}), "older")
+	if got := refs(a.Result.Items); !a.Searched() || len(got) != 1 || len(asked) != 2 {
+		t.Errorf("a machine whose next does not move gives %v after %q, want its one conversation after two asks", got, asked)
 	}
 	d.allClosed(t)
 }

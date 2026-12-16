@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -314,86 +313,6 @@ func threadLimit(n int) int {
 		return maxThreads
 	}
 	return n
-}
-
-// Read calls thread/read for the thread without its turns, then pages
-// its turns, oldest first, with thread/turns/list, and returns the thread
-// and its items in order, each mapped as the driver maps a live item
-// (items.go) and with the id of its turn. An item that ended keeps the
-// state its status gives; one still in progress is running while its turn
-// runs in another app-server and interrupted once the turn has ended
-// otherwise (P0 saw an interrupted turn keep only its userMessage). The
-// user items hold their text as Codex stored it, a catch-up block the
-// driver put before a message included.
-//
-// A page asks for readTurnPage turns. One whose answer is longer than the
-// line bound is asked again one turn at a time, and so is every page after
-// it; a single turn longer than the bound is asked for without its items,
-// so that the turns after it are still read, and the read is cut. Read
-// also stops, cut, after maxReadPages pages or once the answers it kept
-// reach maxReadBytes. cut reports that the items do not reach the
-// thread's last turn, or miss the items of a turn.
-func (t *Threads) Read(ctx context.Context, threadID string) (thread Thread, items []harness.Item, cut bool, err error) {
-	thread, err = t.Thread(ctx, threadID)
-	if err != nil {
-		return Thread{}, nil, false, err
-	}
-	var turns []threadTurn
-	cut, err = pageTurns(ctx, t.call, threadID, sortAscending, func(page []threadTurn) bool {
-		turns = append(turns, page...)
-		return false
-	})
-	if err != nil {
-		return Thread{}, nil, false, err
-	}
-	return thread, turnItems(turns), cut, nil
-}
-
-// ReadNewest reads the thread as Read does, but pages its turns newest
-// first (sortDirection "desc") and stops once enough says it has had
-// enough of them: enough gets the items of each page, in the order of the
-// conversation, before the next page is asked for. It returns the items
-// of the pages it read in the order of the conversation, so that a thread
-// longer than the bounds of a Read (maxReadPages, maxReadBytes) still
-// gives its newest turns rather than its oldest. cut reports that the
-// items do not reach back to the thread's first turn, or miss the items
-// of a turn longer than the line bound.
-func (t *Threads) ReadNewest(ctx context.Context, threadID string, enough func([]harness.Item) bool) (thread Thread, items []harness.Item, cut bool, err error) {
-	thread, err = t.Thread(ctx, threadID)
-	if err != nil {
-		return Thread{}, nil, false, err
-	}
-	// pages holds the pages read, newest first, each in the order of the
-	// conversation.
-	var pages [][]threadTurn
-	cut, err = pageTurns(ctx, t.call, threadID, sortDescending, func(page []threadTurn) bool {
-		page = slices.Clone(page)
-		slices.Reverse(page)
-		pages = append(pages, page)
-		return enough(turnItems(page))
-	})
-	if err != nil {
-		return Thread{}, nil, false, err
-	}
-	var turns []threadTurn
-	for _, p := range slices.Backward(pages) {
-		turns = append(turns, p...)
-	}
-	return thread, turnItems(turns), cut, nil
-}
-
-// Thread calls thread/read for the thread alone, without its turns: what
-// a caller that needs only the thread's id and cwd asks, at the cost of
-// one call whatever the length of the thread.
-func (t *Threads) Thread(ctx context.Context, threadID string) (Thread, error) {
-	if threadID == "" {
-		return Thread{}, errors.New("codex: reading a thread without an id")
-	}
-	var r threadReadResponse
-	if err := t.call(ctx, methodThreadRead, threadReadParams{ThreadID: threadID}, &r); err != nil {
-		return Thread{}, err
-	}
-	return r.Thread.thread(), nil
 }
 
 // caller makes one call of an app-server and decodes its result into

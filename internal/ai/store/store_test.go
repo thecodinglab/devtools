@@ -447,64 +447,18 @@ func TestAFifoOrASymlinkToOneInTheStateDirectoryIsSkippedWithoutBlocking(t *test
 	})
 }
 
-func TestTheAdoptionLockIsOnePerSessionAndPassedOverByRecords(t *testing.T) {
-	d := testDir(t)
-	a, err := d.LockAdoption(harness.Claude, "s-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.LockAdoption(harness.Claude, "s-1"); !errors.Is(err, ErrBusy) {
-		t.Fatalf("a second adoption lock of one session = %v, want ErrBusy", err)
-	}
-	// Another session, or the same id under the other harness, is
-	// another lock.
-	for _, other := range []struct {
-		h harness.Name
-		s string
-	}{{harness.Claude, "s-2"}, {harness.Codex, "s-1"}} {
-		l, err := d.LockAdoption(other.h, other.s)
-		if err != nil {
-			t.Fatalf("the adoption lock of %s %s = %v", other.h, other.s, err)
-		}
-		l.Release()
-	}
-	a.Release()
-	b, err := d.LockAdoption(harness.Claude, "s-1")
-	if err != nil {
-		t.Fatalf("the adoption lock after its release = %v", err)
-	}
-	defer b.Release()
-	if name := filepath.Base(d.AdoptionLockPath(harness.Claude, strings.Repeat("x", 256))); len(name) != len("adopt-.lock")+64 {
-		t.Fatalf("the adoption lock of a long session is named %q", name)
-	}
-	list, err := d.Records()
-	if err != nil || len(list.Records) != 0 || list.Skipped != 0 {
-		t.Fatalf("Records beside the adoption locks = %+v, %v", list, err)
-	}
-}
-
-func TestOwnerFindsTheConversationOfASessionAndDiscardKeepsAnItemLogWithEntries(t *testing.T) {
+func TestDiscardKeepsAnItemLogWithEntries(t *testing.T) {
 	d := testDir(t)
 	first, second := NewID(), NewID()
 	if second < first {
 		first, second = second, first
 	}
 	for _, id := range []string{first, second} {
-		r := &Record{ID: id, Origin: OriginTUI, Segments: []Segment{{Harness: harness.Codex, HarnessSession: "t-1"}, {Harness: harness.Claude, HarnessSession: "s-1", Adopted: id == first}}}
+		r := &Record{ID: id, Origin: OriginTUI, Segments: []Segment{{Harness: harness.Codex, HarnessSession: "t-1"}, {Harness: harness.Claude, HarnessSession: "s-1"}}}
 		if err := d.WriteRecord(r); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// Two records naming one session (as a version that did not
-	// serialize adoptions may have left): the last by id, as the index
-	// lists it.
-	if owner, err := d.Owner(harness.Claude, "s-1"); err != nil || owner != second {
-		t.Fatalf("Owner(claude, s-1) = %q, %v; want %s", owner, err, second)
-	}
-	if owner, err := d.Owner(harness.Claude, "t-1"); err != nil || owner != "" {
-		t.Fatalf("Owner(claude, t-1), a codex thread's id = %q, %v; want none", owner, err)
-	}
-
 	// An empty item log goes with its record; one with entries stays.
 	for _, id := range []string{first, second} {
 		l, err := d.OpenItemLog(id)
@@ -532,9 +486,6 @@ func TestOwnerFindsTheConversationOfASessionAndDiscardKeepsAnItemLogWithEntries(
 	}
 	if err := d.Discard(first); err != nil {
 		t.Fatalf("a second Discard = %v", err)
-	}
-	if owner, err := d.Owner(harness.Claude, "s-1"); err != nil || owner != "" {
-		t.Fatalf("Owner after the Discards = %q, %v", owner, err)
 	}
 }
 

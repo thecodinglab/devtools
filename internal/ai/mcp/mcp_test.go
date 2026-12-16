@@ -486,11 +486,12 @@ type mcpProcess struct {
 	log    string
 }
 
-// world is the machine of a process: its HOME with one Claude Code session
+// world is the machine of a process: its state with one devtools ai conversation
 // about the parser in cwd, its bin with devtools and the fakes, and the
 // environment.
 type world struct {
 	home, cwd, bin string
+	conv           string // the devtools ai conversation about the parser
 	env            []string
 }
 
@@ -500,7 +501,7 @@ func newWorld(t *testing.T) *world {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := &world{home: filepath.Join(base, "home"), cwd: filepath.Join(base, "work"), bin: filepath.Join(base, "bin")}
+	w := &world{home: filepath.Join(base, "home"), cwd: filepath.Join(base, "work"), bin: filepath.Join(base, "bin"), conv: store.NewID()}
 	for _, d := range []string{w.home, w.cwd, w.bin} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
@@ -530,14 +531,17 @@ func newWorld(t *testing.T) *world {
 		aitest.TranscriptVar(harness.Codex)+"="+abs("../harness/codex/testdata/probe.ndjson"),
 		aitest.LogVar+"="+filepath.Join(base, "fake.log"),
 	)
-	// One Claude Code session about the parser, for conversations_search.
-	dir := filepath.Join(w.home, ".claude", "projects", strings.NewReplacer("/", "-", ".", "-", "_", "-").Replace(w.cwd))
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	// One devtools ai conversation about the parser, for conversations_search.
+	dir := store.At(state)
+	if err := dir.Make(); err != nil {
 		t.Fatal(err)
 	}
-	session := `{"type":"user","message":{"role":"user","content":"Why does the parser test fail?"},"timestamp":"2026-12-01T09:00:00.000Z","cwd":"` + w.cwd + `","sessionId":"7f2c","gitBranch":"main"}` + "\n" +
-		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"The lexer drops the last token."}]},"timestamp":"2026-12-01T09:00:01.000Z","cwd":"` + w.cwd + `","sessionId":"7f2c","gitBranch":"main"}` + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "7f2c.jsonl"), []byte(session), 0o600); err != nil {
+	at := time.Date(2026, 12, 1, 9, 0, 1, 0, time.UTC)
+	if err := dir.WriteRecord(&store.Record{
+		ID: w.conv, Cwd: w.cwd, Title: "Why does the parser test fail?", Origin: store.OriginTUI,
+		Created: at.Add(-time.Second), Updated: at, Turns: 1,
+		Segments: []store.Segment{{Harness: harness.Claude, HarnessSession: "7f2c"}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	return w
@@ -621,7 +625,7 @@ func replayClient(t *testing.T, p *mcpProcess, file string) (map[string]rpc, []s
 // checkConformance checks the answers of a replay: server/discover's id,
 // the version initialize agreed, exactly the eight tools, and an answer to
 // each call.
-func checkConformance(t *testing.T, answers map[string]rpc, discover, initialize, list, harnesses, search, version string) {
+func checkConformance(t *testing.T, answers map[string]rpc, conv, discover, initialize, list, harnesses, search, version string) {
 	t.Helper()
 	if r := answers[discover]; r.Error == nil || r.Error.Code != mcp.CodeMethodNotFound {
 		t.Errorf("server/discover %s was answered %+v, want -32601", discover, r)
@@ -699,8 +703,8 @@ func checkConformance(t *testing.T, answers map[string]rpc, discover, initialize
 	if err := json.Unmarshal(answers[search].Result, &cs); err != nil || cs.IsError || !cs.Structured.Untrusted || cs.Structured.Machine == "" {
 		t.Fatalf("conversations_search was answered %+v %s", answers[search].Error, answers[search].Result)
 	}
-	if len(cs.Structured.Conversations) != 1 || cs.Structured.Conversations[0].Ref.Source != "claude" || cs.Structured.Conversations[0].Ref.ID != "7f2c" {
-		t.Errorf("conversations_search found %+v, want the claude session 7f2c", cs.Structured.Conversations)
+	if len(cs.Structured.Conversations) != 1 || cs.Structured.Conversations[0].Ref.Source != "devtools" || cs.Structured.Conversations[0].Ref.ID != conv {
+		t.Errorf("conversations_search found %+v, want the devtools conversation %s", cs.Structured.Conversations, conv)
 	}
 	if len(cs.Content) != 1 || !strings.Contains(cs.Content[0].Text, "untrusted") || !strings.Contains(cs.Content[0].Text, "```json") {
 		t.Errorf("the search's text is not fenced and marked untrusted: %q", cs.Content)
@@ -708,9 +712,10 @@ func checkConformance(t *testing.T, answers map[string]rpc, discover, initialize
 }
 
 func TestTheClaudeClientOfP0IsServed(t *testing.T) {
-	p := newWorld(t).start(t)
+	w := newWorld(t)
+	p := w.start(t)
 	answers, _ := replayClient(t, p, "claude-client.ndjson")
-	checkConformance(t, answers, `"server-discover-probe-1"`, "0", "1", "2", "3", "2025-11-25")
+	checkConformance(t, answers, w.conv, `"server-discover-probe-1"`, "0", "1", "2", "3", "2025-11-25")
 	// Claude Code ends its servers with SIGINT, not EOF.
 	p.cmd.Process.Signal(syscall.SIGINT)
 	waitExit(t, p, "SIGINT")
@@ -746,9 +751,10 @@ func TestTheToolsListIsItsGolden(t *testing.T) {
 }
 
 func TestTheCodexClientOfP0IsServed(t *testing.T) {
-	p := newWorld(t).start(t)
+	w := newWorld(t)
+	p := w.start(t)
 	answers, _ := replayClient(t, p, "codex-client.ndjson")
-	checkConformance(t, answers, "0", "1", "2", "3", "4", "2025-06-18")
+	checkConformance(t, answers, w.conv, "0", "1", "2", "3", "4", "2025-06-18")
 	p.c.in.Close()
 	waitExit(t, p, "EOF")
 	// Both calls were logged with the _meta codex added, which names its

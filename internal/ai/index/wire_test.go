@@ -119,7 +119,7 @@ func sameConversation(a, b proto.AIConversation) bool {
 }
 
 func TestFromWireDropsItemsWithBadRefsOrTimesAndLabelsTheRest(t *testing.T) {
-	id, parent := store.NewID(), store.NewID()
+	id, parent, other := store.NewID(), store.NewID(), store.NewID()
 	in := proto.AISearchResult{
 		Machine: "what it calls itself",
 		Conversations: []proto.AIConversation{
@@ -129,9 +129,13 @@ func TestFromWireDropsItemsWithBadRefsOrTimesAndLabelsTheRest(t *testing.T) {
 			{Ref: "nowhere:x", Updated: "2026-12-01T09:03:00Z"},
 			{Ref: "claude:../../etc/passwd", Updated: "2026-12-01T09:03:00Z"},
 			{Ref: "", Updated: "2026-12-01T09:03:00Z"},
-			{Ref: "claude:s1", Updated: "yesterday"},
-			{Ref: "claude:s2", Updated: ""},
-			{Ref: "claude:s3", Harnesses: []string{"claude"}, Title: strings.Repeat("t", 2*proto.MaxAITitle),
+			// A session of Claude Code or a thread of Codex, as a machine
+			// of an older devtools lists them, is no conversation.
+			{Ref: "claude:" + store.NewID(), Harnesses: []string{"claude"}, Updated: "2026-12-01T09:03:00Z"},
+			{Ref: "codex:019b-thread_1", Harnesses: []string{"codex"}, Updated: "2026-12-01T09:03:00Z"},
+			{Ref: "devtools:" + store.NewID(), Updated: "yesterday"},
+			{Ref: "devtools:" + store.NewID(), Updated: ""},
+			{Ref: other, Harnesses: []string{"claude"}, Title: strings.Repeat("t", 2*proto.MaxAITitle),
 				Updated: "2026-12-01T09:02:00+01:00", Parent: "not a ref"},
 		},
 		Next:    "more",
@@ -153,7 +157,7 @@ func TestFromWireDropsItemsWithBadRefsOrTimesAndLabelsTheRest(t *testing.T) {
 		t.Errorf("the first result is\n  %+v\nwant\n  %+v", r, want)
 	}
 	r = out.Items[1]
-	if r.Ref != (Ref{SourceClaude, "s3"}) || !r.Parent.IsZero() || len(r.Title) != proto.MaxAITitle || r.Machine != "laptop" || !r.Remote ||
+	if r.Ref != (Ref{SourceDevtools, other}) || !r.Parent.IsZero() || len(r.Title) != proto.MaxAITitle || r.Machine != "laptop" || !r.Remote ||
 		!r.Updated.Equal(time.Date(2026, 12, 1, 8, 2, 0, 0, time.UTC)) {
 		t.Errorf("the second result is %+v", r)
 	}
@@ -240,16 +244,22 @@ func TestToWireMeasuresACutPageWithTheNextItAdds(t *testing.T) {
 }
 
 func TestFromWireDropsTimesACursorCannotHold(t *testing.T) {
+	// Conversations named for the test, and the name of each id.
+	ids, names := map[string]string{}, map[string]string{}
+	for _, n := range []string{"late", "early", "last", "first", "now", "here"} {
+		ids[n] = store.NewID()
+		names[ids[n]] = n
+	}
 	in := proto.AISearchResult{Conversations: []proto.AIConversation{
-		{Ref: "claude:late", Updated: "2500-01-01T00:00:00Z"},
-		{Ref: "claude:early", Updated: "1600-01-01T00:00:00Z"},
-		{Ref: "claude:last", Updated: "2262-04-11T23:47:16.854775807Z"},
-		{Ref: "claude:first", Updated: "1677-09-21T00:12:43.145224192Z"},
-		{Ref: "claude:now", Updated: "2026-12-01T09:00:00Z"},
+		{Ref: "devtools:" + ids["late"], Updated: "2500-01-01T00:00:00Z"},
+		{Ref: "devtools:" + ids["early"], Updated: "1600-01-01T00:00:00Z"},
+		{Ref: "devtools:" + ids["last"], Updated: "2262-04-11T23:47:16.854775807Z"},
+		{Ref: "devtools:" + ids["first"], Updated: "1677-09-21T00:12:43.145224192Z"},
+		{Ref: "devtools:" + ids["now"], Updated: "2026-12-01T09:00:00Z"},
 	}}
 	var got []string
 	for _, r := range FromWire(in, "laptop").Items {
-		got = append(got, r.Ref.ID)
+		got = append(got, names[r.Ref.ID])
 	}
 	if want := []string{"last", "first", "now"}; !slices.Equal(got, want) {
 		t.Fatalf("FromWire keeps %v, want %v", got, want)
@@ -258,14 +268,14 @@ func TestFromWireDropsTimesACursorCannotHold(t *testing.T) {
 	// Kept, a time of the year 2500 would sort before this machine's
 	// result and give a cursor that wraps to before 1970, after which the
 	// next page would leave this machine's result out.
-	local := Results{Items: []Result{{Ref: Ref{SourceClaude, "here"}, Updated: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC), Machine: "desk"}}}
-	remote := FromWire(proto.AISearchResult{Conversations: []proto.AIConversation{{Ref: "claude:late", Updated: "2500-01-01T00:00:00Z"}}}, "laptop")
+	local := Results{Items: []Result{{Ref: Ref{SourceDevtools, ids["here"]}, Updated: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC), Machine: "desk"}}}
+	remote := FromWire(proto.AISearchResult{Conversations: []proto.AIConversation{{Ref: "devtools:" + ids["late"], Updated: "2500-01-01T00:00:00Z"}}}, "laptop")
 	var seen []string
 	cursor := ""
 	for range 3 {
 		page := Merge(1, cursor, local, remote)
 		for _, r := range page.Items {
-			seen = append(seen, r.Ref.ID)
+			seen = append(seen, names[r.Ref.ID])
 		}
 		if page.Next == "" {
 			break

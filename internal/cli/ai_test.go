@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -467,6 +466,23 @@ func (w *aiWorld) tick() time.Time {
 
 // record writes a devtools conversation in cwd with the segments (one of
 // Claude Code without a session when none are given) and returns its id.
+// here is conv, recorded on this machine rather than on recorded-box.
+func (w *aiWorld) here(cwd, prompt, answer string) string {
+	w.t.Helper()
+	id := w.conv(cwd, prompt, answer)
+	r, err := w.state.ReadRecord(id)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	if r.Machine, err = os.Hostname(); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := w.state.WriteRecord(r); err != nil {
+		w.t.Fatal(err)
+	}
+	return id
+}
+
 func (w *aiWorld) record(cwd, title string, segs ...store.Segment) string {
 	w.t.Helper()
 	if len(segs) == 0 {
@@ -479,6 +495,20 @@ func (w *aiWorld) record(cwd, title string, segs ...store.Segment) string {
 	if err := w.state.WriteRecord(r); err != nil {
 		w.t.Fatal(err)
 	}
+	return id
+}
+
+// conv writes a devtools conversation in cwd on Claude Code, titled by its
+// prompt, whose one turn is the prompt, a command and the answer, and
+// returns its id.
+func (w *aiWorld) conv(cwd, prompt, answer string) string {
+	w.t.Helper()
+	id := w.record(cwd, prompt)
+	w.items(id,
+		harness.Item{ID: "u1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: prompt},
+		harness.Item{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemDone, Command: "go test ./..."},
+		harness.Item{ID: "a1", Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone, Text: answer, Phase: harness.PhaseFinal},
+	)
 	return id
 }
 
@@ -569,12 +599,13 @@ func (w *aiWorld) in(dir string, args ...string) result {
 	return runCommand(args...)
 }
 
-// noCodex is the notice of a listing without codex on PATH.
-func noCodex(t *testing.T, r result) {
+// noNotices checks that a listing said nothing on standard error: without
+// a text no harness's own store is asked, so a codex missing from PATH
+// goes unsaid.
+func noNotices(t *testing.T, r result) {
 	t.Helper()
-	prefix := ui.AI("notice-failed", "codex", "")
-	if !strings.HasPrefix(r.stderr, prefix) || strings.Count(r.stderr, "\n") != 1 {
-		t.Errorf("without codex the listing says %q, want one line starting %q", r.stderr, prefix)
+	if r.stderr != "" {
+		t.Errorf("the listing says %q, want nothing", r.stderr)
 	}
 }
 
@@ -600,17 +631,17 @@ func listed(t *testing.T, out string) []string {
 func TestAiListShowsTheConversationsOfTheWorktreeByDefault(t *testing.T) {
 	w := newAIWorld(t)
 	own := w.record(w.main, "Fix the parser")
-	sub := w.claude("", filepath.Join(w.main, "sub"), "Add a flag", "Added --verbose.")
+	sub := w.conv(filepath.Join(w.main, "sub"), "Add a flag", "Added --verbose.")
 	feat := w.record(w.feat, "Work on feat")
-	plain := w.claude("", w.plain, "Tidy the notes", "Tidied.")
+	plain := w.conv(w.plain, "Tidy the notes", "Tidied.")
 
 	for _, dir := range []string{w.main, filepath.Join(w.main, "sub")} {
 		r := w.in(dir, "ai", "list")
-		want := []string{"claude:" + sub, "devtools:" + own}
+		want := []string{"devtools:" + sub, "devtools:" + own}
 		if got := listed(t, r.stdout); r.code != 0 || !slices.Equal(got, want) {
 			t.Fatalf("ai list in %s = %d, %v, want %v; stdout %q, stderr %q", dir, r.code, got, want, r.stdout, r.stderr)
 		}
-		noCodex(t, r)
+		noNotices(t, r)
 		for _, text := range []string{"Fix the parser", "Add a flag", "proj/main", ui.AI("harness", "claude"), ui.AIUpdated(w.clock.Add(-3 * time.Minute))} {
 			if !strings.Contains(r.stdout, text) {
 				t.Errorf("ai list does not show %q:\n%s", text, r.stdout)
@@ -619,44 +650,47 @@ func TestAiListShowsTheConversationsOfTheWorktreeByDefault(t *testing.T) {
 	}
 	// The wider scopes, asked for.
 	r := w.in(w.main, "ai", "list", "--scope", "project")
-	if got, want := listed(t, r.stdout), []string{"devtools:" + feat, "claude:" + sub, "devtools:" + own}; !slices.Equal(got, want) {
+	if got, want := listed(t, r.stdout), []string{"devtools:" + feat, "devtools:" + sub, "devtools:" + own}; !slices.Equal(got, want) {
 		t.Errorf("ai list --scope project = %v, want %v", got, want)
 	}
 	r = w.in(w.main, "ai", "list", "--scope", "all", "--limit", "2")
-	if got, want := listed(t, r.stdout), []string{"claude:" + plain, "devtools:" + feat}; !slices.Equal(got, want) {
+	if got, want := listed(t, r.stdout), []string{"devtools:" + plain, "devtools:" + feat}; !slices.Equal(got, want) {
 		t.Errorf("ai list --scope all --limit 2 = %v, want %v", got, want)
 	}
 	if !strings.Contains(r.stderr, ui.AI("more-found", "2", "50")) {
 		t.Errorf("a cut listing does not say so: %q", r.stderr)
 	}
 	r = w.in(w.main, "ai", "list", "--harness", "codex")
-	if r.code != 0 || r.stdout != "" || !strings.HasSuffix(r.stderr, "\n"+ui.AI("none-found")+"\n") {
-		t.Errorf("ai list --harness codex without codex = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
+	if r.code != 0 || r.stdout != "" || r.stderr != ui.AI("none-found")+"\n" {
+		t.Errorf("ai list --harness codex = %d, stdout %q, stderr %q", r.code, r.stdout, r.stderr)
 	}
 }
 
 func TestAiListOutsideAProjectDefaultsToTheDirectory(t *testing.T) {
 	w := newAIWorld(t)
 	here := w.record(w.plain, "Here")
-	below := w.claude("", filepath.Join(w.plain, "sub"), "Below", "Yes.")
+	below := w.conv(filepath.Join(w.plain, "sub"), "Below", "Yes.")
 	w.record(w.main, "In main")
 	w.record(w.base, "Above")
 
 	r := w.in(w.plain, "ai", "list")
-	if got, want := listed(t, r.stdout), []string{"claude:" + below, "devtools:" + here}; r.code != 0 || !slices.Equal(got, want) {
+	if got, want := listed(t, r.stdout), []string{"devtools:" + below, "devtools:" + here}; r.code != 0 || !slices.Equal(got, want) {
 		t.Fatalf("ai list outside a project = %d, %v, want %v; stderr %q", r.code, got, want, r.stderr)
 	}
-	noCodex(t, r)
+	noNotices(t, r)
 	// --dir names another directory, from a project too.
 	r = w.in(w.main, "ai", "list", "--dir", w.plain)
-	if got, want := listed(t, r.stdout), []string{"claude:" + below, "devtools:" + here}; !slices.Equal(got, want) {
+	if got, want := listed(t, r.stdout), []string{"devtools:" + below, "devtools:" + here}; !slices.Equal(got, want) {
 		t.Errorf("ai list --dir = %v, want %v", got, want)
 	}
 	// The place of a directory outside the projects is written from ~
-	// (with HOME moved, Claude Code's sessions are no longer found).
+	// (with HOME moved).
 	t.Setenv("HOME", w.base)
 	r = w.in(w.plain, "ai", "list")
-	if !strings.Contains(r.stdout, "   ~/plain   devtools:"+here) {
+	if !slices.ContainsFunc(strings.Split(r.stdout, "\n"), func(l string) bool {
+		f := strings.Fields(l)
+		return len(f) > 2 && f[len(f)-2] == "~/plain" && f[len(f)-1] == "devtools:"+here
+	}) {
 		t.Errorf("the place is not written from the home:\n%s", r.stdout)
 	}
 	// Outside a project the worktree and project scopes are refused.
@@ -695,17 +729,20 @@ func TestAiListRefusesDirWithAnotherScope(t *testing.T) {
 	}
 }
 
-func TestAiSearchFindsAClaudeSessionByItsText(t *testing.T) {
+func TestAiSearchFindsAConversationByTheTextOfItsClaudeSession(t *testing.T) {
 	w := newAIWorld(t)
-	hit := w.claude("", w.main, "Why does the test fail?", "The quokka fixture is missing a field.")
-	w.claude("", w.main, "Rename the flag", "Renamed.")
-	w.claude("", w.feat, "Quokka in feat", "Not in this worktree.")
+	session := w.claude("", w.main, "Why does the test fail?", "The quokka fixture is missing a field.")
+	own := w.record(w.main, "Fix the tests", store.Segment{Harness: harness.Claude, HarnessSession: session})
+	w.conv(w.main, "Rename the flag", "Renamed.")
+	w.conv(w.feat, "Quokka in feat", "Not in this worktree.")
+	// A session Claude Code keeps itself, of no conversation: never listed.
+	w.claude("", w.main, "Quokka on its own", "The quokka fixture again.")
 
 	r := w.in(w.main, "ai", "search", "QUOKKA", "fixture")
-	if got, want := listed(t, r.stdout), []string{"claude:" + hit}; r.code != 0 || !slices.Equal(got, want) {
+	if got, want := listed(t, r.stdout), []string{"devtools:" + own}; r.code != 0 || !slices.Equal(got, want) {
 		t.Fatalf("ai search = %d, %v, want %v; stdout %q, stderr %q", r.code, got, want, r.stdout, r.stderr)
 	}
-	noCodex(t, r)
+	noNotices(t, r)
 	if !strings.Contains(r.stdout, "\n  ") || !strings.Contains(r.stdout, "quokka fixture") {
 		t.Errorf("the hit has no snippet:\n%s", r.stdout)
 	}
@@ -714,11 +751,11 @@ func TestAiSearchFindsAClaudeSessionByItsText(t *testing.T) {
 	if err := json.Unmarshal([]byte(r.stdout), &doc); err != nil || len(doc.Conversations) != 1 {
 		t.Fatalf("ai search --json = %v, %q", err, r.stdout)
 	}
-	if c := doc.Conversations[0]; c.Ref != "claude:"+hit || !strings.Contains(c.Snippet, "quokka") || c.Title != "Why does the test fail?" {
+	if c := doc.Conversations[0]; c.Ref != "devtools:"+own || !strings.Contains(c.Snippet, "quokka") || c.Title != "Fix the tests" {
 		t.Errorf("the hit is %+v", c)
 	}
-	if len(doc.Notices) != 1 || doc.Notices[0].Source != "codex" || doc.Notices[0].Kind != "failed" {
-		t.Errorf("the notices are %+v", doc.Notices)
+	if len(doc.Notices) != 0 {
+		t.Errorf("the notices are %+v, want none: no conversation ran on codex", doc.Notices)
 	}
 }
 
@@ -742,12 +779,18 @@ func (w *aiWorld) searchAnswer(dir, query string) result {
 	return w.in(dir, "ai", "search-answer")
 }
 
-func TestAiSearchAnswerPrintsTheClaudeSessionsOfHomeAndRunsNoCodex(t *testing.T) {
+func TestAiSearchAnswerPrintsTheConversationsOfThisMachineAndRunsNoCodex(t *testing.T) {
 	w := newAIWorld(t)
 	starts := w.noCodexStarts()
-	inMain := w.claude("", w.main, "Why does the quokka test fail?", "The fixture.")
-	inPlain := w.claude("", w.plain, "Quokka notes", "Tidied.")
-	w.claude("", w.feat, "Rename the flag", "Renamed.")
+	inMain := w.conv(w.main, "Why does the quokka test fail?", "The fixture.")
+	// A conversation whose text is in its claude session alone.
+	session := w.claude("", w.plain, "Quokka notes", "Tidied.")
+	inPlain := w.record(w.plain, "Notes", store.Segment{Harness: harness.Claude, HarnessSession: session})
+	// A conversation on codex whose own text does not hold the query: its
+	// thread would be searched, but no codex runs for another machine.
+	w.record(w.plain, "Other", store.Segment{Harness: harness.Codex, HarnessSession: store.NewID()})
+	// A session Claude Code keeps itself, of no conversation: never listed.
+	w.claude("", w.feat, "Quokka on its own", "Alone.")
 	own := w.record(w.feat, "The quokka plan")
 
 	r := w.searchAnswer(w.feat, `{"text":"quokka","limit":2}`)
@@ -766,18 +809,18 @@ func TestAiSearchAnswerPrintsTheClaudeSessionsOfHomeAndRunsNoCodex(t *testing.T)
 		got = append(got, c.Ref)
 	}
 	// Every directory, newest first, cut at the limit.
-	if want := []string{"devtools:" + own, "claude:" + inPlain}; res.Machine != host || !slices.Equal(got, want) || res.Next == "" {
+	if want := []string{"devtools:" + own, "devtools:" + inPlain}; res.Machine != host || !slices.Equal(got, want) || res.Next == "" {
 		t.Fatalf("the answer is %s %v next %q, want %s %v and a next", res.Machine, got, res.Next, host, want)
 	}
 	if n := res.Notices; len(n) != 1 || n[0] != (proto.AINotice{Source: "codex", Kind: "skipped"}) {
 		t.Errorf("the notices are %+v, want that codex was skipped", n)
 	}
-	if c := res.Conversations[1]; c.Title != "Quokka notes" || c.Cwd != w.plain || !strings.Contains(c.Snippet, "Quokka") ||
-		!slices.Equal(c.Harnesses, []string{"claude"}) || c.Live || c.Status != "" {
-		t.Errorf("the session is %+v", c)
+	if c := res.Conversations[1]; c.Title != "Notes" || c.Cwd != w.plain || !strings.Contains(c.Snippet, "Quokka") ||
+		!slices.Equal(c.Harnesses, []string{"claude"}) || c.Live {
+		t.Errorf("the conversation found by its session is %+v", c)
 	}
 	if _, err := time.Parse(time.RFC3339Nano, res.Conversations[1].Updated); err != nil {
-		t.Errorf("the time of the session: %v", err)
+		t.Errorf("the time of the conversation: %v", err)
 	}
 
 	// The next page, with the cursor sent back unchanged.
@@ -787,7 +830,7 @@ func TestAiSearchAnswerPrintsTheClaudeSessionsOfHomeAndRunsNoCodex(t *testing.T)
 	if err := json.Unmarshal([]byte(r.stdout), &res); err != nil || r.code != 0 {
 		t.Fatalf("the next page = %d, %v; stdout %q, stderr %q", r.code, err, r.stdout, r.stderr)
 	}
-	if len(res.Conversations) != 1 || res.Conversations[0].Ref != "claude:"+inMain || res.Next != "" ||
+	if len(res.Conversations) != 1 || res.Conversations[0].Ref != "devtools:"+inMain || res.Next != "" ||
 		res.Conversations[0].Worktree != "proj/main" {
 		t.Errorf("the next page is %+v", res)
 	}
@@ -795,8 +838,9 @@ func TestAiSearchAnswerPrintsTheClaudeSessionsOfHomeAndRunsNoCodex(t *testing.T)
 		t.Fatalf("ai search-answer started codex:\n%s", got)
 	}
 
-	// The recorder records: devtools ai search starts the codex of PATH.
-	w.in(w.main, "ai", "search", "quokka")
+	// The recorder records: devtools ai search starts the codex of PATH
+	// for the thread of the conversation on codex.
+	w.in(w.plain, "ai", "search", "quokka")
 	if got := aitest.FakeLog(t, starts); got == "" {
 		t.Fatal("ai search started no codex: the recorder records nothing")
 	}
@@ -805,7 +849,7 @@ func TestAiSearchAnswerPrintsTheClaudeSessionsOfHomeAndRunsNoCodex(t *testing.T)
 func TestAiSearchAnswerRefusesAQueryOverItsBounds(t *testing.T) {
 	w := newAIWorld(t)
 	starts := w.noCodexStarts()
-	w.claude("", w.main, "Quokka", "Yes.")
+	w.conv(w.main, "Quokka", "Yes.")
 	for _, c := range []struct{ name, query string }{
 		{"no query", ""},
 		{"a query that is not JSON", "quokka"},
@@ -842,18 +886,17 @@ func TestAiSearchAnswerRefusesAQueryOverItsBounds(t *testing.T) {
 func TestAiListJSONMatchesItsGolden(t *testing.T) {
 	w := newAIWorld(t)
 	// A devtools conversation that began on Claude Code and moved to
-	// Codex: both its sessions are listed once, as the conversation.
+	// Codex: listed once, with both harnesses.
 	session := "0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"
 	w.claude(session, w.main, "Fix the parser", "Fixed.")
 	one := 1
 	own := w.record(w.main, "Fix the parser",
 		store.Segment{Harness: harness.Claude, HarnessSession: session, Model: "opus", ToTurn: &one},
 		store.Segment{Harness: harness.Codex, HarnessSession: "00000000-0000-4000-8000-000000000002", FromTurn: 1})
-	w.claude("", filepath.Join(w.main, "sub"), "Add a \x1b[31mflag\x1b[0m", "Added.")
-	w.claude("", w.feat, "Not here", "No.")
-	u1, u2, u3 := w.tick(), w.tick(), w.tick()
-	unix := func(t time.Time) string { return strconv.FormatInt(t.Unix(), 10) }
-	w.codex("ai-codex-list.ndjson", "{{MAIN}}", w.main, "{{FEAT}}", w.feat, "{{U1}}", unix(u1), "{{U2}}", unix(u2), "{{U3}}", unix(u3))
+	sub := w.conv(filepath.Join(w.main, "sub"), "Add a \x1b[31mflag\x1b[0m", "Added.")
+	w.conv(w.feat, "Not here", "No.")
+	// A session Claude Code keeps itself, of no conversation: never listed.
+	w.claude("", w.main, "On its own", "Alone.")
 
 	path, err := filepath.Abs("testdata/ai-list.json.golden")
 	if err != nil {
@@ -864,14 +907,8 @@ func TestAiListJSONMatchesItsGolden(t *testing.T) {
 		t.Fatalf("ai list --json = %d, stderr %q", r.code, r.stderr)
 	}
 	host, _ := os.Hostname()
-	got := strings.NewReplacer(w.base, "{{BASE}}", own, "{{OWN}}").Replace(r.stdout)
+	got := strings.NewReplacer(w.base, "{{BASE}}", own, "{{OWN}}", sub, "{{SUB}}").Replace(r.stdout)
 	got = strings.ReplaceAll(got, `"machine": "`+host+`"`, `"machine": "{{MACHINE}}"`)
-	got = regexp.MustCompile(`"claude:[0-9a-f-]{36}"`).ReplaceAllStringFunc(got, func(s string) string {
-		if strings.Contains(s, session) {
-			return s
-		}
-		return `"claude:{{SESSION}}"`
-	})
 	if golden.Updating() {
 		aiWrite(t, path, got)
 		return
@@ -885,7 +922,7 @@ func TestAiListJSONMatchesItsGolden(t *testing.T) {
 	}
 }
 
-func TestAiReadPrintsTheTranscriptOfEachSource(t *testing.T) {
+func TestAiReadPrintsTheTranscriptOfAConversation(t *testing.T) {
 	w := newAIWorld(t)
 	own := w.record(w.main, "Fix the parser")
 	w.items(own,
@@ -893,13 +930,6 @@ func TestAiReadPrintsTheTranscriptOfEachSource(t *testing.T) {
 		harness.Item{ID: "c1", Type: harness.ItemCommand, Command: "go test ./parser"},
 		harness.Item{ID: "a1", Type: harness.ItemAgent, Phase: harness.PhaseFinal, Text: "A missing \x1b]0;evil\x07case.\nFixed it."},
 	)
-	session := w.claude("", w.main, "Explain the lexer", "It reads runes.")
-	reader, err := filepath.Abs("../ai/harness/codex/testdata/thread-read.ndjson")
-	if err != nil {
-		t.Fatal(err)
-	}
-	w.codex(reader)
-	thread := "00000000-0000-4000-8000-000000000006"
 
 	for _, c := range []struct {
 		args []string
@@ -908,8 +938,6 @@ func TestAiReadPrintsTheTranscriptOfEachSource(t *testing.T) {
 		{[]string{"ai", "read", own}, []string{"Fix the parser", "devtools:" + own + " · " + ui.AI("harness", "claude") + " · proj/main",
 			ui.AI("read-you") + "\n  Why does the parser fail?\n", ui.AI("harness", "claude") + "\n  A missing \uFFFD]0;evil\uFFFDcase.\n  Fixed it.\n"}},
 		{[]string{"ai", "read", "devtools:" + own, "--mode", "transcript"}, []string{"· command  go test ./parser"}},
-		{[]string{"ai", "read", "claude:" + session, "--mode", "transcript"}, []string{"Explain the lexer", "  It reads runes.", "· Bash  go test ./..."}},
-		{[]string{"ai", "read", "codex:" + thread}, []string{ui.AI("harness", "codex") + "\n  MARKER-7731 cred=present\n", "Now run sleep 40 and say done."}},
 	} {
 		r := w.in(w.plain, c.args...)
 		if r.code != 0 || r.stderr != "" {
@@ -1076,9 +1104,11 @@ func aiChildOf(t *testing.T, pid int) int {
 	return 0
 }
 
-func TestAnInterruptedListEndsItsCodexAppServer(t *testing.T) {
+func TestAnInterruptedSearchEndsItsCodexAppServer(t *testing.T) {
 	w := newAIWorld(t)
 	w.codex("ai-codex-stall.ndjson")
+	// A conversation on codex, whose thread a text search reads.
+	w.record(w.plain, "On codex", store.Segment{Harness: harness.Codex, HarnessSession: store.NewID()})
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -1091,9 +1121,8 @@ func TestAnInterruptedListEndsItsCodexAppServer(t *testing.T) {
 		args []string
 		sig  syscall.Signal
 	}{
-		{[]string{"ai", "list", "--scope", "all"}, syscall.SIGINT},
+		{[]string{"ai", "search", "parser", "--scope", "all"}, syscall.SIGINT},
 		{[]string{"ai", "search", "parser", "--scope", "all"}, syscall.SIGTERM},
-		{[]string{"ai", "read", "codex:00000000-0000-4000-8000-000000000006"}, syscall.SIGINT},
 	} {
 		// The app-server ignores the end of its stdin, as a stalled one
 		// would: only the group's SIGKILL ends it.
@@ -1139,7 +1168,9 @@ func TestAiReadRefusesAnUnknownRef(t *testing.T) {
 		{[]string{"ai", "read", "not-a-ref"}, ui.AI("not-a-ref", "not-a-ref")},
 		{[]string{"ai", "read", "gemini:abc"}, ui.AI("not-a-ref", "gemini:abc")},
 		{[]string{"ai", "read", "claude:../../etc/passwd"}, ui.AI("not-a-ref", "claude:../../etc/passwd")},
-		{[]string{"ai", "read", "claude:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, ui.AI("no-record", "claude:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b")},
+		// A session of Claude Code or a thread of Codex is no conversation.
+		{[]string{"ai", "read", "claude:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, ui.AI("not-a-ref", "claude:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b")},
+		{[]string{"ai", "read", "codex:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, ui.AI("not-a-ref", "codex:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b")},
 		{[]string{"ai", "read", id}, ui.AI("no-record", id)},
 		{[]string{"ai", "read", id, "--mode", "full"}, ui.AI("no-mode", "full")},
 		{[]string{"ai", "read", id, "--from-turn", "-1"}, ui.AI("bad-from-turn")},
@@ -1245,32 +1276,6 @@ func TestAiResumeWithoutAnIdOpensThePicker(t *testing.T) {
 	}
 	if want := []index.ScopeKind{index.ScopeWorktree, index.ScopeProject, index.ScopeAll}; !slices.Equal(*scopes, want) || *def != index.ScopeWorktree {
 		t.Fatalf("inside a worktree the picker offers %q from %q", *scopes, *def)
-	}
-
-	// enter on a claude session adopts it: a new conversation of devtools
-	// ai in the session's directory, whose segment resumes the session.
-	// claude itself is not on PATH, so its start fails, and the record
-	// it began goes again: the session is still listed as claude's own,
-	// not as a conversation of devtools ai that holds nothing.
-	session := w.claude("", w.feat, "Port the lexer", "Done.")
-	scriptPicker(t, mine, []index.Result{
-		{Ref: index.Ref{Source: index.SourceClaude, ID: session}, Harnesses: []harness.Name{harness.Claude}, Title: "Port the lexer", Cwd: w.feat},
-	}, "\r")
-	r = w.in(w.main, "ai", "resume")
-	if r.code != 1 || !strings.HasPrefix(strings.TrimSpace(r.stderr), ui.AI("not-started", "claude", "")) {
-		t.Fatalf("ai resume picking claude:%s = %d, stdout %q, stderr %q", session, r.code, r.stdout, r.stderr)
-	}
-	recs, err := w.state.Records()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, rec := range recs.Records {
-		if slices.ContainsFunc(rec.Segments, func(s store.Segment) bool { return s.HarnessSession == session }) {
-			t.Fatalf("after the failed adoption conversation %s names claude:%s", rec.ID, session)
-		}
-	}
-	if r := w.in(w.main, "ai", "list", "--scope", "project", "--json"); r.code != 0 || !strings.Contains(r.stdout, `"claude:`+session+`"`) {
-		t.Fatalf("after the failed adoption ai list = %d, stdout %s, stderr %q", r.code, r.stdout, r.stderr)
 	}
 
 	// esc leaves the picker and starts nothing; outside a project the
@@ -2409,10 +2414,10 @@ func (l *aiMachineLink) Close() {
 	}
 }
 
-// aiRemoteConv is a Claude Code session of another machine, updated at.
+// aiRemoteConv is a conversation of another machine, updated at.
 func aiRemoteConv(at time.Time, title string) proto.AIConversation {
 	return proto.AIConversation{
-		Ref: "claude:" + store.NewID(), Harnesses: []string{"claude"}, Title: title,
+		Ref: "devtools:" + store.NewID(), Harnesses: []string{"claude"}, Title: title,
 		Cwd: "/Users/other/dev/proj/main", Updated: at.UTC().Format(time.RFC3339Nano),
 	}
 }
@@ -2420,9 +2425,9 @@ func aiRemoteConv(at time.Time, title string) proto.AIConversation {
 func TestAiSearchMachinesMergesTheMachinesNewestFirstAndNamesEach(t *testing.T) {
 	w := newAIWorld(t)
 	host, _ := os.Hostname()
-	older := w.claude("", w.main, "The quokka fixture", "Fixed.")
+	older := w.here(w.main, "The quokka fixture", "Fixed.")
 	miniOld := aiRemoteConv(w.tick(), "Quokka on the mini")
-	newer := w.claude("", w.plain, "Quokka notes", "Tidied.")
+	newer := w.here(w.plain, "Quokka notes", "Tidied.")
 	bookNew := aiRemoteConv(w.tick(), "Quokka on the book")
 	miniNew := aiRemoteConv(w.tick(), "Quokka again on the mini")
 	d := fakeMachines(t, map[string]aiMachine{
@@ -2443,7 +2448,7 @@ func TestAiSearchMachinesMergesTheMachinesNewestFirstAndNamesEach(t *testing.T) 
 	for _, c := range doc.Conversations {
 		got = append(got, c.Machine+" "+c.Ref)
 	}
-	want := []string{"macmini " + miniNew.Ref, "macbook " + bookNew.Ref, host + " claude:" + newer, "macmini " + miniOld.Ref}
+	want := []string{"macmini " + miniNew.Ref, "macbook " + bookNew.Ref, host + " devtools:" + newer, "macmini " + miniOld.Ref}
 	if !slices.Equal(got, want) || !doc.More || doc.Scope != "all" {
 		t.Errorf("the merged search is %v (more %v, scope %s), want %v, more and the scope all", got, doc.More, doc.Scope, want)
 	}
@@ -2479,7 +2484,7 @@ func TestAiSearchMachinesMergesTheMachinesNewestFirstAndNamesEach(t *testing.T) 
 		t.Fatalf("ai list --machines = %d, stderr %q", r.code, r.stderr)
 	}
 	refs := listed(t, r.stdout)
-	if want := []string{miniNew.Ref, bookNew.Ref, "claude:" + newer, miniOld.Ref, "claude:" + older}; !slices.Equal(refs, want) {
+	if want := []string{miniNew.Ref, bookNew.Ref, "devtools:" + newer, miniOld.Ref, "devtools:" + older}; !slices.Equal(refs, want) {
 		t.Errorf("the table lists %v, want %v", refs, want)
 	}
 	lines := strings.Split(r.stdout, "\n")
@@ -2508,7 +2513,7 @@ func TestAiSearchMachinesMergesTheMachinesNewestFirstAndNamesEach(t *testing.T) 
 func TestAiSearchMachinesNamesTheSkippedMachinesInNotices(t *testing.T) {
 	w := newAIWorld(t)
 	host, _ := os.Hostname()
-	local := w.claude("", w.main, "The quokka fixture", "Fixed.")
+	local := w.conv(w.main, "The quokka fixture", "Fixed.")
 	d := fakeMachines(t, map[string]aiMachine{
 		"stopped": {fail: &remote.Failure{Reason: remote.NoServer, Text: "no server"}},
 		"old":     {noIndex: true, convs: []proto.AIConversation{aiRemoteConv(w.tick(), "Never asked")}},
@@ -2543,7 +2548,7 @@ func TestAiSearchMachinesNamesTheSkippedMachinesInNotices(t *testing.T) {
 	if want := []string{host + " true ", "stopped false no-server", "old false no-index", "keyless false host-key", "answers true "}; !slices.Equal(reasons, want) {
 		t.Errorf("the machines are %v, want %v", reasons, want)
 	}
-	if len(doc.Conversations) != 2 || doc.Conversations[0].Machine != "answers" || doc.Conversations[1].Ref != "claude:"+local {
+	if len(doc.Conversations) != 2 || doc.Conversations[0].Machine != "answers" || doc.Conversations[1].Ref != "devtools:"+local {
 		t.Errorf("the conversations are %+v", doc.Conversations)
 	}
 	if len(d.queries) != 1 {
@@ -2555,7 +2560,7 @@ func TestAiSearchMachinesNamesTheSkippedMachinesInNotices(t *testing.T) {
 	// command says so.
 	d = fakeMachines(t, nil)
 	r = w.in(w.main, "ai", "search", "quokka", "--machines")
-	if got := listed(t, r.stdout); r.code != 0 || !slices.Equal(got, []string{"claude:" + local}) || !strings.Contains(r.stderr, ui.AI("no-machines")+"\n") {
+	if got := listed(t, r.stdout); r.code != 0 || !slices.Equal(got, []string{"devtools:" + local}) || !strings.Contains(r.stderr, ui.AI("no-machines")+"\n") {
 		t.Errorf("ai search --machines without machines = %d, %v, stderr %q", r.code, got, r.stderr)
 	}
 	if len(d.dials) != 0 {
@@ -2565,7 +2570,7 @@ func TestAiSearchMachinesNamesTheSkippedMachinesInNotices(t *testing.T) {
 
 func TestAiSearchMachinesRefusesAnyScopeButAll(t *testing.T) {
 	w := newAIWorld(t)
-	w.claude("", w.main, "The quokka fixture", "Fixed.")
+	w.conv(w.main, "The quokka fixture", "Fixed.")
 	d := fakeMachines(t, map[string]aiMachine{"macmini": {}}, "macmini")
 	for _, args := range [][]string{
 		{"--scope", "worktree"}, {"--scope", "project"}, {"--scope", "directory"}, {"--dir", w.plain},
@@ -2611,9 +2616,12 @@ func TestThePickerOffersTheMachinesScopeWithMachineLines(t *testing.T) {
 
 func TestThePickersMachinesScopeAsksTheMachinesWithoutLoginAndMergesThem(t *testing.T) {
 	w := newAIWorld(t)
-	host, _ := os.Hostname()
-	local := w.claude("", w.plain, "Quokka notes", "Noted.")
+	local := w.record(w.plain, "Quokka notes")
+	// A session Claude Code keeps itself is not listed: only the
+	// conversations of devtools ai can be resumed.
+	w.claude("", w.plain, "Quokka elsewhere", "Noted.")
 	there := aiRemoteConv(w.tick(), "Quokka over there")
+	there.Ref = "devtools:" + store.NewID()
 	d := fakeMachines(t, map[string]aiMachine{
 		"macmini": {convs: []proto.AIConversation{there}, notices: []proto.AINotice{{Source: "codex", Kind: "skipped"}}},
 		"macbook": {fail: &remote.Failure{Reason: remote.NoServer, Text: "no server"}},
@@ -2634,16 +2642,17 @@ func TestThePickersMachinesScopeAsksTheMachinesWithoutLoginAndMergesThem(t *test
 		got = append(got, fmt.Sprintf("%s %s %v", r.Machine, r.Ref, r.Remote))
 	}
 	// Every directory of this machine is searched, not the worktree.
-	if want := []string{"macmini " + there.Ref + " true", host + " claude:" + local + " false"}; !slices.Equal(got, want) {
+	if want := []string{"macmini " + there.Ref + " true", "recorded-box devtools:" + local + " false"}; !slices.Equal(got, want) {
 		t.Errorf("the machines scope lists %v, want %v", got, want)
 	}
-	// The machine skipped comes first, then this machine's notices (Codex
-	// is not on PATH), then those of the macmini's sources.
+	// The machine skipped comes first, then this machine's notices (none:
+	// neither Claude Code's sessions nor Codex's threads are asked for),
+	// then those of the macmini's sources.
 	var notices []string
 	for _, n := range res.Notices {
 		notices = append(notices, fmt.Sprintf("%s/%s/%s/%s", n.Machine, n.Source, n.Kind, n.Reason))
 	}
-	if want := []string{"macbook//skipped/no-server", "/codex/failed/", "macmini/codex/skipped/"}; !slices.Equal(notices, want) {
+	if want := []string{"macbook//skipped/no-server", "macmini/codex/skipped/"}; !slices.Equal(notices, want) {
 		t.Errorf("the notices are %v, want %v", notices, want)
 	}
 	if len(d.queries) != 1 || d.queries[0] != (proto.AISearch{Text: "quokka", Limit: index.MaxLimit}) {
@@ -2665,7 +2674,7 @@ func TestThePickersMachinesScopeAsksTheMachinesWithoutLoginAndMergesThem(t *test
 
 func TestTheToolsOfTheHostAndOfAiMcpAskTheMachinesWithoutLogin(t *testing.T) {
 	w := newAIWorld(t)
-	w.claude("", w.plain, "Quokka notes", "Noted.")
+	w.conv(w.plain, "Quokka notes", "Noted.")
 	there := aiRemoteConv(w.tick(), "Quokka over there")
 	d := fakeMachines(t, map[string]aiMachine{"macmini": {convs: []proto.AIConversation{there}}}, "macmini")
 	d.noLogin = true
@@ -2836,19 +2845,19 @@ func TestAiSearchMachinesShowsAtMostItsLimitWhenTwoMachinesShareASession(t *test
 	// same ref at the same time on both, and an older one here.
 	w := newAIWorld(t)
 	host, _ := os.Hostname()
-	older := w.claude("", w.main, "The quokka fixture", "Fixed.")
-	shared := w.claude("", w.main, "Quokka notes", "Tidied.")
+	older := w.here(w.main, "The quokka fixture", "Fixed.")
+	shared := w.here(w.main, "Quokka notes", "Tidied.")
 	copied := aiRemoteConv(w.clock, "Quokka notes")
-	copied.Ref = "claude:" + shared
+	copied.Ref = "devtools:" + shared
 	fakeMachines(t, map[string]aiMachine{"macmini": {convs: []proto.AIConversation{copied}}}, "macmini")
 
 	for _, c := range []struct {
 		limit string
 		want  []string
 	}{
-		{"1", []string{host + " claude:" + shared}},
-		{"2", []string{host + " claude:" + shared, "macmini claude:" + shared}},
-		{"3", []string{host + " claude:" + shared, "macmini claude:" + shared, host + " claude:" + older}},
+		{"1", []string{host + " devtools:" + shared}},
+		{"2", []string{host + " devtools:" + shared, "macmini devtools:" + shared}},
+		{"3", []string{host + " devtools:" + shared, "macmini devtools:" + shared, host + " devtools:" + older}},
 	} {
 		r := w.in(w.main, "ai", "search", "quokka", "--machines", "--json", "--limit", c.limit)
 		var doc aiListDoc
@@ -2862,7 +2871,7 @@ func TestAiSearchMachinesShowsAtMostItsLimitWhenTwoMachinesShareASession(t *test
 		if host > "macmini" && len(c.want) > 1 {
 			c.want[0], c.want[1] = c.want[1], c.want[0] // the copies in the order of their machines
 			if c.limit == "1" {
-				c.want = []string{"macmini claude:" + shared}
+				c.want = []string{"macmini devtools:" + shared}
 			}
 		}
 		if !slices.Equal(got, c.want) || doc.More != (c.limit != "3") {
@@ -2876,7 +2885,7 @@ func TestAiSearchMachinesFillsAPageAMachineCutShort(t *testing.T) {
 	// first page, which the bound of the wire allowed no more of; this
 	// machine's older one must not take the place of the others.
 	w := newAIWorld(t)
-	local := w.claude("", w.main, "The quokka fixture", "Fixed.")
+	local := w.conv(w.main, "The quokka fixture", "Fixed.")
 	var convs []proto.AIConversation
 	for i := range 3 {
 		convs = append(convs, aiRemoteConv(w.tick(), "Quokka "+strconv.Itoa(i)))
@@ -2908,9 +2917,9 @@ func TestAiSearchMachinesTellsThisMachineFromAMachineLineOfItsName(t *testing.T)
 	if !session.ValidMachine(host) {
 		t.Skipf("the host name %q cannot be a machine line", host)
 	}
-	shared := w.claude("", w.main, "Quokka notes", "Tidied.")
+	shared := w.here(w.main, "Quokka notes", "Tidied.")
 	copied := aiRemoteConv(w.clock, "Quokka notes")
-	copied.Ref = "claude:" + shared
+	copied.Ref = "devtools:" + shared
 	fakeMachines(t, map[string]aiMachine{host: {convs: []proto.AIConversation{copied}}}, host)
 
 	r := w.in(w.main, "ai", "search", "quokka", "--machines", "--json")
@@ -2922,7 +2931,7 @@ func TestAiSearchMachinesTellsThisMachineFromAMachineLineOfItsName(t *testing.T)
 	for _, c := range doc.Conversations {
 		got = append(got, fmt.Sprintf("%s %s %v", c.Machine, c.Ref, c.Remote))
 	}
-	if want := []string{host + " claude:" + shared + " false", host + " claude:" + shared + " true"}; !slices.Equal(got, want) {
+	if want := []string{host + " devtools:" + shared + " false", host + " devtools:" + shared + " true"}; !slices.Equal(got, want) {
 		t.Errorf("the conversations are %v, want this machine's copy and the other's, told apart by remote", got)
 	}
 	if want := []aiMachineJSON{{Name: host, Searched: true}, {Name: host, Searched: true, Remote: true}}; !slices.Equal(doc.Machines, want) {
@@ -2964,7 +2973,7 @@ func init() {
 
 func TestAnInterruptedSearchOfTheMachinesLeavesNoSSH(t *testing.T) {
 	w := newAIWorld(t)
-	w.claude("", w.main, "The quokka fixture", "Fixed.")
+	w.conv(w.main, "The quokka fixture", "Fixed.")
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)

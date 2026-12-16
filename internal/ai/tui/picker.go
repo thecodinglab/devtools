@@ -403,10 +403,7 @@ func remotePick(r index.Result) (words string, lines []string, ok bool) {
 	if !r.Remote {
 		return "", nil, false
 	}
-	id := ""
-	if r.Ref.Source == index.SourceDevtools {
-		id = r.Ref.ID
-	}
+	id := r.Ref.ID
 	return ui.AI("remote-pick", r.Machine, id), []string{ui.AI("remote-pick-on", r.Machine), ui.AI("remote-pick-run", id)}, true
 }
 

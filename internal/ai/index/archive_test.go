@@ -36,7 +36,7 @@ func (w *workspace) archive(refs ...Ref) {
 	}
 }
 
-func TestAClaudeSessionWithoutAMessageIsHiddenAndOneWithAPromptIsListed(t *testing.T) {
+func TestTheLightParseSaysWhichClaudeSessionsHaveNoMessage(t *testing.T) {
 	w := newWorkspace(t)
 	cwd := w.plain
 	command := userLine(t, cwd, "main", "<command-name>/clear</command-name>")
@@ -47,19 +47,14 @@ func TestAClaudeSessionWithoutAMessageIsHiddenAndOneWithAPromptIsListed(t *testi
 
 	onlyCommand := w.writeClaude(cwd, command, output)
 	nothing := w.writeClaude(cwd, titleLine(t, "last-prompt", "typed"), command, interrupt, sidechain)
-	prompted := w.writeClaude(cwd, userLine(t, cwd, "main", "fix the build"))
-	answered := w.writeClaude(cwd, command, assistantLine(t, cwd, "main", map[string]any{"type": "text", "text": "hello"}))
-	afterCommand := w.writeClaude(cwd, command, userLine(t, cwd, "main", "now the real prompt"))
-	ix := w.index()
+	w.writeClaude(cwd, userLine(t, cwd, "main", "fix the build"))
+	w.writeClaude(cwd, command, assistantLine(t, cwd, "main", map[string]any{"type": "text", "text": "hello"}))
+	w.writeClaude(cwd, command, userLine(t, cwd, "main", "now the real prompt"))
 
-	res := list(t, ix, Query{Cwd: cwd})
-	want := refStrings([]Ref{{SourceClaude, prompted}, {SourceClaude, answered}, {SourceClaude, afterCommand}})
-	if got := refs(res.Items); !slices.Equal(got, want) {
-		t.Fatalf("the listing = %v, want %v (not %s, %s)", got, want, onlyCommand, nothing)
-	}
-
-	// The parse itself says which sessions are empty.
 	l := listWithin(t, NewClaude(w.home))
+	if len(l.Sessions) != 5 {
+		t.Fatalf("Claude lists %q, want all five sessions", ids(l))
+	}
 	for _, s := range l.Sessions {
 		wantEmpty := s.ID == onlyCommand || s.ID == nothing
 		if s.Empty != wantEmpty {
@@ -80,11 +75,16 @@ func TestAClaudeSessionLongerThanTheTwoWindowsIsNeverEmpty(t *testing.T) {
 	}
 	lines = append(lines, command)
 	long := w.writeClaude(cwd, lines...)
-	w.writeClaude(cwd, command) // short, and empty
+	short := w.writeClaude(cwd, command) // short, and empty
 
-	res := list(t, w.index(), Query{Cwd: cwd})
-	if got, want := refs(res.Items), refStrings([]Ref{{SourceClaude, long}}); !slices.Equal(got, want) {
-		t.Fatalf("the listing = %v, want only the long session %v", got, want)
+	l := listWithin(t, NewClaude(w.home))
+	if len(l.Sessions) != 2 {
+		t.Fatalf("Claude lists %q, want both sessions", ids(l))
+	}
+	for _, s := range l.Sessions {
+		if wantEmpty := s.ID == short; s.Empty != wantEmpty {
+			t.Errorf("session %s (long %v): Empty = %v, want %v", s.ID, s.ID == long, s.Empty, wantEmpty)
+		}
 	}
 }
 
@@ -205,24 +205,36 @@ func TestTheArchiveFilterHidesListsOrAddsTheArchivedConversations(t *testing.T) 
 func TestTheArchiveFilterAppliesToATextSearchAndPaging(t *testing.T) {
 	w := newWorkspace(t)
 	cwd := w.plain
-	kept := w.claudeSession(cwd, "needle one")
-	gone := w.claudeSession(cwd, "needle two")
-	w.archive(Ref{SourceClaude, gone})
+	// The conversations hold the text in their claude sessions alone.
+	kept := w.onClaude(cwd, "kept", "needle one")
+	gone := w.onClaude(cwd, "gone", "needle two")
+	w.archive(Ref{SourceDevtools, gone})
+	// A session archived as Claude's own before it was resumed in devtools
+	// ai keeps its conversation archived.
+	session := store.NewID()
+	w.claudeSessionID(session, cwd, "needle three")
+	old := w.record(cwd, "archived before", store.Segment{Harness: harness.Claude, HarnessSession: session})
+	w.archive(Ref{SourceClaude, session})
 	ix := w.index()
 
 	res := list(t, ix, Query{Cwd: cwd, Text: "needle"})
-	if got, want := refs(res.Items), refStrings([]Ref{{SourceClaude, kept}}); !slices.Equal(got, want) {
+	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, kept}}); !slices.Equal(got, want) {
 		t.Fatalf("a search of the history = %v, want %v", got, want)
 	}
 	res = list(t, ix, Query{Cwd: cwd, Text: "needle", Archived: ArchiveOnly})
-	if got, want := refs(res.Items), refStrings([]Ref{{SourceClaude, gone}}); !slices.Equal(got, want) {
+	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, gone}, {SourceDevtools, old}}); !slices.Equal(got, want) {
 		t.Fatalf("a search of the archive = %v, want %v", got, want)
 	}
+	for _, r := range res.Items {
+		if !r.Archived {
+			t.Errorf("%s of the archive is not marked archived", r.Ref)
+		}
+	}
 	// A page of one of the history does not run short of the archived
-	// conversation it skips.
+	// conversations it skips, newer as they are.
 	res = list(t, ix, Query{Cwd: cwd, Limit: 1})
-	if len(res.Items) != 1 || res.Items[0].Ref.ID != kept {
-		t.Fatalf("the page = %v, want %s", refs(res.Items), kept)
+	if len(res.Items) != 1 || res.Items[0].Ref.ID != kept || res.Next != "" {
+		t.Fatalf("the page = %v, next %q; want %s alone", refs(res.Items), res.Next, kept)
 	}
 }
 
@@ -238,14 +250,14 @@ func TestAnArchiveThatCannotBeReadListsEverythingWithANotice(t *testing.T) {
 	w := newWorkspace(t)
 	cwd := w.plain
 	a := w.record(cwd, "a")
-	b := w.claudeSession(cwd, "b")
+	b := w.onClaude(cwd, "b", "the session of b")
 	if err := os.WriteFile(w.state.ArchivePath(), []byte("{not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	ix := w.index()
 
 	res := list(t, ix, Query{Cwd: cwd})
-	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, a}, {SourceClaude, b}}); !slices.Equal(got, want) {
+	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, a}, {SourceDevtools, b}}); !slices.Equal(got, want) {
 		t.Fatalf("the history = %v, want %v", got, want)
 	}
 	var noticed bool

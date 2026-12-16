@@ -31,14 +31,11 @@ package cli
 // view (tui.Pick) on this terminal, searching through the index with the
 // scopes of the current directory; /resume opens the same picker inside a
 // running view, and a pick there ends the view, stops its host and
-// resumes the pick here. A devtools conversation picked is resumed; a
-// session Claude Code or Codex keeps itself is adopted: a new conversation
-// of devtools ai starts whose first segment resumes that session in the
-// directory it ran in (host.Options.Adopt).
+// resumes the pick here.
 //
 // devtools ai list, search and read (ai_list.go) find and print the
-// conversations of this machine, devtools's own and those Claude Code and
-// Codex keep themselves, through internal/ai/index; they need no terminal.
+// conversations of devtools ai on this machine, through internal/ai/index;
+// they need no terminal.
 // devtools ai search-answer, hidden (ai_list.go), is the answer of this
 // machine to the search of another, which the server runs.
 //
@@ -135,15 +132,13 @@ func aiCommand(a *app) *cobra.Command {
 func aiResumeCommand(a *app) *cobra.Command {
 	return &cobra.Command{
 		Use:   "resume [id]",
-		Short: "Resume a conversation of devtools ai, Claude Code or Codex",
+		Short: "Resume a conversation of devtools ai",
 		Long: "Resume the conversation with the id, in a new view. When it is running already, in\n" +
 			"another terminal or without one, the view attaches to it, and closing the view leaves\n" +
 			"it running. When another devtools ai has it open and cannot be attached to, resume\n" +
 			"waits two seconds for it and then says so.\n\n" +
-			"Without an id, choose the conversation in a picker: those of devtools ai and the\n" +
-			"sessions Claude Code and Codex keep themselves, searched as you type, in the scope\n" +
-			"tab chooses. A session of Claude Code or Codex goes on as a new conversation of\n" +
-			"devtools ai, in the directory it ran in.",
+			"Without an id, choose the conversation in a picker: those of devtools ai, searched\n" +
+			"as you type, in the scope tab chooses.",
 		Args: usageMaximumArgs(1, "usage: devtools ai resume [id]"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
@@ -180,7 +175,7 @@ var aiPick = tui.Pick
 var aiView = tui.Run
 
 // aiResumePicked shows the conversation picker in the current directory
-// and resumes, or adopts, the conversation picked; a picker left with esc
+// and resumes the conversation picked; a picker left with esc
 // or ctrl+c, or a terminal gone, does nothing.
 func (a *app) aiResumePicked() error {
 	cwd, err := os.Getwd()
@@ -325,18 +320,10 @@ func aiPeers(login bool) func(ctx context.Context, q proto.AISearch) ([]peers.An
 	}
 }
 
-// aiPicked is how a conversation picked is started: a devtools
-// conversation is resumed; a session of Claude Code or Codex is adopted
-// by a new conversation, in the directory it ran in and with its title.
+// aiPicked is how a conversation picked is started: it is resumed. The
+// picker lists only the conversations of devtools ai (aiSearch).
 func aiPicked(r index.Result) host.Options {
-	name := harness.Claude
-	switch r.Ref.Source {
-	case index.SourceDevtools:
-		return host.Options{ID: r.Ref.ID, Resume: true}
-	case index.SourceCodex:
-		name = harness.Codex
-	}
-	return host.Options{Adopt: &host.Adopt{Harness: name, Session: r.Ref.ID, Cwd: r.Cwd, Title: r.Title}}
+	return host.Options{ID: r.Ref.ID, Resume: true}
 }
 
 // aiConfigTokens are the colour lines of the config for the theme, none
@@ -387,9 +374,9 @@ func (a *app) runAI(o host.Options, prompt string) error {
 
 // aiLive returns the endpoint of the host that runs the conversation o
 // resumes, when one runs and has an endpoint (store.Dir.Live); a new
-// conversation and an adoption have none.
+// conversation has none.
 func aiLive(o host.Options) (string, bool) {
-	if !o.Resume || o.ID == "" || o.Adopt != nil {
+	if !o.Resume || o.ID == "" {
 		return "", false
 	}
 	d := o.Dir
@@ -771,22 +758,10 @@ func aiStart(o host.Options) (*host.Host, error) {
 	h, err := host.Start(ctx, o)
 	cancel()
 	name := string(o.Harness)
-	if o.Adopt != nil {
-		name = string(o.Adopt.Harness)
-	}
 	if name == "" {
 		name = string(harness.Claude)
 	}
-	var busy *host.BusyError
 	switch {
-	case errors.As(err, &busy) && busy.ID == "":
-		// Another devtools ai is adopting the same session.
-		return nil, words(ui.AI("adopting", name))
-	case errors.As(err, &busy) && busy.ID == o.ID:
-		return nil, aiBusy(o)
-	case errors.As(err, &busy):
-		// The conversation that holds the session an adoption picked.
-		return nil, words(ui.AI("busy", busy.ID))
 	case errors.Is(err, host.ErrBusy):
 		return nil, aiBusy(o)
 	case errors.Is(err, host.ErrNoRecord):

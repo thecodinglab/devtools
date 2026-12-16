@@ -12,8 +12,8 @@ import (
 	"devtools/internal/ai/index"
 )
 
-// conversation_read (section 7): the turns of one conversation from any
-// source, cut after a whole turn at max_bytes of text and continued from
+// conversation_read (section 7): the turns of one devtools ai conversation,
+// cut after a whole turn at max_bytes of text and continued from
 // next_turn, as `devtools ai read --json` prints them. The bound is the
 // index's: the text, tool names and briefs of the turns add up to at most
 // max_bytes; the result's framing (the fields and the fence) comes on top,
@@ -22,8 +22,8 @@ import (
 
 var readSpec = Spec{
 	Name: NameRead,
-	Description: "Read an earlier AI coding conversation on this machine, a Claude Code session, a Codex " +
-		"thread or a devtools ai conversation, by the ref conversations_search returns: its messages turn by " +
+	Description: "Read an earlier devtools ai conversation on this machine " +
+		"by the ref conversations_search returns: its messages turn by " +
 		"turn, in one shape whichever harness ran it. Mode summary gives each user message and the final " +
 		"answer of each turn; transcript every message of the agent and the tools it used (name and main " +
 		"argument, never their output). Long conversations are cut after a whole turn at max_bytes " +
@@ -36,7 +36,7 @@ var readSpec = Spec{
 				"type": "object",
 				"description": "The conversation, as conversations_search gives it.",
 				"properties": {
-					"source": {"type": "string", "enum": ["devtools", "claude", "codex"]},
+					"source": {"type": "string", "enum": ["devtools"]},
 					"id": {"type": "string", "minLength": 1, "maxLength": 256}
 				},
 				"required": ["source", "id"],

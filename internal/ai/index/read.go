@@ -14,7 +14,7 @@ import (
 )
 
 // Reading one conversation (section 7 of the plan, conversation_read):
-// its turns from any source in one shape, cut at a byte bound and
+// its turns in one shape, cut at a byte bound and
 // continued from a turn number.
 //
 // A turn is a prompt of the user's and what the agent did for it, with any
@@ -51,9 +51,6 @@ const (
 	// turn keeps its number; the turns after what it kept are left out,
 	// and the read goes on from the first of them.
 	readKeep = 64 << 20
-	// claudeReadText bounds the text ReadClaude keeps of a session, so
-	// that a FromTurn far into a long session still finds its turn.
-	claudeReadText = 16 << 20
 )
 
 // ReadOptions bound a Read.
@@ -133,9 +130,7 @@ var ErrBadRead = errors.New("index: bad read")
 var ErrNotFound = errors.New("index: no such conversation")
 
 // Read returns the turns of the conversation ref, from opts.FromTurn and
-// within opts.MaxBytes: a devtools conversation from its record and its
-// item log, a Claude session through ReadClaude, a Codex thread through
-// thread/read.
+// within opts.MaxBytes, from its record and its item log.
 func (ix *Index) Read(ctx context.Context, ref Ref, opts ReadOptions) (Transcript, error) {
 	ix.init()
 	if err := ref.Valid(); err != nil {
@@ -155,20 +150,8 @@ func (ix *Index) Read(ctx context.Context, ref Ref, opts ReadOptions) (Transcrip
 	if opts.Mode == "" {
 		opts.Mode = ModeSummary
 	}
-	var (
-		t   Transcript
-		b   = newTurnsBuilder(opts.FromTurn, ix.keep())
-		cut bool
-		err error
-	)
-	switch ref.Source {
-	case SourceDevtools:
-		t, cut, err = ix.readDevtools(ref.ID, b)
-	case SourceClaude:
-		t, cut, err = ix.readClaude(ref.ID, b)
-	case SourceCodex:
-		t, cut, err = ix.readCodex(ctx, ref.ID, b)
-	}
+	b := newTurnsBuilder(opts.FromTurn, ix.keep())
+	t, cut, err := ix.readDevtools(ref.ID, b)
 	if err != nil {
 		return Transcript{}, err
 	}
@@ -379,46 +362,16 @@ func itemPart(it harness.Item, h harness.Name) (rawPart, bool) {
 	return p, true
 }
 
-// readClaude reads a Claude session through ReadClaude: the session's
-// file is found by its id under every project directory, the newest when
-// two hold it; its title is the light parse's.
-func (ix *Index) readClaude(id string, b *turnsBuilder) (Transcript, bool, error) {
-	path, err := ix.claude.find(id)
-	if err != nil {
-		return Transcript{}, false, err
-	}
-	ct, err := ReadClaude(path, ReadBounds{Text: claudeReadText})
-	if err != nil {
-		return Transcript{}, false, err
-	}
-	addClaude(b, ct)
-	t := Transcript{
-		Title:    ix.claude.title(path),
-		Segments: []store.Segment{{Harness: harness.Claude, HarnessSession: id}},
-		Cwd:      ct.Cwd,
-	}
-	return t, ct.Cut, nil
-}
-
-// addClaude adds the turns of a Claude session to b: each prompt as a
-// user message, each text and tool use of the agent's after it.
-func addClaude(b *turnsBuilder, ct ClaudeTranscript) {
-	for _, turn := range ct.Turns {
-		if turn.User != "" {
-			b.add("", "", rawPart{harness: harness.Claude, user: true, text: turn.User})
-		}
-		for _, p := range turn.Parts {
-			b.add("", "", rawPart{harness: harness.Claude, text: p.Text, tool: p.Tool, brief: p.Brief})
-		}
-	}
-}
-
 // find returns the path of the session id: <projects>/<dir>/<id>.jsonl of
 // a real project directory; when more than one holds it, the first by
 // newestFirst, the newest by mtime and of equal mtimes the first by path,
 // the copy the listing keeps (oneCopy). At most claudeMaxFiles project
-// directories are looked in.
+// directories are looked in. An id that is not one Claude makes, one
+// that could name a path elsewhere, is refused before any file is read.
 func (c *Claude) find(id string) (string, error) {
+	if !claudeSessionID(id) {
+		return "", fmt.Errorf("index: %q is not a claude session id", id)
+	}
 	root := c.projectsDir()
 	projects, _, err := readDirBounded(root, claudeMaxFiles)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -443,45 +396,6 @@ func (c *Claude) find(id string) (string, error) {
 		return "", fmt.Errorf("%w: claude:%s", ErrNotFound, id)
 	}
 	return best.Path, nil
-}
-
-// title returns the title of the session at path as the light parse
-// finds it, its first prompt without one.
-func (c *Claude) title(path string) string {
-	// Background never ends, so the wait cannot fail.
-	c.lock(context.Background())
-	defer c.unlock()
-	s, _ := c.light(path)
-	if s.Title != "" {
-		return s.Title
-	}
-	return s.FirstPrompt
-}
-
-// readCodex reads a Codex thread through thread/read and
-// thread/turns/list, on an app-server of its own; a Read that a bound of
-// the lister stopped is cut.
-func (ix *Index) readCodex(ctx context.Context, id string, b *turnsBuilder) (Transcript, bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, codexBudget)
-	defer cancel()
-	th, err := ix.codex().Open(ctx, ix.codexDir())
-	if err != nil {
-		return Transcript{}, false, err
-	}
-	defer th.Close()
-	thread, items, cut, err := th.Read(ctx, id)
-	if err != nil {
-		return Transcript{}, false, err
-	}
-	for _, it := range items {
-		addItem(b, it, harness.Codex)
-	}
-	t := Transcript{
-		Title:    oneLine(thread.Title, titleMax),
-		Segments: []store.Segment{{Harness: harness.Codex, HarnessSession: id}},
-		Cwd:      thread.Cwd,
-	}
-	return t, cut, nil
 }
 
 // render turns the turns b kept, from opts.FromTurn on, into messages,
@@ -619,4 +533,24 @@ func cutMessages(msgs []Message, n int) []Message {
 		out = append(out, m)
 	}
 	return out
+}
+
+// maxSessionID bounds the id of a Claude session: a UUID in practice,
+// and a longer id is not one Claude made.
+const maxSessionID = 256
+
+// claudeSessionID reports whether id can be the id of a Claude session,
+// a single component of a file name: letters, digits, - and _ only, at
+// most maxSessionID bytes. A record's harness_session is read from the
+// state directory, so it is checked before it is joined into a path.
+func claudeSessionID(id string) bool {
+	if id == "" || len(id) > maxSessionID {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }

@@ -105,37 +105,26 @@ func TestReadCutsAtMaxBytesAndNamesTheNextTurn(t *testing.T) {
 	}
 }
 
-func TestReadOfEachSourceGivesTurnsWithToolBriefs(t *testing.T) {
+func TestReadGivesTurnsWithToolBriefs(t *testing.T) {
 	w := newWorkspace(t)
 	ix := w.index()
 
-	// devtools: two segments, one turn each, the second on codex.
+	// Two segments, one turn each, the second on codex.
 	to := 1
 	own := w.record(w.plain, "a devtools conversation",
 		store.Segment{Harness: harness.Claude, HarnessSession: "s", ToTurn: &to},
 		store.Segment{Harness: harness.Codex, HarnessSession: "t", FromTurn: 1})
 	w.logItems(own, append(turnEntries(0, 0, "first", "one"), turnEntries(1, 1, "second", "two")...)...)
 
-	// claude: a prompt, a tool use between two texts.
-	session := store.NewID()
-	writeSession(t, w.home, "-plain", session,
-		titleLine(t, "custom-title", "A claude session"),
-		userLine(t, w.plain, "main", "list the files"),
-		assistantLine(t, w.plain, "main",
-			map[string]any{"type": "text", "text": "I will list them."},
-			map[string]any{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": map[string]any{"command": "ls -la"}},
-		),
-		assistantLine(t, w.plain, "main", map[string]any{"type": "text", "text": "There are three."}),
+	// One turn on codex of an MCP call and a file change after the last
+	// text: their briefs go with the final answer.
+	tools := w.record(w.plain, "a conversation of tools", store.Segment{Harness: harness.Codex, HarnessSession: "t"})
+	w.logItems(tools,
+		store.Entry{Item: harness.Item{ID: "1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: "probe it"}},
+		store.Entry{Item: harness.Item{ID: "2", Turn: "t1", Type: harness.ItemMCP, State: harness.ItemDone, Server: "devtools", Tool: "probe", Input: `{"query":"env"}`}},
+		store.Entry{Item: harness.Item{ID: "3", Turn: "t1", Type: harness.ItemFileChange, State: harness.ItemDone, Files: []harness.File{{Path: "a.go", Op: harness.FileUpdate}, {Path: "b.go", Op: harness.FileAdd}}}},
+		store.Entry{Item: harness.Item{ID: "4", Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Probed.", Phase: harness.PhaseFinal}},
 	)
-
-	// codex: a thread with an MCP call and a file change.
-	thread := w.codexThread(w.plain, "A codex thread")
-	w.codex.items[thread] = []harness.Item{
-		{ID: "1", Turn: "t1", Type: harness.ItemUser, Text: "probe it"},
-		{ID: "2", Turn: "t1", Type: harness.ItemMCP, Server: "devtools", Tool: "probe", Input: `{"query":"env"}`},
-		{ID: "3", Turn: "t1", Type: harness.ItemFileChange, Files: []harness.File{{Path: "a.go", Op: harness.FileUpdate}, {Path: "b.go", Op: harness.FileAdd}}},
-		{ID: "4", Turn: "t1", Type: harness.ItemAgent, Text: "Probed.", Phase: harness.PhaseFinal},
-	}
 
 	for _, c := range []struct {
 		ref        Ref
@@ -161,19 +150,7 @@ func TestReadOfEachSourceGivesTurnsWithToolBriefs(t *testing.T) {
 			},
 		},
 		{
-			Ref{SourceClaude, session}, "A claude session",
-			[]Message{
-				{Turn: 0, Role: RoleUser, Harness: harness.Claude, Text: "list the files"},
-				{Turn: 0, Role: RoleAssistant, Harness: harness.Claude, Text: "I will list them."},
-				{Turn: 0, Role: RoleAssistant, Harness: harness.Claude, Text: "There are three.", Tools: []Tool{{"Bash", "ls -la"}}},
-			},
-			[]Message{
-				{Turn: 0, Role: RoleUser, Harness: harness.Claude, Text: "list the files"},
-				{Turn: 0, Role: RoleAssistant, Harness: harness.Claude, Text: "There are three."},
-			},
-		},
-		{
-			Ref{SourceCodex, thread}, "A codex thread",
+			Ref{SourceDevtools, tools}, "a conversation of tools",
 			[]Message{
 				{Turn: 0, Role: RoleUser, Harness: harness.Codex, Text: "probe it"},
 				{Turn: 0, Role: RoleAssistant, Harness: harness.Codex, Text: "Probed.", Tools: []Tool{{"mcp__devtools__probe", "env"}, {"file_change", "a.go, b.go"}}},
@@ -199,13 +176,21 @@ func TestReadOfEachSourceGivesTurnsWithToolBriefs(t *testing.T) {
 	if tr := read(t, ix, Ref{SourceDevtools, own}, ReadOptions{}); tr.Machine != "recorded-box" || len(tr.Segments) != 2 {
 		t.Errorf("a devtools conversation reads as of machine %q with %d segments, want its record's", tr.Machine, len(tr.Segments))
 	}
-	if tr := read(t, ix, Ref{SourceClaude, session}, ReadOptions{}); tr.Machine != "testbox" {
-		t.Errorf("a claude session reads as of machine %q, want this one's", tr.Machine)
+	if _, err := ix.Read(testCtx(t), Ref{SourceDevtools, store.NewID()}, ReadOptions{}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Read of a missing conversation = %v, want ErrNotFound", err)
 	}
-	for _, ref := range []Ref{{SourceDevtools, store.NewID()}, {SourceClaude, store.NewID()}} {
-		if _, err := ix.Read(testCtx(t), ref, ReadOptions{}); !errors.Is(err, ErrNotFound) {
-			t.Errorf("Read of the missing %s = %v, want ErrNotFound", ref, err)
+	// A session of Claude Code or a thread of Codex is no conversation of
+	// devtools ai: it is refused as such, not as missing, even when its
+	// file is there.
+	session := w.claudeSession(w.plain, "list the files")
+	thread := w.codexThread(w.plain, "A codex thread")
+	for _, ref := range []Ref{{SourceClaude, session}, {SourceCodex, thread}} {
+		if _, err := ix.Read(testCtx(t), ref, ReadOptions{}); !errors.Is(err, errForeign) || errors.Is(err, ErrNotFound) {
+			t.Errorf("Read(%s) = %v, want errForeign", ref, err)
 		}
+	}
+	if w.codex.opens != 0 {
+		t.Errorf("the reads opened codex %d times", w.codex.opens)
 	}
 }
 
@@ -228,31 +213,15 @@ func TestReadRefusesMaxBytesOver256KiB(t *testing.T) {
 	}
 }
 
-func TestACodexThreadTheListerReadOnlyInPartIsTruncated(t *testing.T) {
-	w := newWorkspace(t)
-	thread := w.codexThread(w.plain, "A long codex thread")
-	w.codex.items[thread] = []harness.Item{
-		{ID: "1", Turn: "t1", Type: harness.ItemUser, Text: "first"},
-		{ID: "2", Turn: "t1", Type: harness.ItemAgent, Text: "one", Phase: harness.PhaseFinal},
-	}
-	ix := w.index()
-	if tr := read(t, ix, Ref{SourceCodex, thread}, ReadOptions{}); tr.Truncated {
-		t.Fatalf("a whole thread read as truncated: %+v", tr)
-	}
-	// A turn past the lister's line bound, or a thread past its read
-	// bound, leaves part of the thread out.
-	w.codex.readCut[thread] = true
-	if tr := read(t, ix, Ref{SourceCodex, thread}, ReadOptions{}); !tr.Truncated || len(tr.Turns) != 2 {
-		t.Fatalf("a thread the lister cut = %+v, want its turns, truncated", tr)
-	}
-}
-
 func TestASteeredMessageStaysInTheTurnItWasSteeredInto(t *testing.T) {
 	w := newWorkspace(t)
 	// Codex runs a steer in the turn it was sent into: the steering
-	// message has that turn's id, between its commentary and its answer.
-	thread := w.codexThread(w.plain, "A steered thread")
-	w.codex.items[thread] = []harness.Item{
+	// message has that turn's id, between its commentary and its answer;
+	// a devtools log of a conversation on codex holds the items as they
+	// came.
+	steered := w.record(w.plain, "a steered thread", store.Segment{Harness: harness.Codex, HarnessSession: "t"})
+	var entries []store.Entry
+	for _, it := range []harness.Item{
 		{ID: "1", Turn: "t1", Type: harness.ItemUser, Text: "fix the parser"},
 		{ID: "2", Turn: "t1", Type: harness.ItemAgent, Text: "looking at the lexer", Phase: harness.PhaseCommentary},
 		{ID: "3", Turn: "t1", Type: harness.ItemUser, Text: "the tests too"},
@@ -260,7 +229,10 @@ func TestASteeredMessageStaysInTheTurnItWasSteeredInto(t *testing.T) {
 		{ID: "5", Turn: "t1", Type: harness.ItemAgent, Text: "fixed, tests pass", Phase: harness.PhaseFinal},
 		{ID: "6", Turn: "t2", Type: harness.ItemUser, Text: "thanks"},
 		{ID: "7", Turn: "t2", Type: harness.ItemAgent, Text: "you are welcome", Phase: harness.PhaseFinal},
+	} {
+		entries = append(entries, store.Entry{Item: it})
 	}
+	w.logItems(steered, entries...)
 	// Claude runs a steer as a turn of its own, whose user message can
 	// come between the items of the turn before; a devtools log holds the
 	// items as they came.
@@ -274,7 +246,7 @@ func TestASteeredMessageStaysInTheTurnItWasSteeredInto(t *testing.T) {
 	)
 	ix := w.index()
 
-	tr := read(t, ix, Ref{SourceCodex, thread}, ReadOptions{})
+	tr := read(t, ix, Ref{SourceDevtools, steered}, ReadOptions{})
 	want := []Message{
 		{Turn: 0, Role: RoleUser, Harness: harness.Codex, Text: "fix the parser"},
 		{Turn: 0, Role: RoleUser, Harness: harness.Codex, Text: "the tests too"},
@@ -285,7 +257,7 @@ func TestASteeredMessageStaysInTheTurnItWasSteeredInto(t *testing.T) {
 	if !reflect.DeepEqual(tr.Turns, want) {
 		t.Fatalf("the summary of a steered codex turn =\n%+v\nwant\n%+v", tr.Turns, want)
 	}
-	tr = read(t, ix, Ref{SourceCodex, thread}, ReadOptions{Mode: ModeTranscript})
+	tr = read(t, ix, Ref{SourceDevtools, steered}, ReadOptions{Mode: ModeTranscript})
 	want = []Message{
 		{Turn: 0, Role: RoleUser, Harness: harness.Codex, Text: "fix the parser"},
 		{Turn: 0, Role: RoleAssistant, Harness: harness.Codex, Text: "looking at the lexer"},
@@ -297,7 +269,7 @@ func TestASteeredMessageStaysInTheTurnItWasSteeredInto(t *testing.T) {
 	if !reflect.DeepEqual(tr.Turns, want) {
 		t.Fatalf("the transcript of a steered codex turn =\n%+v\nwant\n%+v", tr.Turns, want)
 	}
-	if tr = read(t, ix, Ref{SourceCodex, thread}, ReadOptions{FromTurn: 1}); len(tr.Turns) != 2 || tr.Turns[0].Text != "thanks" {
+	if tr = read(t, ix, Ref{SourceDevtools, steered}, ReadOptions{FromTurn: 1}); len(tr.Turns) != 2 || tr.Turns[0].Text != "thanks" {
 		t.Fatalf("a read from turn 1 = %+v, want the turn after the steered one", tr.Turns)
 	}
 

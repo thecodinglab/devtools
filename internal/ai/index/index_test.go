@@ -21,10 +21,11 @@ import (
 
 // The index's tests build a workspace under a temp directory: a root with
 // one bare-layout project and two worktrees, a plain directory outside it,
-// a state directory with devtools records, a home with Claude sessions,
-// and an in-memory Codex (fakeCodex) that filters by cwd as Codex does.
-// Codex's app-server itself is played from a transcript only where the
-// calls it gets are the point (codex-list-deleted.ndjson).
+// a state directory with devtools records, a home with the Claude sessions
+// they ran, and an in-memory Codex (fakeCodex) of the threads they ran,
+// which filters by cwd as Codex does. The sessions and threads are never
+// conversations of their own: a text search reads them for the
+// conversations that name them.
 
 // fakeCodex is a CodexOpener and CodexThreads in memory. Its thread/list
 // compares the cwd as Codex 0.174.0 does (P0): a cwd that exists by its
@@ -35,15 +36,10 @@ type fakeCodex struct {
 	mu       sync.Mutex
 	threads  []codex.Thread
 	texts    map[string]string
-	items    map[string][]harness.Item
 	openErr  error
 	opens    int
 	lists    []codex.ListQuery
 	searches []codex.SearchQuery
-	readCut  map[string]bool // the threads whose Read a bound of the lister cut
-	// reads counts the calls that asked for turns of a thread (Read,
-	// ReadNewest), threadReads those that asked for the thread alone.
-	reads, threadReads int
 	// searchErr, when set, is the error of every thread/search.
 	searchErr error
 }
@@ -121,62 +117,6 @@ func (f *fakeCodex) Search(ctx context.Context, q codex.SearchQuery) ([]codex.Se
 	return out, "", nil
 }
 
-func (f *fakeCodex) Read(ctx context.Context, id string) (codex.Thread, []harness.Item, bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.reads++
-	for _, t := range f.threads {
-		if t.ID == id {
-			return t, f.items[id], f.readCut[id], nil
-		}
-	}
-	return codex.Thread{}, nil, false, errors.New("fake codex: no thread " + id)
-}
-
-// ReadNewest gives the items of the thread one turn a page, the newest
-// first, as long as enough asks for more, and returns those it gave in the
-// order of the conversation, cut when they do not reach its first turn.
-func (f *fakeCodex) ReadNewest(ctx context.Context, id string, enough func([]harness.Item) bool) (codex.Thread, []harness.Item, bool, error) {
-	f.mu.Lock()
-	f.reads++
-	var thread *codex.Thread
-	for _, t := range f.threads {
-		if t.ID == id {
-			thread = &t
-		}
-	}
-	items := f.items[id]
-	f.mu.Unlock()
-	if thread == nil {
-		return codex.Thread{}, nil, false, errors.New("fake codex: no thread " + id)
-	}
-	from := len(items)
-	for from > 0 {
-		start := from - 1
-		for start > 0 && items[start-1].Turn == items[from-1].Turn {
-			start--
-		}
-		page := items[start:from]
-		from = start
-		if enough(page) {
-			break
-		}
-	}
-	return *thread, items[from:], from > 0, nil
-}
-
-func (f *fakeCodex) Thread(ctx context.Context, id string) (codex.Thread, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.threadReads++
-	for _, t := range f.threads {
-		if t.ID == id {
-			return t, nil
-		}
-	}
-	return codex.Thread{}, errors.New("fake codex: no thread " + id)
-}
-
 func (f *fakeCodex) Close() error { return nil }
 
 // workspace is the temp workspace of a test.
@@ -206,7 +146,7 @@ func newWorkspace(t *testing.T) *workspace {
 		plain: filepath.Join(base, "plain"),
 		home:  filepath.Join(base, "home"),
 		state: store.At(filepath.Join(base, "state", "ai")),
-		codex: &fakeCodex{texts: map[string]string{}, items: map[string][]harness.Item{}, readCut: map[string]bool{}},
+		codex: &fakeCodex{texts: map[string]string{}},
 		clock: time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC),
 	}
 	w.main = filepath.Join(w.root, "proj", "main")
@@ -294,13 +234,33 @@ func (w *workspace) codexThread(cwd, title string) string {
 	return id
 }
 
-// everywhere makes one conversation of each source in cwd, titled by
-// label, and returns their refs.
+// onClaude writes a Claude session in cwd with the prompt, and a devtools
+// conversation titled title that ran it, and returns the conversation's
+// id.
+func (w *workspace) onClaude(cwd, title, prompt string) string {
+	w.t.Helper()
+	session := w.claudeSession(cwd, prompt)
+	return w.record(cwd, title, store.Segment{Harness: harness.Claude, HarnessSession: session})
+}
+
+// onCodex adds a Codex thread in cwd of the title and the text that
+// thread/search finds in it, and a devtools conversation titled title
+// that ran it, and returns the conversation's id.
+func (w *workspace) onCodex(cwd, title, threadTitle, text string) string {
+	w.t.Helper()
+	thread := w.codexThread(cwd, threadTitle)
+	w.codex.texts[thread] = text
+	return w.record(cwd, title, store.Segment{Harness: harness.Codex, HarnessSession: thread})
+}
+
+// everywhere makes, in cwd, one conversation that ran on each harness,
+// titled by label, and returns their refs. The claude one's session holds
+// "the claude session <label>", the codex one's thread "the codex thread
+// <label>": a text search finds them by it alone.
 func (w *workspace) everywhere(cwd, label string) []Ref {
 	return []Ref{
-		{SourceDevtools, w.record(cwd, label)},
-		{SourceClaude, w.claudeSession(cwd, label)},
-		{SourceCodex, w.codexThread(cwd, label)},
+		{SourceDevtools, w.onClaude(cwd, label, "the claude session "+label)},
+		{SourceDevtools, w.onCodex(cwd, label, label, "the codex thread "+label)},
 	}
 }
 
@@ -341,23 +301,28 @@ func refStrings(groups ...[]Ref) []string {
 	return out
 }
 
-func TestARefParsesAndFormatsEverySource(t *testing.T) {
+func TestARefParsesAndFormatsADevtoolsConversationAndRefusesTheHarnessesSessions(t *testing.T) {
 	id := store.NewID()
-	for _, c := range []struct {
-		in   string
-		want Ref
-	}{
-		{id, Ref{SourceDevtools, id}},
-		{"devtools:" + id, Ref{SourceDevtools, id}},
-		{"claude:" + id, Ref{SourceClaude, id}},
-		{"codex:019b-thread_1", Ref{SourceCodex, "019b-thread_1"}},
-	} {
-		got, err := ParseRef(c.in)
-		if err != nil || got != c.want {
-			t.Errorf("ParseRef(%q) = %+v, %v; want %+v", c.in, got, err, c.want)
+	for _, in := range []string{id, "devtools:" + id} {
+		want := Ref{SourceDevtools, id}
+		got, err := ParseRef(in)
+		if err != nil || got != want {
+			t.Errorf("ParseRef(%q) = %+v, %v; want %+v", in, got, err, want)
 		}
 		if back, err := ParseRef(got.String()); err != nil || back != got {
 			t.Errorf("ParseRef(%q) = %+v, %v; want it back", got.String(), back, err)
+		}
+	}
+	// A session of Claude Code or a thread of Codex is refused as no
+	// conversation of devtools ai, not as one that is missing.
+	for _, in := range []string{"claude:" + id, "codex:019b-thread_1"} {
+		if r, err := ParseRef(in); !errors.Is(err, errForeign) || errors.Is(err, ErrNotFound) {
+			t.Errorf("ParseRef(%q) = %+v, %v; want errForeign", in, r, err)
+		}
+	}
+	for _, r := range []Ref{{SourceClaude, id}, {SourceCodex, "t1"}} {
+		if err := r.Valid(); !errors.Is(err, errForeign) {
+			t.Errorf("%s.Valid() = %v, want errForeign", r, err)
 		}
 	}
 	for _, bad := range []string{
@@ -370,7 +335,7 @@ func TestARefParsesAndFormatsEverySource(t *testing.T) {
 	}
 }
 
-func TestAClaudeSessionOfADevtoolsConversationIsListedOnceUnderIt(t *testing.T) {
+func TestTheTextOfTheSessionsOfADevtoolsConversationFindsItOnce(t *testing.T) {
 	w := newWorkspace(t)
 	session, thread := store.NewID(), store.NewID()
 	w.claudeSessionID(session, w.main, "the parser is broken, find out why")
@@ -380,12 +345,12 @@ func TestAClaudeSessionOfADevtoolsConversationIsListedOnceUnderIt(t *testing.T) 
 	id := w.record(w.main, "Fix the parser",
 		store.Segment{Harness: harness.Claude, HarnessSession: session, ToTurn: &to},
 		store.Segment{Harness: harness.Codex, HarnessSession: thread, FromTurn: 1})
-	other := w.claudeSession(w.main, "something else")
+	w.claudeSession(w.main, "something else")
 	ix := w.index()
 
 	res := list(t, ix, Query{Cwd: w.main})
-	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, id}, {SourceClaude, other}}); !slices.Equal(got, want) {
-		t.Fatalf("the listing = %v, want %v: the sessions of the conversation under it", got, want)
+	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, id}}); !slices.Equal(got, want) {
+		t.Fatalf("the listing = %v, want %v: the conversation once, and no session of its own", got, want)
 	}
 	for _, r := range res.Items {
 		if r.Ref.ID == id && !slices.Equal(r.Harnesses, []harness.Name{harness.Claude, harness.Codex}) {
@@ -406,21 +371,25 @@ func TestAClaudeSessionOfADevtoolsConversationIsListedOnceUnderIt(t *testing.T) 
 
 func TestACodexThatIsNotInstalledLeavesTheOtherSourcesWithANotice(t *testing.T) {
 	w := newWorkspace(t)
-	own := w.record(w.plain, "mine")
-	session := w.claudeSession(w.plain, "theirs")
+	onCodex := w.record(w.plain, "on codex", store.Segment{Harness: harness.Codex, HarnessSession: store.NewID()})
+	onClaude := w.onClaude(w.plain, "on claude", "the quokka is happy")
 	ix := w.index()
 	// The real app-server, looked up in a PATH that holds no codex.
 	ix.Codex = CodexApp{Env: []string{"PATH=" + t.TempDir(), "HOME=" + w.home}}
 
+	// A listing without a text asks no codex.
 	res := list(t, ix, Query{Cwd: w.plain})
-	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, own}, {SourceClaude, session}}); !slices.Equal(got, want) {
-		t.Fatalf("the listing = %v, want %v", got, want)
+	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, onCodex}, {SourceDevtools, onClaude}}); !slices.Equal(got, want) || len(res.Notices) != 0 {
+		t.Fatalf("the listing = %v, notices %+v; want %v and none", got, res.Notices, want)
+	}
+	// A text search asks it for the conversation on codex, and finds the
+	// one on claude all the same.
+	res = list(t, ix, Query{Cwd: w.plain, Text: "quokka"})
+	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, onClaude}}); !slices.Equal(got, want) {
+		t.Fatalf("the search = %v, want %v", got, want)
 	}
 	if len(res.Notices) != 1 || res.Notices[0].Source != SourceCodex || res.Notices[0].Kind != NoticeFailed || res.Notices[0].Detail == "" {
 		t.Fatalf("the notices = %+v, want one that codex failed", res.Notices)
-	}
-	if _, err := ix.Read(testCtx(t), Ref{SourceCodex, "t1"}, ReadOptions{}); err == nil {
-		t.Fatal("reading a thread without codex succeeded")
 	}
 }
 
@@ -447,21 +416,16 @@ func TestLiveConversationsAreMarkedLiveAndLiveOnlyFiltersTheRest(t *testing.T) {
 	}
 	// A conversation without a run file has ended.
 	w.record(w.plain, "ended")
-	w.claudeSession(w.plain, "claude")
-	w.codexThread(w.plain, "codex")
 	ix := w.index()
 
 	res := list(t, ix, Query{Cwd: w.plain})
-	if len(res.Items) != 5 {
-		t.Fatalf("the listing = %v, want five conversations", refs(res.Items))
+	if len(res.Items) != 3 {
+		t.Fatalf("the listing = %v, want three conversations", refs(res.Items))
 	}
 	for _, it := range res.Items {
-		wantLive, wantStatus := it.Ref.ID == live, ""
-		switch {
-		case wantLive:
+		wantLive, wantStatus := it.Ref.ID == live, "ended"
+		if wantLive {
 			wantStatus = "working"
-		case it.Ref.Source == SourceDevtools:
-			wantStatus = "ended"
 		}
 		if it.Live != wantLive || it.Status != wantStatus {
 			t.Errorf("%s (%s): live %v, status %q; want %v, %q", it.Ref, it.Title, it.Live, it.Status, wantLive, wantStatus)
@@ -485,14 +449,21 @@ func TestTheCursorPagesWithoutRepeatsOrGaps(t *testing.T) {
 	}
 	// Two conversations of the same time: the order is total by ref.
 	same := w.tick()
-	a, b := store.NewID(), store.NewID()
-	w.codex.add(a, w.plain, "tie a", same)
-	w.codex.add(b, w.plain, "tie b", same)
+	for _, title := range []string{"tie a", "tie b"} {
+		r, err := w.state.ReadRecord(w.record(w.plain, title))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Updated = same
+		if err := w.state.WriteRecord(r); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ix := w.index()
 
 	whole := list(t, ix, Query{Cwd: w.plain, Limit: MaxLimit})
-	if len(whole.Items) != 23 || whole.Next != "" {
-		t.Fatalf("the whole listing has %d results and the cursor %q, want 23 and none", len(whole.Items), whole.Next)
+	if len(whole.Items) != 16 || whole.Next != "" {
+		t.Fatalf("the whole listing has %d results and the cursor %q, want 16 and none", len(whole.Items), whole.Next)
 	}
 	for i := 1; i < len(whole.Items); i++ {
 		if whole.Items[i].Updated.After(whole.Items[i-1].Updated) {
@@ -544,16 +515,15 @@ func TestTheHarnessFilterKeepsTheConversationsThatRanOnIt(t *testing.T) {
 	w := newWorkspace(t)
 	both := w.record(w.plain, "both", store.Segment{Harness: harness.Claude}, store.Segment{Harness: harness.Codex})
 	claudeOnly := w.record(w.plain, "claude only")
-	session := w.claudeSession(w.plain, "a claude session")
-	thread := w.codexThread(w.plain, "a codex thread")
+	codexOnly := w.record(w.plain, "codex only", store.Segment{Harness: harness.Codex})
 	ix := w.index()
 
 	res := list(t, ix, Query{Cwd: w.plain, Harness: harness.Codex})
-	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, both}, {SourceCodex, thread}}); !slices.Equal(got, want) {
+	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, both}, {SourceDevtools, codexOnly}}); !slices.Equal(got, want) {
 		t.Fatalf("the codex listing = %v, want %v", got, want)
 	}
 	res = list(t, ix, Query{Cwd: w.plain, Harness: harness.Claude})
-	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, both}, {SourceDevtools, claudeOnly}, {SourceClaude, session}}); !slices.Equal(got, want) {
+	if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, both}, {SourceDevtools, claudeOnly}}); !slices.Equal(got, want) {
 		t.Fatalf("the claude listing = %v, want %v", got, want)
 	}
 }
@@ -561,11 +531,9 @@ func TestTheHarnessFilterKeepsTheConversationsThatRanOnIt(t *testing.T) {
 func TestATextSearchFindsTheCodexThreadsOfTheScopeBehindThoseOfOtherCwds(t *testing.T) {
 	w := newWorkspace(t)
 	// thread/search searches every cwd: the one thread of the worktree
-	// that holds the text is older than codexWide threads elsewhere that
-	// hold it too.
-	mine := store.NewID()
-	w.codex.add(mine, w.main, "mine", w.tick())
-	w.codex.texts[mine] = "the lexer drops the last token"
+	// that holds the text, which a conversation of the worktree ran, is
+	// older than codexWide threads elsewhere that hold it too.
+	mine := w.onCodex(w.main, "mine", "mine", "the lexer drops the last token")
 	for i := range codexWide + 50 {
 		id := fmt.Sprintf("other-%d", i)
 		w.codex.add(id, w.plain, "other", w.tick())
@@ -573,8 +541,8 @@ func TestATextSearchFindsTheCodexThreadsOfTheScopeBehindThoseOfOtherCwds(t *test
 	}
 	ix := w.index()
 	res := list(t, ix, Query{Cwd: w.main, Text: "lexer"})
-	if got := refs(res.Items); !slices.Equal(got, refStrings([]Ref{{SourceCodex, mine}})) {
-		t.Fatalf("a search in the worktree = %v, want its one thread", got)
+	if got := refs(res.Items); !slices.Equal(got, refStrings([]Ref{{SourceDevtools, mine}})) {
+		t.Fatalf("a search in the worktree = %v, want the conversation of its one thread", got)
 	}
 	if len(res.Notices) != 0 {
 		t.Fatalf("the notices = %+v, want none: the search went on to the end", res.Notices)
@@ -605,11 +573,11 @@ func TestATextSearchFindsTheCodexThreadsOfTheScopeBehindThoseOfOtherCwds(t *test
 
 func TestATextSearchOfADirectoryWarnsOfNoCutOfClaudeSessionsElsewhere(t *testing.T) {
 	w := newWorkspace(t)
-	mine := w.claudeSession(w.plain, "the heron is grey")
-	// A newer session of plainx, longer than the per-file bound, holds the
-	// term past it.
-	project := ProjectName(w.plain + "x")
-	big := writeSession(t, w.home, project, "big",
+	mine := w.onClaude(w.plain, "in plain", "the heron is grey")
+	// A newer session of plainx, which a conversation there ran, longer
+	// than the per-file bound, holds the term past it.
+	project, session := ProjectName(w.plain+"x"), store.NewID()
+	big := writeSession(t, w.home, project, session,
 		userLine(t, w.plain+"x", "main", "a heron"),
 		paddedLine(t, "attachment", searchPerFile+1024),
 	)
@@ -617,10 +585,11 @@ func TestATextSearchOfADirectoryWarnsOfNoCutOfClaudeSessionsElsewhere(t *testing
 	if err := os.Chtimes(big, at, at); err != nil {
 		t.Fatal(err)
 	}
+	w.record(w.plain+"x", "in plainx", store.Segment{Harness: harness.Claude, HarnessSession: session})
 	ix := w.index()
 	res := list(t, ix, Query{Cwd: w.plain, Text: "heron", Harness: harness.Claude})
-	if got := refs(res.Items); !slices.Equal(got, refStrings([]Ref{{SourceClaude, mine}})) || len(res.Notices) != 0 {
-		t.Fatalf("a search of the directory = %v, notices %+v; want its session and no notice", got, res.Notices)
+	if got := refs(res.Items); !slices.Equal(got, refStrings([]Ref{{SourceDevtools, mine}})) || len(res.Notices) != 0 {
+		t.Fatalf("a search of the directory = %v, notices %+v; want its conversation and no notice", got, res.Notices)
 	}
 	// Every scope holds the cut file, and says so.
 	res = list(t, ix, Query{Cwd: w.plain, Text: "heron", Harness: harness.Claude, Scope: Scope{Kind: ScopeAll}})
@@ -631,7 +600,7 @@ func TestATextSearchOfADirectoryWarnsOfNoCutOfClaudeSessionsElsewhere(t *testing
 
 func TestATextSearchOfADirectoryListsItsClaudeSessionsBeforeThoseOfOtherProjects(t *testing.T) {
 	w := newWorkspace(t)
-	mine := w.claudeSession(w.plain, "the osprey dives")
+	mine := w.onClaude(w.plain, "in plain", "the osprey dives")
 	// Another project, whose directory sorts first, has sessions slow to
 	// open on a cold cache: listing them all would take longer than the
 	// search's time bound.
@@ -648,8 +617,8 @@ func TestATextSearchOfADirectoryListsItsClaudeSessionsBeforeThoseOfOtherProjects
 		}
 	}
 	res := list(t, ix, Query{Cwd: w.plain, Text: "osprey", Harness: harness.Claude})
-	if got := refs(res.Items); !slices.Equal(got, refStrings([]Ref{{SourceClaude, mine}})) {
-		t.Fatalf("a search of the directory = %v, notices %+v; want its session", got, res.Notices)
+	if got := refs(res.Items); !slices.Equal(got, refStrings([]Ref{{SourceDevtools, mine}})) {
+		t.Fatalf("a search of the directory = %v, notices %+v; want the conversation of its session", got, res.Notices)
 	}
 	if len(res.Notices) != 1 || res.Notices[0].Kind != NoticeCut || !strings.Contains(res.Notices[0].Detail, "other project directories") {
 		t.Fatalf("the notices %+v; want one that tells of the sessions of other projects left unlisted", res.Notices)
@@ -684,12 +653,12 @@ func TestASearchThatReadOnlyTheEndOfALongLogSaysSo(t *testing.T) {
 
 func TestACodexThatRefusesTheTextSearchStillListsTheThreadsWhoseTitleMatches(t *testing.T) {
 	w := newWorkspace(t)
-	titled := w.codexThread(w.plain, "Fix the zebra crossing")
-	w.codexThread(w.plain, "something else")
+	titled := w.onCodex(w.plain, "a crossing", "Fix the zebra crossing", "")
+	w.onCodex(w.plain, "something", "something else", "")
 	w.codex.searchErr = &codex.RPCError{Method: "thread/search", Code: -32601, Message: "method not found"}
 	res := list(t, w.index(), Query{Cwd: w.plain, Text: "zebra"})
-	if got := refs(res.Items); !slices.Equal(got, []string{"codex:" + titled}) {
-		t.Fatalf("a search codex refused = %v, want the thread whose title holds the text", got)
+	if got := refs(res.Items); !slices.Equal(got, []string{"devtools:" + titled}) {
+		t.Fatalf("a search codex refused = %v, want the conversation of the thread whose title holds the text", got)
 	}
 	if len(res.Notices) != 1 || res.Notices[0].Source != SourceCodex || res.Notices[0].Kind != NoticeFailed {
 		t.Fatalf("the notices = %+v, want one that the text search of codex failed", res.Notices)
@@ -745,33 +714,85 @@ func TestAFilteredSearchFindsAConversationByTheTextOfItsOtherHarnessSession(t *t
 	}
 }
 
-func TestASessionIDInTwoClaudeProjectsIsTheOneCopyReadWouldRead(t *testing.T) {
+func TestTheSessionsOfClaudeCodeAndCodexAreNeverListed(t *testing.T) {
 	w := newWorkspace(t)
-	id := store.NewID()
-	// Two copies of one session, the newer in plainx.
-	w.claudeSessionID(id, w.plain, "the older copy")
-	w.claudeSessionID(id, w.plain+"x", "the newer copy")
+	session, thread := store.NewID(), store.NewID()
+	w.claudeSessionID(session, w.plain, "the parser is broken, find out why")
+	id := w.record(w.plain, "Fix it", store.Segment{Harness: harness.Claude, HarnessSession: session})
+	// A claude session and a codex thread of no conversation, which no
+	// listing shows.
+	w.claudeSession(w.plain, "broken as well")
+	w.codex.add(thread, w.plain, "broken too", w.tick())
 	ix := w.index()
 
-	res := list(t, ix, Query{Cwd: w.plain, Scope: Scope{Kind: ScopeAll}})
-	if len(res.Items) != 1 || res.Items[0].Ref != (Ref{SourceClaude, id}) || res.Items[0].Cwd != w.plain+"x" {
-		t.Fatalf("the listing of every scope = %+v, want the newer copy once", res.Items)
+	// The conversation's text is in its claude session alone: the search
+	// still finds it there.
+	res := list(t, ix, Query{Cwd: w.plain, Text: "broken"})
+	if got := refs(res.Items); !slices.Equal(got, []string{"devtools:" + id}) {
+		t.Fatalf("a search = %v, want the conversation alone", got)
 	}
-	tr := read(t, ix, Ref{SourceClaude, id}, ReadOptions{})
-	if tr.Cwd != w.plain+"x" {
-		t.Fatalf("Read gives the copy in %s, want the newer one", tr.Cwd)
+	// Without a text, no foreign source is asked.
+	res = list(t, ix, Query{Cwd: w.plain, Scope: Scope{Kind: ScopeAll}})
+	if got := refs(res.Items); !slices.Equal(got, []string{"devtools:" + id}) {
+		t.Fatalf("a listing = %v, want the conversation alone", got)
 	}
-	// The older copy's directory does not list the session that Read
-	// would give from another.
-	if got := refs(list(t, ix, Query{Cwd: w.plain}).Items); len(got) != 0 {
-		t.Fatalf("the directory of the older copy lists %v, want nothing", got)
+	if w.codex.opens != 0 {
+		t.Fatal("a listing without a text asked codex")
 	}
-	res = list(t, ix, Query{Cwd: w.plain, Scope: Scope{Kind: ScopeAll}, Text: "copy"})
-	if len(res.Items) != 1 || res.Items[0].Cwd != w.plain+"x" {
-		t.Fatalf("a search of every scope = %+v, want the newer copy once", res.Items)
+	// Nor is one read.
+	for _, ref := range []Ref{{SourceClaude, session}, {SourceCodex, thread}} {
+		if _, err := ix.Read(testCtx(t), ref, ReadOptions{}); err == nil {
+			t.Errorf("Read(%s) read a session of the harness's own", ref)
+		}
+	}
+	for _, s := range []string{"claude:" + session, "codex:" + thread} {
+		if _, err := ParseRef(s); err == nil {
+			t.Errorf("ParseRef(%s) took a session of the harness's own", s)
+		}
+	}
+}
+
+func TestASessionIDInTwoClaudeProjectsIsTheOneCopyAForkAndASearchTake(t *testing.T) {
+	w := newWorkspace(t)
+	id := store.NewID()
+	// Two copies of one session, the newer in plainx, which a conversation
+	// of plain ran.
+	w.claudeSessionID(id, w.plain, "the older copy")
+	w.claudeSessionID(id, w.plain+"x", "the newer copy")
+	own := w.record(w.plain, "two of them", store.Segment{Harness: harness.Claude, HarnessSession: id})
+	ix := w.index()
+	ref := Ref{SourceDevtools, own}
+	forkCwd := func() string {
+		t.Helper()
+		fs, err := ix.ForkSource(testCtx(t), ref)
+		if err != nil {
+			t.Fatalf("ForkSource(%s): %v", ref, err)
+		}
+		return fs.Cwd
+	}
+	// search returns the snippet a search of every scope finds the
+	// conversation by, which tells the copy it read.
+	search := func() string {
+		t.Helper()
+		res := list(t, ix, Query{Cwd: w.plain, Scope: Scope{Kind: ScopeAll}, Text: "copy"})
+		if len(res.Items) != 1 || res.Items[0].Ref != ref {
+			t.Fatalf("a search of every scope = %+v, want the conversation once", res.Items)
+		}
+		return res.Items[0].Snippet
 	}
 
-	// Copies of the same time are one session too: the one Read reads.
+	if cwd := forkCwd(); cwd != w.plain+"x" {
+		t.Fatalf("a fork takes the copy in %s, want the newer one", cwd)
+	}
+	if s := search(); !strings.Contains(s, "newer") {
+		t.Fatalf("a search finds the conversation by %q, want the newer copy", s)
+	}
+	if got := listWithin(t, NewClaude(w.home)); len(got.Sessions) != 1 || got.Sessions[0].Cwd != w.plain+"x" {
+		t.Fatalf("Claude lists %+v, want the newer copy once", got.Sessions)
+	}
+
+	// Copies of the same time are one session too: the search reads the
+	// one a fork takes.
 	at := w.tick()
 	for _, cwd := range []string{w.plain, w.plain + "x"} {
 		project := ProjectName(cwd)
@@ -779,10 +800,9 @@ func TestASessionIDInTwoClaudeProjectsIsTheOneCopyReadWouldRead(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	res = list(t, ix, Query{Cwd: w.plain, Scope: Scope{Kind: ScopeAll}})
-	tr = read(t, ix, Ref{SourceClaude, id}, ReadOptions{})
-	if len(res.Items) != 1 || res.Items[0].Cwd != tr.Cwd {
-		t.Fatalf("copies of one time list as %+v and read from %s, want one, the one read", res.Items, tr.Cwd)
+	want := map[string]string{w.plain: "older", w.plain + "x": "newer"}[forkCwd()]
+	if s := search(); want == "" || !strings.Contains(s, want) {
+		t.Fatalf("copies of one time: a fork takes the %s copy, a search finds %q", want, s)
 	}
 }
 
@@ -797,42 +817,62 @@ func (f forbiddenCodex) Open(ctx context.Context, cwd string) (CodexThreads, err
 func TestAListThatSkipsCodexNeverOpensItAndSaysSo(t *testing.T) {
 	w := newWorkspace(t)
 	own := w.record(w.plain, "the quokka plan")
-	session := w.claudeSession(w.plain, "a quokka session")
-	thread := w.codexThread(w.plain, "a quokka thread")
+	onClaude := w.onClaude(w.plain, "on claude", "a quokka session")
+	onCodex := w.onCodex(w.plain, "on codex", "on codex", "a quokka thread")
 	ix := w.index()
 	ix.Codex, ix.SkipCodex = forbiddenCodex{t}, true
 
 	skipped := []Notice{{Source: SourceCodex, Kind: NoticeSkipped}}
-	for _, q := range []Query{
-		{Cwd: w.plain},
-		{Cwd: "/", Scope: Scope{Kind: ScopeAll}},
-		{Cwd: w.plain, Text: "quokka"},
-		{Cwd: w.plain, Harness: harness.Codex},
+	for _, c := range []struct {
+		q       Query
+		want    []Ref
+		notices []Notice
+	}{
+		// Without a text Codex is never asked, and nothing is said of it.
+		{Query{Cwd: w.plain}, []Ref{{SourceDevtools, own}, {SourceDevtools, onClaude}, {SourceDevtools, onCodex}}, nil},
+		// A text the conversation on codex holds only in its thread is
+		// not found there, and the listing says so.
+		{Query{Cwd: w.plain, Text: "quokka"}, []Ref{{SourceDevtools, own}, {SourceDevtools, onClaude}}, skipped},
+		{Query{Cwd: "/", Scope: Scope{Kind: ScopeAll}, Text: "quokka"}, []Ref{{SourceDevtools, own}, {SourceDevtools, onClaude}}, skipped},
+		{Query{Cwd: w.plain, Text: "quokka", Harness: harness.Codex}, nil, skipped},
+		// A search that would not ask Codex anyway says nothing of it:
+		// the conversations on codex it keeps matched by their own text,
+		// or the filter keeps none.
+		{Query{Cwd: w.plain, Text: "on codex"}, []Ref{{SourceDevtools, onCodex}}, nil},
+		{Query{Cwd: w.plain, Text: "quokka", Harness: harness.Claude}, []Ref{{SourceDevtools, own}, {SourceDevtools, onClaude}}, nil},
 	} {
-		res := list(t, ix, q)
-		want := refStrings([]Ref{{SourceDevtools, own}, {SourceClaude, session}})
-		if q.Harness == harness.Codex {
-			want = nil
+		res := list(t, ix, c.q)
+		if got, want := refs(res.Items), refStrings(c.want); !slices.Equal(got, want) {
+			t.Errorf("List(%+v) = %v, want %v", c.q, got, want)
 		}
-		if got := refs(res.Items); !slices.Equal(got, want) {
-			t.Errorf("List(%+v) = %v, want %v", q, got, want)
+		if !slices.Equal(res.Notices, c.notices) {
+			t.Errorf("List(%+v) notices %+v, want %+v", c.q, res.Notices, c.notices)
 		}
-		if !slices.Equal(res.Notices, skipped) {
-			t.Errorf("List(%+v) notices %+v, want %+v", q, res.Notices, skipped)
-		}
-	}
-	// A listing that would not ask Codex anyway says nothing of it.
-	if res := list(t, ix, Query{Cwd: w.plain, Harness: harness.Claude}); len(res.Notices) != 0 {
-		t.Errorf("a claude listing gives the notices %+v", res.Notices)
-	}
-	// Reading or carrying a thread needs Codex: it fails, and opens none.
-	if _, err := ix.Read(testCtx(t), Ref{SourceCodex, thread}, ReadOptions{}); !errors.Is(err, ErrCodexSkipped) {
-		t.Errorf("reading a thread without codex = %v, want ErrCodexSkipped", err)
-	}
-	if _, _, err := ix.Carry(testCtx(t), Ref{SourceCodex, thread}, 1<<10); err == nil {
-		t.Error("carrying a thread without codex succeeded")
 	}
 	if w.codex.opens != 0 {
 		t.Errorf("the workspace's codex was opened %d times", w.codex.opens)
+	}
+}
+
+func TestATextSearchSpendsItsCodexBoundOnTheThreadsAConversationRan(t *testing.T) {
+	w := newWorkspace(t)
+	ix := w.index()
+	// The thread a conversation ran is the oldest of more than codexWide
+	// threads of the scope that hold the text: the threads that no
+	// conversation ran are never results, so they do not count toward
+	// the bound, and the search goes on to it.
+	own := w.onCodex(w.plain, "the plan", "the plan", "a wombat in the plan")
+	for i := range codexWide + 10 {
+		w.codex.texts[w.codexThread(w.plain, "other "+strconv.Itoa(i))] = "another wombat"
+	}
+	res, err := ix.List(testCtx(t), Query{Cwd: w.plain, Text: "wombat"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Items) != 1 || res.Items[0].Ref != (Ref{SourceDevtools, own}) || !strings.Contains(res.Items[0].Snippet, "plan") {
+		t.Errorf("the search found %+v, want the conversation that ran the oldest thread", res.Items)
+	}
+	if len(res.Notices) != 0 {
+		t.Errorf("the search gave the notices %+v, want none", res.Notices)
 	}
 }

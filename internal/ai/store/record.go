@@ -146,10 +146,11 @@ const MaxLastRefs = 16
 // the harness last reported in the segment, 0 before it reported one; a
 // switch to the harness sizes the carried context by it. Adopted marks
 // the first segment of a conversation that began by resuming a session
-// the harness kept itself (a claude or codex session picked in devtools ai
-// resume): that session has turns of its own, which the record does not
-// count, so it is resumed, never started afresh, even before the first
-// turn of devtools.
+// the harness kept itself: earlier versions of devtools ai resume took
+// over a claude or codex session picked there, and none does any more.
+// It is still read, so that such a conversation goes on: its session has
+// turns of its own, which the record does not count, so it is resumed,
+// never started afresh, even before the first turn of devtools.
 //
 // Model is the model the segment's session runs, which a resume asks for:
 // the one asked for, then each the session reports, a /model's among them.
@@ -230,8 +231,8 @@ func (d Dir) ReadRecord(id string) (*Record, error) {
 
 // Discard removes the record of the conversation id, its carried context,
 // and its item log when the log is empty: what a host leaves of a new
-// conversation whose start failed, so that the record does not claim a harness session (an
-// adopted one, above all) that nothing runs. The caller holds the
+// conversation whose start failed, so that the record does not claim a
+// harness session that nothing runs. The caller holds the
 // conversation's lock. A log that holds entries, of a conversation this
 // is not the first start of, is left alone; files that are gone already
 // are no error.
@@ -251,28 +252,6 @@ func (d Dir) Discard(id string) error {
 		}
 	}
 	return nil
-}
-
-// Owner returns the id of the conversation whose record names session of
-// harness h in a segment, "" when no record does. When several do (left
-// by a version that did not serialize adoptions), it is the last in the
-// order of their ids, the one the index lists the session as. It reads
-// what Records reads, within its bounds.
-func (d Dir) Owner(h harness.Name, session string) (string, error) {
-	list, err := d.Records()
-	if err != nil {
-		return "", err
-	}
-	owner := ""
-	for _, r := range list.Records {
-		for _, s := range r.Segments {
-			if s.Harness == h && s.HarnessSession == session {
-				owner = r.ID
-				break
-			}
-		}
-	}
-	return owner, nil
 }
 
 // The bounds of Records. A conversation has up to four files in the

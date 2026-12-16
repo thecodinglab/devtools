@@ -32,27 +32,22 @@ func (m machinePages) page(t *testing.T, cursor string, limit int) Results {
 
 // randomMachines makes n machines of random results: times drawn from a
 // few minutes, to the nanosecond, so that many are equal within one
-// machine and across machines; refs of every source, distinct across
-// machines.
+// machine and across machines; refs of devtools conversations, distinct
+// across machines, in an order that is not that of their machines.
 func randomMachines(rng *rand.Rand, n int) []machinePages {
 	base := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	times := []time.Time{base, base.Add(time.Nanosecond), base.Add(time.Second), base.Add(time.Minute), base.Add(3 * time.Minute)}
-	sources := []Source{SourceDevtools, SourceClaude, SourceCodex}
 	var out []machinePages
 	for m := range n {
 		mp := machinePages{name: fmt.Sprintf("box%d", m)}
 		for i := range rng.IntN(40) {
-			src := sources[rng.IntN(len(sources))]
-			id := fmt.Sprintf("m%d-%03d", m, i)
-			if src == SourceDevtools {
-				id = fmt.Sprintf("00000000-0000-4000-8000-%06d%06d", m, i)
-			}
+			id := fmt.Sprintf("%08x-0000-4000-8000-%06d%06d", rng.Uint32(), m, i)
 			at := times[rng.IntN(len(times))]
 			if rng.IntN(3) == 0 {
 				at = base.Add(time.Duration(rng.IntN(1000)) * time.Millisecond)
 			}
 			mp.items = append(mp.items, Result{
-				Ref: Ref{Source: src, ID: id}, Harnesses: []harness.Name{harness.Claude},
+				Ref: Ref{Source: SourceDevtools, ID: id}, Harnesses: []harness.Name{harness.Claude},
 				Updated: at, Machine: mp.name,
 			})
 		}
@@ -165,7 +160,7 @@ func TestAMergeOfAPageTheWireCutSkipsNoneOfItsMachine(t *testing.T) {
 	a := machinePages{name: "a"}
 	for i := range 50 {
 		a.items = append(a.items, Result{
-			Ref: Ref{SourceClaude, fmt.Sprintf("a%02d", i)}, Harnesses: []harness.Name{harness.Claude},
+			Ref: Ref{SourceDevtools, fmt.Sprintf("00000000-0000-4000-8000-%012d", i)}, Harnesses: []harness.Name{harness.Claude},
 			Title: strings.Repeat("<", proto.MaxAITitle), Snippet: strings.Repeat("<", proto.MaxAISnippet),
 			Cwd: "/" + strings.Repeat("<", proto.MaxAIPath-1), Worktree: strings.Repeat("<", proto.MaxAIPath),
 			Updated: at.Add(-time.Duration(i) * time.Minute), Machine: "a",
@@ -174,7 +169,7 @@ func TestAMergeOfAPageTheWireCutSkipsNoneOfItsMachine(t *testing.T) {
 	b := machinePages{name: "b"}
 	for i := range 7 {
 		b.items = append(b.items, Result{
-			Ref: Ref{SourceClaude, fmt.Sprintf("b%02d", i)}, Harnesses: []harness.Name{harness.Claude},
+			Ref: Ref{SourceDevtools, fmt.Sprintf("00000000-0000-4000-8000-%012d", 100+i)}, Harnesses: []harness.Name{harness.Claude},
 			Updated: at.Add(-time.Hour - time.Duration(i)*time.Minute), Machine: "b",
 		})
 	}

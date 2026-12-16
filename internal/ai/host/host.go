@@ -13,13 +13,7 @@
 //     SIGHUP outside one makes a start that succeeds go headless
 //     (watchStart);
 //  2. takes the conversation's lock, waiting up to store.ResumeWait on a
-//     resume for a host that is still stopping. An adoption
-//     (Options.Adopt) first takes the adoption lock of its session
-//     (store.LockAdoption), held to the end of Start, and looks for the
-//     conversation whose record names the session already
-//     (store.Owner): when there is one, the adoption is a resume of it,
-//     so that one session is never two conversations nor run by two
-//     harnesses at once;
+//     resume for a host that is still stopping;
 //  3. ends a leftover harness named by an old run file of the conversation,
 //     after checking its start time and its argv, and removes that host's
 //     socket and run file, and the files its harness sessions left in
@@ -28,18 +22,15 @@
 //     and its own run file, and listens on the unix endpoint, accepting
 //     only peers of its own uid. The record of a new conversation is
 //     discarded again (store.Discard) when the start fails after it, so
-//     that an adoption whose harness did not start leaves no record
-//     claiming the session, which would hide it from the index;
+//     that a conversation whose harness did not start leaves no record;
 //  5. starts the harness through internal/ai/proc, with DEVTOOLS_AI_STATE in
 //     its environment and the devtools MCP server injected with a new
 //     credential (mcp.go), as every harness session the host starts gets
 //     it. A resume starts the last segment's harness: its own
 //     session when the segment has had a turn, and otherwise what a switch
 //     to that harness would start (switch.go), so that a catch-up or a
-//     preamble the segment never delivered is computed again. A new
-//     conversation that adopts a harness's own session (Options.Adopt)
-//     starts by resuming that session. The run file is written again with
-//     the harness's pid, start time and argv as soon as the process
+//     preamble the segment never delivered is computed again. The run
+//     file is written again with the harness's pid, start time and argv as soon as the process
 //     exists, before the driver's handshake, so that a host killed during
 //     the handshake leaves a run file that names its harness.
 //
@@ -145,15 +136,6 @@ type Options struct {
 	Model, Effort string
 	// Machine names this machine in the record; "" is the hostname.
 	Machine string
-	// Adopt, when set, starts a new conversation whose first segment
-	// resumes a session the harness kept itself, outside devtools: a
-	// claude session (--resume) or a codex thread (thread/resume) picked
-	// in devtools ai resume. It takes the place of Harness, and its Cwd
-	// that of Cwd; it cannot go with Resume. When a conversation's record
-	// names the session already, Start resumes that conversation instead
-	// (Host.ID says which), so a session is one conversation however
-	// often, or however many times at once, it is adopted.
-	Adopt *Adopt
 
 	// Dir is the state directory; the zero value is store.Resolve().
 	Dir store.Dir
@@ -267,58 +249,13 @@ type Options struct {
 	Log func(format string, args ...any)
 }
 
-// Adopt names a session of a harness for Options.Adopt.
-type Adopt struct {
-	// Harness is the harness that keeps the session.
-	Harness harness.Name
-	// Session is the harness's own id of it: a claude session id or a
-	// codex thread id. It goes on claude's command line, so it must not
-	// look like a flag: AdoptValid checks it.
-	Session string
-	// Cwd is the working directory the session ran in, which becomes the
-	// conversation's: claude finds a session to --resume only from the
-	// directory it was stored under. "" is Options.Cwd.
-	Cwd string
-	// Title is the session's title as its harness lists it, the
-	// conversation's title until it has one of its own; "" takes the
-	// first message's, as a new conversation does. It is cut as such a
-	// title is.
-	Title string
-}
-
-// maxSession bounds the length of an adopted session's id; the ids of
-// both harnesses are UUIDs, 36 bytes.
-const maxSession = 256
-
-// valid checks an Adopt: a harness devtools knows, and a session id of
-// at most maxSession bytes of letters, digits, '-', '_' and '.' that does
-// not begin with '-' or '.', so that it is never taken for a flag of
-// claude's command line nor names a path.
-func (a *Adopt) valid() error {
-	if !a.Harness.Valid() {
-		return fmt.Errorf("host: no harness %q to adopt a session of", a.Harness)
-	}
-	s := a.Session
-	bad := s == "" || len(s) > maxSession || s[0] == '-' || s[0] == '.'
-	for _, c := range s {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
-			bad = true
-		}
-	}
-	if bad {
-		return fmt.Errorf("host: %q is not a session id of %s", s, a.Harness)
-	}
-	return nil
-}
-
 // InPane reports whether this process runs inside a devtools pane.
 func InPane() bool { return os.Getenv(proto.EnvPane) != "" }
 
 // Errors of Start.
 var (
-	// ErrBusy: another host runs the conversation (store.ErrBusy), or
-	// starts an adoption of the same session. Start returns it as a
-	// *BusyError, which names the conversation.
+	// ErrBusy: another host runs the conversation (store.ErrBusy). Start
+	// returns it as a *BusyError, which names the conversation.
 	ErrBusy = store.ErrBusy
 	// ErrNoRecord: a resume of a conversation that has no record.
 	ErrNoRecord = errors.New("host: the conversation has no record")
@@ -329,16 +266,10 @@ var (
 )
 
 // BusyError is the error of a Start refused because another host runs
-// the conversation; it matches ErrBusy. ID is the conversation's id: the
-// one asked for, or the one an adoption found holding its session. It is
-// "" when another adoption of the same session was starting, whose
-// conversation may not exist yet.
+// the conversation; it matches ErrBusy. ID is the conversation's id.
 type BusyError struct{ ID string }
 
 func (e *BusyError) Error() string {
-	if e.ID == "" {
-		return "host: another host is adopting the session"
-	}
 	return "host: another host runs the conversation " + e.ID
 }
 
@@ -377,8 +308,7 @@ type Host struct {
 	budget proc.Budget
 
 	lock    *store.Lock
-	adopt   *store.Lock // the adoption lock of Options.Adopt's session, held during Start only
-	created bool        // Start writes the first record of a new conversation, which a failed start discards
+	created bool // Start writes the first record of a new conversation, which a failed start discards
 	items   *store.ItemLog
 	ep      *endpoint
 	socket  string
@@ -559,10 +489,6 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		}
 		return context.Canceled
 	}
-	// The adoption lock is released last, after a failed start has
-	// discarded its record: an adoption that waits for it then finds the
-	// session's conversation as it stands.
-	defer func() { h.adopt.Release() }()
 	started := false
 	defer func() {
 		if err != nil && !started {
@@ -583,29 +509,6 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	}
 	if err := h.dir.Make(); err != nil {
 		return nil, err
-	}
-	if o.Resume && o.Adopt != nil {
-		return nil, errors.New("host: a resume cannot adopt a session")
-	}
-	if a := o.Adopt; a != nil {
-		if err := a.valid(); err != nil {
-			return nil, err
-		}
-		if h.adopt, err = h.dir.LockAdoption(a.Harness, a.Session); err != nil {
-			if errors.Is(err, store.ErrBusy) {
-				return nil, &BusyError{}
-			}
-			return nil, err
-		}
-		owner, err := h.dir.Owner(a.Harness, a.Session)
-		if err != nil {
-			return nil, err
-		}
-		if owner != "" {
-			h.logf("%s session %s is conversation %s: resuming it", a.Harness, a.Session, owner)
-			o.ID, o.Resume, o.Adopt = owner, true, nil
-			h.o = o
-		}
 	}
 	h.id = o.ID
 	switch {
@@ -815,9 +718,6 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 
 // loadRecord reads the record on a resume, or makes the record of a new
 // conversation, and returns the segment the harness starts: the last one.
-// A new conversation that adopts a session (Options.Adopt) has that
-// session as its first segment, marked adopted, in the session's cwd and
-// with its title, so the harness starts by resuming it.
 func (h *Host) loadRecord() (store.Segment, error) {
 	o := h.o
 	if o.Resume {
@@ -848,16 +748,6 @@ func (h *Host) loadRecord() (store.Segment, error) {
 	}
 	cwd := o.Cwd
 	var seg store.Segment
-	if a := o.Adopt; a != nil {
-		if err := a.valid(); err != nil {
-			return store.Segment{}, err
-		}
-		name = a.Harness
-		if a.Cwd != "" {
-			cwd = a.Cwd
-		}
-		seg = store.Segment{HarnessSession: a.Session, Adopted: true}
-	}
 	if !name.Valid() {
 		return store.Segment{}, fmt.Errorf("host: no harness %q", name)
 	}
@@ -878,14 +768,6 @@ func (h *Host) loadRecord() (store.Segment, error) {
 		ID: h.id, Machine: machine, Cwd: cwd, Origin: store.OriginTUI,
 		Created: now, Updated: now, StatusLast: string(conv.Idle),
 		Segments: []store.Segment{seg},
-	}
-	if o.Adopt != nil {
-		h.rec.Title = titleOf(strings.Map(func(r rune) rune {
-			if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
-				return ' '
-			}
-			return r
-		}, o.Adopt.Title))
 	}
 	r, err := h.dir.ReadRecord(h.id)
 	switch {

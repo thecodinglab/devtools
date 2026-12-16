@@ -2,19 +2,7 @@
   "scope": "worktree",
   "conversations": [
     {
-      "ref": "codex:00000000-0000-4000-8000-000000000001",
-      "harnesses": [
-        "codex"
-      ],
-      "title": "Rename the option to --scope",
-      "cwd": "{{BASE}}/ws/proj/main",
-      "worktree": "proj/main",
-      "updated": "2026-12-01T09:05:00Z",
-      "live": false,
-      "machine": "{{MACHINE}}"
-    },
-    {
-      "ref": "claude:{{SESSION}}",
+      "ref": "devtools:{{SUB}}",
       "harnesses": [
         "claude"
       ],
@@ -23,7 +11,8 @@
       "worktree": "proj/main",
       "updated": "2026-12-01T09:03:00Z",
       "live": false,
-      "machine": "{{MACHINE}}"
+      "status": "ended",
+      "machine": "recorded-box"
     },
     {
       "ref": "devtools:{{OWN}}",

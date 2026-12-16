@@ -6,7 +6,6 @@
 //	<state>/ai/conversations/<id>.lock         the host's exclusive flock
 //	<state>/ai/conversations/<id>.items.ndjson the item log, append-only and bounded
 //	<state>/ai/conversations/<id>.carried.json the turns a spawn with continue_from carried in (spawn.go)
-//	<state>/ai/conversations/adopt-<hash>.lock the flock of an adoption of a harness's session (lock.go)
 //	<state>/ai/run/<pid>.json                  the run file of the host with this pid
 //	<state>/ai/run/<key>.<gen>.sock            the host's unix endpoint
 //	<state>/ai/mcp/<key>.<session>.<kind>      a file a harness session reads by path (files.go)

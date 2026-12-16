@@ -209,10 +209,7 @@ func TestThreadSearchReturnsSnippets(t *testing.T) {
 func TestThreadReadMapsTurnsToItems(t *testing.T) {
 	ctx := testContext(t)
 	th, _ := openReplay(t, ctx, 10*time.Second, loadTranscript(t, "testdata/thread-read.ndjson"))
-	if _, _, _, err := th.Read(ctx, ""); err == nil {
-		t.Fatal("a thread without an id was read")
-	}
-	thread, items, cut, err := th.Read(ctx, "00000000-0000-4000-8000-000000000006")
+	thread, items, cut, err := readThread(ctx, th, "00000000-0000-4000-8000-000000000006")
 	if err != nil || cut {
 		t.Fatalf("Read = cut %v, %v; want the whole thread", cut, err)
 	}
@@ -461,7 +458,7 @@ func TestReadPagesTheTurnsInsteadOfAskingForTheWholeHistory(t *testing.T) {
 		`# {"exit":0}`,
 	)...)
 	th, _ := openReplay(t, ctx, 10*time.Second, tr)
-	thread, items, cut, err := th.Read(ctx, "t")
+	thread, items, cut, err := readThread(ctx, th, "t")
 	if err != nil || cut {
 		t.Fatalf("Read = cut %v, %v; want the whole thread", cut, err)
 	}
@@ -497,7 +494,7 @@ func TestAPageOfTurnsPastTheLineBoundIsReadOneTurnAtATime(t *testing.T) {
 		`# {"exit":0}`,
 	)...)
 	th, _ := openReplayWith(t, ctx, threadBounds{timeout: 10 * time.Second, grace: time.Minute, maxLine: maxLine}, tr)
-	_, items, cut, err := th.Read(ctx, "t")
+	_, items, cut, err := readThread(ctx, th, "t")
 	if err != nil || !cut {
 		t.Fatalf("Read = cut %v, %v; want the thread, cut", cut, err)
 	}
@@ -657,8 +654,8 @@ func TestARequestGivenUpBeforeItIsWrittenIsNeverSent(t *testing.T) {
 
 func TestReadNewestPagesTheTurnsNewestFirstAndStopsOnceItHasEnough(t *testing.T) {
 	ctx := testContext(t)
-	// A thread of four turns, two to a page in this replay: the carried
-	// context of a continuation wants its newest turns, so the pages go
+	// A thread of four turns, two to a page in this replay: a view of an
+	// agent's transcript wants its newest turns, so the pages go
 	// newest first, and the read stops once the caller has enough. The
 	// items come back in the order of the conversation.
 	tr := listerTranscript(t, TestedVersion, append(slices.Clone(readHead),
@@ -671,7 +668,7 @@ func TestReadNewestPagesTheTurnsNewestFirstAndStopsOnceItHasEnough(t *testing.T)
 	)...)
 	th, _ := openReplay(t, ctx, 10*time.Second, tr)
 	var given [][]string
-	thread, items, cut, err := th.ReadNewest(ctx, "t", func(page []harness.Item) bool {
+	thread, items, cut, err := readNewest(ctx, th, "t", func(page []harness.Item) bool {
 		given = append(given, texts(page))
 		return len(given) == 2
 	})
@@ -699,7 +696,7 @@ func TestReadNewestOfAThreadReadToItsFirstTurnIsNotCut(t *testing.T) {
 		`# {"exit":0}`,
 	)...)
 	th, _ := openReplay(t, ctx, 10*time.Second, tr)
-	_, items, cut, err := th.ReadNewest(ctx, "t", func([]harness.Item) bool { return true })
+	_, items, cut, err := readNewest(ctx, th, "t", func([]harness.Item) bool { return true })
 	if err != nil || cut {
 		t.Fatalf("ReadNewest = cut %v, %v; want the whole thread", cut, err)
 	}
@@ -708,20 +705,46 @@ func TestReadNewestOfAThreadReadToItsFirstTurnIsNotCut(t *testing.T) {
 	}
 }
 
-func TestThreadReadsTheThreadWithoutAnyOfItsTurns(t *testing.T) {
-	ctx := testContext(t)
-	// The replay fails on any line it does not expect: a thread/turns/list
-	// after the thread/read would be one.
-	tr := listerTranscript(t, TestedVersion, append(slices.Clone(readHead),
-		`# {"eof":true}`,
-		`# {"exit":0}`,
-	)...)
-	th, _ := openReplay(t, ctx, 10*time.Second, tr)
-	if _, err := th.Thread(ctx, ""); err == nil {
-		t.Fatal("a thread without an id was read")
+// readThread reads the thread as a view of a Codex agent's transcript
+// pages its turns (pageTurns), oldest first, after thread/read: the
+// thread, and its items in the order of the conversation.
+func readThread(ctx context.Context, th *Threads, id string) (Thread, []harness.Item, bool, error) {
+	var r threadReadResponse
+	if err := th.call(ctx, methodThreadRead, threadReadParams{ThreadID: id}, &r); err != nil {
+		return Thread{}, nil, false, err
 	}
-	thread, err := th.Thread(ctx, "t")
-	if err != nil || thread.ID != "t" || thread.Cwd != "/w" || thread.Title != "one" {
-		t.Fatalf("Thread = %+v, %v", thread, err)
+	var turns []threadTurn
+	cut, err := pageTurns(ctx, th.call, id, sortAscending, func(page []threadTurn) bool {
+		turns = append(turns, page...)
+		return false
+	})
+	if err != nil {
+		return Thread{}, nil, false, err
 	}
+	return r.Thread.thread(), turnItems(turns), cut, nil
+}
+
+// readNewest reads the thread as readThread does, but pages its turns
+// newest first, as a Codex agent's transcript is read, until enough says
+// it has had enough; the items come in the order of the conversation.
+func readNewest(ctx context.Context, th *Threads, id string, enough func([]harness.Item) bool) (Thread, []harness.Item, bool, error) {
+	var r threadReadResponse
+	if err := th.call(ctx, methodThreadRead, threadReadParams{ThreadID: id}, &r); err != nil {
+		return Thread{}, nil, false, err
+	}
+	var pages [][]threadTurn
+	cut, err := pageTurns(ctx, th.call, id, sortDescending, func(page []threadTurn) bool {
+		page = slices.Clone(page)
+		slices.Reverse(page)
+		pages = append(pages, page)
+		return enough(turnItems(page))
+	})
+	if err != nil {
+		return Thread{}, nil, false, err
+	}
+	var turns []threadTurn
+	for _, p := range slices.Backward(pages) {
+		turns = append(turns, p...)
+	}
+	return r.Thread.thread(), turnItems(turns), cut, nil
 }

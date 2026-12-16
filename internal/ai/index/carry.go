@@ -6,41 +6,26 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"strings"
 	"unicode/utf8"
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
-	"devtools/internal/ai/harness/codex"
 	"devtools/internal/ai/store"
 )
 
 // Continuing another conversation (section 7 of the plan, the continue_from
 // and fork of conversation_spawn; section 5 for the carried context). A
-// spawn that continues a conversation either carries its newest turns into
-// the new one (Carry), which works across harnesses and for any source, or
+// spawn that continues a conversation of devtools ai either carries its
+// newest turns into the new one (Carry), which works across harnesses, or
 // forks its harness session inside the harness (ForkSource names it),
 // which keeps everything the session holds but stays in that harness.
 //
 // Carry gives the turns as items, as harness.CarryItem shapes them, for
-// harness.RenderPreamble to fence and label as untrusted: the items of a
-// devtools conversation come from its item log, each item at its last
-// entry, as the host's switch reads that log; a Claude session or a Codex
-// thread is grouped into turns as Read groups it in transcript mode
-// (turnsBuilder) and turned into user, agent and tool items. Reasoning,
-// plans and tool output are never carried; a tool is its name and a brief
-// of its input.
-//
-// A foreign source is read from its newest turns back, since those are
-// what a continuation must not lose, where a Read reads from the oldest
-// so that every turn keeps its number: of a Claude session the lines that
-// begin within the last claudeCarryTail bytes of its file (ReadClaude's
-// Tail), of a Codex thread its pages of turns newest first until the
-// parts they hold would fill the bound (codex's ReadNewest), within the
-// bounds of a Read of the thread. A source read from a point after its
-// start counts as cut: the items kept begin with a whole turn, and the
-// first item says that earlier turns were left out, without a count.
+// harness.RenderPreamble to fence and label as untrusted: the items of the
+// conversation's item log, each item at its last entry, as the host's
+// switch reads that log. Reasoning, plans and tool output are never
+// carried; a tool is its name and a brief of its input.
 //
 // The bound is on the JSON of the items (each item's encoding with
 // encoding/json's defaults, and a comma), since they travel in a spawn
@@ -60,18 +45,12 @@ var ErrNotForkable = errors.New("index: no harness session to fork")
 // The bounds of Carry. carryMarkRoom is the part of the bound kept for
 // the first item that says how many turns were left out; carryMinCut the
 // least room for which a long item is cut rather than left out.
-// claudeCarryTail is what Carry reads of the end of a Claude session, both
-// as bytes of the file and as bytes of text kept, so that the text bound
-// never stops the read before the file's end: 16 MiB, the text a Read
-// keeps of a session (claudeReadText), and more than thirty times the
-// largest carry a spawn takes. carryCompact is the least number of items
-// replaced by a later copy that a carryWindow lets pile up before it
-// compacts its items.
+// carryCompact is the least number of items replaced by a later copy that
+// a carryWindow lets pile up before it compacts its items.
 const (
-	carryMarkRoom   = 512
-	carryMinCut     = 256
-	claudeCarryTail = 16 << 20
-	carryCompact    = 64
+	carryMarkRoom = 512
+	carryMinCut   = 256
+	carryCompact  = 64
 )
 
 // The words of the first carried item, a compaction, when turns were left
@@ -79,8 +58,6 @@ const (
 // to the screen.
 const (
 	carryLeftOut = "The %d earliest turns of the conversation this one continues are not carried here: " +
-		"they did not fit. Only the turns below are."
-	carryLeftSome = "The earlier turns of the conversation this one continues are not carried here: " +
 		"they did not fit. Only the turns below are."
 	carryCutText = "[the start of this message was cut to fit]\n"
 	carryLeftID  = "devtools-left-out"
@@ -95,178 +72,74 @@ type ForkSource struct {
 	Cwd     string
 }
 
-// ForkSource looks up the harness session a fork of ref starts from,
-// writing nothing: for a devtools conversation, the session of its latest
+// ForkSource looks up the harness session a fork of the devtools
+// conversation ref starts from, writing nothing: the session of its latest
 // segment (ErrNotForkable when that has none yet) and its record's
-// directory, or for a Claude session the directory its file records, which
-// must be found; for a Claude session, the session itself, in the first cwd
-// its file records; for a Codex thread, the thread, read through an
-// app-server of the index's own within the index's bound, in its cwd:
-// thread/read alone, never a page of its turns. A
-// conversation that is not on this machine is ErrNotFound (for Codex, the
-// app-server's error).
+// directory, or for a Claude session the directory its file records,
+// which must be found. A conversation that is not on this machine is
+// ErrNotFound.
 func (ix *Index) ForkSource(ctx context.Context, ref Ref) (ForkSource, error) {
 	ix.init()
 	if err := ref.Valid(); err != nil {
 		return ForkSource{}, err
 	}
-	switch ref.Source {
-	case SourceDevtools:
-		r, err := ix.record(ref.ID)
+	r, err := ix.record(ref.ID)
+	if err != nil {
+		return ForkSource{}, err
+	}
+	last, ok := r.Last()
+	if !ok || last.HarnessSession == "" || !last.Harness.Valid() {
+		return ForkSource{}, fmt.Errorf("%w: devtools:%s has not reported the session of its harness yet", ErrNotForkable, ref.ID)
+	}
+	fs := ForkSource{Harness: last.Harness, Session: last.HarnessSession, Cwd: r.Cwd}
+	if fs.Harness == harness.Claude {
+		// Claude finds a session only under the project directory of
+		// the cwd it ran in, which its file records; the record's own
+		// directory may have moved since (a resume in another one).
+		path, err := ix.claude.find(fs.Session)
 		if err != nil {
-			return ForkSource{}, err
-		}
-		last, ok := r.Last()
-		if !ok || last.HarnessSession == "" || !last.Harness.Valid() {
-			return ForkSource{}, fmt.Errorf("%w: devtools:%s has not reported the session of its harness yet", ErrNotForkable, ref.ID)
-		}
-		fs := ForkSource{Harness: last.Harness, Session: last.HarnessSession, Cwd: r.Cwd}
-		if fs.Harness == harness.Claude {
-			// Claude finds a session only under the project directory of
-			// the cwd it ran in, which its file records; the record's own
-			// directory may have moved since (a resume in another one).
-			cs, err := ix.ForkSource(ctx, Ref{Source: SourceClaude, ID: fs.Session})
-			if err != nil {
-				return ForkSource{}, fmt.Errorf("the claude session of devtools:%s: %w", ref.ID, err)
-			}
-			if cs.Cwd != "" {
-				fs.Cwd = cs.Cwd
-			}
-		}
-		return fs, nil
-	case SourceClaude:
-		path, err := ix.claude.find(ref.ID)
-		if err != nil {
-			return ForkSource{}, err
+			return ForkSource{}, fmt.Errorf("the claude session of devtools:%s: %w", ref.ID, err)
 		}
 		ix.claude.lock(context.Background()) // Background never ends: the wait cannot fail
 		s, _ := ix.claude.light(path)
 		ix.claude.unlock()
-		return ForkSource{Harness: harness.Claude, Session: ref.ID, Cwd: s.Cwd}, nil
-	default:
-		t, err := ix.codexThread(ctx, ref.ID)
-		if err != nil {
-			return ForkSource{}, err
+		if s.Cwd != "" {
+			fs.Cwd = s.Cwd
 		}
-		return ForkSource{Harness: harness.Codex, Session: ref.ID, Cwd: t.Cwd}, nil
 	}
+	return fs, nil
 }
 
-// Carry returns the newest turns of the conversation ref as items whose
-// JSON takes at most max bytes (see the comment at the top of the file),
-// oldest first, and the harness that held them: for a devtools
-// conversation the harness of every segment they come from when that is
-// one, "" when it is more than one; claude or codex for their own
-// sessions. A max too small for any item gives none. A conversation that
-// is not on this machine is ErrNotFound (for Codex, the app-server's
-// error). It writes nothing.
+// Carry returns the newest turns of the devtools conversation ref as
+// items whose JSON takes at most max bytes (see the comment at the top of
+// the file), oldest first, and the harness of every segment they come
+// from when that is one, "" when it is more than one. A max too small for
+// any item gives none. A conversation that is not on this machine is
+// ErrNotFound. It writes nothing.
 func (ix *Index) Carry(ctx context.Context, ref Ref, max int) ([]harness.Item, harness.Name, error) {
 	ix.init()
 	if err := ref.Valid(); err != nil {
 		return nil, "", err
 	}
+	r, err := ix.record(ref.ID)
+	if err != nil {
+		return nil, "", err
+	}
 	w := newCarryWindow(max)
-	switch ref.Source {
-	case SourceDevtools:
-		r, err := ix.record(ref.ID)
-		if err != nil {
-			return nil, "", err
+	err = ix.Dir.ScanItems(ref.ID, func(e store.Entry) {
+		if conv.IsContinuedNotice(e.Item) || !carried(e.Item.Type) {
+			return
 		}
-		err = ix.Dir.ScanItems(ref.ID, func(e store.Entry) {
-			if conv.IsContinuedNotice(e.Item) || !carried(e.Item.Type) {
-				return
-			}
-			h := harness.Name("")
-			if e.Segment >= 0 && e.Segment < len(r.Segments) {
-				h = r.Segments[e.Segment].Harness
-			}
-			w.add(harness.CarryItem(e.Item), h)
-		})
-		if err != nil {
-			return nil, "", err
+		h := harness.Name("")
+		if e.Segment >= 0 && e.Segment < len(r.Segments) {
+			h = r.Segments[e.Segment].Harness
 		}
-	case SourceClaude:
-		path, err := ix.claude.find(ref.ID)
-		if err != nil {
-			return nil, "", err
-		}
-		tail := ix.claudeTail()
-		ct, err := ReadClaude(path, ReadBounds{Bytes: tail, Text: int(tail), Tail: true})
-		if err != nil {
-			return nil, "", err
-		}
-		// The read is bounded by its tail, so the builder keeps all of it.
-		b := newTurnsBuilder(0, math.MaxInt64)
-		addClaude(b, ct)
-		w.early = ct.Cut
-		turnItems(b, func(it harness.Item) { w.add(it, harness.Claude) })
-	case SourceCodex:
-		// The pages go on until the parts they hold fill the window: a
-		// part counts its text, tool and brief, which its item's JSON
-		// holds at least once, so no page that could still be carried is
-		// left unread.
-		b := newTurnsBuilder(0, math.MaxInt64)
-		var got int64
-		cut, err := ix.codexNewest(ctx, ref.ID, b, func(items []harness.Item) bool {
-			for _, it := range items {
-				if p, ok := itemPart(it, harness.Codex); ok {
-					got += p.size()
-				}
-			}
-			return got >= int64(w.max)
-		})
-		if err != nil {
-			return nil, "", err
-		}
-		w.early = cut
-		turnItems(b, func(it harness.Item) { w.add(it, harness.Codex) })
+		w.add(harness.CarryItem(e.Item), h)
+	})
+	if err != nil {
+		return nil, "", err
 	}
 	return w.result()
-}
-
-// claudeTail is what Carry reads of the end of a Claude session:
-// claudeCarryTail, or the tests' own.
-func (ix *Index) claudeTail() int64 {
-	if ix.carryTail > 0 {
-		return ix.carryTail
-	}
-	return claudeCarryTail
-}
-
-// codexThread reads the Codex thread id alone, without its turns, on an
-// app-server of the index's own, within codexBudget.
-func (ix *Index) codexThread(ctx context.Context, id string) (codex.Thread, error) {
-	ctx, cancel := context.WithTimeout(ctx, codexBudget)
-	defer cancel()
-	th, err := ix.codex().Open(ctx, ix.codexDir())
-	if err != nil {
-		return codex.Thread{}, err
-	}
-	defer th.Close()
-	return th.Thread(ctx, id)
-}
-
-// codexNewest adds the newest turns of the Codex thread id to b, read
-// newest first until enough says so (codex's ReadNewest), on an
-// app-server of the index's own, within codexBudget. cut reports that the
-// turns do not reach back to the thread's first, or that one of them lost
-// its items to a bound.
-func (ix *Index) codexNewest(ctx context.Context, id string, b *turnsBuilder, enough func([]harness.Item) bool) (cut bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, codexBudget)
-	defer cancel()
-	th, err := ix.codex().Open(ctx, ix.codexDir())
-	if err != nil {
-		return false, err
-	}
-	defer th.Close()
-	_, items, cut, err := th.ReadNewest(ctx, id, enough)
-	if err != nil {
-		return false, err
-	}
-	for _, it := range items {
-		addItem(b, it, harness.Codex)
-	}
-	return cut, nil
 }
 
 // record reads the record of the devtools conversation id; one that does
@@ -290,32 +163,6 @@ func carried(t harness.ItemType) bool {
 	return false
 }
 
-// turnItems gives the turns b kept as items, in order: a user message as
-// a user item, an agent text as an agent item (final when the harness
-// marked it so), a tool call as a tool item whose Input is its brief. The
-// items of turn i have the turn id "carried-<i>" and ids of their own
-// under it.
-func turnItems(b *turnsBuilder, fn func(harness.Item)) {
-	for j, t := range b.turns {
-		turn := fmt.Sprintf("carried-%d", b.from+j)
-		for k, p := range t.parts {
-			it := harness.Item{ID: fmt.Sprintf("%s-%d", turn, k), Turn: turn, State: harness.ItemDone}
-			switch {
-			case p.user:
-				it.Type, it.Text = harness.ItemUser, p.text
-			case p.tool != "":
-				it.Type, it.Tool, it.Input = harness.ItemTool, p.tool, p.brief
-			default:
-				it.Type, it.Text = harness.ItemAgent, p.text
-				if p.final {
-					it.Phase = harness.PhaseFinal
-				}
-			}
-			fn(it)
-		}
-	}
-}
-
 // carryWindow keeps the newest items whose sizes (itemSize) add up to at
 // most its bound, as they are added oldest first: an item added again
 // under its id replaces the earlier one, and the oldest go while the sum
@@ -332,11 +179,9 @@ type carryWindow struct {
 	size  int
 	gone  int // the slots of items that a later copy replaced
 	// left counts the user messages left out, cut whether part of the
-	// conversation went, early whether the source was read from a point
-	// after its start.
-	left  int
-	cut   bool
-	early bool
+	// conversation went.
+	left int
+	cut  bool
 }
 
 // windowItem is one item of a carryWindow, of the harness h, n bytes;
@@ -435,8 +280,7 @@ func (w *carryWindow) drop() {
 // part of the conversation was left out, the items begin at the first
 // user message kept, so that the first turn is whole, unless none is
 // kept; and a first compaction item says how many turns were left out,
-// or only that some were when the source was read from a point after its
-// start, within the room newCarryWindow kept for it.
+// within the room newCarryWindow kept for it.
 func (w *carryWindow) result() ([]harness.Item, harness.Name, error) {
 	var kept []windowItem
 	for _, wi := range w.items {
@@ -444,7 +288,7 @@ func (w *carryWindow) result() ([]harness.Item, harness.Name, error) {
 			kept = append(kept, wi)
 		}
 	}
-	if w.cut || w.early {
+	if w.cut {
 		first := -1
 		for i, wi := range kept {
 			if wi.it.Type == harness.ItemUser {
@@ -462,11 +306,8 @@ func (w *carryWindow) result() ([]harness.Item, harness.Name, error) {
 		items = append(items, wi.it)
 		held[wi.h] = true
 	}
-	if (w.early || w.cut && w.left > 0) && len(items) > 0 {
+	if w.cut && w.left > 0 && len(items) > 0 {
 		text := fmt.Sprintf(carryLeftOut, w.left)
-		if w.early {
-			text = carryLeftSome
-		}
 		mark := harness.Item{ID: carryLeftID, Type: harness.ItemCompaction, State: harness.ItemDone, Text: text}
 		if itemSize(mark) <= carryMarkRoom {
 			items = append([]harness.Item{mark}, items...)

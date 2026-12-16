@@ -2,9 +2,9 @@ package cli
 
 // devtools ai list, devtools ai search and devtools ai read (section 6 of
 // docs/ai-plan.md, "CLI"; section 5, "The index" and "Search scopes"): the
-// conversations of this machine as internal/ai/index finds them, devtools's
-// own records, the sessions Claude Code stored and Codex's threads, merged
-// into one list and read in one shape.
+// conversations of devtools ai on this machine as internal/ai/index finds
+// them, from their records and item logs (and, for a text, the harness
+// sessions they ran), listed and read in one shape.
 //
 // None of the three reaches a terminal or a multiplexer: they read files
 // and ask a `codex app-server` of their own, started through
@@ -27,9 +27,8 @@ package cli
 // `machine` lines, through internal/ai/peers: this command dials each
 // machine's devtools server itself, as a window's fleet does, over the
 // shared ssh connections of the state directory, and may log in, as a
-// person runs it. Each machine answers with its devtools ai records and its
-// Claude Code sessions of every directory, never its Codex threads; the
-// pages are merged with this machine's, newest first, and every result
+// person runs it. Each machine answers with its devtools ai conversations
+// of every directory; the pages are merged with this machine's, newest first, and every result
 // names its machine. A machine that cannot be asked is a notice on
 // standard error, and the others are still listed. Read and resume stay
 // with the machine that has the conversation: nothing here reads another
@@ -106,10 +105,10 @@ func aiListCommand(a *app) *cobra.Command {
 	var f aiListFlags
 	cmd := &cobra.Command{
 		Use:   "list [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--archived] [--json]",
-		Short: "List the conversations of Claude Code, Codex and devtools ai",
-		Long: "List the conversations of this machine, newest first: those of devtools ai and the\n" +
-			"sessions Claude Code and Codex keep themselves, each once, but those without a\n" +
-			"message and those archived (--archived lists the archive). Inside a worktree the\n" +
+		Short: "List the conversations of devtools ai",
+		Long: "List the conversations of devtools ai on this machine, newest first, but those\n" +
+			"without a message and those archived (--archived lists the archive). The sessions\n" +
+			"Claude Code and Codex keep themselves are not listed. Inside a worktree the\n" +
 			"default scope is the worktree, elsewhere the current directory. --machines also asks\n" +
 			"the machines of the config's machine lines, in every directory.",
 		Args: usageNoArgs("usage: " + aiListUsage),
@@ -127,7 +126,7 @@ func aiSearchCommand(a *app) *cobra.Command {
 	usage := "usage: devtools ai search <query> [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--archived] [--json]"
 	cmd := &cobra.Command{
 		Use:   "search <query> [--scope worktree|project|directory|all] [--dir DIR] [--live] [--harness claude|codex] [--limit N] [--machines] [--archived] [--json]",
-		Short: "Search the conversations of Claude Code, Codex and devtools ai by their text",
+		Short: "Search the conversations of devtools ai by their text",
 		Long: "Search the conversations of this machine for the text, case-insensitively, in their\n" +
 			"titles and messages; the words of the query are searched as one text. The scopes\n" +
 			"and the flags are those of devtools ai list.",
@@ -158,9 +157,9 @@ func aiReadCommand(a *app) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "read <ref> [--mode summary|transcript] [--from-turn N] [--max-bytes N] [--json]",
-		Short: "Print a conversation of Claude Code, Codex or devtools ai",
+		Short: "Print a conversation of devtools ai",
 		Long: "Print the turns of a conversation: <ref> is the id devtools ai prints, or the ref\n" +
-			"devtools ai list shows, claude:<id> or codex:<id>. The summary mode gives each\n" +
+			"devtools ai list shows, devtools:<id>. The summary mode gives each\n" +
 			"message and the final answer of each turn, the transcript mode every message of\n" +
 			"the agent and the tools it used. A conversation longer than --max-bytes is cut\n" +
 			"after a whole turn, and says the --from-turn to go on with. --max-bytes counts the\n" +
@@ -192,7 +191,8 @@ func aiReadCommand(a *app) *cobra.Command {
 }
 
 // aiIndex is the index of this machine: the state directory of devtools
-// ai, the home directory Claude Code keeps its sessions under, the
+// ai, the home directory Claude Code keeps the sessions of its
+// conversations under (searched for a text), the
 // workspace roots of this command (--root, DEVTOOLS_ROOT, the config) for
 // the worktree and project scopes, and Codex's app-server started through
 // proc with this process's environment.
@@ -497,8 +497,7 @@ type aiMachineJSON struct {
 
 // aiConvJSON is one conversation of aiListDoc.
 type aiConvJSON struct {
-	// Ref is what devtools ai read takes: devtools:<id>, claude:<id> or
-	// codex:<id>.
+	// Ref is what devtools ai read takes: devtools:<id>.
 	Ref       string   `json:"ref"`
 	Harnesses []string `json:"harnesses"`
 	Title     string   `json:"title"`
@@ -509,9 +508,8 @@ type aiConvJSON struct {
 	Updated string `json:"updated"`
 	Parent  string `json:"parent,omitempty"`
 	Live    bool   `json:"live"`
-	// Status is the host's last status of a devtools conversation:
-	// working, blocked or idle while it is live, ended once it is not;
-	// absent for the sessions of Claude Code and Codex.
+	// Status is the host's last status of the conversation:
+	// working, blocked or idle while it is live, ended once it is not.
 	Status  string `json:"status,omitempty"`
 	Machine string `json:"machine"`
 	// Remote is set on a conversation of another machine's answer, with
@@ -872,10 +870,12 @@ func (a *app) printAITranscript(t index.Transcript) error {
 //
 // It lists every directory of this machine (the scope all, from "/"):
 // the caller's scopes are of its own machine. It runs no codex
-// (index.Index.SkipCodex): Codex's threads are not searched for another
-// machine, and the result's notice of kind skipped says so. Everything
+// (index.Index.SkipCodex): the Codex threads of its conversations are not
+// searched for another machine, and the result's notice of kind skipped
+// says so. Everything
 // else is devtools ai search's index: the state directory, the home's
-// Claude Code sessions, and the workspace roots for the worktree labels.
+// Claude Code sessions of its conversations, and the workspace roots for
+// the worktree labels.
 //
 // A query that is not JSON, that proto.AISearch.Check refuses or whose
 // cursor the index does not take exits with status 2 and prints nothing

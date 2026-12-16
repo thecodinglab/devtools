@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -132,95 +134,31 @@ func TestCarryKeepsTheNewestTurnsOfADevtoolsConversationWithinItsBudget(t *testi
 	}
 }
 
-func TestCarryOfAClaudeSessionAndACodexThreadGivesUserAgentAndToolItems(t *testing.T) {
+func TestForkSourceOfADevtoolsConversationAndNoneOfAForeignSession(t *testing.T) {
 	w := newWorkspace(t)
 	ix := w.index()
 
 	session := store.NewID()
 	writeSession(t, w.home, "-plain", session,
 		userLine(t, w.plain, "main", "list the files"),
-		assistantLine(t, w.plain, "main",
-			map[string]any{"type": "text", "text": "I will list them."},
-			map[string]any{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": map[string]any{"command": "ls -la"}},
-		),
 		assistantLine(t, w.plain, "main", map[string]any{"type": "text", "text": "There are three."}),
 	)
 	thread := w.codexThread(w.plain, "A codex thread")
-	w.codex.items[thread] = []harness.Item{
-		{ID: "1", Turn: "t1", Type: harness.ItemUser, Text: "probe it"},
-		{ID: "2", Turn: "t1", Type: harness.ItemReasoning, Text: "hmm"},
-		{ID: "3", Turn: "t1", Type: harness.ItemMCP, Server: "devtools", Tool: "probe", Input: `{"query":"env"}`},
-		{ID: "4", Turn: "t1", Type: harness.ItemAgent, Text: "Probed.", Phase: harness.PhaseFinal},
+
+	// A session of Claude Code or a thread of Codex is no conversation of
+	// devtools ai: neither carried nor forked, and nothing is read.
+	for _, ref := range []Ref{{SourceClaude, session}, {SourceCodex, thread}} {
+		if _, err := ix.ForkSource(testCtx(t), ref); err == nil || errors.Is(err, ErrNotFound) {
+			t.Errorf("ForkSource(%s) = %v, want it refused as no conversation of devtools ai", ref, err)
+		}
+		if _, _, err := ix.Carry(testCtx(t), ref, 1<<10); err == nil || errors.Is(err, ErrNotFound) {
+			t.Errorf("Carry(%s) = %v, want it refused as no conversation of devtools ai", ref, err)
+		}
+	}
+	if w.codex.opens != 0 {
+		t.Errorf("the refusals opened codex %d times", w.codex.opens)
 	}
 
-	type want struct {
-		typ  harness.ItemType
-		text string // the text of a message, the tool and its input of a tool
-	}
-	shape := func(items []harness.Item) []want {
-		var out []want
-		for _, it := range items {
-			if it.Type == harness.ItemTool {
-				out = append(out, want{it.Type, it.Tool + " " + it.Input})
-				continue
-			}
-			out = append(out, want{it.Type, it.Text})
-		}
-		return out
-	}
-	for _, c := range []struct {
-		ref     Ref
-		harness harness.Name
-		want    []want
-	}{
-		{Ref{SourceClaude, session}, harness.Claude, []want{
-			{harness.ItemUser, "list the files"},
-			{harness.ItemAgent, "I will list them."},
-			{harness.ItemTool, "Bash ls -la"},
-			{harness.ItemAgent, "There are three."},
-		}},
-		{Ref{SourceCodex, thread}, harness.Codex, []want{
-			{harness.ItemUser, "probe it"},
-			{harness.ItemTool, "mcp__devtools__probe env"},
-			{harness.ItemAgent, "Probed."},
-		}},
-	} {
-		items, from, err := ix.Carry(testCtx(t), c.ref, 64<<10)
-		if err != nil {
-			t.Fatalf("Carry(%s): %v", c.ref, err)
-		}
-		if from != c.harness {
-			t.Errorf("Carry(%s) is from %q, want %s", c.ref, from, c.harness)
-		}
-		got := shape(items)
-		if fmt.Sprint(got) != fmt.Sprint(c.want) {
-			t.Errorf("Carry(%s) =\n %v\nwant\n %v", c.ref, got, c.want)
-		}
-		for _, it := range items {
-			if it.ID == "" || it.Turn != items[0].Turn || it.State != harness.ItemDone {
-				t.Errorf("Carry(%s): the item %+v has no id, is not done, or is not of the one turn", c.ref, it)
-			}
-		}
-		// The rendering of the items is the fenced transcript a new
-		// session takes.
-		if p := harness.RenderPreamble(items, from, 0); !strings.Contains(p, "[user] "+c.want[0].text) {
-			t.Errorf("the preamble of Carry(%s) does not hold its prompt:\n%s", c.ref, p)
-		}
-	}
-
-	// ForkSource names the session of each, in the directory it ran in.
-	for _, c := range []struct {
-		ref  Ref
-		want ForkSource
-	}{
-		{Ref{SourceClaude, session}, ForkSource{Harness: harness.Claude, Session: session, Cwd: w.plain}},
-		{Ref{SourceCodex, thread}, ForkSource{Harness: harness.Codex, Session: thread, Cwd: w.plain}},
-	} {
-		got, err := ix.ForkSource(testCtx(t), c.ref)
-		if err != nil || got != c.want {
-			t.Errorf("ForkSource(%s) = %+v, %v; want %+v", c.ref, got, err, c.want)
-		}
-	}
 	to := 1
 	own := w.record(w.main, "switched",
 		store.Segment{Harness: harness.Claude, HarnessSession: "s1", ToTurn: &to},
@@ -241,108 +179,34 @@ func TestCarryOfAClaudeSessionAndACodexThreadGivesUserAgentAndToolItems(t *testi
 	if _, err := ix.ForkSource(testCtx(t), Ref{SourceDevtools, lost}); !errors.Is(err, ErrNotFound) {
 		t.Errorf("ForkSource of a devtools conversation whose claude session is gone = %v, want ErrNotFound", err)
 	}
+	// The session a record names comes from the state directory: one that
+	// is no id Claude makes, a path out of the projects directory to a
+	// session file there, is refused before any file is read, and its cwd
+	// never becomes the fork's.
+	outside := store.NewID()
+	writeSession(t, w.home, filepath.Join("..", "outside"), outside,
+		userLine(t, w.feat, "main", "elsewhere"),
+	)
+	if _, err := os.Stat(filepath.Join(w.home, ".claude", "outside", outside+".jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"../../outside/" + outside, "..", "a/b", "", strings.Repeat("a", 257)} {
+		bad := w.record(w.main, "a bad session", store.Segment{Harness: harness.Claude, HarnessSession: id})
+		if got, err := ix.ForkSource(testCtx(t), Ref{SourceDevtools, bad}); err == nil {
+			t.Errorf("ForkSource of a conversation whose claude session is %q = %+v, want it refused", id, got)
+		}
+	}
 	fresh := w.record(w.main, "no session yet")
 	if _, err := ix.ForkSource(testCtx(t), Ref{SourceDevtools, fresh}); !errors.Is(err, ErrNotForkable) {
 		t.Errorf("ForkSource of a conversation without a session = %v, want ErrNotForkable", err)
 	}
-	for _, ref := range []Ref{{SourceClaude, store.NewID()}, {SourceDevtools, store.NewID()}} {
+	for _, ref := range []Ref{{SourceDevtools, store.NewID()}} {
 		if _, err := ix.ForkSource(testCtx(t), ref); !errors.Is(err, ErrNotFound) {
 			t.Errorf("ForkSource(%s) = %v, want ErrNotFound", ref, err)
 		}
 		if _, _, err := ix.Carry(testCtx(t), ref, 1<<10); !errors.Is(err, ErrNotFound) {
 			t.Errorf("Carry(%s) = %v, want ErrNotFound", ref, err)
 		}
-	}
-}
-
-func TestCarryOfALongClaudeSessionKeepsItsNewestTurnsWhereAReadStopsBeforeThem(t *testing.T) {
-	w := newWorkspace(t)
-	ix := w.index()
-	// Thirty turns, each with a tool result of 4 KiB that is never carried,
-	// and a last turn that corrects the ones before it. The tail Carry reads
-	// is made small, so that the session is longer than it, as a session
-	// past claudeCarryTail is.
-	var lines []string
-	for n := range 30 {
-		lines = append(lines,
-			userLine(t, w.plain, "main", fmt.Sprintf("step %d", n)),
-			assistantLine(t, w.plain, "main", map[string]any{"type": "text", "text": fmt.Sprintf("did step %d", n)}),
-			jsonLine(t, map[string]any{"type": "user", "isSidechain": false, "toolUseResult": strings.Repeat("r", 4<<10),
-				"message": map[string]any{"role": "user", "content": []map[string]any{{"type": "tool_result", "tool_use_id": "t", "content": "ok"}}}}),
-		)
-	}
-	lines = append(lines,
-		userLine(t, w.plain, "main", "correction: use tabs, never spaces"),
-		assistantLine(t, w.plain, "main", map[string]any{"type": "text", "text": "Tabs from now on."}),
-	)
-	session := store.NewID()
-	path := writeSession(t, w.home, "-plain", session, lines...)
-	ix.carryTail = 16 << 10
-
-	// A read of the session's start within the same bound stops long
-	// before the correction: what Carry read before it read the tail.
-	head, err := ReadClaude(path, ReadBounds{Bytes: ix.carryTail, Text: int(ix.carryTail)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !head.Cut || strings.Contains(fmt.Sprint(head.Turns), "correction") {
-		t.Fatalf("the start of the session holds the correction (cut %v); the test needs a longer session", head.Cut)
-	}
-
-	items, from, err := ix.Carry(testCtx(t), Ref{SourceClaude, session}, 64<<10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	users := userTexts(items)
-	if from != harness.Claude || len(users) < 2 || len(users) > 10 || users[len(users)-1] != "correction: use tabs, never spaces" {
-		t.Fatalf("the carry of the session's tail is from %q with the user messages %q, want its newest turns", from, users)
-	}
-	if last := items[len(items)-1]; last.Text != "Tabs from now on." {
-		t.Fatalf("the last item carried is %+v, want the answer to the correction", last)
-	}
-	if items[0].ID != carryLeftID || items[0].Text != carryLeftSome || items[1].Type != harness.ItemUser {
-		t.Fatalf("the carry does not begin with the item that says earlier turns were left out, then a whole turn: %+v, %+v", items[0], items[1])
-	}
-}
-
-func TestCarryOfALongCodexThreadPagesItsNewestTurnsFirstAndStopsOnceTheyFill(t *testing.T) {
-	w := newWorkspace(t)
-	ix := w.index()
-	thread := w.codexThread(w.plain, "a long codex thread")
-	for n := range 200 {
-		turn := fmt.Sprintf("t%d", n)
-		w.codex.items[thread] = append(w.codex.items[thread],
-			harness.Item{ID: turn + "-u", Turn: turn, Type: harness.ItemUser, Text: fmt.Sprintf("step %d %s", n, strings.Repeat("s", 200))},
-			harness.Item{ID: turn + "-a", Turn: turn, Type: harness.ItemAgent, Text: fmt.Sprintf("did step %d", n), Phase: harness.PhaseFinal},
-		)
-	}
-	items, from, err := ix.Carry(testCtx(t), Ref{SourceCodex, thread}, 8<<10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	users := userTexts(items)
-	if from != harness.Codex || len(users) < 2 || !strings.HasPrefix(users[len(users)-1], "step 199 ") {
-		t.Fatalf("the carry of the thread is from %q with %d user messages, the last %.20q; want its newest turns", from, len(users), users[len(users)-1])
-	}
-	if items[0].ID != carryLeftID || items[0].Text != carryLeftSome || items[1].Type != harness.ItemUser {
-		t.Fatalf("the carry does not begin with the item that says earlier turns were left out, then a whole turn: %+v, %+v", items[0], items[1])
-	}
-	if w.codex.reads != 1 {
-		t.Fatalf("the carry read the thread %d times, want once", w.codex.reads)
-	}
-}
-
-func TestForkSourceOfACodexThreadAsksForNoneOfItsTurns(t *testing.T) {
-	w := newWorkspace(t)
-	ix := w.index()
-	thread := w.codexThread(w.plain, "a codex thread")
-	w.codex.items[thread] = []harness.Item{{ID: "1", Turn: "t1", Type: harness.ItemUser, Text: "probe it"}}
-	got, err := ix.ForkSource(testCtx(t), Ref{SourceCodex, thread})
-	if err != nil || got != (ForkSource{Harness: harness.Codex, Session: thread, Cwd: w.plain}) {
-		t.Fatalf("ForkSource = %+v, %v", got, err)
-	}
-	if w.codex.reads != 0 || w.codex.threadReads != 1 {
-		t.Fatalf("the fork's lookup asked for turns %d times and for the thread %d times, want 0 and 1", w.codex.reads, w.codex.threadReads)
 	}
 }
 
@@ -361,33 +225,5 @@ func TestACarryWindowDropsTheCopiesAnItemLoggedAgainReplacedBehindOneThatStays(t
 	}
 	if w.size != itemSize(items[0])+itemSize(items[1]) {
 		t.Fatalf("the window counts %d bytes, want those of the two items it keeps", w.size)
-	}
-}
-
-func TestATailReadOfAClaudeSessionKeepsALineThatBeginsAtTheCutAndLeavesOutOneCutInside(t *testing.T) {
-	w := newWorkspace(t)
-	one, two, three := userLine(t, w.plain, "main", "one"), userLine(t, w.plain, "main", "two"), userLine(t, w.plain, "main", "three")
-	path := writeSession(t, w.home, "-plain", store.NewID(), one, two, three)
-	prompts := func(bytes int) []string {
-		t.Helper()
-		ct, err := ReadClaude(path, ReadBounds{Bytes: int64(bytes), Text: bytes, Tail: true})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !ct.Cut {
-			t.Fatalf("a tail of %d bytes of a longer session is not cut", bytes)
-		}
-		var out []string
-		for _, turn := range ct.Turns {
-			out = append(out, turn.User)
-		}
-		return out
-	}
-	whole := len(two) + 1 + len(three) + 1
-	if got := prompts(whole); fmt.Sprint(got) != "[two three]" {
-		t.Fatalf("a tail that begins with a line gives the prompts %q, want two and three", got)
-	}
-	if got := prompts(whole - 1); fmt.Sprint(got) != "[three]" {
-		t.Fatalf("a tail that begins inside a line gives the prompts %q, want three alone", got)
 	}
 }

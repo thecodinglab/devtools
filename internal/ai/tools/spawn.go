@@ -71,10 +71,11 @@ import (
 // for the task again, and its error names its path. The call has
 // worktreeAddTimeout for the checkout besides callTimeout.
 //
-// With continue_from, a ref of any source (section 7, "Wider tools"), the
-// child continues that conversation. The ref is checked with the input
-// (index.Ref.Valid), and looked up once the limits have passed and before
-// any worktree or spec is written, so an unknown ref writes nothing.
+// With continue_from, the ref of a devtools conversation (section 7,
+// "Wider tools"), the child continues that conversation. The ref is checked
+// with the input (index.Ref.Valid), and looked up once the limits have
+// passed and before any worktree or spec is written, so an unknown ref
+// writes nothing.
 // Without fork, the newest turns of the source are carried
 // (index.Carry): they go in the spec, and the child's host gives them to
 // the new session as its preamble, fenced and labelled as an earlier part
@@ -116,7 +117,7 @@ var spawnSpec = Spec{
 		"them): the worktree of that branch when there is one, else a new one made for it, from the start " +
 		"point from for a new branch; it then opens in that worktree's devtools session. Limits, by default: " +
 		"a chain of spawns at most 4 deep, 16 live spawned conversations per conversation, 10 spawns a " +
-		"minute, and a per-machine limit. With continue_from (a ref from conversations_search, of any source) " +
+		"minute, and a per-machine limit. With continue_from (a ref from conversations_search) " +
 		"the new conversation continues that one: its newest turns are carried into the new conversation as " +
 		"context, on any harness; with fork as well, the harness forks that conversation's own session " +
 		"instead, which keeps all of it but must use the harness it ran on (a claude fork runs in that " +
@@ -153,7 +154,7 @@ var spawnSpec = Spec{
 				"type": "object",
 				"description": "Continue this conversation: a ref as conversations_search gives it. Its newest turns are carried into the new conversation as context, or with fork its session is forked.",
 				"properties": {
-					"source": {"type": "string", "enum": ["devtools", "claude", "codex"]},
+					"source": {"type": "string", "enum": ["devtools"]},
 					"id": {"type": "string", "minLength": 1, "maxLength": 256}
 				},
 				"required": ["source", "id"],

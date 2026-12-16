@@ -22,7 +22,7 @@ import (
 
 // The devtools tools of a conversation (section 3 of docs/ai-plan.md, "How
 // the harness reaches the devtools tools"). Every harness session the host
-// starts, new, resumed, switched to or adopted, gets the stdio MCP server
+// starts, new, resumed or switched to, gets the stdio MCP server
 // `devtools ai mcp` injected (startLive): claude in a 0600 --mcp-config
 // file under <state>/ai/mcp (store.SessionFiles), removed when that session
 // ends, codex as dotted mcp_servers keys on thread/start and thread/resume

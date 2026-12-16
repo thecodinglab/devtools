@@ -16,8 +16,8 @@ import (
 //
 // The answering machine searches every directory (the scope all): the
 // worktree and project scopes of the caller mean nothing there. It runs
-// no codex, so Codex's threads of another machine are not searched, and
-// a notice of kind skipped says so.
+// no codex, so the Codex threads of its conversations are not searched for
+// a text, and a notice of kind skipped says so.
 //
 // The cursor is the index's opaque position, the same on every machine of
 // the same build: the caller sends the Next of its merged page unchanged
@@ -146,11 +146,11 @@ type AISearchResult struct {
 }
 
 // AIConversation is one conversation of a result, in the shape of
-// devtools ai list --json. Ref is devtools:<id>, claude:<id> or
-// codex:<id>; Updated is RFC 3339 in UTC, to the nanosecond, as the
+// devtools ai list --json. Ref is devtools:<id> (a machine of an older
+// build may also answer claude:<id> and codex:<id>, which the caller
+// leaves out); Updated is RFC 3339 in UTC, to the nanosecond, as the
 // cursor's position is; Parent is the ref of the conversation that spawned
-// it, "" for none; Status is the host's last status of a devtools
-// conversation, "" for the sessions of Claude Code and Codex.
+// it, "" for none; Status is the host's last status, "" for none.
 type AIConversation struct {
 	Ref       string   `json:"ref"`
 	Harnesses []string `json:"harnesses"`

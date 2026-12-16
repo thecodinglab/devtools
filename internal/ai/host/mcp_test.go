@@ -201,12 +201,12 @@ func TestEveryHarnessStartGetsANewCredential(t *testing.T) {
 	took("the resume", f.claude, resumed)
 	stop(t, resumed)
 
-	// A new conversation that adopts a codex thread.
+	// A resume of a conversation on a codex thread.
 	a := options(t, f)
-	a.Adopt = &Adopt{Harness: harness.Codex, Session: "codex-thread"}
-	adopted := start(t, a)
-	took("the adoption", f.codex, adopted)
-	stop(t, adopted)
+	a.ID, a.Resume = codexRecord(t, a, "codex-thread", a.Cwd), true
+	resumedCodex := start(t, a)
+	took("the codex resume", f.codex, resumedCodex)
+	stop(t, resumedCodex)
 
 	seen := map[string]string{}
 	for _, s := range starts {
@@ -295,11 +295,10 @@ func TestTheCredentialIsNeitherOnArgvNorInTheThreadConfig(t *testing.T) {
 	t.Run("codex thread/resume", func(t *testing.T) {
 		const thread = "019a7c2e-4b1d-7f00-9e3a-2c5d8b6f1a90"
 		r := &recorder{}
-		o, _, _ := fakeHarness(t, harness.Codex, filepath.Join("testdata", "adopt", "codex.ndjson"), "")
+		o, _, _ := fakeHarness(t, harness.Codex, filepath.Join("testdata", "resume", "codex.ndjson"), "")
 		recording(r, nil)(&o)
-		cwd := o.Cwd
+		o.ID, o.Resume = codexRecord(t, o, thread, o.Cwd), true
 		o.Harness, o.Cwd = "", ""
-		o.Adopt = &Adopt{Harness: harness.Codex, Session: thread, Cwd: cwd}
 		h := start(t, o)
 		stop(t, h)
 		if err := h.Exit(); err != nil {
@@ -532,4 +531,23 @@ func TestASpawnFromTheHostRecordsItAsTheParentAndCountsDepth(t *testing.T) {
 	if list, _ := deep.Dir.SpawnSpecs(); len(list) != 0 {
 		t.Fatalf("the refused spawn wrote the specs %v", list)
 	}
+}
+
+// codexRecord writes the record of a conversation of o's directory that
+// ran one turn on the codex thread in cwd, and returns its id: what a
+// resume of it starts with thread/resume.
+func codexRecord(t *testing.T, o Options, thread, cwd string) string {
+	t.Helper()
+	if err := o.Dir.Make(); err != nil {
+		t.Fatal(err)
+	}
+	id := store.NewID()
+	rec := &store.Record{
+		ID: id, Machine: "test", Cwd: cwd, Origin: store.OriginTUI, Turns: 1,
+		Segments: []store.Segment{{Harness: harness.Codex, HarnessSession: thread}},
+	}
+	if err := o.Dir.WriteRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }

@@ -19,9 +19,10 @@ import (
 //	<state>/ai/archive.json   {"conversations": {"<source>:<id>": <when>}}
 //	<state>/ai/archive.lock   the flock of a change of it
 //
-// keyed by the text form of a reference (index.Ref.String), so that a
-// session Claude Code or Codex keeps itself is archived as a devtools
-// conversation is, without a file of theirs being written. Archiving
+// keyed by the text form of a reference (index.Ref.String),
+// devtools:<id>. An earlier version also archived the sessions Claude Code
+// and Codex keep themselves, under claude:<id> and codex:<id>; such keys
+// are still read, and kept, but name no conversation listed. Archiving
 // changes nothing else: the conversation stays where it is, is read and
 // resumed by its reference as before, and the archive is listed on its
 // own.

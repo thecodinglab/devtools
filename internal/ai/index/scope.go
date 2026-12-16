@@ -53,14 +53,13 @@ type Resolved struct {
 	// matches every cwd. A cwd matches a prefix by whole path
 	// components: /a/b holds /a/b and /a/b/c, not /a/bc.
 	Prefixes []string
-	// Exact are the spellings Codex's thread/list is asked with for the
-	// worktree and directory scopes, one call each: the directory as
-	// pathKey resolves it, and as the caller wrote it (a directory) or
-	// under the workspace root as the config spells it (a worktree).
-	// Codex compares a cwd that no longer exists only as written, and
-	// returns each thread with the spelling it was started with, so a
-	// deleted worktree is found only under both. nil for the wider
-	// scopes.
+	// Exact are the spellings of the directory of the worktree and
+	// directory scopes: as pathKey resolves it, and as the caller wrote
+	// it (a directory) or under the workspace root as the config spells
+	// it (a worktree). A directory that no longer exists resolves only
+	// as written, and Claude names its project directory after the
+	// spelling a session was started with, so a deleted worktree's
+	// sessions are found only under both. nil for the wider scopes.
 	Exact []string
 }
 

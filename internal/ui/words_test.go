@@ -591,7 +591,7 @@ var aiKinds = map[string][]string{
 	"not-answered": {"timeout"}, "not-interrupted": {"timeout"},
 	"provisional": {"claude"}, "unreadable": {"codex"}, "harness-notice": {"codex", "rate limited"},
 	"title": nil, "resume-hint": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "no-view": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
-	"not-an-id": {"x"}, "busy": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "adopting": {"claude"},
+	"not-an-id": {"x"}, "busy": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
 	"busy-no-endpoint": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "goes-on": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
 	"no-record": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "no-harness": {"gemini"},
 	"not-started": {"claude", "executable file not found"},
@@ -758,8 +758,8 @@ func TestAIAgoSaysHowLongAgoInOneShortWord(t *testing.T) {
 	if got, want := AI("remote-pick", "macmini", "0b1e5a8c"), "On macmini, run there: devtools ai resume 0b1e5a8c"; got != want {
 		t.Errorf("a conversation of another machine chosen says %q, want %q", got, want)
 	}
-	if got := AI("remote-pick", "mac\x1b[2Jmini", ""); !strings.HasPrefix(got, "On mac") || strings.Contains(got, "\x1b") || strings.Contains(got, "resume  ") {
-		t.Errorf("a session of another machine chosen says %q", got)
+	if got := AI("remote-pick", "mac\x1b[2Jmini", "0b1e5a8c"); !strings.HasPrefix(got, "On mac") || strings.Contains(got, "\x1b") || !strings.HasSuffix(got, "resume 0b1e5a8c") {
+		t.Errorf("a conversation of a machine with a control character in its name says %q", got)
 	}
 	if got := AI("found", "1") + ", " + AI("found", "3"); got != "1 conversation, 3 conversations" {
 		t.Errorf("the counts of the picker are %q", got)

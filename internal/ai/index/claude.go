@@ -63,10 +63,8 @@ const (
 	snippetAround = 96      // bytes of context on each side of a match
 	snippetMax    = 512     // the longest snippet, in bytes
 
-	readBytesDefault = 64 << 20 // ReadBounds.Bytes of 0
-	readTextDefault  = 1 << 20  // ReadBounds.Text of 0
-	readLineMax      = 8 << 20  // a longer line of a session is skipped by ReadClaude
-	briefMax         = 160      // the brief of a tool use, in bytes
+	readLineMax = 8 << 20 // a longer line of a session is skipped
+	briefMax    = 160     // the brief of a tool use, in bytes
 )
 
 // ErrNotRegular is the error of a path that is not a regular file, or a
@@ -185,25 +183,15 @@ func (c *Claude) projectsDir() string {
 	return filepath.Join(c.home, ".claude", "projects")
 }
 
-// List returns every session under <home>/.claude/projects/*/*.jsonl,
-// newest first. A home without that directory lists nothing. A file that
-// cannot be listed is counted in Skipped; only a projects path that
-// exists and is not a directory that can be read (a fifo there fails at
-// once, without blocking), or the end of ctx, waiting for another call
-// included, fails the List.
-func (c *Claude) List(ctx context.Context) (ClaudeList, error) {
-	if err := c.lock(ctx); err != nil {
-		return ClaudeList{}, err
-	}
-	defer c.unlock()
-	out, _, err := c.list(ctx)
-	return out, err
-}
-
-// list is List with c's token held. Besides the list it returns the files
-// that are regular and were read but held no well-formed record in their
-// windows (counted in Skipped too), which the search still reads: a
-// record longer than the windows can hide a valid session from them.
+// list returns every session under <home>/.claude/projects/*/*.jsonl,
+// newest first, with c's token held. A home without that directory lists
+// nothing. A file that cannot be listed is counted in Skipped; only a
+// projects path that exists and is not a directory that can be read (a
+// fifo there fails at once, without blocking), or the end of ctx, fails
+// the list. Besides the list it returns the files that are regular and
+// were read but held no well-formed record in their windows (counted in
+// Skipped too), which the search still reads: a record longer than the
+// windows can hide a valid session from them.
 func (c *Claude) list(ctx context.Context) (ClaudeList, []ClaudeSession, error) {
 	paths, skipped, truncated, err := c.files(ctx)
 	if err != nil {
@@ -1474,180 +1462,6 @@ func rawMayHide(b []byte) bool {
 		}
 	}
 	return false
-}
-
-// ReadBounds bound ReadClaude.
-type ReadBounds struct {
-	// Bytes is the most bytes of the file read, from its start, or from
-	// its end with Tail: 0 is 64 MiB.
-	Bytes int64
-	// Text is the most bytes of text kept, over every prompt, agent text,
-	// tool name and brief together: 0 is 1 MiB. A prompt or a text is
-	// never longer than the line it is decoded from, nor a tool's name or
-	// brief, so a Text of at least Bytes never stops a read.
-	Text int
-	// Tail reads the last Bytes bytes of a longer file rather than its
-	// first, and leaves out the line they begin inside of: the newest
-	// turns of a session, for a carried context, where a Read wants the
-	// oldest so that every turn keeps its number.
-	Tail bool
-}
-
-// ClaudeTranscript is one session read whole, within its bounds.
-type ClaudeTranscript struct {
-	ID     string
-	Cwd    string // the first cwd, as recorded, of the part read
-	Branch string // the last gitBranch
-	Turns  []Turn
-	// Cut is set when a bound stopped the read before the file's end, or
-	// with ReadBounds.Tail began it after the file's start.
-	Cut bool
-	// Skipped counts the lines that were not a record (corrupt, binary,
-	// the line the byte bound cut) or longer than 8 MiB.
-	Skipped int
-}
-
-// Turn is one turn: the prompt that opened it and what the agent did.
-type Turn struct {
-	// Time is the prompt's timestamp, zero when it had none.
-	Time time.Time
-	// User is the prompt as typed, "" for agent text before any prompt.
-	User string
-	// Parts are the agent's texts and tool uses, in order.
-	Parts []Part
-}
-
-// Part is one text of the agent's, or one tool use when Tool is set.
-type Part struct {
-	Text  string
-	Tool  string // the tool's name, as mcp__server__tool for an MCP tool
-	Brief string // the tool's main argument, folded to one line, at most briefMax bytes
-}
-
-// ReadClaude reads the session at path into turns, within b: from the
-// start of its file, or with b.Tail its newest turns, from the first line
-// that begins within its last b.Bytes. Sidechain, meta and compaction
-// records are left out, as are tool results: a tool use keeps only its
-// name and a brief of its input, and toolUseResult, with the
-// originalFile that can hold a whole file, is never decoded. A line that
-// is not a record is skipped and counted. Only a path that is not a
-// regular file, or cannot be opened or read, is an error.
-func ReadClaude(path string, b ReadBounds) (ClaudeTranscript, error) {
-	if b.Bytes <= 0 {
-		b.Bytes = readBytesDefault
-	}
-	if b.Text <= 0 {
-		b.Text = readTextDefault
-	}
-	f, info, err := openRegular(path, nil)
-	if err != nil {
-		return ClaudeTranscript{}, err
-	}
-	defer f.Close()
-	t := ClaudeTranscript{ID: strings.TrimSuffix(filepath.Base(path), ".jsonl")}
-	left := b.Text
-	// keep takes s within the text that is left, and marks the transcript
-	// cut when it does not fit.
-	keep := func(s string) string {
-		if len(s) > left {
-			s = cutUTF8(s, left)
-			t.Cut = true
-		}
-		left -= len(s)
-		return s
-	}
-	// A tail read begins one byte before the last Bytes, so that the line
-	// it begins inside of, left out, is at least that byte, a newline when
-	// a line begins at the cut: no whole line within the bound is lost.
-	r, skip := io.Reader(io.LimitReader(f, b.Bytes)), false
-	if b.Tail && info.Size() > b.Bytes {
-		if _, err := f.Seek(info.Size()-b.Bytes-1, io.SeekStart); err != nil {
-			return ClaudeTranscript{}, err
-		}
-		r, skip = io.LimitReader(f, b.Bytes+1), true
-	}
-	lr := harness.NewLineReader(r, int(min(b.Bytes, readLineMax)))
-	for !t.Cut {
-		line, err := lr.Next()
-		if skip && !errors.Is(err, io.EOF) {
-			skip = false
-			if err == nil || errors.Is(err, harness.ErrLineTooLong) {
-				continue
-			}
-		}
-		if errors.Is(err, harness.ErrLineTooLong) {
-			t.Skipped++
-			continue
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return ClaudeTranscript{}, err
-		}
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		typ, ok := peekType(line)
-		if !ok {
-			t.Skipped++
-			continue
-		}
-		if typ != "user" && typ != "assistant" {
-			continue
-		}
-		var rec record
-		if json.Unmarshal(line, &rec) != nil {
-			t.Skipped++
-			continue
-		}
-		if rec.IsSidechain {
-			continue
-		}
-		if t.Cwd == "" && rec.Cwd != "" && len(rec.Cwd) <= cwdMax {
-			t.Cwd = rec.Cwd
-		}
-		if rec.GitBranch != "" && len(rec.GitBranch) <= branchMax {
-			t.Branch = rec.GitBranch
-		}
-		if rec.Type == "user" {
-			p, ok := rec.prompt()
-			if !ok {
-				continue
-			}
-			p = keep(p)
-			ts, _ := time.Parse(time.RFC3339Nano, rec.Timestamp)
-			t.Turns = append(t.Turns, Turn{Time: ts, User: p})
-			continue
-		}
-		for _, bl := range rec.blocks() {
-			var part Part
-			switch bl.Type {
-			case "text":
-				if strings.TrimSpace(bl.Text) == "" {
-					continue
-				}
-				part.Text = keep(bl.Text)
-			case "tool_use":
-				part.Tool = keep(oneLine(bl.Name, briefMax))
-				part.Brief = keep(brief(bl.Input))
-			default:
-				continue
-			}
-			if len(t.Turns) == 0 {
-				t.Turns = append(t.Turns, Turn{})
-			}
-			last := &t.Turns[len(t.Turns)-1]
-			last.Parts = append(last.Parts, part)
-			if t.Cut {
-				break
-			}
-		}
-	}
-	if info.Size() > b.Bytes {
-		t.Cut = true
-	}
-	return t, nil
 }
 
 // briefKeys are the inputs that say what a tool use does, in the order

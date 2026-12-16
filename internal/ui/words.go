@@ -807,9 +807,9 @@ func Message(kind string, args ...string) string {
 //	cleaned, would-clean                                the number of conversations a cleanup removed (or would), its days
 //	cleanup-busy   the number of running conversations a cleanup kept
 //	scope          the scope's kind: worktree, project, directory, all or machines
-//	remote-pick    the machine, the conversation's devtools id ("" for a session of Claude Code or Codex): the notice of a conversation of another machine chosen in the picker
+//	remote-pick    the machine, the conversation's devtools id: the notice of a conversation of another machine chosen in the picker
 //	remote-pick-on the machine: the first part of remote-pick, where
-//	remote-pick-run the conversation's devtools id or "": the second part of remote-pick, the command
+//	remote-pick-run the conversation's devtools id: the second part of remote-pick, the command
 //	badge          the harness's name: its badge in the picker
 //	found          the number of conversations the picker lists
 //	found-more     the number shown when more matched
@@ -1060,8 +1060,6 @@ func AI(kind string, args ...string) string {
 		return "Conversation " + arg(0) + " goes on without this view."
 	case "lost":
 		return "The connection to conversation " + arg(0) + " was lost; it may go on without this view."
-	case "adopting":
-		return "Another devtools ai is opening this session of " + harnessName(arg(0)) + " now. Try again once it has started."
 	case "no-record":
 		return "There is no conversation " + arg(0) + " on this machine."
 	case "no-harness":
@@ -1117,18 +1115,14 @@ func AI(kind string, args ...string) string {
 		panic("ui.AI: unknown scope " + strconv.Quote(arg(0)))
 	case "remote-pick":
 		// Read and resume stay on the machine that has the conversation:
-		// devtools ai resume takes the id of a devtools conversation
-		// there, and a session of Claude Code or Codex is chosen in its
-		// picker. The picker of devtools ai resume shows the two parts
+		// devtools ai resume takes the id of the conversation there.
+		// The picker of devtools ai resume shows the two parts
 		// on lines of their own, so that a wrap keeps the command whole.
 		return AI("remote-pick-on", arg(0)) + " " + AI("remote-pick-run", arg(1))
 	case "remote-pick-on":
 		return "On " + oneLine(arg(0)) + ", run there:"
 	case "remote-pick-run":
-		if id := arg(0); id != "" {
-			return "devtools ai resume " + oneLine(id)
-		}
-		return "devtools ai resume, and choose it in its picker"
+		return "devtools ai resume " + oneLine(arg(0))
 	case "badge":
 		switch arg(0) {
 		case "claude", "codex":
@@ -1286,7 +1280,7 @@ func AI(kind string, args ...string) string {
 	case "no-query":
 		return "Give the text to search for: devtools ai search <query>."
 	case "not-a-ref":
-		return oneLine(arg(0)) + " is not a conversation. Use a devtools id, claude:<id> or codex:<id>."
+		return oneLine(arg(0)) + " is not a conversation. Use the id devtools ai prints, or devtools:<id>."
 	case "machines-archive":
 		return "--archived lists the archive of this machine: it does not go with --machines."
 	case "archived":

@@ -30,7 +30,7 @@ func listWithin(t *testing.T, c *Claude) ClaudeList {
 	}
 	done := make(chan result, 1)
 	go func() {
-		l, err := c.List(context.Background())
+		l, err := listClaude(c, context.Background())
 		done <- result{l, err}
 	}()
 	select {
@@ -351,20 +351,13 @@ func TestCorruptBinaryAndTruncatedFilesAreSkippedNotFatal(t *testing.T) {
 		}
 	}
 
-	// The search and the read pass over them as well.
+	// The search passes over them as well.
 	res, err := c.Search(context.Background(), "GOOD", nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(res.Hits) != 2 || res.Skipped != 4 {
 		t.Errorf("search found %d hits and skipped %d", len(res.Hits), res.Skipped)
-	}
-	tr, err := ReadClaude(filepath.Join(dir, "binary.jsonl"), ReadBounds{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(tr.Turns) != 0 || tr.Skipped == 0 {
-		t.Errorf("read of the binary file: %d turns, %d skipped", len(tr.Turns), tr.Skipped)
 	}
 }
 
@@ -422,14 +415,6 @@ func TestAFifoADirectoryOrADanglingSymlinkNamedJsonlIsNeverOpened(t *testing.T) 
 			t.Errorf("opened %s", p)
 		}
 	}
-	for _, p := range []string{fifo, toFifo, directory, dangling} {
-		if _, err := ReadClaude(p, ReadBounds{}); err == nil {
-			t.Errorf("ReadClaude(%s) read it", p)
-		}
-	}
-	if _, err := ReadClaude(fifo, ReadBounds{}); !errors.Is(err, ErrNotRegular) {
-		t.Errorf("ReadClaude of a fifo: %v, want ErrNotRegular", err)
-	}
 }
 
 func TestAnUnreadableFileIsSkipped(t *testing.T) {
@@ -453,9 +438,6 @@ func TestAnUnreadableFileIsSkipped(t *testing.T) {
 	l := listWithin(t, NewClaude(home))
 	if got := ids(l); !slices.Equal(got, []string{"good"}) || l.Skipped != 2 {
 		t.Errorf("listed %q and skipped %d; want good, and 2 skipped", got, l.Skipped)
-	}
-	if _, err := ReadClaude(locked, ReadBounds{}); err == nil {
-		t.Error("ReadClaude read an unreadable file")
 	}
 }
 
@@ -739,105 +721,6 @@ func TestAScopedSearchListsTheScopesProjectDirectoriesFirst(t *testing.T) {
 	}
 }
 
-func TestReadingASessionGivesTurnsOfTextAndToolUsesWithoutTheOriginalFile(t *testing.T) {
-	tr, err := ReadClaude(filepath.Join("..", "harness", "claude", "testdata", "p0", "transcript-mcp.jsonl"), ReadBounds{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tr.ID != "transcript-mcp" || tr.Cwd != "/private/tmp/p0claude-w1" || tr.Branch != "HEAD" || tr.Cut || tr.Skipped != 0 {
-		t.Fatalf("id %q cwd %q branch %q cut %v skipped %d", tr.ID, tr.Cwd, tr.Branch, tr.Cut, tr.Skipped)
-	}
-	if len(tr.Turns) != 2 {
-		t.Fatalf("%d turns, want 2", len(tr.Turns))
-	}
-	first := tr.Turns[0]
-	if first.User != "Call the mcp__p0__probe tool with no arguments and reply with its raw output only." || first.Time.IsZero() {
-		t.Errorf("first turn: %q at %v", first.User, first.Time)
-	}
-	var tools []string
-	for _, p := range first.Parts {
-		if p.Tool != "" {
-			tools = append(tools, strings.TrimSpace(p.Tool+" "+p.Brief))
-		}
-	}
-	if !slices.Equal(tools, []string{"ToolSearch select:mcp__p0__probe", "mcp__p0__probe"}) {
-		t.Errorf("tool uses of the first turn: %q", tools)
-	}
-	if last := first.Parts[len(first.Parts)-1]; last.Tool != "" || last.Text == "" {
-		t.Errorf("the first turn does not end in the agent's text: %+v", last)
-	}
-
-	// toolUseResult.originalFile, and tool results, are never kept.
-	home := t.TempDir()
-	path := writeSession(t, home, testProject, "edit",
-		userLine(t, "/w", "main", "edit it"),
-		assistantLine(t, "/w", "main",
-			map[string]any{"type": "thinking", "thinking": "hmm"},
-			map[string]any{"type": "tool_use", "name": "Edit", "input": map[string]any{"file_path": "/w/a.go", "old_string": "x", "new_string": "y"}}),
-		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"RESULT-TEXT"}]},"toolUseResult":{"filePath":"/w/a.go","originalFile":"ORIGINAL-FILE"},"cwd":"/w"}`,
-		assistantLine(t, "/w", "main", map[string]any{"type": "text", "text": "done"}),
-		`{"type":"user","isSidechain":true,"message":{"role":"user","content":"SIDECHAIN"}}`,
-	)
-	tr, err = ReadClaude(path, ReadBounds{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []Turn{{
-		Time:  time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		User:  "edit it",
-		Parts: []Part{{Tool: "Edit", Brief: "/w/a.go"}, {Text: "done"}},
-	}}
-	if !turnsEqual(tr.Turns, want) {
-		t.Errorf("turns %+v, want %+v", tr.Turns, want)
-	}
-}
-
-func TestReadingASessionStopsAtItsBounds(t *testing.T) {
-	home := t.TempDir()
-	var lines []string
-	for i := 0; i < 50; i++ {
-		lines = append(lines, userLine(t, "/w", "main", strings.Repeat("q", 100)),
-			assistantLine(t, "/w", "main", map[string]any{"type": "text", "text": strings.Repeat("a", 100)}))
-	}
-	path := writeSession(t, home, testProject, "s", lines...)
-
-	// The text bound: 350 bytes of text keep two prompts, an answer and
-	// half of the next.
-	tr, err := ReadClaude(path, ReadBounds{Text: 350})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !tr.Cut || len(tr.Turns) != 2 || len(tr.Turns[1].Parts) != 1 || len(tr.Turns[1].Parts[0].Text) != 50 {
-		t.Errorf("text bound: cut %v, turns %+v", tr.Cut, tr.Turns)
-	}
-
-	// The byte bound: only the lines within it are read.
-	tr, err = ReadClaude(path, ReadBounds{Bytes: int64(len(lines[0]) + len(lines[1]) + 2 + 10)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !tr.Cut || len(tr.Turns) != 1 || len(tr.Turns[0].Parts) != 1 {
-		t.Errorf("byte bound: cut %v, turns %+v", tr.Cut, tr.Turns)
-	}
-
-	// A line longer than the read's line bound is skipped, not fatal.
-	big := writeSession(t, home, testProject, "big", userLine(t, "/w", "main", "before"), paddedLine(t, "attachment", readLineMax+10), userLine(t, "/w", "main", "after"))
-	tr, err = ReadClaude(big, ReadBounds{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tr.Skipped != 1 || len(tr.Turns) != 2 || tr.Turns[1].User != "after" {
-		t.Errorf("a long line: skipped %d, turns %+v", tr.Skipped, tr.Turns)
-	}
-}
-
-// turnsEqual compares turns field by field.
-func turnsEqual(a, b []Turn) bool {
-	return slices.EqualFunc(a, b, func(x, y Turn) bool {
-		return x.Time.Equal(y.Time) && x.User == y.User && slices.Equal(x.Parts, y.Parts)
-	})
-}
-
 // withinSeconds runs f, failing the test instead of hanging when it does
 // not return within 10s; release, when not nil, is called then to unblock
 // what f waits on.
@@ -879,7 +762,7 @@ func TestAProjectsPathThatIsAFifoFailsWithoutBlocking(t *testing.T) {
 	}
 	c := NewClaude(home)
 	var listErr, searchErr error
-	withinSeconds(t, "List over a fifo", unblockFifo(projects), func() { _, listErr = c.List(context.Background()) })
+	withinSeconds(t, "List over a fifo", unblockFifo(projects), func() { _, listErr = listClaude(c, context.Background()) })
 	withinSeconds(t, "Search over a fifo", unblockFifo(projects), func() { _, searchErr = c.Search(context.Background(), "x", nil, nil) })
 	if listErr == nil || searchErr == nil {
 		t.Errorf("a projects fifo: List %v, Search %v; want both to fail", listErr, searchErr)
@@ -907,7 +790,7 @@ func TestACancelledContextFailsListAndSearchEvenOfAnEmptyHome(t *testing.T) {
 		return h
 	}()} {
 		c := NewClaude(home)
-		if _, err := c.List(ctx); !errors.Is(err, context.Canceled) {
+		if _, err := listClaude(c, ctx); !errors.Is(err, context.Canceled) {
 			t.Errorf("List with a cancelled context: %v", err)
 		}
 		if _, err := c.Search(ctx, "x", nil, nil); !errors.Is(err, context.Canceled) {
@@ -926,9 +809,6 @@ func TestASessionTheLightParseCannotReadIsStillSearched(t *testing.T) {
 	c := NewClaude(home)
 	if l := listWithin(t, c); len(l.Sessions) != 0 || l.Skipped != 1 {
 		t.Fatalf("listed %q, skipped %d; the fixture is meant to defeat the light parse", ids(l), l.Skipped)
-	}
-	if tr, err := ReadClaude(path, ReadBounds{}); err != nil || len(tr.Turns) != 1 {
-		t.Fatalf("ReadClaude: %v, %d turns", err, len(tr.Turns))
 	}
 	res, err := c.Search(context.Background(), "kestrel", nil, nil)
 	if err != nil {
@@ -1071,7 +951,7 @@ func TestARecordThatOnlyBeginsWellIsCorrupt(t *testing.T) {
 
 func TestAnInterruptionIsNoTurnOfTheUser(t *testing.T) {
 	home := t.TempDir()
-	path := writeSession(t, home, testProject, "s",
+	writeSession(t, home, testProject, "s",
 		userLine(t, "/w", "main", "first"),
 		assistantLine(t, "/w", "main", map[string]any{"type": "text", "text": "working"}),
 		userLine(t, "/w", "main", "[Request interrupted by user]"),
@@ -1082,17 +962,6 @@ func TestAnInterruptionIsNoTurnOfTheUser(t *testing.T) {
 		}}}),
 		userLine(t, "/w", "main", "second"),
 	)
-	tr, err := ReadClaude(path, ReadBounds{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var users []string
-	for _, turn := range tr.Turns {
-		users = append(users, turn.User)
-	}
-	if !slices.Equal(users, []string{"first", "second"}) {
-		t.Errorf("the turns' prompts are %q, want first and second", users)
-	}
 	res, err := NewClaude(home).Search(context.Background(), "interrupted", nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1132,7 +1001,7 @@ func TestASearchWaitingForAnotherCallKeepsItsDeadline(t *testing.T) {
 	// The end of the caller's ctx while it waits is an error, for List too.
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	withinSeconds(t, "a list waiting for c", nil, func() { _, err = c.List(ctx) })
+	withinSeconds(t, "a list waiting for c", nil, func() { _, err = listClaude(c, ctx) })
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("a List whose ctx ended while it waited: %v", err)
 	}
@@ -1158,10 +1027,11 @@ func TestASearchPastTheFileBoundSaysItWasTruncated(t *testing.T) {
 		t.Errorf("a search over the bound: truncated %v, cut %v, %d hits; want truncated and 2 hits", res.Truncated, res.Cut, len(res.Hits))
 	}
 
-	// The index says so as a cut of the Claude source.
+	// The index, which searches the sessions of its conversations, says
+	// so as a cut of the Claude source.
 	w := newWorkspace(t)
-	w.claudeSession(w.plain, "needle one")
-	w.claudeSession(w.plain, "needle two")
+	w.onClaude(w.plain, "one", "needle one")
+	w.onClaude(w.plain, "two", "needle two")
 	ix := w.index()
 	ix.init()
 	ix.claude.maxFiles = 1
@@ -1185,4 +1055,15 @@ func TestEveryRuneThatLowersIntoASCIIIsKnownToThePrefilter(t *testing.T) {
 	if !slices.EqualFunc(want, lowersToASCII, bytes.Equal) {
 		t.Errorf("the runes that lower into ASCII are %q, the prefilter knows %q", want, lowersToASCII)
 	}
+}
+
+// listClaude lists every session of c as a search does before it reads
+// them, waiting for c's token until ctx ends.
+func listClaude(c *Claude, ctx context.Context) (ClaudeList, error) {
+	if err := c.lock(ctx); err != nil {
+		return ClaudeList{}, err
+	}
+	defer c.unlock()
+	out, _, err := c.list(ctx)
+	return out, err
 }

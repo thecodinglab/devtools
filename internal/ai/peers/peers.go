@@ -281,7 +281,12 @@ func ask(parent context.Context, d remote.Dialer, machine string, login bool, wa
 				}
 			}
 		}
-		if more.Next == "" || len(more.Items) == 0 || len(page.Items) >= limit {
+		// A page is continued while the machine sent anything, not only
+		// what FromWire kept: an older devtools there may fill a page with
+		// the sessions of Claude Code and Codex, which are dropped, and
+		// still have conversations after them. A next that does not move
+		// ends it; the bound of ctx ends a machine that never stops.
+		if more.Next == "" || more.Next == q.Cursor || len(res.Conversations) == 0 || len(page.Items) >= limit {
 			break
 		}
 		// The machine's own next goes back to it unchanged.

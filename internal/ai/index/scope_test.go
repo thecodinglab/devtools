@@ -6,18 +6,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
-	"devtools/internal/ai/aitest"
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/store"
 )
 
-// scopeFixture is a workspace with one conversation of each source in
+// scopeFixture is a workspace with one conversation on each harness in
 // each place: the worktree main, its subdirectory sub, the worktree feat,
-// the plain directory, and plainx beside it.
+// the plain directory, and plainx beside it (workspace.everywhere): the
+// first of each place ran on claude, the second on codex.
 type scopeFixture struct {
 	*workspace
 	main, sub, feat, plain, plainx []Ref
@@ -55,6 +54,11 @@ func TestTheWorktreeScopeMatchesOnlyConversationsInsideTheWorktree(t *testing.T)
 		f.expect(Query{Cwd: cwd}, f.main, f.sub)
 	}
 	f.expect(Query{Cwd: f.workspace.feat, Scope: Scope{Kind: ScopeWorktree}}, f.feat)
+	// A text that only their sessions hold finds the conversations of the
+	// worktree by them, and those of no other place.
+	f.expect(Query{Cwd: f.workspace.main, Text: "codex thread in main"}, []Ref{f.main[1], f.sub[1]})
+	f.expect(Query{Cwd: f.workspace.main, Text: "claude session in main"}, []Ref{f.main[0], f.sub[0]})
+	f.expect(Query{Cwd: f.workspace.feat, Text: "session in main"})
 
 	r, err := ResolveScope([]string{f.root}, filepath.Join(f.workspace.main, "sub"), ScopeDefault, "")
 	if err != nil || r.Kind != ScopeWorktree || !slices.Equal(r.Prefixes, []string{Canonical(f.workspace.main)}) {
@@ -86,6 +90,8 @@ func TestTheDirectoryScopeMatchesInsideTheGivenDirectoryAndIsTheDefaultOutsideAP
 	f.expect(Query{Cwd: f.workspace.main, Scope: Scope{Kind: ScopeDirectory, Dir: f.workspace.plain}}, f.plain)
 	f.expect(Query{Cwd: f.workspace.plain}, f.plain)
 	f.expect(Query{Cwd: f.workspace.plain + "x"}, f.plainx)
+	f.expect(Query{Cwd: f.workspace.plain, Text: "thread in plain"}, []Ref{f.plain[1]})
+	f.expect(Query{Cwd: f.workspace.plain, Text: "session in plain"}, []Ref{f.plain[0]})
 	// A relative directory is taken against the cwd; the directory of a
 	// worktree holds all of it.
 	f.expect(Query{Cwd: f.workspace.main, Scope: Scope{Kind: ScopeDirectory, Dir: "sub"}}, f.sub)
@@ -104,6 +110,8 @@ func TestTheAllScopeMatchesEverywhere(t *testing.T) {
 	}
 	// A text narrows every scope to what holds it.
 	f.expect(Query{Cwd: f.workspace.plain, Scope: Scope{Kind: ScopeAll}, Text: "IN FEAT"}, f.feat)
+	f.expect(Query{Cwd: f.workspace.main, Scope: Scope{Kind: ScopeAll}, Text: "THREAD IN PLAIN"}, []Ref{f.plain[1], f.plainx[1]})
+	f.expect(Query{Cwd: f.workspace.main, Scope: Scope{Kind: ScopeAll}, Text: "session in plain"}, []Ref{f.plain[0], f.plainx[0]})
 	if _, err := f.index().List(testCtx(t), Query{Cwd: f.workspace.plain, Scope: Scope{Kind: "everywhere"}}); err == nil {
 		t.Fatal("a scope of an unknown kind was taken")
 	}
@@ -146,6 +154,15 @@ func TestASymlinkedCwdMatchesItsCanonicalScope(t *testing.T) {
 			if got, want := refs(res.Items), refStrings(viaLink, direct); !slices.Equal(got, want) {
 				t.Fatalf("List(%+v) = %v, want %v", q, got, want)
 			}
+			// A text search finds them by the sessions and threads they
+			// ran under either spelling.
+			for i, text := range []string{"the claude session", "the codex thread"} {
+				q.Text = text
+				res := list(t, ix, q)
+				if got, want := refs(res.Items), refStrings([]Ref{viaLink[i], direct[i]}); !slices.Equal(got, want) || len(res.Notices) != 0 {
+					t.Fatalf("List(%+v) = %v, notices %+v; want %v", q, got, res.Notices, want)
+				}
+			}
 		}
 	}
 	// Each result names the worktree that holds it, whatever the
@@ -157,44 +174,50 @@ func TestASymlinkedCwdMatchesItsCanonicalScope(t *testing.T) {
 	}
 }
 
-func TestADeletedWorktreeIsQueriedByBothSpellings(t *testing.T) {
-	base := t.TempDir()
-	real := filepath.Join(base, "real")
+func TestTheScopeOfADeletedDirectoryHoldsBothItsSpellings(t *testing.T) {
+	w := newWorkspace(t)
+	real := filepath.Join(w.base, "real")
 	gone := filepath.Join(real, "proj", "gone")
 	if err := os.MkdirAll(gone, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	link := filepath.Join(base, "link")
+	link := filepath.Join(w.base, "link")
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Remove(gone); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile("testdata/codex-list-deleted.ndjson")
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := strings.NewReplacer("{{REAL}}", Canonical(real), "{{LINK}}", link).Replace(string(b))
-	tr, err := aitest.Parse("codex-list-deleted.ndjson", strings.NewReader(text))
-	if err != nil {
-		t.Fatal(err)
-	}
-	replay := aitest.NewReplay(t, tr)
-	home := filepath.Join(base, "home")
-	ix := &Index{Dir: store.At(filepath.Join(base, "state")), Home: home, Codex: CodexApp{Spawner: replay}, Machine: "testbox"}
+	asWritten := filepath.Join(link, "proj", "gone")
+	canon := filepath.Join(Canonical(real), "proj", "gone")
 
 	// The directory as the caller wrote it, through the link: the real
-	// spelling is found by resolving what still exists above it.
-	res := list(t, ix, Query{Cwd: base, Scope: Scope{Kind: ScopeDirectory, Dir: filepath.Join(link, "proj", "gone")}})
-	got := refs(res.Items)
-	want := []string{"codex:00000000-0000-4000-8000-000000000001", "codex:00000000-0000-4000-8000-000000000002"}
-	if !slices.Equal(got, want) || len(res.Notices) != 0 {
-		t.Fatalf("the deleted worktree lists %v with notices %+v, want %v", got, res.Notices, want)
+	// spelling is found by resolving what still exists above it, and the
+	// scope keeps both, so that Claude's project directories of both are
+	// searched first.
+	r, err := ResolveScope(nil, w.base, ScopeDirectory, asWritten)
+	if err != nil || !slices.Equal(r.Prefixes, []string{canon}) || !slices.Equal(r.Exact, []string{canon, asWritten}) {
+		t.Fatalf("the scope of the deleted directory = %+v, %v; want the prefix %s and both spellings", r, err, canon)
 	}
-	for _, r := range res.Items {
-		if r.Machine != "testbox" || r.Updated.IsZero() || r.Title == "" || !slices.Equal(r.Harnesses, []harness.Name{harness.Codex}) {
-			t.Fatalf("a thread of the deleted worktree: %+v", r)
+	near := r.claudeNear()
+	for _, d := range []string{canon, asWritten} {
+		if !near(ProjectName(d)) {
+			t.Errorf("the scope does not name the project directory of %s", d)
+		}
+	}
+
+	// Conversations started under either spelling are in it, and a text
+	// search finds them by their sessions there.
+	viaLink := w.onClaude(asWritten, "via the link", "the session of the deleted directory")
+	direct := w.onClaude(canon, "direct", "the session of the deleted directory")
+	ix := w.index()
+	for _, q := range []Query{
+		{Cwd: w.base, Scope: Scope{Kind: ScopeDirectory, Dir: asWritten}},
+		{Cwd: w.base, Scope: Scope{Kind: ScopeDirectory, Dir: asWritten}, Text: "deleted directory"},
+	} {
+		res := list(t, ix, q)
+		if got, want := refs(res.Items), refStrings([]Ref{{SourceDevtools, viaLink}, {SourceDevtools, direct}}); !slices.Equal(got, want) || len(res.Notices) != 0 {
+			t.Fatalf("List(%+v) = %v, notices %+v; want %v", q, got, res.Notices, want)
 		}
 	}
 }
@@ -241,7 +264,7 @@ func TestAStandaloneRepositoryOfTheRootIsAProjectWithOneWorktree(t *testing.T) {
 	}
 }
 
-func TestADeletedWorktreeUnderASymlinkedRootIsAskedOfCodexInTheRootsSpelling(t *testing.T) {
+func TestADeletedWorktreeUnderASymlinkedRootHoldsTheCodexThreadsOfTheRootsSpelling(t *testing.T) {
 	base := t.TempDir()
 	real := filepath.Join(base, "real")
 	gone := filepath.Join(real, "proj", "gone")
@@ -255,23 +278,39 @@ func TestADeletedWorktreeUnderASymlinkedRootIsAskedOfCodexInTheRootsSpelling(t *
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatal(err)
 	}
-	fc := &fakeCodex{texts: map[string]string{}, items: map[string][]harness.Item{}, readCut: map[string]bool{}}
+	fc := &fakeCodex{texts: map[string]string{}}
 	clock := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	// The thread was started in the worktree through the configured root,
-	// and is older than codexWide threads elsewhere.
+	// and is older than codexWide threads elsewhere that hold the text
+	// too: thread/search finds it only past them.
 	old := store.NewID()
 	fc.add(old, filepath.Join(link, "proj", "gone"), "in the deleted worktree", clock)
+	fc.texts[old] = "the lexer drops the last token"
 	for i := range codexWide + 5 {
-		fc.add(fmt.Sprintf("other-%d", i), filepath.Join(base, "elsewhere"), "other", clock.Add(time.Duration(i+1)*time.Minute))
+		id := fmt.Sprintf("other-%d", i)
+		fc.add(id, filepath.Join(base, "elsewhere"), "other", clock.Add(time.Duration(i+1)*time.Minute))
+		fc.texts[id] = "a lexer elsewhere"
 	}
 	if err := os.Remove(gone); err != nil {
 		t.Fatal(err)
 	}
-	ix := &Index{Dir: store.At(filepath.Join(base, "state")), Home: filepath.Join(base, "home"), Codex: fc, Roots: []string{link}, Machine: "testbox"}
+	// The conversation that ran it, recorded in the cwd it started in.
+	state := store.At(filepath.Join(base, "state"))
+	if err := state.Make(); err != nil {
+		t.Fatal(err)
+	}
+	id := store.NewID()
+	if err := state.WriteRecord(&store.Record{ID: id, Machine: "testbox", Cwd: filepath.Join(link, "proj", "gone"), Title: "in the deleted worktree",
+		Origin: store.OriginTUI, Created: clock, Updated: clock, Segments: []store.Segment{{Harness: harness.Codex, HarnessSession: old}}}); err != nil {
+		t.Fatal(err)
+	}
+	ix := &Index{Dir: state, Home: filepath.Join(base, "home"), Codex: fc, Roots: []string{link}, Machine: "testbox"}
 	for _, cwd := range []string{filepath.Join(Canonical(real), "proj", "gone"), filepath.Join(link, "proj", "gone")} {
-		res := list(t, ix, Query{Cwd: cwd, Scope: Scope{Kind: ScopeWorktree}})
-		if got := refs(res.Items); !slices.Equal(got, []string{"codex:" + old}) {
-			t.Fatalf("the worktree scope of the deleted worktree from %s = %v, want its thread", cwd, got)
+		for _, text := range []string{"", "lexer"} {
+			res := list(t, ix, Query{Cwd: cwd, Scope: Scope{Kind: ScopeWorktree}, Text: text})
+			if got := refs(res.Items); !slices.Equal(got, []string{"devtools:" + id}) || len(res.Notices) != 0 {
+				t.Fatalf("the worktree scope of the deleted worktree from %s, searched for %q = %v, notices %+v; want its conversation", cwd, text, got, res.Notices)
+			}
 		}
 	}
 }

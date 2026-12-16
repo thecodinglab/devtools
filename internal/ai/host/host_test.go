@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"devtools/internal/agent/resume"
-	"devtools/internal/ai/aitest"
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/proc"
@@ -412,217 +411,62 @@ func TestTheRunFileTheHostWritesIsWhatTheServersResumerReads(t *testing.T) {
 	}
 }
 
-// adoptHost starts a host of a new conversation that adopts session of
-// the harness name, played by the fake from the transcript at path, in
-// the session's cwd (the transcript's, the test's own directory) with
-// Options.Cwd left empty: the conversation's cwd must come from the
-// session.
-func adoptHost(t *testing.T, name harness.Name, path, session string) (*Host, Options, string, *aitest.Transcript) {
-	t.Helper()
-	o, tr, _ := fakeHarness(t, name, path, "")
-	cwd := o.Cwd
-	o.Harness, o.Cwd = "", ""
-	o.Adopt = &Adopt{Harness: name, Session: session, Cwd: cwd, Title: "Fix the\x1b[2J lexer\nfor tabs"}
-	return start(t, o), o, cwd, tr
-}
-
-// checkAdopted checks the record of a conversation that adopted session
-// of name in cwd: a new id of its own, one segment, adopted, holding the
-// session, the conversation's cwd the session's, and the title the
-// session's without its control characters.
-func checkAdopted(t *testing.T, o Options, h *Host, name harness.Name, session, cwd string) {
-	t.Helper()
-	rec, err := o.Dir.ReadRecord(h.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if h.ID() == session || !store.Valid(h.ID()) {
-		t.Fatalf("the adopting conversation has the id %q", h.ID())
-	}
-	if len(rec.Segments) != 1 || rec.Segments[0].Harness != name || rec.Segments[0].HarnessSession != session || !rec.Segments[0].Adopted {
-		t.Fatalf("the record holds the segments %+v, want one adopted segment of %s session %s", rec.Segments, name, session)
-	}
-	if rec.Cwd != cwd || rec.Title != "Fix the [2J lexer for tabs" {
-		t.Fatalf("the record has cwd %q and title %q, want %q and the session's title", rec.Cwd, rec.Title, cwd)
-	}
-	if s := h.Conversation().Snapshot(); s.Harness != name || s.Session.ID != session || s.Session.Cwd != cwd {
-		t.Fatalf("the conversation runs on %s session %q in %q", s.Harness, s.Session.ID, s.Session.Cwd)
-	}
-}
-
-func TestAdoptingAClaudeSessionStartsANewConversationThatResumesIt(t *testing.T) {
-	// The session the fake reports is the one it resumes, as claude
-	// --resume keeps the session's id.
+func TestAConversationAnEarlierVersionAdoptedResumesItsSession(t *testing.T) {
+	// Earlier versions of devtools ai resume took over a claude session
+	// picked there: the record's first segment is marked adopted and has
+	// no turn of devtools. A resume of it resumes the session, which has
+	// turns of its own, rather than start one afresh.
 	const session = "00000000-0000-4000-8000-000000000004"
-	path := filepath.Join("testdata", "switch", "claude-1.ndjson")
-	h, o, cwd, tr := adoptHost(t, harness.Claude, path, session)
-	rf, err := store.ReadRunFile(o.Dir.RunPath(os.Getpid()))
-	if err != nil {
+	f := newFakes()
+	o := options(t, f)
+	if err := o.Dir.Make(); err != nil {
 		t.Fatal(err)
 	}
-	if i := slices.Index(rf.HarnessArgv, "--resume"); i < 0 || i+1 >= len(rf.HarnessArgv) || rf.HarnessArgv[i+1] != session {
-		t.Fatalf("claude started with %q, want --resume %s", rf.HarnessArgv, session)
+	id := store.NewID()
+	rec := &store.Record{
+		ID: id, Machine: "test", Cwd: o.Cwd, Origin: store.OriginTUI,
+		Segments: []store.Segment{{Harness: harness.Claude, HarnessSession: session, Adopted: true}},
 	}
-	if slices.Contains(rf.HarnessArgv, "--append-system-prompt-file") {
-		t.Fatalf("the adopted session got instructions: %q", rf.HarnessArgv)
-	}
-	checkAdopted(t, o, h, harness.Claude, session, cwd)
-
-	// A turn runs on the adopted session.
-	c := h.Conversation()
-	sub := c.Subscribe()
-	defer sub.Close()
-	if _, err := c.Send(context.Background(), harness.Input{Text: firstMessage(t, tr)}); err != nil {
+	if err := o.Dir.WriteRecord(rec); err != nil {
 		t.Fatal(err)
 	}
-	if end := next(t, sub, "the turn's end", turnEnded); end.Harness.Turn.Status != harness.TurnOK {
-		t.Fatalf("the turn ended %s (%s)", end.Harness.Turn.Status, end.Harness.Turn.Err)
-	}
-	stop(t, h)
-
-	// A resume before any turn of devtools still resumes the session:
-	// the adopted segment had turns of its own.
-	rec, err := o.Dir.ReadRecord(h.ID())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rec.Turns != 1 {
-		t.Fatalf("the record counts %d turns after one", rec.Turns)
-	}
-	rec.Turns = 0
 	if !hasTurns(rec, 0, nil) {
 		t.Fatal("an adopted segment without a turn of devtools counts as one never run")
 	}
-}
-
-func TestAdoptingACodexThreadStartsANewConversationThatResumesIt(t *testing.T) {
-	// thread/resume is the only start the transcript takes: a thread/start
-	// would fail the fake, which the test's end reports.
-	const thread = "019a7c2e-4b1d-7f00-9e3a-2c5d8b6f1a90"
-	h, o, cwd, _ := adoptHost(t, harness.Codex, filepath.Join("testdata", "adopt", "codex.ndjson"), thread)
-	checkAdopted(t, o, h, harness.Codex, thread, cwd)
-	stop(t, h)
-	if err := h.Exit(); err != nil {
-		t.Fatalf("the adopted codex ended with %v", err)
+	o.ID, o.Resume = id, true
+	h := start(t, o)
+	opts := f.claude.Options()
+	if len(opts) != 1 || opts[0].Resume != session {
+		t.Fatalf("claude started with %+v, want a resume of %s", opts, session)
 	}
-}
-
-func TestAnAdoptOfABadSessionOrWithAResumeIsRefused(t *testing.T) {
-	o := options(t, newFakes())
-	for _, a := range []*Adopt{
-		{Harness: harness.Claude, Session: "--dangerously-skip-permissions"},
-		{Harness: harness.Claude, Session: "../x"},
-		{Harness: harness.Claude, Session: ""},
-		{Harness: harness.Codex, Session: "a b"},
-		{Harness: "gemini", Session: "abc"},
-	} {
-		o.Adopt = a
-		if h, err := Start(context.Background(), o); err == nil {
-			stop(t, h)
-			t.Errorf("an adopt of %+v started", a)
-		}
-	}
-	o.Adopt = &Adopt{Harness: harness.Claude, Session: "abc"}
-	o.ID, o.Resume = store.NewID(), true
-	if h, err := Start(context.Background(), o); err == nil {
-		stop(t, h)
-		t.Error("a resume that adopts started")
-	}
-}
-
-// recordsNaming returns the ids of the records that have a segment of
-// session of harness name.
-func recordsNaming(t *testing.T, d store.Dir, name harness.Name, session string) []string {
-	t.Helper()
-	list, err := d.Records()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var ids []string
-	for _, r := range list.Records {
-		for _, s := range r.Segments {
-			if s.Harness == name && s.HarnessSession == session {
-				ids = append(ids, r.ID)
-				break
-			}
-		}
-	}
-	return ids
-}
-
-func TestASessionAdoptedTwiceIsOneConversation(t *testing.T) {
-	const session = "00000000-0000-4000-8000-000000000005"
-	o := options(t, newFakes())
-	o.Adopt = &Adopt{Harness: harness.Claude, Session: session, Title: "Port the lexer"}
-	a := start(t, o)
-
-	// A second adoption while the first runs is the first conversation,
-	// busy: no second record names the session, no second claude resumes
-	// it.
-	begin := time.Now()
-	_, err := Start(context.Background(), o)
-	var busy *BusyError
-	if !errors.Is(err, ErrBusy) || !errors.As(err, &busy) || busy.ID != a.ID() {
-		t.Fatalf("a second adoption of %s while %s runs it = %v, want busy naming %s", session, a.ID(), err, a.ID())
-	}
-	if el := time.Since(begin); el < store.ResumeWait {
-		t.Fatalf("the second adoption gave up after %v, before the %v a resume waits", el, store.ResumeWait)
-	}
-	if ids := recordsNaming(t, o.Dir, harness.Claude, session); len(ids) != 1 || ids[0] != a.ID() {
-		t.Fatalf("the records naming %s are %q, want only %s", session, ids, a.ID())
-	}
-
-	// While an adoption of the session starts, another is refused at
-	// once, before it looks for the conversation that holds it.
-	stop(t, a)
-	held, err := o.Dir.LockAdoption(harness.Claude, session)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Start(context.Background(), o); !errors.Is(err, ErrBusy) || !errors.As(err, &busy) || busy.ID != "" {
-		t.Fatalf("an adoption while another starts = %v, want busy naming no conversation", err)
-	}
-	held.Release()
-
-	// Adopted again once the first has stopped, the session is the
-	// first conversation resumed, on the same session.
-	b := start(t, o)
-	if b.ID() != a.ID() {
-		t.Fatalf("the session adopted again is conversation %s, want %s resumed", b.ID(), a.ID())
-	}
-	if s := b.Conversation().Snapshot(); s.Session.ID != session {
+	if s := h.Conversation().Snapshot(); s.Session.ID != session {
 		t.Fatalf("the resumed conversation runs on session %q", s.Session.ID)
 	}
-	if ids := recordsNaming(t, o.Dir, harness.Claude, session); len(ids) != 1 {
-		t.Fatalf("the records naming %s are %q", session, ids)
-	}
 }
 
-func TestAFailedAdoptionLeavesNoRecordClaimingTheSession(t *testing.T) {
-	const session = "00000000-0000-4000-8000-000000000006"
+func TestAFailedStartLeavesNoRecord(t *testing.T) {
 	f := newFakes()
 	f.claude.StartErr = errors.New("claude: executable file not found in $PATH")
 	o := options(t, f)
-	o.Adopt = &Adopt{Harness: harness.Claude, Session: session}
 	if h, err := Start(context.Background(), o); err == nil {
 		stop(t, h)
-		t.Fatal("the adoption started without its harness")
+		t.Fatal("the conversation started without its harness")
 	}
-	if ids := recordsNaming(t, o.Dir, harness.Claude, session); len(ids) != 0 {
-		t.Fatalf("after the failed adoption the records %q name %s", ids, session)
+	if list, err := o.Dir.Records(); err != nil || len(list.Records) != 0 {
+		t.Fatalf("after the failed start the records are %+v, %v", list, err)
 	}
 	if left, _ := filepath.Glob(filepath.Join(o.Dir.Conversations(), "*.items.ndjson")); len(left) != 0 {
-		t.Fatalf("the failed adoption left the item logs %q", left)
+		t.Fatalf("the failed start left the item logs %q", left)
 	}
 	if left, _ := os.ReadDir(o.Dir.Run()); len(left) != 0 {
-		t.Fatalf("the failed adoption left %d files in the run directory", len(left))
+		t.Fatalf("the failed start left %d files in the run directory", len(left))
 	}
 
-	// Once the harness starts, the session is adopted after all.
+	// Once the harness starts, the conversation has its record.
 	f.claude.StartErr = nil
 	h := start(t, o)
-	if ids := recordsNaming(t, o.Dir, harness.Claude, session); len(ids) != 1 || ids[0] != h.ID() {
-		t.Fatalf("after the adoption the records naming %s are %q", session, ids)
+	if _, err := o.Dir.ReadRecord(h.ID()); err != nil {
+		t.Fatalf("the started conversation has no record: %v", err)
 	}
 
 	// A resume that fails keeps its record: the conversation exists.

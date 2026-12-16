@@ -13,17 +13,15 @@ import (
 	"devtools/internal/proto"
 )
 
-// conversations_search (section 7): one page of the conversations of this
-// machine, those of devtools ai and the sessions Claude Code and Codex keep
-// themselves, newest first, in a scope, optionally holding a text, as
-// `devtools ai search --json` lists them.
+// conversations_search (section 7): one page of the conversations of
+// devtools ai on this machine, newest first, in a scope, optionally
+// holding a text, as `devtools ai search --json` lists them.
 //
 // With machines, the other machines of the config's machine lines are
 // asked too (Tools.Peers, section 2 "Machines": opt-in per query), with
 // the all scope, as `devtools ai search --machines` asks them: each
-// answers with its devtools ai conversations and its Claude Code sessions
-// of every directory, not its Codex threads, and the pages are merged with
-// this machine's, newest first. A machine that could not be asked is in
+// answers with its devtools ai conversations of every directory, and the
+// pages are merged with this machine's, newest first. A machine that could not be asked is in
 // the output's machines with its reason, and the others are still listed.
 // The tool never logs in: Peers dials over the shared ssh connections
 // that are open already, so that no prompt of ssh can stop the
@@ -38,7 +36,7 @@ import (
 // refusal's text, a notice's detail), which is only inside the fence.
 //
 // A page holds at most limit results. index.Merge keeps the copies of one
-// position (the same session at the same time in a home two machines
+// position (the same conversation at the same time in a home two machines
 // share) on one page, which makes a page they open longer than the limit;
 // the tool folds such copies into one result, of this machine when one
 // copy is, naming the other machines in also_on. So every position is
@@ -47,15 +45,14 @@ import (
 
 var searchSpec = Spec{
 	Name: NameSearch,
-	Description: "Search and list earlier AI coding conversations on this machine: Claude Code sessions, " +
-		"Codex threads and devtools ai conversations, newest first, each once. Use it to find past chats, " +
-		"sessions, transcripts or threads about a topic, a bug, a file or a branch, to see what was done or " +
+	Description: "Search and list earlier devtools ai conversations on this machine, newest first. Use it to " +
+		"find past chats or transcripts about a topic, a bug, a file or a branch, to see what was done or " +
 		"decided before, or to find the conversation another agent had in this worktree. With a query it " +
 		"searches the titles and messages, ignoring case. The scope is the caller's worktree by default " +
 		"(its directory outside a project); project takes every worktree of the project, directory one " +
 		"directory (dir), all the whole machine. With machines true (scope all only) the other machines of " +
-		"the devtools config are searched too, each in every directory: their devtools ai conversations and " +
-		"Claude Code sessions, not their Codex threads; every result names its machine, and machines says " +
+		"the devtools config are searched too, each in every directory: their devtools ai conversations; " +
+		"every result names its machine, and machines says " +
 		"which were searched and why any was not; a conversation that several machines list at the same time " +
 		"(a home they share) is one result, the other machines in also_on. Each result with local true is of " +
 		"this machine, and its ref is one conversation_read takes; a result with local false is of another " +

@@ -1341,8 +1341,8 @@ func TestAForkRequiresContinueFromAndTheSourcesHarness(t *testing.T) {
 		t.Fatalf("a fork of a conversation without a session = %v", err)
 	}
 
-	// A fork of a claude session runs where the session ran, as claude
-	// finds it only there.
+	// A fork of a conversation whose claude session is recorded elsewhere
+	// runs where the session ran, as claude finds it only there.
 	home := filepath.Join(filepath.Dir(w.dir.Root()), "home")
 	ran := t.TempDir()
 	session := "00000000-0000-4000-8000-000000000002"
@@ -1354,11 +1354,12 @@ func TestAForkRequiresContinueFromAndTheSourcesHarness(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(project, session+".jsonl"), []byte(line+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := w.run(tools.NameSpawn, spawnArgs(t, map[string]any{"harness": "claude", "prompt": "p", "continue_from": map[string]any{"source": "claude", "id": session}, "fork": true})); err == nil {
+	moved := w.source([]store.Segment{{Harness: harness.Claude, HarnessSession: session}}, sourceTurn(0, "q", "a")...)
+	if _, _, err := w.run(tools.NameSpawn, spawnArgs(t, map[string]any{"harness": "claude", "prompt": "p", "continue_from": map[string]any{"source": "devtools", "id": moved}, "fork": true})); err == nil {
 		t.Fatal("the capturing launcher let the spawn succeed")
 	}
 	s, _ = l.last(t)
-	if s.Fork == nil || s.Fork.Session != session || s.Fork.Harness != harness.Claude || s.Cwd != ran {
+	if s.Fork == nil || s.Fork.Source.ID != moved || s.Fork.Session != session || s.Fork.Harness != harness.Claude || s.Cwd != ran {
 		t.Fatalf("the claude fork's spec has the fork %+v in %s, want the session in %s", s.Fork, s.Cwd, ran)
 	}
 }
@@ -1368,9 +1369,10 @@ func TestAClaudeForkIntoAnotherWorktreeIsRefused(t *testing.T) {
 	ws := w.workspace()
 	l := w.capture()
 	before := ws.branches(t)
+	forkable := w.source([]store.Segment{{Harness: harness.Claude, HarnessSession: "00000000-0000-4000-8000-000000000003"}}, sourceTurn(0, "q", "a")...)
 	_, _, err := w.run(tools.NameSpawn, spawnArgs(t, map[string]any{
 		"harness": "claude", "prompt": "p", "fork": true,
-		"continue_from": map[string]any{"source": "claude", "id": "00000000-0000-4000-8000-000000000003"},
+		"continue_from": map[string]any{"source": "devtools", "id": forkable},
 		"worktree":      map[string]any{"project": "proj", "branch": "forked", "from": "main"},
 	}))
 	if !errors.Is(err, tools.ErrBadArguments) || !strings.Contains(err.Error(), "worktree") {

@@ -28,10 +28,10 @@ func aiArchiveCommand(a *app) *cobra.Command {
 		Use:   "archive <ref>...",
 		Short: "Archive conversations, out of the way of the history",
 		Long: "Archive the conversations: <ref> is the id devtools ai prints, or the ref devtools\n" +
-			"ai list shows, claude:<id> or codex:<id>. An archived conversation is left out of\n" +
+			"ai list shows. An archived conversation is left out of\n" +
 			"devtools ai list and search and of the picker of devtools ai resume, and kept from\n" +
 			"the cleanup of the config's ai-cleanup line; devtools ai list --archived lists them.\n" +
-			"It is read and resumed by its ref as before.",
+			"It is read by its ref and resumed by its id as before.",
 		Args: aiRefArgs("usage: devtools ai archive <ref>..."),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return a.aiArchive(args, true)
@@ -64,7 +64,7 @@ func (a *app) aiArchive(args []string, archived bool) error {
 		if err != nil {
 			return words(ui.AI("not-a-ref", arg))
 		}
-		if archived && ref.Source == index.SourceDevtools {
+		if archived {
 			if _, err := d.ReadRecord(ref.ID); errors.Is(err, os.ErrNotExist) {
 				return words(ui.AI("no-record", ref.ID))
 			}
@@ -93,9 +93,8 @@ func aiCleanupCommand(a *app) *cobra.Command {
 		Short: "Remove the conversations of devtools ai that have not changed for a while",
 		Long: "Remove the conversations of devtools ai that have not changed for the days of the\n" +
 			"config's ai-cleanup line, or of --days: their records, messages and logs. A running\n" +
-			"or archived conversation is kept, and so are the sessions Claude Code and Codex keep\n" +
-			"themselves. With an ai-cleanup line this runs on its own once a day, when devtools ai\n" +
-			"starts.",
+			"or archived conversation is kept. With an ai-cleanup line this runs on its own once a\n" +
+			"day, when devtools ai starts.",
 		Args: usageNoArgs("usage: devtools ai cleanup [--days N] [--dry-run]"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !cmd.Flags().Changed("days") {
