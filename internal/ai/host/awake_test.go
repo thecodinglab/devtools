@@ -189,20 +189,40 @@ func TestKeepAwakeIsHeldWhileWorkingOutsideAPaneAndReleasedWhenIdle(t *testing.T
 	}
 }
 
-func TestKeepAwakeIsNeverTakenInsideAPane(t *testing.T) {
+// Inside a pane the server holds the machine awake while the view
+// reports the status working; a background agent past its turn leaves the
+// status idle, so the server lets the machine sleep, and the host holds
+// its own lock for it.
+func TestKeepAwakeInsideAPaneIsHeldOnlyForWorkTheStatusDoesNotShow(t *testing.T) {
 	t.Setenv(EnvInhibit, "1")
-	f := newFakes()
-	o := options(t, f)
+	o, a := agentOptions(t)
 	o.InPane = true
 	in := &fakeInhibit{}
 	o.Inhibit = in.take
-	start(t, o)
-	end := working(f.claude.Started()[0])
+	h := start(t, o)
+	fake := a.claude.Started()[0]
+	c := h.Conversation()
+
+	// A working turn is the server's to hold.
+	end := working(fake)
+	waitFor(t, "working", func() bool { return c.Snapshot().Status == conv.Working })
 	time.Sleep(200 * time.Millisecond)
-	end()
 	if _, events := in.state(); len(events) != 0 {
-		t.Fatalf("a host inside a pane held the machine awake: %q", events)
+		t.Fatalf("a working host inside a pane held the machine awake itself: %q", events)
 	}
+
+	// A background agent that outlives the turn is the host's.
+	bg := taskItem
+	bg.State = harness.ItemRunning
+	bg.Run.Background = true
+	push(t, h, fake, bg)
+	end()
+	waitFor(t, "idle", func() bool { return c.Snapshot().Status == conv.Idle })
+	waitFor(t, "the hold of the background agent", func() bool { held, _ := in.state(); return held == 1 })
+	done := bg
+	done.State = harness.ItemDone
+	push(t, h, fake, done)
+	waitFor(t, "the release once the agent is done", func() bool { held, _ := in.state(); return held == 0 })
 }
 
 func TestDevtoolsInhibitSleepZeroTakesNoLock(t *testing.T) {

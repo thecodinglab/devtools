@@ -84,7 +84,9 @@
 // Options.IdleExit in which no turn ran, no request waited and nothing was
 // attached (idle.go). Outside a pane the host also holds its own keep-awake
 // lock while its conversation is working (awake.go); inside one the
-// server's lock covers it. Outside a pane the host also registers its
+// server's lock covers the working status, and the host's own covers
+// what the status does not show: background agents past their turn and a
+// switch's hidden summary. Outside a pane the host also registers its
 // conversation with the devtools server of the machine, when one runs, so
 // that the hub lists it (register.go); inside one the pane's tracker
 // reports it.
@@ -168,9 +170,11 @@ type Options struct {
 
 	// InPane is set when the host runs inside a devtools pane
 	// (DEVTOOLS_PANE is set; InPane reads it). Inside a pane a hangup
-	// stops the host and it never holds a keep-awake lock of its own;
-	// outside one a hangup makes it go headless, and it holds the lock
-	// while its conversation is working.
+	// stops the host, and it holds a keep-awake lock of its own only for
+	// the work its status does not show (keepAwake): the server's lock
+	// follows the working status the view reports; outside one a hangup
+	// makes it go headless, and it holds the lock while its conversation
+	// is working.
 	InPane bool
 	// Headless starts the host headless, with no view (devtools ai host):
 	// it moves its standard input, output and error as a hangup outside a
@@ -200,8 +204,8 @@ type Options struct {
 	// unless DEVTOOLS_AI_REGISTER is 0; tests leave it empty, so that no
 	// host of theirs reaches a real server.
 	Register string
-	// Inhibit takes a hold on the machine's sleep, held outside a pane
-	// while the conversation is working; nil is platform.InhibitSleep.
+	// Inhibit takes a hold on the machine's sleep, held while the
+	// conversation works (keepAwake); nil is platform.InhibitSleep.
 	// DEVTOOLS_INHIBIT_SLEEP=0 in the host's environment turns the hold
 	// off, injected or not.
 	Inhibit func(who, why string) (SleepHold, error)
@@ -410,7 +414,7 @@ type Host struct {
 	logMu        sync.Mutex              // held by detach and closeLog: no descriptor moves after the end
 	logShut      bool                    // under logMu: closeLog ran, and a detach from then on does nothing
 	idleExit     time.Duration           // Options.IdleExit or DefaultIdleExit
-	awake        *awake                  // the keep-awake lock outside a pane; nil inside one or when turned off
+	awake        *awake                  // the keep-awake lock; nil when turned off
 	reg          *register               // the registration with the server outside a pane; nil inside one or without Options.Register
 	since        time.Time               // owned by the owner goroutine: when the status last changed, for the registration
 	headless     bool                    // owned by the owner goroutine: the host is headless
@@ -682,7 +686,7 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	w.end() // a signal from here on waits in sigs for watchSignals
 
 	h.install(l, last)
-	if !o.InPane && os.Getenv(EnvInhibit) != "0" {
+	if os.Getenv(EnvInhibit) != "0" {
 		h.awake = newAwake(o.Inhibit, h.logf)
 	}
 	if !o.InPane && o.Register != "" {
@@ -1452,10 +1456,13 @@ func cutBytes(s string, n int) string {
 // conversation: a working status, or work that runs while the status
 // shows none: a hidden turn (a switch's summary, which may take
 // SummaryWait) or a background agent past its turn (bgAgents, agents.go).
-// It runs on the owner goroutine, after any of them changes, and never
-// blocks.
+// Inside a pane the server holds the machine awake while the view
+// reports the status working, and sees the conversation idle while only
+// the rest runs: the host holds the lock for that rest alone. It runs on
+// the owner goroutine, after any of them changes, and never blocks.
 func (h *Host) keepAwake() {
-	h.awake.set(h.st.Status == conv.Working || h.hidden || len(h.bgAgents) > 0)
+	unseen := h.hidden || len(h.bgAgents) > 0
+	h.awake.set(unseen || !h.o.InPane && h.st.Status == conv.Working)
 }
 
 // writeRecord writes the record, stamped now.

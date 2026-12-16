@@ -26,7 +26,8 @@ import (
 // reopens the turn's outcome in the ledger, nor makes the status working,
 // so the pane, the hub and a parent see the conversation idle once its
 // turns are. A headless host does not end for being idle while one runs,
-// and the keep-awake lock is held for it (bgAgents): its harness would
+// and the host's keep-awake lock is held for it (bgAgents), inside a
+// pane too, whose server sees the status idle: its harness would
 // end with the host, and the agent with it. When the harness session that
 // runs them ends, at a switch or the host's end, every item of it still
 // running is closed as interrupted (closeRunning): no event of it will

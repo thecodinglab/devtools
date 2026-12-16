@@ -8,13 +8,14 @@ import (
 	"devtools/internal/platform"
 )
 
-// The keep-awake lock of a host outside a devtools pane (section 2 of
-// docs/ai-plan.md, "What works where"). Inside a pane the server holds the
-// machine's sleep while the pane's agent works, and the view reports the
-// conversation's status to it; outside one nothing would, so the host
-// holds a lock of its own while its conversation is working, and releases
-// it when the conversation is idle, blocked on a request or ended, as the
-// server does for its agents. The lock is platform.InhibitSleep: a helper
+// The keep-awake lock of a host (section 2 of docs/ai-plan.md, "What
+// works where"). Inside a pane the server holds the machine's sleep while
+// the pane's agent works, and the view reports the conversation's status
+// to it; outside one nothing would, so the host holds a lock of its own
+// while its conversation is working, and releases it when the
+// conversation is idle, blocked on a request or ended, as the server does
+// for its agents. The work the status does not show (below) the server
+// never sees, so for that the host holds its lock inside a pane too. The lock is platform.InhibitSleep: a helper
 // (caffeinate -i, systemd-inhibit) that holds it while its standard input,
 // a pipe from the host, stays open. It survives the terminal's hangup, so
 // a headless host keeps it, and it ends within milliseconds of the host's
@@ -23,8 +24,9 @@ import (
 // The lock is taken and released on a goroutine of its own, since both
 // start or wait for a program and the owner goroutine, which reports the
 // status, must never block. The lock is wanted while the status is
-// working, and while a hidden turn runs that the status does not show (a
-// switch's summary, keepAwake in host.go).
+// working (outside a pane only), and while work runs that the status does
+// not show: a hidden turn (a switch's summary) or a background agent past
+// its turn (keepAwake in host.go).
 //
 // A helper can start and still not hold the lock: systemd-inhibit exits at
 // once when logind is not there or refuses it, and the helper can be
