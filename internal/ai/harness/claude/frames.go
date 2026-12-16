@@ -489,6 +489,13 @@ type controlRequest struct {
 	RequiresUserInteraction bool            `json:"requires_user_interaction"`
 	Description             string          `json:"description"`
 
+	// The fields of an approval beyond the tool's call: why claude asks,
+	// in its words (decision_reason: under bypass, the check that would
+	// not let the call through), and the agent that asks when a subagent
+	// does (agent_id, the id an Agent call's result names).
+	DecisionReason string `json:"decision_reason"`
+	AgentID        string `json:"agent_id"`
+
 	// The fields of an MCP elicitation. No elicitation arrived in P0, so
 	// these follow the MCP elicitation request and are provisional.
 	// Message is raw because other subtypes (mcp_message) carry an

@@ -164,6 +164,18 @@ type Request struct {
 	Title string      `json:"title,omitempty"`
 	Text  string      `json:"text,omitempty"` // what an approval or an elicitation asks
 
+	// Reason is why the harness asks for an approval, in its own words,
+	// when it says: under bypass it tells which check would not let the
+	// call through ("This command changes directory before running a
+	// version-control command ..."). Untrusted, for display only.
+	Reason string `json:"reason,omitempty"`
+
+	// Subagent is true when one of the session's agents asks, not its
+	// own turn; Agent is then the id of the subagent item (the Agent or
+	// Workflow call) whose agent asks, when the driver can tell which.
+	Subagent bool   `json:"subagent,omitempty"`
+	Agent    string `json:"agent,omitempty"`
+
 	Questions []Question `json:"questions,omitempty"` // KindQuestion
 
 	// Decisions are the answers an approval or an elicitation accepts,

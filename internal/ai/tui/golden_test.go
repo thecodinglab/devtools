@@ -138,6 +138,21 @@ func TestTheScreenOfAnApprovalDialog(t *testing.T) {
 	})
 }
 
+func TestTheScreenOfAnApprovalOfASubagentSaysWhyAndWhatRuns(t *testing.T) {
+	screens(t, "approval-agent", harness.Claude, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
+		userSaid(c, "u1", "Vendor GPUI.")
+		item(c, harness.Item{ID: "w1", Type: harness.ItemSubagent, Tool: "Workflow", State: harness.ItemRunning, Text: "Vendor and patch GPUI",
+			Run: harness.AgentRun{Kind: harness.AgentWorkflow, ID: "wf_1", Background: true}})
+		c.Push(conv.Event{Kind: conv.KindStatus, Status: conv.Blocked})
+		c.PushHarness(harness.Event{Request: &harness.Request{ID: "a1", Kind: harness.RequestApproval,
+			Title: "Bash: Clearer failure message for verify/check", Subagent: true, Agent: "w1",
+			Reason:    "This command changes directory before running a version-control command, which can pick up untrusted hooks or repository configuration from the target directory. Approve only if you trust it.",
+			Text:      "cd ~/dev/graphite-wt/gpui && perl -0pi -e 's/apply/verify_rev=$rev apply/' scripts/update-gpui\nbash scripts/update-gpui check",
+			Decisions: []string{"allow", "deny"}}})
+		feed(m)
+	})
+}
+
 func TestTheScreenOfTheStatusBarOfClaudeCodeShowsTheCost(t *testing.T) {
 	screens(t, "status-claude", harness.Claude, func(t *testing.T, c *aitest.Conversation, m *Model, clk *clock) {
 		userSaid(c, "u1", "Hello.")

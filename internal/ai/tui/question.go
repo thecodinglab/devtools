@@ -38,6 +38,7 @@ import (
 type card struct {
 	req     harness.Request
 	harness harness.Name        // the harness that asks
+	agent   string              // the title of the agent that asks for an approval, when the conversation holds its item
 	qi      int                 // the question asked now
 	answers map[string][]string // the answers of the questions before
 	sel     int                 // the highlighted button: an option, then the field, then the answer button
@@ -491,14 +492,26 @@ func (c *card) field(lw, dw int, st *styles) (*widget.Element, int) {
 // and the decisions leave.
 func (c *card) decisionBody(room int, st *styles) (*widget.Element, string) {
 	r := c.req
-	title := ui.AI("approval", string(c.harness))
-	if r.Kind == harness.RequestElicitation {
+	var title string
+	switch {
+	case r.Kind == harness.RequestElicitation:
 		title = ui.AI("elicitation", r.Title)
+	case c.agent != "":
+		title = ui.AI("approval-agent", string(c.harness), c.agent)
+	case r.Subagent:
+		title = ui.AI("approval-subagent", string(c.harness))
+	default:
+		title = ui.AI("approval", string(c.harness))
 	}
 	col := widget.Col()
 	fixed := 1 // the decisions
 	if r.Kind != harness.RequestElicitation && r.Title != "" {
 		col.Children = append(col.Children, line(widget.Label(r.Title, st.strong)))
+		fixed++
+	}
+	if t := strings.TrimSpace(r.Reason); t != "" && r.Kind == harness.RequestApproval {
+		// why the harness asks, wrapped: it is a sentence, not code
+		col.Children = append(col.Children, widget.Text(widget.Span{Text: oneLine(t), Style: st.muted}))
 		fixed++
 	}
 	if t := strings.TrimSpace(r.Text); t != "" {

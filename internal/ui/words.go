@@ -1008,6 +1008,10 @@ func AI(kind string, args ...string) string {
 		return "Answering…"
 	case "approval":
 		return harnessName(arg(0)) + " asks for approval"
+	case "approval-agent":
+		return harnessName(arg(0)) + " asks for approval in " + oneLine(arg(1))
+	case "approval-subagent":
+		return harnessName(arg(0)) + " asks for approval in a subagent"
 	case "elicitation":
 		return oneLine(arg(0)) + " asks for input"
 	case "fold-steps":

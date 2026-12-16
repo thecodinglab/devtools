@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"iter"
 	"slices"
 	"time"
 )
@@ -209,6 +210,18 @@ func (s *Items) Put(it Item) {
 func (s *Items) Get(id string) (Item, bool) {
 	it, ok := s.byID[id]
 	return it, ok
+}
+
+// All yields the latest snapshot of every item, in the order they were
+// first seen.
+func (s *Items) All() iter.Seq[Item] {
+	return func(yield func(Item) bool) {
+		for _, id := range s.order {
+			if !yield(s.byID[id]) {
+				return
+			}
+		}
+	}
 }
 
 // Delete forgets an item, which the turn's end then leaves alone: a

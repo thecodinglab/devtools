@@ -1200,17 +1200,16 @@ func (s *Session) onControlRequest(f controlRequestFrame) bool {
 		s.approvals++
 		decisions := []string{"allow", "deny"}
 		s.requests[id] = &openRequest{kind: harness.RequestApproval, input: r.Input, decisions: decisions}
-		title := r.DisplayName
-		if title == "" {
-			title = r.ToolName
+		req := &harness.Request{
+			ID: id, Kind: harness.RequestApproval, Item: r.ToolUseID,
+			Title: approvalTitle(r), Text: approvalSubject(r.Input), Reason: strings.TrimSpace(r.DecisionReason),
+			Decisions: decisions,
 		}
-		text := r.Description
-		if text == "" {
-			text = compactJSON(r.Input)
+		if r.AgentID != "" {
+			req.Subagent = true
+			req.Agent = s.askingAgent(r.AgentID)
 		}
-		s.emit(harness.Event{Request: &harness.Request{
-			ID: id, Kind: harness.RequestApproval, Item: r.ToolUseID, Title: title, Text: text, Decisions: decisions,
-		}})
+		s.emit(harness.Event{Request: req})
 	case r.Subtype == "elicitation":
 		decisions := []string{"accept", "decline", "cancel"}
 		s.requests[id] = &openRequest{kind: harness.RequestElicitation, decisions: decisions}
@@ -1226,6 +1225,69 @@ func (s *Session) onControlRequest(f controlRequestFrame) bool {
 		return false
 	}
 	return true
+}
+
+// approvalTitle names the call an approval is for: the tool's name, and
+// the model's own words for the call (its description, "Clearer failure
+// message for verify/check" for a Bash command) when it gave some.
+func approvalTitle(r controlRequest) string {
+	title := r.DisplayName
+	if title == "" {
+		title = r.ToolName
+	}
+	if d := strings.TrimSpace(r.Description); d != "" && d != title {
+		title += ": " + d
+	}
+	return title
+}
+
+// subjectKeys are the members of a tool's input that say what a call
+// would do, best first: the command it runs, the file it writes, the
+// address it fetches.
+var subjectKeys = []string{"command", "file_path", "notebook_path", "path", "url"}
+
+// approvalSubject is what an approval lets run, as the user must read it
+// before they answer: the first string of subjectKeys in the input, whole,
+// else the input as JSON. The model's description of the call is no
+// subject: it is the model's word for what it runs, not what it runs.
+func approvalSubject(input json.RawMessage) string {
+	var in map[string]json.RawMessage
+	if json.Unmarshal(input, &in) == nil {
+		for _, k := range subjectKeys {
+			var s string
+			if json.Unmarshal(in[k], &s) == nil && strings.TrimSpace(s) != "" {
+				return s
+			}
+		}
+	}
+	return compactJSON(input)
+}
+
+// askingAgent returns the id of the subagent item whose agent asks for an
+// approval: the one whose agent has this id, else the only one running
+// (a workflow's agents and the nested agents of an agent have ids of
+// their own, which no item holds). "" when it cannot tell. mu is held.
+func (s *Session) askingAgent(agentID string) string {
+	var running []harness.Item
+	for _, it := range s.agents {
+		running = append(running, it)
+	}
+	if s.cur != nil {
+		for it := range s.cur.items.All() {
+			if it.Type == harness.ItemSubagent && it.State == harness.ItemRunning {
+				running = append(running, it)
+			}
+		}
+	}
+	for _, it := range running {
+		if it.Run.ID == agentID {
+			return it.ID
+		}
+	}
+	if len(running) == 1 {
+		return running[0].ID
+	}
+	return ""
 }
 
 // refuse answers one of claude's requests with an error. mu is held.

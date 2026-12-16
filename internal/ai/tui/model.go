@@ -899,6 +899,9 @@ func (m *Model) syncCard() {
 		return
 	}
 	m.card = newCard(r, m.st.Harness)
+	if it, ok := m.st.Find(r.Agent); ok && r.Agent != "" && it.Type == harness.ItemSubagent {
+		m.card.agent = agentTitle(it)
+	}
 	m.card.guard(m.now(), m.typedAt)
 	// The card takes the keys: a menu of the composer must not keep
 	// them, nor open under it.

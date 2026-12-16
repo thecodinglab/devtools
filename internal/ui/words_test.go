@@ -584,7 +584,7 @@ var aiKinds = map[string][]string{
 	"tool-search": nil, "tool-agent": nil, "more-files": {"3"}, "fold-steps": {"12"}, "fold-more": {"4"},
 	"interrupted": nil, "declined": nil, "failed": nil, "exit": {"1"}, "more-lines": {"12"},
 	"question": nil, "question-of": {"1", "2"}, "other": nil, "other-hint": nil, "answer": nil, "answering": nil,
-	"approval": {"codex"}, "elicitation": {"github"},
+	"approval": {"codex"}, "approval-agent": {"claude", "Vendor and patch GPUI"}, "approval-subagent": {"claude"}, "elicitation": {"github"},
 
 	"interrupted-turn": nil, "queue-dropped": nil, "command-dropped": {"/compact"}, "ended": nil,
 	"turn-failed": {"overloaded"}, "not-sent": {"the conversation has ended"},

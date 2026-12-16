@@ -307,3 +307,46 @@ func TestTheLastStepOfAnAgentIsOneBoundedLine(t *testing.T) {
 		t.Fatalf("the last step is %q (%d bytes)", last, len(last))
 	}
 }
+
+func TestAnApprovalOfASubagentShowsWhatRunsWhyClaudeAsksAndWhichAgentAsks(t *testing.T) {
+	s := startWire(t, testDriver())
+	ref, _ := s.send("start a helper", harness.Queue)
+	s.w.frame(agentLaunch("msg_1", "toolu_a", "a0000000000000007")...)
+	s.w.frame(textFrame("msg_2", "It runs."), resultOK(string(ref)))
+	s.until("the end of the turn", endedTurn)
+
+	approval := func(id, agentID string) string {
+		return `{"type":"control_request","request_id":"` + id + `","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash",` +
+			`"input":{"command":"cd /w/sub && git status","description":"Show the status"},"description":"Show the status",` +
+			`"decision_reason":"This command changes directory before running a version-control command.",` +
+			`"tool_use_id":"toolu_b","agent_id":"` + agentID + `"}}`
+	}
+	s.w.frame(approval("p-1", "a0000000000000007"))
+	evs := s.until("the approval", func(ev harness.Event) bool { return ev.Request != nil })
+	req := evs[len(evs)-1].Request
+	if req.Title != "Bash: Show the status" || req.Text != "cd /w/sub && git status" ||
+		req.Reason != "This command changes directory before running a version-control command." ||
+		!req.Subagent || req.Agent != "toolu_a" {
+		t.Fatalf("the approval of the agent: %+v", req)
+	}
+
+	// An agent no item holds (one of a workflow, or nested) is the only
+	// running agent's.
+	s.w.frame(approval("p-2", "a00000000000000ff"))
+	evs = s.until("the second approval", func(ev harness.Event) bool { return ev.Request != nil && ev.Request.ID == "p-2" })
+	if req := evs[len(evs)-1].Request; !req.Subagent || req.Agent != "toolu_a" {
+		t.Fatalf("the approval of a nested agent: %+v", req)
+	}
+}
+
+func TestAnApprovalOfTheSessionsOwnTurnNamesNoAgent(t *testing.T) {
+	s := startWire(t, testDriver())
+	s.send("look", harness.Queue)
+	s.w.frame(`{"type":"control_request","request_id":"p-1","request":{"subtype":"can_use_tool","tool_name":"WebFetch",` +
+		`"input":{"url":"https://example.com","prompt":"read it"},"tool_use_id":"toolu_f"}}`)
+	evs := s.until("the approval", func(ev harness.Event) bool { return ev.Request != nil })
+	req := evs[len(evs)-1].Request
+	if req.Title != "WebFetch" || req.Text != "https://example.com" || req.Reason != "" || req.Subagent || req.Agent != "" {
+		t.Fatalf("the approval: %+v", req)
+	}
+}
