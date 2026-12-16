@@ -346,8 +346,12 @@ type Host struct {
 	ownerDone chan struct{} // closed when the owner goroutine has ended
 
 	// Owned by the owner goroutine once Start has returned.
-	cur       *live      // the harness session the conversation runs on
-	sw        *switching // the switch in progress, nil when none
+	cur *live      // the harness session the conversation runs on
+	sw  *switching // the switch in progress, nil when none
+	// pending: the last segment of the record is the one a rewind goes on
+	// in, written before its session started (rewind.go); begin takes its
+	// place.
+	pending   bool
 	rec       store.Record
 	st        conv.State
 	seq       uint64
@@ -667,8 +671,12 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	last := len(h.rec.Segments) - 1
 	opts := harness.Options{Cwd: h.rec.Cwd, Resume: seg.HarnessSession, Model: seg.Model, Effort: o.Effort}
 	h.continueOptions(&opts)
-	if o.Resume && !hasTurns(&h.rec, last, usersOf(entries)) {
-		c := carryFor(&h.rec, h.readLog(), seg.Harness, h.carried)
+	// A segment whose session went on past a rewind is never resumed:
+	// one left last by a rewind that could not start the session after
+	// it starts as a switch would, and so does one that never reported its
+	// session.
+	if o.Resume && (!hasTurns(&h.rec, last, usersOf(entries)) || h.rec.Segments[last].Stale || seg.HarnessSession == "") {
+		c := h.carryPinned(&h.rec, h.readLog(), seg.Harness)
 		c.options(&opts)
 		if c.fork {
 			h.logf("the fork %s ran no turn: forking %s again from %s", h.id, seg.Harness, c.resume)
@@ -677,6 +685,21 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		}
 	}
 	l, err := h.startLive(seg.Harness, opts)
+	if err != nil && opts.Fork && h.rec.Segments[last].Fork != nil && h.ctx.Err() == nil {
+		// The segment a rewind or a fork at a message began cannot be
+		// forked again from its source: it starts from the conversation's
+		// own items instead, and once that has started, for good (the
+		// record is written when the session is installed).
+		h.logf("forking %s again for %s: %v; starting with the turns before carried", seg.Harness, h.id, err)
+		fork := h.rec.Segments[last].Fork
+		h.rec.Segments[last].Fork = nil
+		opts = harness.Options{Cwd: h.rec.Cwd, Model: seg.Model, Effort: o.Effort}
+		carryFor(&h.rec, h.readLog(), seg.Harness, h.carried).options(&opts)
+		l, err = h.startLive(seg.Harness, opts)
+		if err != nil {
+			h.rec.Segments[last].Fork = fork
+		}
+	}
 	if h.ctx.Err() != nil {
 		return nil, cut() // release closes a session that started
 	}
@@ -1242,13 +1265,19 @@ func (h *Host) apply(l *live, ev harness.Event) {
 // took over (store.Segment.Took).
 //
 // No segment of a fork (store.SpawnFork) takes the session it was forked
-// from (Record.ForkedSession): a driver reports the new session, and
-// should one ever report the source instead, the segment keeps none
-// rather than one whose resume would continue the source conversation.
+// from (Record.ForkedSession), nor a segment that a rewind or a fork at a
+// message began the session of its store.Segment.Fork: a driver reports
+// the new session, and should one ever report the source instead, the
+// segment keeps none rather than one whose resume would continue the
+// source conversation.
 func (h *Host) noteSession(l *live, info harness.SessionInfo) {
 	seg := &h.rec.Segments[l.seg]
 	if h.rec.Forked && h.rec.ForkedSession != "" && info.ID == h.rec.ForkedSession {
 		h.logf("the fork %s reported the session %s it was forked from; not recorded", h.id, info.ID)
+		info.ID = ""
+	}
+	if seg.Fork != nil && info.ID == seg.Fork.Session {
+		h.logf("the segment %d of %s reported the session %s it was forked from; not recorded", l.seg, h.id, info.ID)
 		info.ID = ""
 	}
 	if info.ID != "" && info.ID != seg.HarnessSession || info.Model != "" && (info.Model != seg.Model || seg.Took == "") {

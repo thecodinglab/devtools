@@ -536,3 +536,9 @@ func (l local) Complete(ctx context.Context, prefix string) ([]string, error) {
 	}
 	return conv.CutCompletions(paths), nil
 }
+
+func (l local) Rewind(ctx context.Context, to conv.RewindTo) error { return l.h.rewind(ctx, to) }
+
+func (l local) Fork(ctx context.Context, at conv.ForkAt) (string, error) {
+	return l.h.forkConv(ctx, at)
+}

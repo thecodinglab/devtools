@@ -141,6 +141,10 @@ type Options struct {
 	Cwd    string // the working directory of the harness
 	Resume string // the harness session to resume: a claude session id or a codex thread id
 	Fork   bool   // with Resume: continue in a new session forked from it, which takes a new id
+	// Cut, with Fork, leaves a turn and everything after it out of the
+	// fork (Cut): what a rewind or a fork at an earlier message of a
+	// conversation starts from. nil forks the whole session.
+	Cut    *Cut
 	Model  string // "" is the harness's default
 	Effort string // "" is the model's default
 
@@ -198,11 +202,38 @@ type Options struct {
 // starts: a fork of nothing would otherwise silently start a new session.
 var ErrForkWithoutResume = errors.New("harness: Options.Fork needs Options.Resume, the session to fork")
 
+// ErrCutWithoutFork is the error of a Start whose Options set Cut and not
+// Fork: a session is cut only in a fork of it, never in place, so that the
+// session it was cut from goes on as it was.
+var ErrCutWithoutFork = errors.New("harness: Options.Cut needs Options.Fork")
+
+// Cut names the user message a fork is cut before (Options.Cut): the
+// fork holds what the session held before that message, and neither the
+// message nor anything after it. Item is the id of the message's user
+// item as the driver reported it (claude: the uuid of the message; codex:
+// the id of its userMessage item), Turn the id of the turn the message
+// began (Item.Turn). Claude cuts at the message, codex at the turn: the
+// caller names a message that began its turn.
+type Cut struct {
+	Item string `json:"item"`
+	Turn string `json:"turn,omitempty"`
+}
+
+// ErrNoCut is the error of a Start whose fork cannot be cut before
+// Options.Cut: the session does not hold that message or turn, or nothing
+// comes before it in the session, so that a fork would hold nothing of
+// it. The caller starts a session some other way (a new one with the
+// earlier turns carried); no harness runs after it.
+var ErrNoCut = errors.New("harness: the session cannot be cut before that message")
+
 // CheckFork returns ErrForkWithoutResume when o sets Fork without Resume,
 // and nil otherwise.
 func (o Options) CheckFork() error {
 	if o.Fork && o.Resume == "" {
 		return ErrForkWithoutResume
+	}
+	if o.Cut != nil && !o.Fork {
+		return ErrCutWithoutFork
 	}
 	return nil
 }

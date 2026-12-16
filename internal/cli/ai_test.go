@@ -3028,3 +3028,62 @@ func TestAnInterruptedSearchOfTheMachinesLeavesNoSSH(t *testing.T) {
 		}
 	}
 }
+
+func TestAForkInTheViewOpensTheForkWithItsDraft(t *testing.T) {
+	w := newAIWorld(t)
+	aitest.Link(t, w.bin)
+	fakeLog := filepath.Join(w.base, "fake.log")
+	t.Cleanup(func() {
+		if got := aitest.FakeLog(t, fakeLog); got != "" {
+			t.Errorf("fake-claude failed:\n%s", got)
+		}
+	})
+	t.Setenv(aitest.TranscriptVar(harness.Claude), aiFakeClaudeIdle(t, w.base))
+	t.Setenv(aitest.LogVar, fakeLog)
+	t.Setenv("DEVTOOLS_INHIBIT_SLEEP", "0")
+	id := w.record(w.main, "local", store.Segment{Harness: harness.Claude, HarnessSession: store.NewID()})
+
+	savedTerminal, savedView := aiTerminal, aiView
+	t.Cleanup(func() { aiTerminal, aiView = savedTerminal, savedView })
+	aiTerminal = func() bool { return true }
+	type shown struct{ id, draft string }
+	var views []shown
+	var forkErr error
+	aiView = func(ctx context.Context, o tui.Options) (tui.Result, error) {
+		views = append(views, shown{o.Conv.Snapshot().ID, o.Draft})
+		if len(views) > 1 {
+			return tui.Result{}, nil
+		}
+		// The first view forks the whole conversation and ends with
+		// the fork, as the view's /fork does.
+		forked, err := o.Conv.Fork(ctx, aiconv.ForkAt{})
+		if err != nil {
+			forkErr = err
+			return tui.Result{}, nil
+		}
+		return tui.Result{Forked: &tui.Forked{ID: forked, Draft: "Try again."}}, nil
+	}
+	res := runCommand("ai", "resume", id)
+	if res.code != 0 {
+		t.Fatalf("ai resume = %d, stderr %q", res.code, res.stderr)
+	}
+	if forkErr != nil {
+		t.Fatalf("the fork failed: %v", forkErr)
+	}
+	if len(views) != 2 || views[0].id != id || views[1].id == id || views[1].draft != "Try again." {
+		t.Fatalf("the views shown: %+v", views)
+	}
+	r, err := w.state.ReadRecord(views[1].id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Forked || r.ContinuedFrom == nil {
+		t.Fatalf("the fork's record %+v", r)
+	}
+	// Both conversations can be resumed: the command says how for each.
+	for _, c := range []string{id, views[1].id} {
+		if !strings.Contains(res.stdout, ui.AI("resume-hint", c)) {
+			t.Errorf("the command does not say how to resume %s:\n%s", c, res.stdout)
+		}
+	}
+}

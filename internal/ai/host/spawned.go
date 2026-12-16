@@ -67,6 +67,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"time"
 
@@ -156,15 +157,20 @@ func (h *Host) spawnRecord(s *store.SpawnSpec) store.Segment {
 
 // loadCarried sets h.carried, the carried context of a spawn with
 // continue_from: the spec's on the start that took it, else the one the
-// store kept for a record that continues another conversation without a
-// fork. One that cannot be read is logged, and the conversation goes on
+// store kept for a record that continues another conversation: a spawn
+// without a fork, or a fork made in a view (rewind.go). One that cannot be read is logged, and the conversation goes on
 // without it, as it did before it was kept.
 func (h *Host) loadCarried() {
 	switch {
 	case h.spec != nil:
 		h.carried = h.spec.Carry
-	case h.rec.ContinuedFrom != nil && !h.rec.Forked:
+	case h.rec.ContinuedFrom != nil:
+		// A spawned fork keeps none; a fork made in a view keeps the
+		// source's, for a session that starts new.
 		c, err := h.dir.ReadCarried(h.id)
+		if h.rec.Forked && errors.Is(err, fs.ErrNotExist) {
+			return
+		}
 		if err != nil {
 			h.logf("the carried context of %s: %v", h.id, err)
 			return

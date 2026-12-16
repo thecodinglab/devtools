@@ -20,21 +20,21 @@ size 160x48 cursor 0,0 hidden
 │ :q             quit                    dw de db d$  delete a motion           space          open or close           Questions                               │|
 │                                        cw ce cc C   change a motion           V v            select lines            h l j k  choose                         │|
 │ Composer: insert                       s S          change char, line         y              copy                    space    select one of several          │|
-│ enter            send, or queue        rx           replace with x            i a I A        to insert               enter    answer                         │|
-│ ctrl+s           steer into the turn   yy yw y$     copy a motion             h esc          back                                                            │|
-│ shift/alt+enter  new line              p P          put after, before                                                Pickers                                 │|
-│ /                commands              u ctrl+r     undo, redo                Folds                                  j k            choose                   │|
-│ @                mention a file        3w 2dd       counts                    zo zc za  open, close, toggle          h l            effort of /model         │|
-│ ctrl+v           paste an image        enter        send                      zR zM     open, close all              ctrl+n ctrl+p  choose, with a query     │|
-│ home/end         line start, end       :            commands                  ctrl+o    last turn, or the row        up/down        choose                   │|
-│ ctrl+u           delete to start       /            search                                                           tab            scope of /resume         │|
-│ alt+d            delete to end                                                Search                                 ctrl+x         archive in /resume       │|
-│ ctrl+w           delete a word                                                /        search                        ctrl+o         the archive of /resu…    │|
-│ ctrl+r           search                                                       enter    to the match                  enter          take                     │|
-│                                                                               up/down  older, newer                  esc            close                    │|
-│                                                                               n N      next, previous match                                                  │|
-│                                                                               esc      close                         Commands                                │|
-│                                                                                                                      ctrl+n ctrl+p  choose                   │|
+│ enter            send, or queue        rx           replace with x            rr f           rewind, fork before     enter    answer                         │|
+│ ctrl+s           steer into the turn   yy yw y$     copy a motion             i a I A        to insert                                                       │|
+│ shift/alt+enter  new line              p P          put after, before         h esc          back                    Pickers                                 │|
+│ /                commands              u ctrl+r     undo, redo                                                       j k            choose                   │|
+│ @                mention a file        3w 2dd       counts                    Folds                                  h l            effort of /model         │|
+│ ctrl+v           paste an image        enter        send                      zo zc za  open, close, toggle          ctrl+n ctrl+p  choose, with a query     │|
+│ home/end         line start, end       :            commands                  zR zM     open, close all              up/down        choose                   │|
+│ ctrl+u           delete to start       /            search                    ctrl+o    last turn, or the row        tab            scope of /resume         │|
+│ alt+d            delete to end                                                                                       ctrl+x         archive in /resume       │|
+│ ctrl+w           delete a word                                                Search                                 ctrl+o         the archive of /resu…    │|
+│ ctrl+r           search                                                       /        search                        enter          take                     │|
+│                                                                               enter    to the match                  esc            close                    │|
+│                                                                               up/down  older, newer                                                          │|
+│                                                                               n N      next, previous match          Commands                                │|
+│                                                                               esc      close                         ctrl+n ctrl+p  choose                   │|
 │                                                                                                                      tab            complete                 │|
 │                                                                                                                      enter          run or fill in           │|
 │                                                                                                                      esc            close                    │|
@@ -133,75 +133,76 @@ styles
 21 0 1 p8
 21 2 5 bold
 21 41 2 bold
-21 80 7 bold
+21 80 4 bold
 21 119 5 bold
 21 159 1 p8
 22 0 1 p8
 22 2 6 bold
 22 41 8 bold
-22 80 5 bold
+22 80 7 bold
 22 159 1 p8
 23 0 1 p8
 23 2 15 bold
 23 41 3 bold
+23 80 5 bold
 23 119 7 bold p4
 23 159 1 p8
 24 0 1 p8
 24 2 1 bold
 24 41 8 bold
-24 80 5 bold p4
 24 119 3 bold
 24 159 1 p8
 25 0 1 p8
 25 2 1 bold
 25 41 6 bold
-25 80 8 bold
+25 80 5 bold p4
 25 119 3 bold
 25 159 1 p8
 26 0 1 p8
 26 2 6 bold
 26 41 5 bold
-26 80 5 bold
+26 80 8 bold
 26 119 13 bold
 26 159 1 p8
 27 0 1 p8
 27 2 8 bold
 27 41 1 bold
-27 80 6 bold
+27 80 5 bold
 27 119 7 bold
 27 159 1 p8
 28 0 1 p8
 28 2 6 bold
 28 41 1 bold
+28 80 6 bold
 28 119 3 bold
 28 159 1 p8
 29 0 1 p8
 29 2 5 bold
-29 80 6 bold p4
 29 119 6 bold
 29 159 1 p8
 30 0 1 p8
 30 2 6 bold
-30 80 1 bold
+30 80 6 bold p4
 30 119 6 bold
 30 159 1 p8
 31 0 1 p8
 31 2 6 bold
-31 80 5 bold
+31 80 1 bold
 31 119 5 bold
 31 159 1 p8
 32 0 1 p8
-32 80 7 bold
+32 80 5 bold
 32 119 3 bold
 32 159 1 p8
 33 0 1 p8
-33 80 3 bold
+33 80 7 bold
 33 159 1 p8
 34 0 1 p8
 34 80 3 bold
 34 119 8 bold p4
 34 159 1 p8
 35 0 1 p8
+35 80 3 bold
 35 119 13 bold
 35 159 1 p8
 36 0 1 p8

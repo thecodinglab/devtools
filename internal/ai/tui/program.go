@@ -61,6 +61,9 @@ type Options struct {
 	Place string
 	// Prompt is a first message, sent as the view starts; "" sends none.
 	Prompt string
+	// Draft is a first text of the composer, not sent: the message a fork
+	// was cut before (Result.Forked), for the view of the fork.
+	Draft string
 	// Context bounds the view's calls into the conversation; nil is
 	// context.Background. Run cancels it when the view ends.
 	Context context.Context
@@ -171,6 +174,10 @@ type Result struct {
 	// /resume, which ends the view with it, or of Pick. nil when none was
 	// chosen (esc, ctrl+c, the terminal gone).
 	Picked *index.Result
+	// Forked is the conversation a fork made (/fork, f in the line
+	// cursor), which ends the view for its caller to show next; nil when
+	// none was made.
+	Forked *Forked
 }
 
 // Run shows the view until the user quits or the terminal goes away. A
@@ -194,7 +201,7 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	if fm, ok := final.(*Model); ok && fm != nil {
 		m = fm
 	}
-	res := Result{Gone: m.gone || term.isGone(), Ended: m.ended, Lost: m.ended && m.lost, Picked: m.picked}
+	res := Result{Gone: m.gone || term.isGone(), Ended: m.ended, Lost: m.ended && m.lost, Picked: m.picked, Forked: m.forkedTo}
 	return res, programError(ctx, err, res.Gone)
 }
 

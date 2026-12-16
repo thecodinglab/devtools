@@ -11,13 +11,17 @@ import (
 	"devtools/internal/ai/harness"
 )
 
-// Paths names the files a claude session reads by path, both written by
-// the host through harness.Options.Files: SystemPrompt the text appended
-// to claude's system prompt, MCPConfig the MCP servers. "" leaves the flag
-// out.
+// Paths names what Driver.Start finds or writes for a claude session's
+// command line before claude starts. SystemPrompt and MCPConfig are the
+// files the session reads by path, both written by the host through
+// harness.Options.Files: SystemPrompt the text appended to claude's
+// system prompt, MCPConfig the MCP servers. ResumeAt is the uuid of the
+// record of the forked session's file that a fork cut before a message
+// resumes at (harness.Options.Cut, cutAt). "" leaves the flag out.
 type Paths struct {
 	SystemPrompt string
 	MCPConfig    string
+	ResumeAt     string
 }
 
 // Argv returns the command line of a claude session (section 1 of the
@@ -26,7 +30,8 @@ type Paths struct {
 //	claude -p --input-format stream-json --output-format stream-json --verbose
 //	  --include-partial-messages --permission-prompt-tool stdio
 //	  --permission-mode bypassPermissions --replay-user-messages
-//	  [--resume <id> [--fork-session]] [--model <model>] [--effort <level>]
+//	  [--resume <id> [--fork-session [--resume-session-at <uuid>]]]
+//	  [--model <model>] [--effort <level>]
 //	  [--append-system-prompt-file <path>] [--mcp-config <path>] [--strict-mcp-config]
 //
 // The permission mode is always passed, so the user's own default mode
@@ -59,6 +64,15 @@ type Paths struct {
 // 2.1.336's --help lists the flag; a fork was not recorded in P0, so what
 // follows on the wire is provisional: the new id is expected in the
 // session_id of the first system/init, as on a resume.
+//
+// --resume-session-at, set by p.ResumeAt, follows --fork-session: the fork
+// loads the session's history only up to and including the record of
+// that uuid, which Driver.Start finds for o.Cut (cutAt), and holds nothing
+// after it. It is left out without o.Fork, since claude would otherwise
+// cut the session o.Resume names itself, and without p.ResumeAt. Claude
+// Code 2.1.348 took it so live: the fork answered from the history up to
+// the kept assistant message, under a new id its system/init reported as
+// a plain fork's does.
 func Argv(program string, o harness.Options, p Paths) []string {
 	argv := []string{
 		program, "-p",
@@ -74,6 +88,9 @@ func Argv(program string, o harness.Options, p Paths) []string {
 		argv = append(argv, "--resume", o.Resume)
 		if o.Fork {
 			argv = append(argv, "--fork-session")
+			if p.ResumeAt != "" {
+				argv = append(argv, "--resume-session-at", p.ResumeAt)
+			}
 		}
 	}
 	if o.Model != "" {

@@ -21,6 +21,7 @@ const (
 	methodThreadStart   = "thread/start"
 	methodThreadResume  = "thread/resume"
 	methodThreadFork    = "thread/fork"
+	methodThreadRevert  = "thread/revert"
 	methodReviewStart   = "review/start"
 	methodTurnStart     = "turn/start"
 	methodTurnSteer     = "turn/steer"
@@ -234,6 +235,23 @@ type threadForkParams struct {
 	ApprovalPolicy string         `json:"approvalPolicy"`
 	Sandbox        string         `json:"sandbox"`
 	ExcludeTurns   bool           `json:"excludeTurns"`
+}
+
+// threadRevertParams cuts a fork before a turn (harness.Options.Cut): Codex
+// replaces the history of the thread ThreadID with the turns before
+// BeforeTurnID, which it leaves out with every turn after it. It changes
+// the thread's history only, not the files a turn changed. The driver
+// sends it to the thread a thread/fork has just made, never to another:
+// a fork keeps its source's turn ids, so the source's turn names the
+// fork's copy of it, and the source stays as it was. A revert before the
+// first turn leaves the fork empty. Its answer, {thread}, is not read
+// (emptyResponse). thread/revert was checked against Codex 0.178.0 and
+// 0.172.0, which both have it, and a cut fork ran live with 0.178.0; its
+// part of the schema subset under testdata/schema/0.174.0 is cut from the
+// schema 0.178.0 generates.
+type threadRevertParams struct {
+	ThreadID     string `json:"threadId"`
+	BeforeTurnID string `json:"beforeTurnId"`
 }
 
 // threadResponse answers thread/start, thread/resume and thread/fork.

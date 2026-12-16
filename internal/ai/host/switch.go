@@ -224,7 +224,7 @@ func (h *Host) runSwitch(ctx context.Context, sw *switching, old *live, to conv.
 
 	// 4. The context of the new harness.
 	lr := h.readLog()
-	c := carryFor(&rec, lr, to.Harness, h.carried)
+	c := h.carryPinned(&rec, lr, to.Harness)
 
 	// 5. Its budget, and a summary when it is over.
 	h.fit(ctx, old, &c)
@@ -245,7 +245,7 @@ func (h *Host) runSwitch(ctx context.Context, sw *switching, old *live, to conv.
 			return conv.ErrEnded
 		}
 		h.logf("starting %s for %s: %v; going on with %s", to.Harness, h.id, startErr, old.name)
-		back := carryFor(&rec, lr, old.name, h.carried)
+		back := h.carryPinned(&rec, lr, old.name)
 		bopts := harness.Options{Cwd: rec.Cwd, Model: back.model}
 		back.options(&bopts)
 		var err error
@@ -256,7 +256,7 @@ func (h *Host) runSwitch(ctx context.Context, sw *switching, old *live, to conv.
 		}
 		model = back.model
 	}
-	if err := h.begin(l, model); err != nil {
+	if err := h.begin(l, model, nil); err != nil {
 		return err
 	}
 
@@ -370,13 +370,14 @@ func (h *Host) retire(old *live, sw *switching) {
 	h.dropLive(old)
 }
 
-// begin appends the segment of l to the record, tells the views with a
+// begin appends the segment of l to the record, with fork, the fork of a
+// session it began from (a rewind's; nil for none), tells the views with a
 // segment event, and makes l the live the conversation runs on. The
 // running turns and the refs seen of the outgoing harness are gone with
 // it; the turn ledger keeps what became of its turns, those that had not
 // ended marked cut short, but for the messages step 2 took back, whose
 // refs come to answer for the turns the next harness gives them.
-func (h *Host) begin(l *live, model string) error {
+func (h *Host) begin(l *live, model string, fork *store.SegmentFork) error {
 	var ended bool
 	err := h.do(context.Background(), func() {
 		if h.ended || h.isStopping() {
@@ -392,7 +393,11 @@ func (h *Host) begin(l *live, model string) error {
 		if reported != "" {
 			model = reported
 		}
-		h.rec.Segments = append(h.rec.Segments, store.Segment{Harness: l.name, Model: model, Took: reported, FromTurn: h.rec.Turns})
+		if h.pending {
+			h.rec.Segments = h.rec.Segments[:len(h.rec.Segments)-1]
+			h.pending = false
+		}
+		h.rec.Segments = append(h.rec.Segments, store.Segment{Harness: l.name, Model: model, Took: reported, FromTurn: h.rec.Turns, Fork: fork})
 		// The turns and refs of the outgoing session are gone with it; the
 		// new session's refs may take the same values (turn ids). So are
 		// the messages of the queue the views see: the outgoing driver held
@@ -509,20 +514,15 @@ func (h *Host) recommand(l *live, m takenMsg, to string) {
 // cloneRecord returns a copy of r that shares nothing with it.
 func cloneRecord(r *store.Record) store.Record {
 	c := *r
-	c.Segments = append([]store.Segment(nil), r.Segments...)
-	for i, s := range c.Segments {
-		if s.ToTurn != nil {
-			n := *s.ToTurn
-			c.Segments[i].ToTurn = &n
-		}
-	}
+	c.Segments = cloneSegments(r.Segments)
 	return c
 }
 
 // carry is what a harness session gets of the conversation it joins.
 type carry struct {
 	resume string         // the harness session to resume; "" starts a new one
-	fork   bool           // resume is the session a fork is made from again (Record.ForkedSession)
+	fork   bool           // resume is the session a fork is made from again (Record.ForkedSession, Segment.Fork)
+	at     *harness.Cut   // with fork: where the fork is cut (Segment.Fork); nil forks the whole session
 	model  string         // the model of the harness's latest segment, "" for none
 	items  []harness.Item // the catch-up of a resume, the preamble of a new session
 	from   harness.Name   // who held those items; "" for more than one harness
@@ -532,7 +532,7 @@ type carry struct {
 
 // options sets the carried context of c in o.
 func (c carry) options(o *harness.Options) {
-	o.Resume, o.Fork = c.resume, c.fork
+	o.Resume, o.Fork, o.Cut = c.resume, c.fork, c.at
 	o.CatchUp, o.Preamble = nil, nil
 	if c.resume != "" {
 		o.CatchUp = c.items
@@ -687,7 +687,10 @@ const (
 // session with every item. A fork whose first segment, of name, never ran
 // a turn is forked again from the source's session (Record.ForkedSession)
 // with the items after that segment, since the session the fork reported
-// may not be stored by its harness yet. Turns of those segments that the
+// may not be stored by its harness yet. So is a segment that a rewind or a
+// fork at a message began (store.Segment.Fork), from its session and cut,
+// until it has had a turn; a segment whose session went on past a rewind
+// (store.Segment.Stale) is never resumed. Turns of those segments that the
 // log read left out are counted in unread, and said to be left out by a
 // first item. A new session gets the carried context the conversation
 // started with (inherited, nil for none) before every item, unless the
@@ -704,8 +707,15 @@ func carryFor(r *store.Record, lr *logRead, name harness.Name, inherited *store.
 		if c.model == "" {
 			c.model = s.Model
 		}
+		if s.Stale {
+			continue
+		}
 		if s.HarnessSession != "" && hasTurns(r, i, lr.users) {
 			c.resume, c.model, from = s.HarnessSession, s.Model, i
+			break
+		}
+		if s.Fork != nil && !hasTurns(r, i, lr.users) {
+			c.resume, c.fork, c.at, c.model, from = s.Fork.Session, true, s.Fork.Cut, s.Model, i
 			break
 		}
 		if i == 0 && r.Forked && r.ForkedSession != "" && !hasTurns(r, i, lr.users) {

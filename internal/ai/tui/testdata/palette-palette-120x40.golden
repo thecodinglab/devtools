@@ -29,11 +29,11 @@ size 120x40 cursor 0,0 hidden
 │  /harness [claude|codex] [model]  Switch to another harness, or choose one and its model         │|
 │  /model [model] [effort]          Set the model and the effort of the next turns                 │|
 │  /compact                         Compact the conversation's context                             │|
-│▌ /resume                          Resume another conversation                                    │|
+│▌ /rewind                          Rewind to before a message                                     │|
+│  /fork                            Fork the conversation into a new one                           │|
+│  /resume                          Resume another conversation                                    │|
 │  /keys                            List every key                                                 │|
 │  /q                               Quit, or go back from a view in place                          │|
-│  /clear [name]                    Start a new session with empty context                         │|
-│  /review                          Review a pull request                                          │|
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯|
  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
  › /|
@@ -68,7 +68,6 @@ styles
 32 99 1 p8
 33 0 1 p8
 33 1 1 p4
-33 9 7 p8
 33 99 1 p8
 34 0 1 p8
 34 1 1 p4

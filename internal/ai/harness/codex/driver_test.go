@@ -246,6 +246,106 @@ func TestACodexForkSendsThreadForkWithoutTurnsAndTheMCPKeys(t *testing.T) {
 	}
 }
 
+// startCut starts a fork of thread-0 cut before the turn turn-1 on a
+// wire, answers initialize and thread/fork, and returns the thread/revert
+// the driver sent and the channel Start's return arrives on. A
+// thread/status/changed comes between the two answers.
+func startCut(t *testing.T) (w *wire, revert message, started <-chan startResult) {
+	t.Helper()
+	w = newWire(t)
+	ch := make(chan startResult, 1)
+	sp := spawnFunc(func(ctx context.Context, argv, env []string, dir string) (harness.Pipe, error) { return w, nil })
+	o := harness.Options{Cwd: "/w", Resume: "thread-0", Fork: true, Cut: &harness.Cut{Item: "item-1", Turn: "turn-1"}}
+	go func() {
+		s, err := testDriver().Start(context.Background(), sp, o)
+		ch <- startResult{s, err}
+	}()
+	w.answer(w.expect(methodInitialize), `{"userAgent":"devtools/`+TestedVersion+` (Mac OS 27.2.1; arm64)"}`)
+	w.next() // initialized
+	fork := w.expect(methodThreadFork)
+	if fork.Params["threadId"] != "thread-0" || fork.Params["excludeTurns"] != true {
+		t.Fatalf("a cut fork's thread/fork = %s, not a plain fork's", fork.raw)
+	}
+	w.answer(fork, `{"thread":{"id":"`+threadID+`"},"model":"gpt-6-luna","reasoningEffort":null,"cwd":"/w"}`)
+	w.frame(`{"method":"thread/status/changed","params":{"threadId":"` + threadID + `","status":{"type":"idle"}}}`)
+	revert = w.expect(methodThreadRevert)
+	return w, revert, ch
+}
+
+type startResult struct {
+	s   harness.Session
+	err error
+}
+
+// TestACodexForkCutBeforeATurnRevertsTheNewThreadBeforeIt: after the
+// thread/fork answer the driver reverts the new thread, never the one it
+// forked from, before the cut's turn, and the session begins, with the
+// fork's id, once the revert has answered. testdata/fork-cut.ndjson plays
+// the same to its golden.
+func TestACodexForkCutBeforeATurnRevertsTheNewThreadBeforeIt(t *testing.T) {
+	w, revert, started := startCut(t)
+	if len(revert.Params) != 2 || revert.Params["threadId"] != threadID || revert.Params["beforeTurnId"] != "turn-1" {
+		t.Fatalf("thread/revert = %s, want the fork's thread %s before turn-1", revert.raw, threadID)
+	}
+	w.quiet(30*time.Millisecond, "the revert is not answered yet")
+	w.answer(revert, `{"thread":{"id":"`+threadID+`","turns":[]}}`)
+	st := <-started
+	if st.err != nil {
+		t.Fatal(st.err)
+	}
+	s := &session{Session: st.s.(*Session), w: w, t: t}
+	if ev := s.event(); ev.Session == nil || ev.Session.ID != threadID {
+		t.Fatalf("the cut fork's first event is %+v, not its session", ev)
+	}
+	// The status that came before the revert's answer follows the
+	// Session event, as a resume's does.
+	if ev := s.event(); ev.Status == nil || ev.Status.State != harness.StatusIdle {
+		t.Fatalf("after the session: %+v", ev)
+	}
+	if m := s.start("go on", turnOne); m.Params["threadId"] != threadID {
+		t.Fatalf("the cut fork's first turn/start = %s", m.raw)
+	}
+
+	evs := playScenario(t, "testdata/fork-cut.ndjson")
+	if len(evs) == 0 || evs[0].Session == nil || evs[0].Session.ID != "00000000-0000-4000-8000-000000000003" {
+		t.Fatalf("the scenario's first event: %+v", evs)
+	}
+}
+
+// TestACodexForkThatCannotBeCutFailsWithErrNoCut: a revert Codex refuses
+// ends the app-server as a failed start does and fails with
+// harness.ErrNoCut and Codex's error; a cut without a turn and a cut
+// without a fork start no app-server.
+func TestACodexForkThatCannotBeCutFailsWithErrNoCut(t *testing.T) {
+	w, revert, started := startCut(t)
+	w.frame(fmt.Sprintf(`{"id":%s,"error":{"code":-32600,"message":"turn not found: turn-1"}}`, revert.ID))
+	st := <-started
+	var rerr *RPCError
+	if st.s != nil || !errors.Is(st.err, harness.ErrNoCut) || !errors.As(st.err, &rerr) || rerr.Method != methodThreadRevert {
+		t.Fatalf("Start of a fork Codex would not revert: %v, %v", st.s, st.err)
+	}
+	if !w.isClosed() {
+		t.Fatal("the failed cut left the app-server's pipes open")
+	}
+
+	spawned := 0
+	sp := spawnFunc(func(ctx context.Context, argv, env []string, dir string) (harness.Pipe, error) {
+		spawned++
+		return newWire(t), nil
+	})
+	o := harness.Options{Resume: "thread-0", Fork: true, Cut: &harness.Cut{Item: "item-1"}}
+	if _, err := testDriver().Start(context.Background(), sp, o); !errors.Is(err, harness.ErrNoCut) {
+		t.Fatalf("a cut without a turn: %v", err)
+	}
+	o.Cut.Turn, o.Fork = "turn-1", false
+	if _, err := testDriver().Start(context.Background(), sp, o); !errors.Is(err, harness.ErrCutWithoutFork) {
+		t.Fatalf("a cut without a fork: %v", err)
+	}
+	if spawned != 0 {
+		t.Fatalf("%d app-servers started for cuts refused before", spawned)
+	}
+}
+
 func TestACodexReviewStartsWithReviewStartAndItsExitedReviewIsTheFinalMessage(t *testing.T) {
 	evs, calls := playScenarioCalls(t, "testdata/review.ndjson")
 	aitest.AssertEvents(t, "testdata/review.events.golden", evs)

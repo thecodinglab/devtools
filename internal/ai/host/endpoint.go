@@ -557,6 +557,23 @@ func (p *peer) request(m proto.Msg) error {
 			return p.fail(m.ID, proto.CodeInvalid, err.Error())
 		}
 		return p.startSwitch(m.ID, r)
+	case wire.TypeRewind:
+		var r wire.Rewind
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		return p.startCall(m.ID, func(ctx context.Context) (proto.Msg, error) {
+			return proto.OKReply(m.ID, nil), p.e.conv.Rewind(ctx, conv.RewindTo{Item: r.Item, Interrupt: r.Interrupt})
+		})
+	case wire.TypeFork:
+		var r wire.Fork
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		return p.startCall(m.ID, func(ctx context.Context) (proto.Msg, error) {
+			id, err := p.e.conv.Fork(ctx, conv.ForkAt{Item: r.Item})
+			return proto.OKReply(m.ID, wire.ForkReply{Conversation: id}), err
+		})
 	}
 	return p.fail(m.ID, proto.CodeUnsupported, "no request "+m.T)
 }
@@ -790,6 +807,10 @@ func (p *peer) failWith(id uint64, err error) error {
 		return p.fail(id, wire.CodeNoHarness, err.Error())
 	case errors.Is(err, conv.ErrSwitching):
 		return p.fail(id, wire.CodeSwitching, err.Error())
+	case errors.Is(err, conv.ErrBusy):
+		return p.fail(id, wire.CodeBusy, err.Error())
+	case errors.Is(err, conv.ErrNotPrompt):
+		return p.fail(id, wire.CodeNotPrompt, err.Error())
 	case errors.Is(err, ErrNoTurn):
 		return p.fail(id, wire.CodeNoTurn, err.Error())
 	case errors.Is(err, harness.ErrNoTranscript):

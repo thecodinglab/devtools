@@ -797,6 +797,9 @@ func Message(kind string, args ...string) string {
 //	not-switched, no-models                             notices: the reason
 //	same-harness   the harness's name: the notice of a switch to the harness that runs
 //	switching-already, harness-usage                    notices
+//	rewind-confirm, rewind-how, rewound, rewind-usage, fork-usage   notices of rewinding and forking
+//	cut-agent, cut-ended, cut-nested, cut-no-message, cut-busy, cut-unsupported   notices of a rewind or a fork refused
+//	not-rewound, not-forked                             notices: the reason
 //	resume-title, resume-placeholder, searching   the conversation picker
 //	archive-title  none: the conversation picker showing the archive
 //	pick-archived, pick-unarchived, pick-archive-remote, no-archive   the picker: what ctrl+x did, or why it did nothing
@@ -843,7 +846,7 @@ func Message(kind string, args ...string) string {
 //	search-count   the number of the current match and of all: where the search is
 //	search-count-more the same while the search goes on through the transcript
 //	search-none    none: the search found nothing
-//	palette-harness, palette-model, palette-compact, palette-resume   the palette: what the view's own commands do
+//	palette-harness, palette-model, palette-compact, palette-rewind, palette-fork, palette-resume   the palette: what the view's own commands do
 //	palette-harness-args, palette-model-args            the palette: the arguments those commands take
 //	palette-keys, palette-quit   none: the palette: what /keys and /q do
 //	palette-none   none: the palette: no command matches
@@ -1099,6 +1102,32 @@ func AI(kind string, args ...string) string {
 		return "The conversation runs on " + harnessName(arg(0)) + " already."
 	case "switching-already":
 		return "A switch of harness is running already."
+	case "rewind-confirm":
+		return "Press r again to rewind to before this message; it and every turn after it leave the conversation."
+	case "rewind-how":
+		return "Move to a message and press r twice to rewind to before it, or f to fork there."
+	case "rewound":
+		return "Rewound. The files the turns changed stay as they are."
+	case "not-rewound":
+		return "Not rewound: " + oneLine(arg(0))
+	case "not-forked":
+		return "Not forked: " + oneLine(arg(0))
+	case "rewind-usage":
+		return "Use /rewind alone, then choose the message."
+	case "fork-usage":
+		return "Use /fork alone to fork the whole conversation, or f on a message to fork before it."
+	case "cut-agent":
+		return "An agent's conversation cannot be rewound or forked here."
+	case "cut-ended":
+		return "The conversation has ended; resume it to rewind or fork it."
+	case "cut-nested":
+		return "Go back to the conversation to rewind or fork it."
+	case "cut-no-message":
+		return "There is no message of yours here."
+	case "cut-busy":
+		return "A turn runs; wait for it, or interrupt it first."
+	case "cut-unsupported":
+		return "This conversation cannot be rewound or forked."
 	case "harness-usage":
 		return "Use /harness to choose, or /harness claude|codex [model]."
 	case "resume-title":
@@ -1360,6 +1389,10 @@ func AI(kind string, args ...string) string {
 		return "[model] [effort]"
 	case "palette-compact":
 		return "Compact the conversation's context"
+	case "palette-rewind":
+		return "Rewind to before a message"
+	case "palette-fork":
+		return "Fork the conversation into a new one"
 	case "palette-resume":
 		return "Resume another conversation"
 	case "palette-keys":
@@ -1582,6 +1615,7 @@ var aiHints = map[string][][2]string{
 	"keys-transcript": {{"j k", "down, up a line"}, {"ctrl+d ctrl+u", "half a page"}, {"ctrl+f ctrl+b", "a page"},
 		{"pgup/pgdown", "a page, anywhere"}, {"gg G", "top, bottom"}, {"{ }", "prompts"}, {"[ ]", "cards and folds"},
 		{"enter l o", "open, enter an agent"}, {"space", "open or close"}, {"V v", "select lines"}, {"y", "copy"},
+		{"rr f", "rewind, fork before"},
 		{"i a I A", "to insert"}, {"h esc", "back"}},
 	"keys-folds":     {{"zo zc za", "open, close, toggle"}, {"zR zM", "open, close all"}, {"ctrl+o", "last turn, or the row"}},
 	"keys-search":    {{"/", "search"}, {"enter", "to the match"}, {"up/down", "older, newer"}, {"n N", "next, previous match"}, {"esc", "close"}},

@@ -86,6 +86,26 @@ type Conversation interface {
 	// runs, ErrNoHarness for a name that is none, and ErrSwitching while
 	// another switch runs.
 	Switch(ctx context.Context, to SwitchTo) error
+	// Rewind takes the conversation back to before the user message
+	// to.Item (section 5 of the plan, "Rewinding and forking"): that
+	// message and every turn from its own on leave the conversation, its
+	// item log and its views (an event of KindRewind), and the harness of
+	// that message goes on from a fork of its session cut before it, or,
+	// where its session cannot be cut there, from a new session that gets
+	// the turns before it carried. The worktree is left as it is. A turn
+	// that runs, or a queued message, makes it ErrBusy, unless
+	// to.Interrupt is set: the turn is interrupted and the queue dropped
+	// first. It returns ErrNotPrompt for an item that is no user message
+	// the conversation holds, and ErrSwitching while a switch or another
+	// rewind runs.
+	Rewind(ctx context.Context, to RewindTo) error
+	// Fork makes a new conversation of this one: its turns before the user
+	// message at.Item, or all of them when at.Item is "", whose harness
+	// goes on from a fork of the session cut there. It returns the new
+	// conversation's id; nothing runs it until it is resumed. This
+	// conversation is left as it is. A running turn or a queued message
+	// makes it ErrBusy, an item that is no user message ErrNotPrompt.
+	Fork(ctx context.Context, at ForkAt) (string, error)
 	// Item returns the whole item with this id, as the host holds it; the
 	// events and the snapshot of a remote view carry items cut to fit the
 	// wire.
@@ -158,6 +178,20 @@ type SwitchTo struct {
 	Interrupt bool         `json:"interrupt,omitempty"`
 }
 
+// RewindTo is what the user chose for a rewind: the user message the
+// conversation goes back to before, by its item id, and whether a running
+// turn is interrupted, and the queue dropped, rather than refused.
+type RewindTo struct {
+	Item      string `json:"item"`
+	Interrupt bool   `json:"interrupt,omitempty"`
+}
+
+// ForkAt is where a fork cuts the conversation: before the user message
+// of the item id Item, or nowhere when Item is "".
+type ForkAt struct {
+	Item string `json:"item,omitempty"`
+}
+
 // Errors of a Conversation.
 var (
 	// ErrSameHarness is what Switch returns for the harness that runs.
@@ -170,6 +204,12 @@ var (
 	ErrEnded = errors.New("conv: the conversation has ended")
 	// ErrNoItem is what Item returns for an id the host does not hold.
 	ErrNoItem = errors.New("conv: no such item")
+	// ErrBusy is what Rewind and Fork return while a turn runs or a
+	// message waits in the queue.
+	ErrBusy = errors.New("conv: a turn runs or a message is queued")
+	// ErrNotPrompt is what Rewind and Fork return for an item that is no
+	// user message of the conversation.
+	ErrNotPrompt = errors.New("conv: not a message of the user in this conversation")
 )
 
 // EventKind names the payload of an Event.
@@ -183,6 +223,10 @@ const (
 	// KindSegment: Segment, the conversation moved to another harness
 	// session (a switch); State.AddSegment folds it in.
 	KindSegment EventKind = "segment"
+	// KindRewind: Rewind, the conversation went back to before an item
+	// (Conversation.Rewind); State.Rewind folds it in. The segment of the
+	// session that goes on from there follows as an event of KindSegment.
+	KindRewind EventKind = "rewind"
 	// KindResync carries nothing: the subscriber fell behind, events were
 	// dropped, and it must take a new Snapshot.
 	KindResync EventKind = "resync"
@@ -200,6 +244,7 @@ type Event struct {
 	Title     string         `json:"title,omitempty"`
 	Queue     []Queued       `json:"queue,omitempty"`
 	Segment   *Segment       `json:"segment,omitempty"`
+	Rewind    *Rewind        `json:"rewind,omitempty"`
 	Truncated bool           `json:"truncated,omitempty"`
 }
 
@@ -221,6 +266,12 @@ type Segment struct {
 	Model    string       `json:"model,omitempty"`
 	Reported bool         `json:"reported,omitempty"`
 	AtItem   int          `json:"at_item"`
+}
+
+// Rewind is where a rewind cut the conversation: before the item Item,
+// which it dropped with every item first seen after it.
+type Rewind struct {
+	Item string `json:"item"`
 }
 
 // MaxSegments bounds the segments a State holds; beyond it the oldest are
@@ -245,10 +296,18 @@ const (
 	ForkedID    = "devtools-forked"
 )
 
-// IsContinuedNotice reports whether it is the notice of ContinuedID or
-// ForkedID.
+// IsContinuedNotice reports whether it is the notice of ContinuedID or of
+// a fork (IsForkedNotice).
 func IsContinuedNotice(it harness.Item) bool {
-	return it.Type == harness.ItemCompaction && (it.ID == ContinuedID || it.ID == ForkedID)
+	return it.Type == harness.ItemCompaction && (it.ID == ContinuedID || IsForkedNotice(it))
+}
+
+// IsForkedNotice reports whether it is the notice of a fork: ForkedID, of a
+// conversation spawned with fork, or ForkedID+"/"+<its own id>, of one the
+// user forked from another (Conversation.Fork), whose item log goes on
+// from the source's and may hold the notices of earlier forks.
+func IsForkedNotice(it harness.Item) bool {
+	return it.Type == harness.ItemCompaction && (it.ID == ForkedID || strings.HasPrefix(it.ID, ForkedID+"/"))
 }
 
 // NoteMark opens the text of every note the host of a conversation
@@ -721,4 +780,66 @@ func jsonLen(v any) int {
 		return 0
 	}
 	return len(b)
+}
+
+// Drop folds in the cut a host made of the conversation: the items of
+// drop leave Items, the others keep their order, and of the segments
+// the first segs stay, each at the first item of its own that stayed
+// (or where its items were); what belonged to the harness session goes
+// as Rewind lets it go. An item drop does not name stays, so that the
+// items the host shows and never logs are kept.
+func (s *State) Drop(drop map[string]bool, segs int) {
+	before := make([]int, len(s.Items)+1) // items kept before each index
+	out := make([]harness.Item, 0, len(s.Items))
+	history := 0
+	for i, it := range s.Items {
+		before[i] = len(out)
+		if drop[it.ID] {
+			continue
+		}
+		out = append(out, it)
+		if i < s.History {
+			history++
+		}
+	}
+	before[len(s.Items)] = len(out)
+	s.Items, s.History = out, history
+	s.reindex()
+	s.Segments = s.Segments[:max(0, min(segs, len(s.Segments)))]
+	for i := range s.Segments {
+		if at := s.Segments[i].AtItem - s.Omitted; at >= 0 {
+			s.Segments[i].AtItem = s.Omitted + before[min(at, len(before)-1)]
+		}
+	}
+	s.Turn = ""
+	s.Requests = nil
+	s.Queue = nil
+	s.Usage = nil
+}
+
+// Rewind folds in a rewind before the item of the id item, as near as an
+// event can: the item and every item after it leave Items, the segments
+// that began past the items left leave Segments, and what belonged to
+// the harness session goes as AddSegment lets it go, since a new session
+// follows (its segment comes as an event of its own). An item State does
+// not hold, one it dropped from the front (Omitted), takes every item it
+// holds. The host's cut may leave out more, or keep an item of a kept
+// turn that came later (host/rewind.go), so a view takes the snapshot
+// again after a rewind: the host's state, which Drop cut as the log was
+// cut, holds the cut exactly.
+func (s *State) Rewind(item string) {
+	i, ok := s.lookup(item)
+	if !ok {
+		i = 0
+	}
+	clear(s.Items[i:])
+	s.Items = s.Items[:i]
+	s.History = min(s.History, i)
+	s.reindex()
+	at := s.Omitted + i
+	s.Segments = slices.DeleteFunc(s.Segments, func(seg Segment) bool { return seg.AtItem >= at })
+	s.Turn = ""
+	s.Requests = nil
+	s.Queue = nil
+	s.Usage = nil
 }

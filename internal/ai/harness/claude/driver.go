@@ -6,7 +6,9 @@
 // requests. It is a codec over a harness.Pipe: it starts no process, so every
 // behaviour is tested against recorded transcripts, and it reads no file but
 // the transcripts claude keeps of the agents it ran, when a view asks for one
-// (Session.AgentTranscript, transcripts.go).
+// (Session.AgentTranscript, transcripts.go), and the file of a session it
+// forks cut before a message (harness.Options.Cut, cut.go), for the record
+// the fork resumes at.
 //
 // What the driver does, by the verified behaviour of Claude Code 2.1.336:
 //
@@ -26,6 +28,11 @@
 //   - Every start passes --permission-mode bypassPermissions explicitly; an
 //     approval that arrives anyway is shown with the options claude offers,
 //     never answered by the driver, and counted.
+//   - A fork (Options.Fork) is --resume with --fork-session, and its new id
+//     comes in the system/init of its first turn. A fork cut before a
+//     message (Options.Cut) adds --resume-session-at with the uuid of the
+//     message before it, which Start reads from the session's file before
+//     claude starts (cut.go); Claude Code 2.1.348 verified it live.
 package claude
 
 import (
@@ -319,6 +326,17 @@ func probeInitialize(p harness.Pipe, id string) (initResponse, error) {
 //     was forked from, which goes on as it was. Fork without Resume fails
 //     with harness.ErrForkWithoutResume before claude starts.
 //
+//   - o.Cut, with o.Fork, adds --resume-session-at after --fork-session
+//     (Argv), with the uuid of the last user or assistant record before
+//     the message o.Cut.Item in the session file of o.Resume, which Start
+//     reads before claude starts (cutAt; o.Cut.Turn is not read, claude
+//     cuts at the message). The fork holds the session up to that record
+//     and reports its new id as a plain fork does. A message the file does
+//     not hold, a file that cannot be read, and a message with none before
+//     it fail with an error wrapping harness.ErrNoCut, and no claude
+//     starts; so does Cut without Fork, with harness.ErrCutWithoutFork.
+//     The session forked from is only read.
+//
 // A session that needs a file fails before claude starts when o.Files is
 // nil or cannot write it.
 func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Options) (harness.Session, error) {
@@ -328,15 +346,23 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 	if err := checkEffort(o.Effort); err != nil {
 		return nil, err
 	}
-	paths, err := writeFiles(o)
-	if err != nil {
-		return nil, err
-	}
 	env := d.Env
 	if env == nil {
 		env = os.Environ()
 	}
 	env = Env(env, o.MCP)
+	var at string
+	if o.Cut != nil {
+		var err error
+		if at, err = cutAt(ctx, d.configDir(env), o.Cwd, o.Resume, o.Cut.Item); err != nil {
+			return nil, err
+		}
+	}
+	paths, err := writeFiles(o)
+	if err != nil {
+		return nil, err
+	}
+	paths.ResumeAt = at
 	p, err := sp.Start(ctx, Argv(d.program(), o, paths), env, o.Cwd)
 	if err != nil {
 		return nil, err

@@ -130,6 +130,8 @@ const (
 	opSwitch
 	opModel
 	opCompact
+	opRewind
+	opFork
 )
 
 // doneMsg is the result of a call into the conversation.
@@ -142,6 +144,8 @@ type doneMsg struct {
 	ref     harness.TurnRef // the ref a send returned
 	steer   uint64          // a send with delivery Steer: the number of its steeredMsg; 0 for any other
 	send    uint64          // a send: its number among the view's sends (Model.sends)
+	text    string          // a rewind or a fork: the text of the message it cut before
+	fork    string          // a fork: the id of the new conversation
 }
 
 // heldSends are the sends made while a switch is on its way, which wait
@@ -234,6 +238,11 @@ type Model struct {
 	resume     *convPicker    // the conversation picker of /resume, nil when closed
 	searches   *searchGroup   // the searches of every /resume, which Close waits for
 	picked     *index.Result  // the conversation /resume chose, which ends the view
+	forkedTo   *Forked        // the conversation a fork made, which ends the view (rewind.go)
+	rewindArm  struct {       // the message a first r armed a rewind to before, and when
+		id string
+		at time.Time
+	}
 	infos      map[harness.Name]harness.Info
 	infosState int
 	help       *keysView // the list of every key (keys.go), nil when closed
@@ -387,6 +396,9 @@ func New(o Options, look ui.ThemeOptions, t ui.Theme) *Model {
 	m.compactItem = runningCompaction(&m.st)
 	m.syncCard()
 	m.tellMCPFailed("")
+	if o.Draft != "" {
+		m.comp.Replace(o.Draft)
+	}
 	m.dirty = true
 	return m
 }
@@ -494,6 +506,9 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		m.gone, m.quitting = true, true
 		return tea.Quit
 	case doneMsg:
+		if msg.op == opFork {
+			return m.forked(msg)
+		}
 		m.done(msg)
 	case infosMsg:
 		return m.listed(msg)
@@ -712,6 +727,13 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 		case conv.KindQueue:
 			m.st.Queue = slices.Clone(ev.Queue)
 			m.compactQueued()
+		case conv.KindRewind:
+			// Items leave the transcript: the view takes the snapshot
+			// again, as after a resync, which holds the cut.
+			if ev.Rewind != nil {
+				m.st.Rewind(ev.Rewind.Item)
+			}
+			resync = true
 		case conv.KindSegment:
 			if ev.Segment != nil {
 				m.segment(*ev.Segment)
@@ -964,6 +986,8 @@ func (m *Model) done(msg doneMsg) {
 			m.endCompact()
 			m.toast(m.notOffered(msg.err, cmdCompact, ui.AI("not-compacted", msg.err.Error())), toastError)
 		}
+	case opRewind:
+		m.rewound(msg)
 	}
 	m.dirty = true
 }

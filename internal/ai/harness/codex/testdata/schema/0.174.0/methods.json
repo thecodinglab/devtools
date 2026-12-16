@@ -13,6 +13,7 @@
     "thread/list": "ThreadListParams",
     "thread/read": "ThreadReadParams",
     "thread/resume": "ThreadResumeParams",
+    "thread/revert": "ThreadRevertParams",
     "thread/search": "ThreadSearchParams",
     "thread/start": "ThreadStartParams",
     "thread/turns/list": "ThreadTurnsListParams",

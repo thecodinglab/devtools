@@ -215,10 +215,33 @@ func findSession(configDir, cwd, id string) (*store, error) {
 		return nil, noTranscript("%v", err)
 	}
 	defer projects.Close()
+	f, err := openInProject(projects, cwd, id, true)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, noTranscript("no directory of the session %s", shownID(id))
+	}
+	if err != nil {
+		return nil, noTranscript("%v", err)
+	}
+	return &store{dir: f}, nil
+}
+
+// openInProject opens name in a project directory under the projects
+// directory projects, as findSession finds a session's directory and
+// cutAt its file: in the project of cwd, else, of the project directories
+// that hold an entry name of the kind isDir asks for (a directory, else a
+// regular file), neither a symlink, the one whose entry was changed last,
+// the first by name of those changed at once. Every open is openIn's, from
+// projects down, so nothing on the way is followed. An error wrapping
+// fs.ErrNotExist tells that no project holds such an entry.
+func openInProject(projects *os.File, cwd, name string, isDir bool) (*os.File, error) {
 	if cwd != "" {
-		if f, err := openIn(projects, projectDir(cwd)+"/"+id, true); err == nil {
-			return &store{dir: f}, nil
+		if f, err := openIn(projects, projectDir(cwd)+"/"+name, isDir); err == nil {
+			return f, nil
 		}
+	}
+	kind := uint32(unix.S_IFREG)
+	if isDir {
+		kind = unix.S_IFDIR
 	}
 	entries, _ := projects.ReadDir(maxProjectDirs)
 	var found string
@@ -228,7 +251,7 @@ func findSession(configDir, cwd, id string) (*store, error) {
 			continue
 		}
 		var sys unix.Stat_t
-		if unix.Fstatat(int(projects.Fd()), e.Name()+"/"+id, &sys, unix.AT_SYMLINK_NOFOLLOW) != nil || sys.Mode&unix.S_IFMT != unix.S_IFDIR {
+		if unix.Fstatat(int(projects.Fd()), e.Name()+"/"+name, &sys, unix.AT_SYMLINK_NOFOLLOW) != nil || uint32(sys.Mode)&unix.S_IFMT != kind {
 			continue
 		}
 		mod := time.Unix(sys.Mtim.Unix())
@@ -237,13 +260,9 @@ func findSession(configDir, cwd, id string) (*store, error) {
 		}
 	}
 	if found == "" {
-		return nil, noTranscript("no directory of the session %s", shownID(id))
+		return nil, &fs.PathError{Op: "find", Path: name, Err: fs.ErrNotExist}
 	}
-	f, err := openIn(projects, found+"/"+id, true)
-	if err != nil {
-		return nil, noTranscript("%v", err)
-	}
-	return &store{dir: f}, nil
+	return openIn(projects, found+"/"+name, isDir)
 }
 
 // store is the directory of one session's files, held open: every file of

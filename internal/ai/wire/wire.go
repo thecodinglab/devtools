@@ -26,6 +26,8 @@
 //	ai.complete   -> ok CompleteReply the files an @ mention may complete a prefix to
 //	ai.notify     -> ok NotifyReply  a child's turn ended: a note for its idle parent
 //	ai.agent      -> ok AgentReply   the transcript of a subagent, read from the harness
+//	ai.rewind     -> ok              once the conversation goes on from before a message
+//	ai.fork       -> ok ForkReply    a new conversation of this one, cut before a message
 //
 // A view's connection takes every request but ai.tool; a tool's takes
 // ai.tool only. A tool's hello is accepted only with the credential of the
@@ -89,6 +91,18 @@
 // Remote returns as errors.ErrUnsupported and harness.ErrNoTranscript; a
 // host older than ai.agent answers unsupported. The reply is cut to fit
 // (AgentReplyMsg).
+//
+// ai.rewind takes the conversation back to before a user message
+// (conv.Conversation.Rewind), and ai.fork makes a new conversation of its
+// turns before one (conv.Conversation.Fork), whose id the reply names.
+// The host runs both off its reader, in the line of the connection's
+// messages and control calls (a message sent after a rewind reaches the
+// conversation after it), since a rewind may wait for the interrupt of
+// the running turn; ai.cancel gives up one that still waits. A rewind's watchers see an ai.event of kind rewind,
+// then one of kind segment. A turn that runs makes either an err of code
+// busy (a rewind not asked to interrupt it), an item that is no user
+// message one of code not-prompt, and a rewind during a switch one of
+// code switching; a host older than them answers unsupported.
 //
 // ai.turn answers for the turn of a ref that ai.send returned (section 7
 // of the plan, "Turn semantics"): working, needs_you, idle with how it
@@ -168,6 +182,8 @@ const (
 	TypeComplete  = "ai.complete"
 	TypeNotify    = "ai.notify"
 	TypeAgent     = "ai.agent"
+	TypeRewind    = "ai.rewind"
+	TypeFork      = "ai.fork"
 )
 
 // Error codes of the family besides those of internal/proto
@@ -202,6 +218,11 @@ const (
 	// the conversation, whose agent the harness has not named yet, or whose
 	// transcript the harness does not find (harness.ErrNoTranscript).
 	CodeNoTranscript = "no-transcript"
+	// CodeBusy answers ai.rewind and ai.fork while a turn runs or a
+	// message is queued (conv.ErrBusy), CodeNotPrompt an item that is no
+	// user message of the conversation (conv.ErrNotPrompt).
+	CodeBusy      = "busy"
+	CodeNotPrompt = "not-prompt"
 )
 
 // The variables the host gives the devtools MCP process of each harness
@@ -415,6 +436,30 @@ type Switch struct {
 }
 
 func (Switch) Type() string { return TypeSwitch }
+
+// Rewind takes the conversation back to before the user message of the
+// item Item (conv.Conversation.Rewind); Interrupt ends a running turn, and
+// drops the queue, rather than be refused. The host answers it once the
+// conversation goes on in its new segment.
+type Rewind struct {
+	Item      string `json:"item"`
+	Interrupt bool   `json:"interrupt,omitempty"`
+}
+
+func (Rewind) Type() string { return TypeRewind }
+
+// Fork makes a new conversation of this one, cut before the user message
+// of the item Item, or whole when Item is "" (conv.Conversation.Fork).
+type Fork struct {
+	Item string `json:"item,omitempty"`
+}
+
+func (Fork) Type() string { return TypeFork }
+
+// ForkReply names the conversation a Fork made.
+type ForkReply struct {
+	Conversation string `json:"conversation"`
+}
 
 // Cancel gives up the request of the connection whose id is Request, an
 // ai.send or an ai.switch that still waits in the host. The request's own
@@ -1197,7 +1242,7 @@ func (c *Client) Call(ctx context.Context, req proto.Typed, reply any) error {
 // harness to read a transcript.
 func mayWait(t string) bool {
 	switch t {
-	case TypeSend, TypeSwitch, TypeModel, TypeCompact, TypeCommand, TypeComplete, TypeAgent:
+	case TypeSend, TypeSwitch, TypeModel, TypeCompact, TypeCommand, TypeComplete, TypeAgent, TypeRewind, TypeFork:
 		return true
 	}
 	return false
@@ -1376,6 +1421,20 @@ func (c *Client) Switch(ctx context.Context, to conv.SwitchTo) error {
 		r.WaitMS = max(1, time.Until(d).Milliseconds())
 	}
 	return c.Call(ctx, r, nil)
+}
+
+// Rewind takes the conversation back to before a user message and returns
+// once it goes on; the end of ctx sends ai.cancel (Call), which gives up a
+// rewind that still waits for the interrupt of a running turn.
+func (c *Client) Rewind(ctx context.Context, to conv.RewindTo) error {
+	return c.Call(ctx, Rewind{Item: to.Item, Interrupt: to.Interrupt}, nil)
+}
+
+// Fork makes a new conversation of this one and returns its id.
+func (c *Client) Fork(ctx context.Context, at conv.ForkAt) (string, error) {
+	var r ForkReply
+	err := c.Call(ctx, Fork{Item: at.Item}, &r)
+	return r.Conversation, err
 }
 
 // SetModel sets the model and the effort of the next turns. The end of ctx

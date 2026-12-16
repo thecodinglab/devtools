@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"devtools/internal/ai/conv"
@@ -214,6 +215,12 @@ func (d Dir) ReadItems(id string, max int64) ([]Entry, error) {
 // entries; one that is not a regular file is ErrNotRegular, and is not
 // read (openRead).
 func (d Dir) ScanItems(id string, fn func(Entry)) error {
+	return d.scanLines(id, func(_ []byte, e Entry) { fn(e) })
+}
+
+// scanLines is ScanItems, handing fn each entry's line too, its newline
+// included; the line is fn's only during the call.
+func (d Dir) scanLines(id string, fn func([]byte, Entry)) error {
 	if err := checkID(id); err != nil {
 		return err
 	}
@@ -251,11 +258,83 @@ func (d Dir) ScanItems(id string, fn func(Entry)) error {
 		if !long {
 			var e Entry
 			if json.Unmarshal(line, &e) == nil && e.Item.ID != "" {
-				fn(e)
+				fn(line, e)
 			}
 		}
 		line, long = line[:0], false
 	}
+}
+
+// CutItems writes the item log of the conversation dst as the log of the
+// conversation src with only the items of keep: every entry of each, in
+// the order they were logged, each line as it was, and nothing of any
+// other item, one logged after keep was worked out included. A kept item
+// keeps its later entries too (a background agent of a kept turn that
+// ended after the cut), so that it is read back as it last was. It is
+// what a rewind (src == dst) and a fork at a message (a new dst) make of a
+// conversation's log; the host works out keep (host/rewind.go).
+//
+// The log is read as ScanItems reads it, so lines that do not parse are
+// left out. The new log is written through a temporary file, synced and
+// renamed over dst's, so that a reader finds the old log or the new one;
+// on an error nothing is written. The caller holds the lock of dst. What a host of another src appends
+// while the cut reads may be left out of it; for a rewind, src is dst and
+// its host, the caller, appends nothing during the cut.
+// It returns the number of entries kept.
+func (d Dir) CutItems(src, dst string, keep map[string]bool) (int, error) {
+	if err := checkID(src); err != nil {
+		return 0, err
+	}
+	if err := checkID(dst); err != nil {
+		return 0, err
+	}
+	path := d.ItemsPath(dst)
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+	if err != nil {
+		return 0, fmt.Errorf("store: %w", err)
+	}
+	tmp := f.Name()
+	done := false
+	defer func() {
+		if !done {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+	w := bufio.NewWriterSize(f, 64<<10)
+	kept := 0
+	var werr error
+	err = d.scanLines(src, func(line []byte, e Entry) {
+		if werr != nil || !keep[e.Item.ID] {
+			return
+		}
+		if _, werr = w.Write(line); werr == nil {
+			kept++
+		}
+	})
+	if err == nil {
+		err = werr
+	}
+	if err != nil {
+		return 0, fmt.Errorf("store: cutting the item log of %s: %w", src, err)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		return 0, fmt.Errorf("store: %w", err)
+	}
+	if err := w.Flush(); err != nil {
+		return 0, fmt.Errorf("store: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return 0, fmt.Errorf("store: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return 0, fmt.Errorf("store: %w", err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return 0, fmt.Errorf("store: %w", err)
+	}
+	done = true
+	return kept, nil
 }
 
 func max64(a, b int64) int64 {

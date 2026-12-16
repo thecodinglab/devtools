@@ -192,3 +192,56 @@ func TestScanItemsReadsTheWholeLogOneBoundedLineAtATime(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCutItemsKeepsOnlyTheItemsKept(t *testing.T) {
+	d := testDir(t)
+	src, dst := NewID(), NewID()
+	l, err := d.OpenItemLog(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, e := range []Entry{
+		{Segment: 0, Item: item(1, "one")},
+		{Segment: 0, Item: item(2, "agent, running")},
+		{Segment: 1, Item: item(3, "the cut")},
+		{Segment: 1, Item: item(4, "after")},
+		{Segment: 1, Item: item(2, "agent, ended after the cut")},
+		{Segment: 1, Item: item(3, "the cut, again")},
+	} {
+		e.At = at
+		if err := l.Append(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.f.Write([]byte("not json\n"))
+	l.Close()
+
+	// Into another conversation: the fork's log.
+	n, err := d.CutItems(src, dst, map[string]bool{"i00001": true, "i00002": true})
+	if err != nil || n != 3 {
+		t.Fatalf("CutItems kept %d entries: %v", n, err)
+	}
+	got, err := d.ReadItems(dst, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Item.Text != "one" || got[1].Item.Text != "agent, ended after the cut" || got[1].Segment != 1 {
+		t.Fatalf("the cut log reads %+v", got)
+	}
+	fi, err := os.Stat(d.ItemsPath(dst))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the cut log: %v %v", fi.Mode(), err)
+	}
+	if before, _ := d.ReadItems(src, 0); len(before) != 4 {
+		t.Fatalf("a cut into another conversation changed the source: %d entries", len(before))
+	}
+
+	// In place: a rewind.
+	if _, err := d.CutItems(src, src, map[string]bool{"i00001": true}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.ReadItems(src, 0); len(got) != 1 || got[0].Item.ID != "i00001" {
+		t.Fatalf("the rewound log reads %+v", got)
+	}
+}

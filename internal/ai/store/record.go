@@ -157,6 +157,19 @@ const MaxLastRefs = 16
 // Took is the first model the session reported, the one that took over at
 // the switch, which the divider of the segment names; "" until it
 // reports one, and in a record written before it was kept.
+//
+// Fork is set on the segment a rewind or a fork at a message began
+// (section 5 of the plan, "Rewinding and forking"): the session of the
+// segment was forked from Fork.Session, cut before Fork.Cut, or whole. Until the
+// segment has had a turn, every start of it forks again from there, since
+// the harness may not have stored the new session yet, and a session the
+// harness reports that is Fork.Session is never recorded.
+//
+// Stale marks a segment whose session holds turns the conversation no
+// longer has: a rewind cut them from the conversation, and the session
+// went on past the cut, in this segment or in a later one the rewind
+// dropped. Such a session is never resumed; a harness that comes back
+// starts from the conversation's own items instead.
 type Segment struct {
 	Harness        harness.Name `json:"harness"`
 	HarnessSession string       `json:"harness_session,omitempty"`
@@ -166,6 +179,23 @@ type Segment struct {
 	ToTurn         *int         `json:"to_turn,omitempty"`
 	ContextMax     int64        `json:"context_max,omitempty"`
 	Adopted        bool         `json:"adopted,omitempty"`
+	Fork           *SegmentFork `json:"fork,omitempty"`
+	Stale          bool         `json:"stale,omitempty"`
+}
+
+// SegmentFork is where the session of a segment was forked from: Session,
+// a session of the segment's harness, cut before the message Cut names,
+// or whole when Cut is nil. A whole fork of another conversation, From,
+// names the last entry of From's log it copied, by its item After and its
+// count Logged: a fork made again later is cut before the first message
+// of the user From logged after it, so that it holds no turn From ran
+// since (host/rewind.go).
+type SegmentFork struct {
+	Session string       `json:"session"`
+	Cut     *harness.Cut `json:"cut,omitempty"`
+	From    string       `json:"from,omitempty"`
+	After   string       `json:"after,omitempty"`
+	Logged  int          `json:"logged,omitempty"`
 }
 
 // SegmentTurns returns the number of turns that ended in the segment at

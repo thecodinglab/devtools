@@ -32,7 +32,7 @@ import (
 // is the one place that decides which. The palette (palette.go) lists
 // them first, then the harness's own commands, and runs a command chosen
 // there through runText too, so that it does exactly what typing it does.
-// /fork is P5, and neither taken nor listed.
+// /rewind and /fork rewind and fork the conversation (rewind.go).
 
 // cmdHarness switches harness (section 5, "Switching harness"): alone it
 // opens the picker, with a harness's name and optionally a model it
@@ -66,6 +66,8 @@ func viewCommands() []viewCommand {
 		{name: cmdHarness, desc: ui.AI("palette-harness"), args: ui.AI("palette-harness-args")},
 		{name: cmdModel, desc: ui.AI("palette-model"), args: ui.AI("palette-model-args")},
 		{name: cmdCompact, desc: ui.AI("palette-compact")},
+		{name: cmdRewind, desc: ui.AI("palette-rewind")},
+		{name: cmdFork, desc: ui.AI("palette-fork")},
 		{name: cmdResume, desc: ui.AI("palette-resume")},
 		{name: cmdKeys, desc: ui.AI("palette-keys")},
 		{name: cmdQuit, desc: ui.AI("palette-quit")},
@@ -86,6 +88,20 @@ func (m *Model) runText(text string, d harness.Delivery) tea.Cmd {
 			return nil
 		}
 		return m.openResume()
+	}
+	if args, ok := slashCommand(cmdRewind, text); ok {
+		if len(args) > 0 {
+			m.toast(ui.AI("rewind-usage"), toastNotice)
+			return nil
+		}
+		return m.slashRewind()
+	}
+	if args, ok := slashCommand(cmdFork, text); ok {
+		if len(args) > 0 {
+			m.toast(ui.AI("fork-usage"), toastNotice)
+			return nil
+		}
+		return m.slashFork()
 	}
 	if args, ok := slashCommand(cmdModel, text); ok {
 		return m.slashModel(args)

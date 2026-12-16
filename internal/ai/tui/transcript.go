@@ -700,11 +700,12 @@ func (t *transcript) build(e *entry) *widget.Element {
 }
 
 // continuedLabel is the label of the divider that opens a conversation
-// spawned to continue another (conv.ContinuedID, conv.ForkedID): that it
+// spawned to continue another (conv.ContinuedID, conv.ForkedID), or
+// forked from another by its user at the point of the fork: that it
 // continues the conversation the item's text names, or was forked from
 // it.
 func continuedLabel(it harness.Item) string {
-	if it.ID == conv.ForkedID {
+	if conv.IsForkedNotice(it) {
 		return ui.AI("forked-from", it.Text)
 	}
 	return ui.AI("continued-from", it.Text)

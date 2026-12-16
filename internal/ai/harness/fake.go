@@ -392,11 +392,16 @@ func (f *Fake) Close() error {
 // fork and so on, never Resume, as the drivers report the forked
 // session's own; Fork without Resume fails with ErrForkWithoutResume, as
 // the drivers fail it.
+//
+// CutErr, when set, is what a Start with Options.Cut returns, as a driver
+// returns ErrNoCut for a session it cannot cut there; the options are
+// recorded all the same.
 type FakeDriver struct {
 	Harness   Name
 	ProbeInfo Info
 	ProbeErr  error
 	StartErr  error
+	CutErr    error
 
 	mu      sync.Mutex
 	started []*Fake
@@ -427,6 +432,9 @@ func (d *FakeDriver) Start(ctx context.Context, sp Spawner, o Options) (Session,
 	}
 	if err := o.CheckFork(); err != nil {
 		return nil, err
+	}
+	if o.Cut != nil && d.CutErr != nil {
+		return nil, d.CutErr
 	}
 	id := o.Resume
 	if o.Fork {

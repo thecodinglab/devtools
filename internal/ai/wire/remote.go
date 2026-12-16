@@ -162,11 +162,14 @@ func (r *Remote) Lost() bool {
 
 // pump reads the events of the connection until it ends, folds each in
 // and passes it on, and takes the snapshot again when events were lost on
-// the way to it.
+// the way to it, and after a rewind: the host's cut may differ from what
+// State.Rewind makes of the items this view holds, which may not even
+// hold the item cut at, so the host's state, which holds the cut exactly,
+// replaces them.
 func (r *Remote) pump() {
 	defer r.end()
 	for ev := range r.c.Events() {
-		if ev.Kind == conv.KindResync {
+		if ev.Kind == conv.KindResync || ev.Kind == conv.KindRewind {
 			if !r.resync() {
 				return
 			}
@@ -203,7 +206,7 @@ func (r *Remote) apply(ev conv.Event) (ended bool) {
 
 // fold folds one event into s, as the host folds it into its own state:
 // the harness's events through State.Apply, and the host's status, title,
-// queue and segments as they come.
+// queue, segments and rewinds as they come.
 func fold(s *conv.State, ev conv.Event) {
 	if ev.Seq != 0 {
 		s.Seq = ev.Seq
@@ -219,6 +222,10 @@ func fold(s *conv.State, ev conv.Event) {
 		s.Title = ev.Title
 	case conv.KindQueue:
 		s.Queue = slices.Clone(ev.Queue)
+	case conv.KindRewind:
+		if ev.Rewind != nil {
+			s.Rewind(ev.Rewind.Item)
+		}
 	case conv.KindSegment:
 		if ev.Segment != nil {
 			// Until the session event that follows says what the new
@@ -360,6 +367,25 @@ func (r *Remote) Switch(ctx context.Context, to conv.SwitchTo) error {
 	return convError(r.c.Switch(ctx, to))
 }
 
+// Rewind takes the conversation back to before a user message
+// (Client.Rewind).
+func (r *Remote) Rewind(ctx context.Context, to conv.RewindTo) error {
+	if r.isEnded() {
+		return conv.ErrEnded
+	}
+	return convError(r.c.Rewind(ctx, to))
+}
+
+// Fork makes a new conversation of this one and returns its id
+// (Client.Fork).
+func (r *Remote) Fork(ctx context.Context, at conv.ForkAt) (string, error) {
+	if r.isEnded() {
+		return "", conv.ErrEnded
+	}
+	id, err := r.c.Fork(ctx, at)
+	return id, convError(err)
+}
+
 // Item reads the whole item with this id from the host, in chunks of one
 // snapshot of it, starting over when the item changed between two chunks
 // (Client.Item). The reads of one Remote run one at a time: the host keeps
@@ -480,6 +506,10 @@ func convError(err error) error {
 		return conv.ErrNoHarness
 	case CodeSwitching:
 		return conv.ErrSwitching
+	case CodeBusy:
+		return conv.ErrBusy
+	case CodeNotPrompt:
+		return conv.ErrNotPrompt
 	case CodeNotOffered, proto.CodeUnsupported:
 		return hostErr{errors.ErrUnsupported, we}
 	case CodeNoTranscript:

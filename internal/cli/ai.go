@@ -326,6 +326,27 @@ func aiPicked(r index.Result) host.Options {
 	return host.Options{ID: r.Ref.ID, Resume: true}
 }
 
+// aiNext is the conversation a view ended into, for runAI to show next:
+// one picked with /resume, or one a fork made (tui.Result.Forked), which
+// is resumed with the text of the message it was cut before in the
+// composer of its view.
+type aiNext struct {
+	o     host.Options
+	draft string
+}
+
+// aiNextOf is the conversation the view that ended with res ended into,
+// nil when none.
+func aiNextOf(res tui.Result) *aiNext {
+	switch {
+	case res.Forked != nil:
+		return &aiNext{o: host.Options{ID: res.Forked.ID, Resume: true}, draft: res.Forked.Draft}
+	case res.Picked != nil:
+		return &aiNext{o: aiPicked(*res.Picked)}
+	}
+	return nil
+}
+
 // aiConfigTokens are the colour lines of the config for the theme, none
 // when the config or a line cannot be read: a bad line is the server's to
 // report.
@@ -341,34 +362,36 @@ func aiConfigTokens() []ui.Token {
 // runAI starts a host as o says and shows its conversation on this
 // terminal until the view ends; then it stops the host and says how to
 // resume, or, when the terminal went away outside a pane, waits for the
-// headless host to end. A conversation picked with /resume in the view is
-// started the same way next, after the host of the one before has stopped.
+// headless host to end. A conversation picked with /resume in the view, or
+// one a fork in the view made, is started the same way next, after the
+// host of the one before has stopped.
 func (a *app) runAI(o host.Options, prompt string) error {
+	draft := ""
 	for {
-		var picked *index.Result
+		var next *aiNext
 		attached := false
 		var err error
 		if socket, ok := aiLive(o); ok {
-			picked, attached, err = a.runAIRemote(o.ID, socket)
+			next, attached, err = a.runAIRemote(o.ID, socket, draft)
 		}
 		if !attached {
-			picked, err = a.runAIOnce(o, prompt)
+			next, err = a.runAIOnce(o, prompt, draft)
 			// Another devtools ai started the host meanwhile, after the
 			// look above and before the wait for the lock ended: once it
 			// takes views, this one attaches to it rather than say busy.
 			var busy aiBusyError
 			if errors.As(err, &busy) {
 				if socket, ok := aiLive(o); ok {
-					if got, ok, rerr := a.runAIRemote(o.ID, socket); ok {
-						picked, err = got, rerr
+					if got, ok, rerr := a.runAIRemote(o.ID, socket, draft); ok {
+						next, err = got, rerr
 					}
 				}
 			}
 		}
-		if err != nil || picked == nil {
+		if err != nil || next == nil {
 			return err
 		}
-		o, prompt = aiPicked(*picked), ""
+		o, prompt, draft = next.o, "", next.draft
 	}
 }
 
@@ -390,8 +413,9 @@ func aiLive(o host.Options) (string, bool) {
 }
 
 // runAIRemote shows the conversation id of the host whose endpoint is
-// socket on this terminal (wire.Remote) until the view ends, and returns
-// the conversation picked with /resume, nil when none was. attached is
+// socket on this terminal (wire.Remote) until the view ends, draft in its
+// composer, and returns the conversation it ended into (aiNextOf), nil
+// when none. attached is
 // false when the view could not be opened, the host having ended or begun
 // to stop meanwhile: the caller then starts a host as when none ran.
 //
@@ -405,7 +429,7 @@ func aiLive(o host.Options) (string, bool) {
 // terminal that is gone does; inside a pane the view still reports the
 // conversation's status (OSC 7501) and its title, as every view does, so
 // the pane is an agent of the kind ai.
-func (a *app) runAIRemote(id, socket string) (picked *index.Result, attached bool, err error) {
+func (a *app) runAIRemote(id, socket, draft string) (next *aiNext, attached bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), aiAttachTimeout)
 	r, err := wire.DialConversation(ctx, socket)
 	cancel()
@@ -436,6 +460,7 @@ func (a *app) runAIRemote(id, socket string) (picked *index.Result, attached boo
 		Env:       os.Environ(),
 		Tokens:    aiConfigTokens(),
 		Place:     a.aiPlace(cwd),
+		Draft:     draft,
 		Harnesses: aiHarnesses(nil, cwd),
 	}
 	if ix, err := a.aiIndex(); err == nil && cwd != "" {
@@ -460,13 +485,13 @@ func (a *app) runAIRemote(id, socket string) (picked *index.Result, attached boo
 		a.say(ui.AI("goes-on", id))
 	}
 	fmt.Fprintln(a.stdout, ui.AI("resume-hint", id))
-	return res.Picked, true, runErr
+	return aiNextOf(res), true, runErr
 }
 
-// runAIOnce is one host and its view of runAI; it returns the
-// conversation picked with /resume, nil when the view ended otherwise or
-// the host went headless and has ended since.
-func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
+// runAIOnce is one host and its view of runAI, draft in the view's
+// composer; it returns the conversation the view ended into (aiNextOf),
+// nil when none or when the host went headless and has ended since.
+func (a *app) runAIOnce(o host.Options, prompt, draft string) (*aiNext, error) {
 	logs := &aiLog{}
 	o.Log = logs.add
 	o.InPane = host.InPane()
@@ -534,6 +559,7 @@ func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
 		Tokens:    aiConfigTokens(),
 		Place:     a.aiPlace(cwd),
 		Prompt:    prompt,
+		Draft:     draft,
 		Harnesses: aiHarnesses(o.Env, cwd),
 	}
 	// /resume searches from the conversation's directory; without an
@@ -576,7 +602,7 @@ func (a *app) runAIOnce(o host.Options, prompt string) (*index.Result, error) {
 		a.say(ui.AI("ended"))
 	}
 	fmt.Fprintln(a.stdout, ui.AI("resume-hint", h.ID()))
-	return res.Picked, runErr
+	return aiNextOf(res), runErr
 }
 
 // aiRelaySignals hands every signal of in to the channel it returns, the

@@ -440,6 +440,10 @@ func (m *Model) lineKey(act action, msg tea.KeyPressMsg) (tea.Cmd, bool) {
 		m.selectLines()
 	case "y":
 		return m.copyLines(), true
+	case "r":
+		return m.rewindKey(), true
+	case "f":
+		return m.forkKey(), true
 	case "/":
 		return m.openSearch(), true
 	case "n", "N":

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -285,5 +286,50 @@ func TestFitCutsAPlanOfAnySizeToItsFirstStepsThatFit(t *testing.T) {
 	got, _ := Fit(short, 2000)
 	if b, _ := json.Marshal(got); len(b) > 2000 || !reflect.DeepEqual(got.Steps, short.Steps) {
 		t.Fatalf("a plan with a long text kept %+v in %d bytes", got.Steps, len(b))
+	}
+}
+
+func TestARewindDropsTheItemAndWhatCameAfterIt(t *testing.T) {
+	var s State
+	for _, id := range []string{"u1", "a1", "u2", "a2", "u3"} {
+		s.Put(harness.Item{ID: id, Type: harness.ItemAgent, State: harness.ItemDone})
+	}
+	s.History = 4
+	s.AddSegment(Segment{Harness: harness.Claude})
+	s.AddSegment(Segment{Harness: harness.Codex, AtItem: 2})
+	s.AddSegment(Segment{Harness: harness.Claude, AtItem: 4})
+	s.Turn, s.Queue = "t", []Queued{{Ref: "r"}}
+	s.Rewind("u2")
+	if len(s.Items) != 2 || s.Items[1].ID != "a1" || s.History != 2 || len(s.Segments) != 1 || s.Turn != "" || s.Queue != nil {
+		t.Fatalf("after the rewind: %+v", s)
+	}
+	if _, ok := s.Find("u2"); ok {
+		t.Fatal("the rewound item is still found")
+	}
+	s.Put(harness.Item{ID: "u2", Text: "again"})
+	if it, _ := s.Find("u2"); len(s.Items) != 3 || it.Text != "again" {
+		t.Fatalf("an item put after the rewind: %+v", s.Items)
+	}
+}
+
+func TestADropLeavesTheOtherItemsInTheirOrder(t *testing.T) {
+	var s State
+	for _, id := range []string{"n", "u1", "a1", "u2", "bg", "a2"} {
+		s.Put(harness.Item{ID: id, Type: harness.ItemAgent})
+	}
+	s.History = 6
+	s.AddSegment(Segment{Harness: harness.Claude, AtItem: 0})
+	s.AddSegment(Segment{Harness: harness.Codex, AtItem: 3})
+	s.Turn = "t2"
+	s.Drop(map[string]bool{"u2": true, "a2": true}, 1)
+	var got []string
+	for _, it := range s.Items {
+		got = append(got, it.ID)
+	}
+	if !slices.Equal(got, []string{"n", "u1", "a1", "bg"}) || s.History != 4 || len(s.Segments) != 1 || s.Turn != "" {
+		t.Fatalf("after the drop: %q, history %d, segments %+v, turn %q", got, s.History, s.Segments, s.Turn)
+	}
+	if _, ok := s.Find("bg"); !ok {
+		t.Fatal("an item kept cannot be found")
 	}
 }

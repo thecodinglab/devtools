@@ -185,7 +185,9 @@ func stderrLast(evs []harness.Event) []harness.Event {
 // thread/resume or thread/fork line of a transcript: its cwd, model and
 // thread (and Fork for thread/fork), the
 // MCP servers of its dotted keys (with a stand-in value for every variable
-// of env_vars), and the effort of its first turn/start.
+// of env_vars), and the effort of its first turn/start; and the Cut of a
+// fork from its thread/revert line, whose beforeTurnId is the Turn (the
+// Item, which the driver does not read, is left "").
 func scenarioOptions(t *testing.T, tr *aitest.Transcript) harness.Options {
 	t.Helper()
 	var o harness.Options
@@ -202,6 +204,7 @@ func scenarioOptions(t *testing.T, tr *aitest.Transcript) harness.Options {
 				Cwd      string                     `json:"cwd"`
 				Model    string                     `json:"model"`
 				Effort   string                     `json:"effort"`
+				Before   string                     `json:"beforeTurnId"`
 				Config   map[string]json.RawMessage `json:"config"`
 			} `json:"params"`
 		}
@@ -246,6 +249,8 @@ func scenarioOptions(t *testing.T, tr *aitest.Transcript) harness.Options {
 					t.Fatalf("line %d: no option makes the key %s", l.N, k)
 				}
 			}
+		case methodThreadRevert:
+			o.Cut = &harness.Cut{Turn: m.Params.Before}
 		case methodTurnStart:
 			if o.Effort == "" {
 				o.Effort = m.Params.Effort

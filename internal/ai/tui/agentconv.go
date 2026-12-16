@@ -385,6 +385,12 @@ func (a *agentConv) Interrupt(context.Context, bool) error { return errors.ErrUn
 
 func (a *agentConv) Switch(context.Context, conv.SwitchTo) error { return errors.ErrUnsupported }
 
+func (a *agentConv) Rewind(context.Context, conv.RewindTo) error { return errors.ErrUnsupported }
+
+func (a *agentConv) Fork(context.Context, conv.ForkAt) (string, error) {
+	return "", errors.ErrUnsupported
+}
+
 func (a *agentConv) SetModel(context.Context, string, string) error { return errors.ErrUnsupported }
 
 func (a *agentConv) Compact(context.Context) error { return errors.ErrUnsupported }

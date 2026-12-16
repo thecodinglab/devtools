@@ -21,6 +21,9 @@
 //     keys of SeenConfigKeys only: the injected MCP servers and,
 //     provisionally, the feature that lets the model ask questions outside
 //     plan mode.
+//   - A fork cut before a turn (Options.Cut) is thread/fork, then
+//     thread/revert of the new thread before that turn, whose id the fork
+//     keeps from its source (verified live with Codex 0.178.0).
 //   - A turn's TurnRef is Codex's turn id. item/* notifications map one to
 //     one onto items; at turn/completed every item still running ends
 //     interrupted, since an interrupted item gets no item/completed.
@@ -384,11 +387,24 @@ func (c *probeConn) call(method string, params, result any) error {
 //     it never reports o.Resume, the thread it was forked from, which
 //     goes on as it was. Fork without Resume fails with
 //     harness.ErrForkWithoutResume before the app-server starts.
+//   - o.Cut, with o.Fork, sends thread/revert of the new thread before the
+//     turn o.Cut.Turn once thread/fork has answered (threadRevertParams;
+//     o.Cut.Item is not read, codex cuts at the turn), so that the fork
+//     holds only the turns before it; the thread forked from is not
+//     touched. The Session event, with the fork's id, comes once the
+//     revert has answered. A revert Codex refuses ends the app-server as
+//     any failed start does and returns an error wrapping
+//     harness.ErrNoCut; the fork Codex made stays in its store, unused. A
+//     Cut without a Turn fails with harness.ErrNoCut, and Cut without Fork
+//     with harness.ErrCutWithoutFork, before the app-server starts.
 //
 // o.StrictMCP adds nothing; it has no counterpart in Codex.
 func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Options) (harness.Session, error) {
 	if err := o.CheckFork(); err != nil {
 		return nil, err
+	}
+	if o.Cut != nil && o.Cut.Turn == "" {
+		return nil, fmt.Errorf("codex: a fork is cut before a turn, and Options.Cut names none: %w", harness.ErrNoCut)
 	}
 	cfg, err := threadConfig(o.MCP)
 	if err != nil {
@@ -452,8 +468,20 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 			ApprovalPolicy: approvalNever, Sandbox: sandboxFullAccess, ExcludeTurns: true,
 		}
 	}
-	// The answer is taken on the reader, so that the Session event comes
-	// before the events of the notifications after it.
+	// The Session event goes out on the reader, with mu held, so that it
+	// comes before the events of the notifications after it: once the
+	// thread's answer is in, or for a cut fork once the revert's is.
+	announce := func() {
+		info := s.info
+		s.started = true
+		s.emit(harness.Event{Session: &info})
+		if s.status != "" {
+			s.emit(harness.Event{Status: &harness.Status{State: s.status, Text: s.statusText}})
+		}
+		if provisional {
+			s.notice(harness.NoticeInfo, harness.NoticeProvisional, v.String())
+		}
+	}
 	var terr error
 	_, err = s.callWait(ictx, method, params, func(result json.RawMessage, err error) {
 		if err != nil {
@@ -474,14 +502,8 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 		if tr.Cwd != "" {
 			s.info.Cwd = tr.Cwd
 		}
-		info := s.info
-		s.started = true
-		s.emit(harness.Event{Session: &info})
-		if s.status != "" {
-			s.emit(harness.Event{Status: &harness.Status{State: s.status, Text: s.statusText}})
-		}
-		if provisional {
-			s.notice(harness.NoticeInfo, harness.NoticeProvisional, v.String())
+		if o.Cut == nil {
+			announce()
 		}
 	})
 	if err == nil {
@@ -492,7 +514,34 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 	if err != nil {
 		return fail(err)
 	}
+	if o.Cut != nil {
+		if err := s.revert(ictx, o.Cut.Turn, announce); err != nil {
+			return fail(err)
+		}
+	}
 	return s, nil
+}
+
+// revert cuts the thread a thread/fork has just made before the turn
+// turn (threadRevertParams), and runs announce on the reader once Codex
+// has answered. An error answer, whatever Codex says (a turn the thread
+// does not hold among them), wraps harness.ErrNoCut as well as the
+// *RPCError; a revert that was not answered (the app-server ended, ctx
+// ended) returns that error alone.
+func (s *Session) revert(ctx context.Context, turn string, announce func()) error {
+	s.mu.Lock()
+	thread := s.info.ID
+	s.mu.Unlock()
+	_, err := s.callWait(ctx, methodThreadRevert, threadRevertParams{ThreadID: thread, BeforeTurnID: turn}, func(_ json.RawMessage, err error) {
+		if err == nil {
+			announce()
+		}
+	})
+	var rerr *RPCError
+	if errors.As(err, &rerr) {
+		return fmt.Errorf("codex: the fork cannot be cut before the turn %q: %w: %w", harness.CutUTF8(turn, 80), harness.ErrNoCut, err)
+	}
+	return err
 }
 
 // hasEnv reports whether an MCP server needs variables in the

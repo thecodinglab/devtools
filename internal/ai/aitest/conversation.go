@@ -18,6 +18,9 @@ import (
 // the view made. A test scripts what Complete returns with SetComplete,
 // and makes any call fail with FailNext. It is safe for concurrent use.
 type Conversation struct {
+	// ForkID is the id Fork returns; set it before the view runs.
+	ForkID string
+
 	mu       sync.Mutex
 	st       conv.State
 	subs     map[*conv.Sub]struct{}
@@ -37,6 +40,8 @@ type ConvCall struct {
 	Answer       harness.Answer // Answer
 	CancelQueued bool           // Interrupt
 	Switch       conv.SwitchTo  // Switch
+	Rewind       conv.RewindTo  // Rewind
+	Fork         conv.ForkAt    // Fork
 	ItemID       string         // Item
 	Model        string         // SetModel
 	Effort       string         // SetModel
@@ -56,6 +61,8 @@ const (
 	ConvCompact   = "Compact"
 	ConvCommand   = "Command"
 	ConvComplete  = "Complete"
+	ConvRewind    = "Rewind"
+	ConvFork      = "Fork"
 )
 
 var _ conv.Conversation = (*Conversation)(nil)
@@ -68,8 +75,8 @@ func NewConversation(st conv.State) *Conversation {
 
 // Push numbers ev, folds it into the snapshot and hands it to every
 // subscriber. A harness event is applied with State.Apply; a status, title
-// or queue event sets that part of the snapshot, and a segment event is
-// folded in with State.AddSegment.
+// or queue event sets that part of the snapshot, a segment event is
+// folded in with State.AddSegment, and a rewind with State.Rewind.
 func (c *Conversation) Push(ev conv.Event) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -89,6 +96,8 @@ func (c *Conversation) Push(ev conv.Event) {
 		c.st.Title = ev.Title
 	case conv.KindQueue:
 		c.st.Queue = slices.Clone(ev.Queue)
+	case conv.KindRewind:
+		c.st.Rewind(ev.Rewind.Item)
 	case conv.KindSegment:
 		c.st.AddSegment(*ev.Segment)
 	}
@@ -234,6 +243,28 @@ func (c *Conversation) Switch(ctx context.Context, to conv.SwitchTo) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.record(ctx, ConvCall{Method: ConvSwitch, Switch: to})
+}
+
+// Rewind records what the user chose. It rewinds nothing: a test pushes
+// the rewind and segment events a host would send.
+func (c *Conversation) Rewind(ctx context.Context, to conv.RewindTo) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.record(ctx, ConvCall{Method: ConvRewind, Rewind: to})
+}
+
+// Fork records where the user forked, and returns ForkID, "fork" when it
+// was not set.
+func (c *Conversation) Fork(ctx context.Context, at conv.ForkAt) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.record(ctx, ConvCall{Method: ConvFork, Fork: at}); err != nil {
+		return "", err
+	}
+	if c.ForkID == "" {
+		return "fork", nil
+	}
+	return c.ForkID, nil
 }
 
 func (c *Conversation) Item(ctx context.Context, id string) (harness.Item, error) {
