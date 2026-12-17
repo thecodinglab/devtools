@@ -51,6 +51,20 @@ import (
 // running turn updates that card's Run.Last with what became of the agent
 // (started, interacted, interrupted, completed) and is not shown itself;
 // any other is a tool item named by its type, as before.
+//
+// Codex's multi-agent tools of 0.178.0 spawn without a collab item: the
+// model's spawn_agent is a function call the thread does not show, and
+// the started subAgentActivity that follows it is all that names the
+// child. A started activity of an agent without a spawn card is made its
+// spawn card (mapItem, startCard): running and marked Background, since
+// the agent runs on after the call that started it, and kept by the
+// driver out of any turn (child.card), so that the turn's end leaves it
+// running, as claude's agents in the background are. The activities that
+// follow update it there, whatever turn runs: interacted runs it again
+// (the agent was given more work), completed ends it done, interrupted
+// interrupts it; so does the end of the child's turn (done, failed or
+// interrupted as the turn ended), should no activity tell it. When the
+// session ends, a card still running is interrupted.
 
 // maxChildren bounds the child threads a session keeps the facts of; the
 // threads after it go unnamed, and are still kept out of the conversation.
@@ -67,15 +81,30 @@ const (
 	itemSubAgentActivity = "subAgentActivity"
 )
 
+// The kinds of a subAgentActivity.
+const (
+	activityStarted     = "started"
+	activityInteracted  = "interacted"
+	activityInterrupted = "interrupted"
+	activityCompleted   = "completed"
+)
+
 // child is what the driver knows of a child thread. mu guards it.
 type child struct {
 	nickname, role string
 	parent         string // the thread that spawned it, "" when not told
 	status         string // the type of its thread status, "" before any
 	turn           string // the turn it runs, "" when none
+	// ended is how its last turn ended (turnState), "" while one runs or
+	// before any ended: the state a card made after it starts with.
+	ended harness.ItemState
 	// spawn is the id of the root's subagent item that spawned it, its
 	// spawn card, "" until that item names the thread.
 	spawn string
+	// card is the spawn card the driver made of the agent's start, which
+	// it keeps out of any turn; nil for the card of a collab spawn, an
+	// item of its turn.
+	card *harness.Item
 	// named is set once a collab item of the root has addressed the
 	// thread: it is one of the session's agents.
 	named bool
@@ -148,24 +177,39 @@ func (s *Session) onChildTurn(thread string, e turnEntry, completed bool) {
 	if !completed {
 		if c != nil {
 			c.turn = e.ID
+			c.ended = ""
 		}
 		return
 	}
 	if c != nil && c.turn == e.ID {
 		c.turn = ""
 	}
+	if c != nil {
+		c.ended = turnState(e.Status)
+	}
+	s.endCard(c, turnState(e.Status))
 	if e.ID != "" {
 		s.resolveWhere(func(r *openRequest) bool { return r.thread == thread && r.turn == e.ID })
 	}
 }
 
 // updateSpawn changes the spawn card of the child c with change, when the
-// card is an item of the running turn, and emits the card when change
-// reports a change. A card of a turn that has ended is left as it was.
-// mu is held.
+// card is one the driver keeps (child.card) or an item of the running
+// turn, and emits the card when change reports a change. A collab card of
+// a turn that has ended is left as it was. mu is held.
 func (s *Session) updateSpawn(c *child, change func(*harness.Item) bool) bool {
+	if c == nil || c.spawn == "" {
+		return false
+	}
+	if c.card != nil {
+		if !change(c.card) {
+			return false
+		}
+		s.emitItem(*c.card)
+		return true
+	}
 	t := s.cur
-	if c == nil || c.spawn == "" || t == nil {
+	if t == nil {
 		return false
 	}
 	it, ok := t.items.Get(c.spawn)
@@ -194,17 +238,26 @@ func (s *Session) onCollab(it *harness.Item) {
 	}
 }
 
-// onActivity folds a subAgentActivity item of the root into the spawn
-// card of its agent: Run.Last says what became of the agent, and the
-// model is taken when the card has none. It reports whether it did; an
-// activity whose card is not in the running turn is shown as it is. mu is
-// held.
-func (s *Session) onActivity(c threadItem) bool {
+// onActivity folds a subAgentActivity item of the root, of the turn
+// turnID, into the spawn card of its agent: Run.Last says what became of
+// the agent, and the model is taken when the card has none; a card the
+// driver keeps takes the agent's state from it too (activityState). The
+// start of an agent without a spawn card makes its card (startCard). It
+// reports whether it did; an activity whose card is not in the running
+// turn is shown as it is. mu is held.
+func (s *Session) onActivity(c threadItem, turnID string) bool {
 	if c.AgentThreadID == "" || c.Kind == "" {
 		return false
 	}
+	ch := s.children[c.AgentThreadID]
+	if (ch == nil || ch.spawn == "") && c.Kind == activityStarted {
+		return s.startCard(c, turnID)
+	}
 	// The card is emitted, changed or not, in place of the activity item.
-	return s.updateSpawn(s.children[c.AgentThreadID], func(it *harness.Item) bool {
+	return s.updateSpawn(ch, func(it *harness.Item) bool {
+		if st := activityState(c.Kind); ch.card != nil && st != "" {
+			it.State = st
+		}
 		last := c.Kind
 		if len(last) > harness.MaxAgentLast {
 			last = strings.ToValidUTF8(last[:harness.MaxAgentLast], "")
@@ -215,6 +268,73 @@ func (s *Session) onActivity(c threadItem) bool {
 		}
 		return true
 	})
+}
+
+// startCard makes the started activity a, of the turn turnID, the spawn
+// card of its agent, which the driver keeps out of any turn, running in
+// the background until an activity or the end of the agent's turn ends
+// it, or ended already when the agent's turn ended before the start was
+// told (child.ended). It reports whether it did: not for a thread past
+// maxChildren. mu is held.
+func (s *Session) startCard(a threadItem, turnID string) bool {
+	c := s.child(a.AgentThreadID)
+	if c == nil {
+		return false
+	}
+	it := mapItem(a, turnID, true)
+	it.State, it.Run.Background, it.Run.Last = harness.ItemRunning, true, a.Kind
+	if c.ended != "" {
+		// The agent's turn ended before its start was told.
+		it.State = c.ended
+	}
+	it.Agent = c.name()
+	c.named, c.spawn, c.card = true, it.ID, &it
+	s.emitItem(it)
+	return true
+}
+
+// activityState is the state of an agent the activity kind tells, "" for
+// a kind that tells none.
+func activityState(kind string) harness.ItemState {
+	switch kind {
+	case activityStarted, activityInteracted:
+		return harness.ItemRunning
+	case activityCompleted:
+		return harness.ItemDone
+	case activityInterrupted:
+		return harness.ItemInterrupted
+	}
+	return ""
+}
+
+// turnState is the state of an agent whose turn ended with the status
+// status.
+func turnState(status string) harness.ItemState {
+	switch status {
+	case turnFailed:
+		return harness.ItemFailed
+	case turnInterrupted:
+		return harness.ItemInterrupted
+	}
+	return harness.ItemDone
+}
+
+// endCard ends the running card the driver keeps of the child c, if it
+// has one, with the state st, and emits it. mu is held.
+func (s *Session) endCard(c *child, st harness.ItemState) {
+	if c == nil || c.card == nil || c.card.State != harness.ItemRunning {
+		return
+	}
+	c.card.State = st
+	s.emitItem(*c.card)
+}
+
+// closeCards interrupts the cards the driver keeps that still run, as the
+// session ends: no activity of their agents will come. mu is held.
+func (s *Session) closeCards() {
+	for _, id := range slices.Sorted(maps.Keys(s.children)) {
+		s.endCard(s.children[id], harness.ItemInterrupted)
+	}
 }
 
 // collabRun is the AgentRun of a collab item: the agent it addresses, the

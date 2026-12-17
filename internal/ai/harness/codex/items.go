@@ -84,8 +84,13 @@ const (
 
 // onItem emits an item/started or item/completed as an Item snapshot and
 // keeps it for the turn's end. An item of a turn that has not begun begins
-// it. mu is held.
+// it. An activity folded into its agent's spawn card (onActivity) begins
+// none: the card of an agent in the background outlives its turn. mu is
+// held.
 func (s *Session) onItem(n itemNote, completed bool) {
+	if n.Item.Type == itemSubAgentActivity && s.onActivity(n.Item, n.TurnID) {
+		return
+	}
 	t := s.cur
 	if t == nil {
 		t = s.beginTurn(n.TurnID)
@@ -95,9 +100,6 @@ func (s *Session) onItem(n itemNote, completed bool) {
 			t.entered = n.Item.ID
 			s.notice(harness.NoticeDebug, NoticeReviewStarted, n.Item.Review)
 		}
-		return
-	}
-	if n.Item.Type == itemSubAgentActivity && s.onActivity(n.Item) {
 		return
 	}
 	it := mapItem(n.Item, n.TurnID, completed)
@@ -357,6 +359,20 @@ func mapItem(c threadItem, turnID string, completed bool) harness.Item {
 			it.Text = *c.Prompt
 		}
 		collabResult(&it, c)
+	case itemSubAgentActivity:
+		// The start of an agent is its spawn card: codex's multi-agent
+		// tools of 0.178.0 spawn without a collab item (spawn_agent is a
+		// function call of the model's, of which the thread keeps only
+		// this activity), so that the activity is all that names the
+		// child. Its task is the name the spawn gave it, the last segment
+		// of its path; the spawn's message is not told.
+		if c.Kind == activityStarted && c.AgentThreadID != "" {
+			it.Type, it.Tool = harness.ItemSubagent, collabSpawn
+			it.Run = harness.AgentRun{Kind: harness.AgentThread, ID: c.AgentThreadID, Model: deref(c.Model)}
+			if p := strings.TrimRight(c.AgentPath, "/"); p != "" {
+				it.Text = p[strings.LastIndex(p, "/")+1:]
+			}
+		}
 	case "webSearch":
 		it.Query = c.Query
 	case "imageView":

@@ -539,6 +539,7 @@ func (s *Session) finish() {
 		s.lastDiff = TurnDiff{Turn: t.id, Diff: t.diff}
 		s.cur = nil
 	}
+	s.closeCards()
 	s.starting = nil
 	for _, id := range slices.Sorted(maps.Keys(s.requests)) {
 		s.emit(harness.Event{Resolved: &harness.Resolved{ID: id}})

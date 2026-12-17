@@ -795,6 +795,9 @@
         },
         {
           "properties": {
+            "agentPath": {
+              "type": "string"
+            },
             "agentThreadId": {
               "type": "string"
             },

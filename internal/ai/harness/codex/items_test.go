@@ -64,6 +64,8 @@ func TestEveryItemTypeMapsOneToOne(t *testing.T) {
 			harness.Item{Type: harness.ItemSubagent, State: harness.ItemDone, Tool: "closeAgent", Run: harness.AgentRun{Kind: harness.AgentThread, ID: childTwo}}},
 		{"an agent's activity", `{"type":"subAgentActivity","id":"a1","kind":"completed","agentThreadId":"` + childOne + `","agentPath":"/root/scout","model":null,"reasoningEffort":null}`, true,
 			harness.Item{Type: harness.ItemTool, State: harness.ItemDone, Tool: "subAgentActivity"}},
+		{"an agent's start, its spawn card", `{"type":"subAgentActivity","id":"a2","kind":"started","agentThreadId":"` + childOne + `","agentPath":"/root/scout","model":"gpt-6-luna","reasoningEffort":"high"}`, true,
+			harness.Item{Type: harness.ItemSubagent, State: harness.ItemDone, Tool: "spawnAgent", Text: "scout", Run: harness.AgentRun{Kind: harness.AgentThread, ID: childOne, Model: "gpt-6-luna"}}},
 		{"a web search", `{"type":"webSearch","id":"w1","query":"codex app-server"}`, true,
 			harness.Item{Type: harness.ItemWebSearch, State: harness.ItemDone, Query: "codex app-server"}},
 		{"a plan", `{"type":"plan","id":"pl1","text":"1. read\n2. write"}`, false,

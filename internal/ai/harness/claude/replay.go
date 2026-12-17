@@ -1,6 +1,8 @@
 package claude
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -376,8 +378,10 @@ func (r *replay) showPlan(show, ended bool, errText string) {
 
 // done returns the items of the replay, at most harness.MaxAgentItems,
 // the newest, and how many before them it let go. finished tells that the
-// agent has ended: its last agent item is the final answer, and an item
-// still running is interrupted, but for a nested agent in the background.
+// agent has ended: its final answer is its structured answer when it
+// returned one (returned), its call made the agent item of the answer
+// (answerItem), else its last agent item; and an item still running is
+// interrupted, but for a nested agent in the background.
 func (r *replay) done(finished bool) ([]harness.Item, int) {
 	if finished {
 		last := -1
@@ -389,10 +393,32 @@ func (r *replay) done(finished bool) ([]harness.Item, int) {
 				r.items[i].State = harness.ItemInterrupted
 			}
 		}
-		if last >= 0 && r.items[last].State == harness.ItemDone {
+		switch {
+		case r.returned():
+			i := r.at[r.output]
+			r.items[i] = answerItem(r.items[i])
+		case last >= 0 && r.items[last].State == harness.ItemDone:
 			r.items[last].Phase = harness.PhaseFinal
 		}
 	}
 	r.trim(harness.MaxAgentItems)
 	return r.items, r.omitted
+}
+
+// answerItem is the agent item of the final answer an agent gave as the
+// input of its call of outputTool, it: the item keeps the call's id and
+// turn, and its text is the answer's JSON, indented, in a fenced block,
+// so that a view shows it as the agent's last message rather than as a
+// step of the agent's work.
+func answerItem(it harness.Item) harness.Item {
+	// fillInput leaves the input of an empty answer, {}, unset.
+	text := cmp.Or(it.Input, "{}")
+	var buf bytes.Buffer
+	if json.Indent(&buf, []byte(text), "", "  ") == nil {
+		text = buf.String()
+	}
+	return harness.Item{
+		ID: it.ID, Turn: it.Turn, Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal,
+		Text: "```json\n" + text + "\n```",
+	}
 }

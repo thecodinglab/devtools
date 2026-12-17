@@ -49,8 +49,10 @@ type AgentDoc struct {
 	// Items is the agent's transcript, oldest first, as the items a live
 	// conversation would have had: its prompt as a user item, its
 	// messages (agent items, all PhaseCommentary but the last answer,
-	// PhaseFinal), reasoning and tool calls. At most MaxAgentItems, the
-	// newest kept; Omitted counts those left out before them.
+	// PhaseFinal: for an agent that returned a structured answer, an agent
+	// item of that answer, in place of the call that gave it), reasoning
+	// and tool calls. At most MaxAgentItems, the newest kept; Omitted
+	// counts those left out before them.
 	Items   []Item `json:"items,omitempty"`
 	Omitted int    `json:"omitted,omitempty"`
 	// Phases and Agents are set for a workflow: its phase titles in

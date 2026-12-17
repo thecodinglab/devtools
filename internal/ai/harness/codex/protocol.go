@@ -577,9 +577,11 @@ type threadItem struct {
 
 	// The fields of a subAgentActivity item, which tells what became of a
 	// sub-agent: Kind is started, interacted, interrupted or completed,
-	// AgentThreadID the sub-agent's thread.
+	// AgentThreadID the sub-agent's thread, AgentPath its place in the
+	// tree of agents (/root/scout), whose last segment is its task's name.
 	Kind          string `json:"kind"`
 	AgentThreadID string `json:"agentThreadId"`
+	AgentPath     string `json:"agentPath"`
 }
 
 // collabAgentState is the state of one agent a collab tool call

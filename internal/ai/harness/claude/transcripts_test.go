@@ -168,18 +168,22 @@ func TestARunningAgentsFileLeavesItsCallRunningAndItsTextCommentary(t *testing.T
 // prompt claude marked isMeta, as it does in half the files of 2.1.336,
 // and whose meta never says finished, as for an agent that ends with its
 // structured answer: the prompt is its prompt, a later isMeta record is
-// none, and the answer's end is the agent's.
+// none, and the answer's end is the agent's. The answer is the agent's
+// final message, its JSON in a fenced block, in place of the call that
+// gave it, which would be a step of its work.
 func TestAnAgentThatReturnedItsStructuredAnswerHasEnded(t *testing.T) {
 	config, _ := sessionTree(t, false)
 	doc, err := readDisk(t, config, harness.AgentRun{Kind: harness.AgentTask, ID: "a4444444444444444"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := briefs(doc.Items)
-	if doc.State != harness.ItemDone || len(got) != 3 || got[0].Type != harness.ItemUser ||
-		got[0].Text != "Count the exported functions of widget.go and answer with the schema." ||
-		got[2].ID != "toolu_s2" || got[2].State != harness.ItemDone {
-		t.Fatalf("an agent that returned its answer: %s %+v", doc.State, got)
+	want := []brief{
+		{"00000000-0000-4000-8000-000000000529", harness.ItemUser, harness.ItemDone, "", "Count the exported functions of widget.go and answer with the schema."},
+		{"toolu_s1", harness.ItemTool, harness.ItemDone, "", "Grep"},
+		{"toolu_s2", harness.ItemAgent, harness.ItemDone, harness.PhaseFinal, "```json\n{\n  \"count\": 2\n}\n```"},
+	}
+	if got := briefs(doc.Items); doc.State != harness.ItemDone || !reflect.DeepEqual(got, want) {
+		t.Fatalf("an agent that returned its answer: %s\n got %+v\nwant %+v", doc.State, got, want)
 	}
 }
 

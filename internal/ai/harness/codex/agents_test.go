@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -245,6 +246,94 @@ func TestTheSpawnCardNamesItsAgentAndTakesItsActivity(t *testing.T) {
 	evs := s.until("the end of the turn", endedTurn)
 	if slices.ContainsFunc(evs, func(ev harness.Event) bool { return ev.Item != nil && ev.Item.ID == "act-1" }) {
 		t.Fatalf("the activity became an item: %s", eventsText(evs))
+	}
+}
+
+// activity is a subAgentActivity of the session's thread, in the shape of
+// 0.178.0's, whose spawn_agent makes no collab item.
+func activity(method, turn, id, kind, thread, path, model string) string {
+	m := "null"
+	if model != "" {
+		m = fmt.Sprintf("%q", model)
+	}
+	return itemNotification(method, turn, fmt.Sprintf(`{"type":"subAgentActivity","id":%q,"kind":%q,"agentThreadId":%q,"agentPath":%q,"model":%s,"reasoningEffort":null}`,
+		id, kind, thread, path, m))
+}
+
+// TestTheStartOfAnAgentWithoutASpawnCardIsItsCard follows an agent of
+// codex's multi-agent tools of 0.178.0: its started activity is its
+// spawn card, which a view can open (Run.ID), running in the background
+// past its turn's end, until an activity or its own turn's end ends it,
+// and interrupted when the session ends.
+func TestTheStartOfAnAgentWithoutASpawnCardIsItsCard(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{})
+	s.start("spawn a scout", turnOne)
+	s.w.frame(turnStarted(turnOne))
+	s.until("the turn", func(ev harness.Event) bool { return ev.Turn != nil })
+
+	card := func(what, id string) harness.Item {
+		t.Helper()
+		evs := s.until(what, func(ev harness.Event) bool { return ev.Item != nil && ev.Item.ID == id })
+		return *evs[len(evs)-1].Item
+	}
+	s.w.frame(childStarted(childOne, threadID, "Bernoulli", ""))
+	s.w.frame(activity(noteItemCompleted, turnOne, "call_1", "started", childOne, "/root/scout", "gpt-6-luna"))
+	want := harness.Item{ID: "call_1", Turn: turnOne, Type: harness.ItemSubagent, State: harness.ItemRunning, Tool: "spawnAgent", Text: "scout", Agent: "Bernoulli",
+		Run: harness.AgentRun{Kind: harness.AgentThread, ID: childOne, Model: "gpt-6-luna", Background: true, Last: "started"}}
+	if it := card("the start", "call_1"); !reflect.DeepEqual(it, want) {
+		t.Fatalf("the spawn card:\n got %+v\nwant %+v", it, want)
+	}
+	// The turn's end leaves it running.
+	s.w.frame(turnCompletedNote(turnOne, "completed"))
+	evs := s.until("the end of the turn", endedTurn)
+	if slices.ContainsFunc(evs, func(ev harness.Event) bool { return ev.Item != nil && ev.Item.ID == "call_1" }) {
+		t.Fatalf("the turn's end touched the card: %s", eventsText(evs))
+	}
+	// The end of the child's turn ends it; a later message to the agent
+	// runs it again, and its completed activity ends it done, in another
+	// turn of the session's.
+	s.w.frame(onThread(turnCompletedNote(childTurn, "completed"), childOne))
+	if it := card("the child's turn's end", "call_1"); it.State != harness.ItemDone || it.Turn != turnOne {
+		t.Fatalf("the card after the child's turn: %+v", it)
+	}
+	// An activity while no turn of the session's runs updates the card
+	// and begins no turn.
+	s.w.frame(activity(noteItemCompleted, turnOne, "call_1b", "interacted", childOne, "/root/scout", ""))
+	evs = s.until("the activity while idle", func(ev harness.Event) bool { return ev.Item != nil && ev.Item.ID == "call_1" })
+	if it := evs[len(evs)-1].Item; it.State != harness.ItemRunning || slices.ContainsFunc(evs, func(ev harness.Event) bool { return ev.Turn != nil }) {
+		t.Fatalf("the activity while idle: %s", eventsText(evs))
+	}
+	// An agent whose turn ended before its start was told starts ended.
+	s.w.frame(onThread(turnCompletedNote(childTurn, "failed"), childThree))
+	s.w.frame(activity(noteItemCompleted, turnOne, "call_0", "started", childThree, "/root/quick", ""))
+	if it := card("the late start", "call_0"); it.State != harness.ItemFailed || it.Run.ID != childThree {
+		t.Fatalf("the card of an agent that ended before its start: %+v", it)
+	}
+	s.start("ask the scout again", turnTwo)
+	s.w.frame(turnStarted(turnTwo))
+	s.w.frame(activity(noteItemCompleted, turnTwo, "call_2", "interacted", childOne, "/root/scout", ""))
+	if it := card("the message", "call_1"); it.State != harness.ItemRunning || it.Run.Last != "interacted" {
+		t.Fatalf("the card after the message: %+v", it)
+	}
+	s.w.frame(activity(noteItemCompleted, turnTwo, "done-1", "completed", childOne, "/root/scout", ""))
+	if it := card("the completion", "call_1"); it.State != harness.ItemDone || it.Run.Last != "completed" || it.Run.Model != "gpt-6-luna" {
+		t.Fatalf("the card after the completion: %+v", it)
+	}
+	// A second agent, still running as the session ends, is interrupted.
+	s.w.frame(activity(noteItemCompleted, turnTwo, "call_3", "started", childTwo, "/root/judge", ""))
+	if it := card("the second start", "call_3"); it.State != harness.ItemRunning || it.Agent != "" || it.Text != "judge" {
+		t.Fatalf("the second card: %+v", it)
+	}
+	s.Close()
+	evs = s.rest()
+	i := slices.IndexFunc(evs, func(ev harness.Event) bool { return ev.Item != nil && ev.Item.ID == "call_3" })
+	if i < 0 || evs[i].Item.State != harness.ItemInterrupted {
+		t.Fatalf("the second card as the session ended: %s", eventsText(evs))
+	}
+	if slices.ContainsFunc(evs, func(ev harness.Event) bool {
+		return ev.Item != nil && (ev.Item.ID == "call_2" || ev.Item.ID == "done-1" || ev.Item.ID == "call_1")
+	}) {
+		t.Fatalf("an activity became an item, or the ended card changed: %s", eventsText(evs))
 	}
 }
 
