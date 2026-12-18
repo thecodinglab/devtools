@@ -702,6 +702,7 @@ func (s *Session) onUser(f userFrame) {
 		if len(rs) == 1 {
 			structured = f.ToolUseResult
 		}
+		s.endResumeCall(t, r, structured)
 		if c := t.planCall(r.ToolUseID); c != nil {
 			s.endPlanCall(t, c, r, structured)
 			continue
@@ -1027,9 +1028,11 @@ func (s *Session) onResult(r resultFrame) {
 	s.endCompaction(t)
 	s.fold(t)
 	for _, it := range t.items.EndTurn() {
+		s.noteEnded(it)
 		s.emitItem(it)
 	}
-	s.forgetTasks() // of the items the turn's end forgot
+	s.forgetTasks()  // of the items the turn's end forgot
+	clear(s.resumes) // a call that waited for an agent has ended with its turn
 	ref := t.ref
 	if ref != "" && !listed(ref) {
 		ref = ""

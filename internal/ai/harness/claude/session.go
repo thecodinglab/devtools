@@ -94,6 +94,13 @@ type Session struct {
 	agents   map[string]harness.Item
 	tasks    map[string]string
 	selfTurn bool
+	// endedAgents holds the last snapshot of each subagent item of an
+	// Agent call that has ended, by its agent's id, and resumes maps the
+	// tool_use id of a call that resumed one of them and waits for it to
+	// that item's id: claude runs an agent again when a SendMessage call
+	// writes to it (agents.go).
+	endedAgents map[string]harness.Item
+	resumes     map[string]string
 	// configDir is claude's configuration directory, under whose projects
 	// directory it keeps the session's files (AgentTranscript).
 	configDir string
@@ -185,25 +192,27 @@ type openRequest struct {
 
 func newSession(d *Driver, p harness.Pipe, o harness.Options, configDir string) *Session {
 	s := &Session{
-		pipe:       p,
-		grace:      d.exitWait(),
-		ids:        d.ids(),
-		em:         harness.NewEmitter(d.Now),
-		frames:     harness.NewFrames(d.Debug),
-		stderr:     harness.NewRing(harness.StderrRing),
-		requests:   map[string]*openRequest{},
-		waiters:    map[string]*waiter{},
-		pumpDone:   make(chan struct{}),
-		done:       make(chan struct{}),
-		stderrDone: make(chan struct{}),
-		info:       harness.SessionInfo{Harness: harness.Claude, ID: resumedID(o), Cwd: o.Cwd, Model: o.Model, Effort: o.Effort, Pid: p.Pid()},
-		catchUp:    harness.RenderCatchUp(o.CatchUp, o.From, o.CarryMax),
-		injected:   map[string]bool{},
-		mcpTold:    map[string]string{},
-		agents:     map[string]harness.Item{},
-		tasks:      map[string]string{},
-		configDir:  configDir,
-		setting:    make(chan struct{}, 1),
+		pipe:        p,
+		grace:       d.exitWait(),
+		ids:         d.ids(),
+		em:          harness.NewEmitter(d.Now),
+		frames:      harness.NewFrames(d.Debug),
+		stderr:      harness.NewRing(harness.StderrRing),
+		requests:    map[string]*openRequest{},
+		waiters:     map[string]*waiter{},
+		pumpDone:    make(chan struct{}),
+		done:        make(chan struct{}),
+		stderrDone:  make(chan struct{}),
+		info:        harness.SessionInfo{Harness: harness.Claude, ID: resumedID(o), Cwd: o.Cwd, Model: o.Model, Effort: o.Effort, Pid: p.Pid()},
+		catchUp:     harness.RenderCatchUp(o.CatchUp, o.From, o.CarryMax),
+		injected:    map[string]bool{},
+		mcpTold:     map[string]string{},
+		agents:      map[string]harness.Item{},
+		tasks:       map[string]string{},
+		endedAgents: map[string]harness.Item{},
+		resumes:     map[string]string{},
+		configDir:   configDir,
+		setting:     make(chan struct{}, 1),
 	}
 	for _, m := range o.MCP {
 		s.injected[m.Name] = true

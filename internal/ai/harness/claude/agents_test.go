@@ -350,3 +350,147 @@ func TestAnApprovalOfTheSessionsOwnTurnNamesNoAgent(t *testing.T) {
 		t.Fatalf("the approval: %+v", req)
 	}
 }
+
+// sendMessage is the frames of a SendMessage call that resumes the agent
+// agentID, as Claude Code 2.1.332 sends them: the call, and the
+// task_started claude sends again for the agent, which names the call;
+// awaited is set when the call waits for the agent's end.
+func sendMessage(msgID, toolID, agentID string, awaited bool) []string {
+	return []string{
+		toolStart(msgID, toolID, "SendMessage"),
+		toolUse(msgID, toolID, "SendMessage", fmt.Sprintf(`{"to":%q,"message":"Now count the tests too."}`, agentID)),
+		taskSystem("task_started", fmt.Sprintf(`"task_id":%q,"tool_use_id":%q,"task_type":"local_agent","is_backgrounded":true,"awaited":%t`,
+			agentID, toolID, awaited)),
+	}
+}
+
+func TestASendMessageThatResumesABackgroundAgentRunsItsCardAgain(t *testing.T) {
+	s := startWire(t, testDriver())
+	ref, _ := s.send("start a helper", harness.Queue)
+	s.w.frame(agentLaunch("msg_1", "toolu_a", "a0000000000000010")...)
+	s.w.frame(resultOK(string(ref)))
+	s.until("the first turn's end", endedTurn)
+	s.w.frame(
+		taskSystem("task_notification", `"task_id":"a0000000000000010","tool_use_id":"toolu_a","status":"completed","summary":"Three files."`),
+		textFrame("msg_2", "The helper found three files."),
+		resultSelf,
+	)
+	s.until("the end of claude's own turn", endedTurn)
+
+	ref, _ = s.send("ask it to count the tests", harness.Queue)
+	s.w.frame(sendMessage("msg_3", "toolu_s", "a0000000000000010", false)...)
+	s.w.frame(
+		toolResultText("toolu_s", "Resumed agent. Its final report is not in this message.", false,
+			`{"message":"Resumed agent. Its final report is not in this message."}`),
+		textFrame("msg_4", "It counts them."),
+		resultOK(string(ref)),
+	)
+	evs := s.until("the resuming turn's end", endedTurn)
+	card, _ := lastItem(evs, "toolu_a")
+	if card.State != harness.ItemRunning || !card.Run.Background || card.Result != "" || card.Run.ID != "a0000000000000010" ||
+		card.Text != "List the files" {
+		t.Fatalf("the card of a resumed agent after the turn that resumed it: %+v", card)
+	}
+	if send, _ := lastItem(evs, "toolu_s"); send.Type == harness.ItemSubagent || send.State != harness.ItemDone {
+		t.Fatalf("the SendMessage call: %+v", send)
+	}
+
+	// The frames of the run name the SendMessage call; the end comes in a
+	// turn of claude's own, as any background agent's.
+	s.w.frame(
+		taskSystem("task_progress", `"task_id":"a0000000000000010","tool_use_id":"toolu_s","summary":"Counting the tests","usage":{"total_tokens":50,"tool_uses":2,"duration_ms":800}`),
+		taskSystem("task_notification", `"task_id":"a0000000000000010","tool_use_id":"toolu_s","status":"completed","summary":"Four tests."`),
+		textFrame("msg_5", "The helper counted four tests."),
+		resultSelf,
+	)
+	evs = s.until("the end of claude's own turn", endedTurn)
+	snaps := snapshots(evs, "toolu_a")
+	if len(snaps) != 2 || snaps[0].State != harness.ItemRunning || snaps[0].Run.Last != "Counting the tests" ||
+		snaps[1].State != harness.ItemDone || snaps[1].Result != "Four tests." || snaps[1].Run.Tokens != 50 {
+		t.Fatalf("the resumed agent's run: %s", eventsText(evs))
+	}
+	if end := evs[len(evs)-1].Turn; end.Ref != "" {
+		t.Fatalf("claude's own turn ended a message's ref: %+v", end)
+	}
+}
+
+func TestASendMessageThatWaitsForTheAgentItResumedEndsItsCardWithTheReport(t *testing.T) {
+	s := startWire(t, testDriver())
+	ref, _ := s.send("run a helper", harness.Queue)
+	s.w.frame(
+		toolStart("msg_1", "toolu_a", "Agent"),
+		toolUse("msg_1", "toolu_a", "Agent", agentInputJSON),
+		taskSystem("task_started", `"task_id":"a0000000000000011","tool_use_id":"toolu_a","task_type":"local_agent","is_backgrounded":false`),
+		toolResultText("toolu_a", "Three files.", false,
+			`{"status":"completed","agentId":"a0000000000000011","content":[{"type":"text","text":"Three files."}],"totalTokens":10,"totalToolUseCount":1,"totalDurationMs":900}`),
+		resultOK(string(ref)),
+	)
+	evs := s.until("the first turn's end", endedTurn)
+	if card, _ := lastItem(evs, "toolu_a"); card.State != harness.ItemDone || card.Result != "Three files." {
+		t.Fatalf("the card of an agent that ran to its end: %+v", card)
+	}
+
+	ref, _ = s.send("ask it to count the tests", harness.Queue)
+	s.w.frame(sendMessage("msg_2", "toolu_s", "a0000000000000011", true)...)
+	evs = s.until("the card running again", itemEvent("toolu_a", harness.ItemRunning))
+	if card := evs[len(evs)-1].Item; card.Result != "" || card.Run.ID != "a0000000000000011" || card.Turn == "" {
+		t.Fatalf("the reopened card: %+v", card)
+	}
+	pending, err := s.Send(t.Context(), harness.Input{Text: "and then tell me a joke", Delivery: harness.Queue})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.w.frame(
+		taskSystem("task_notification", `"task_id":"a0000000000000011","tool_use_id":"toolu_s","status":"completed","summary":"Four tests."`),
+		toolResultText("toolu_s", "Resumed agent. Its final report follows this JSON, framed by the harness.", false,
+			`{"message":"Resumed agent. Its final report follows this JSON, framed by the harness.","inlineHandback":{"displayName":"helper","content":[{"type":"text","text":"Four tests, all green."}]}}`),
+		textFrame("msg_3", "Four tests."),
+		resultOK(string(ref)),
+	)
+	if line := s.w.next(); line["uuid"] != string(pending) {
+		t.Fatalf("the queued message was not written after the turn: %v", line)
+	}
+	evs = s.until("the resuming turn's end", endedTurn)
+	snaps := snapshots(evs, "toolu_a")
+	if len(snaps) != 1 || snaps[0].State != harness.ItemDone || snaps[0].Result != "Four tests." {
+		t.Fatalf("the waited-for agent's end: %s", eventsText(evs))
+	}
+	if end := evs[len(evs)-1].Turn; end.Ref != ref {
+		t.Fatalf("the resuming turn ended %+v", end)
+	}
+
+	// The end of an agent the call waited for starts no turn of claude's
+	// own: the queued message runs in its turn.
+	s.w.frame(textFrame("msg_4", "A joke."), resultOK(string(pending)))
+	evs = s.until("the queued message's turn", endedTurn)
+	if end := evs[len(evs)-1].Turn; end.Ref != pending {
+		t.Fatalf("the queued message's turn ended %+v", end)
+	}
+}
+
+func TestTheReportOfASendMessageThatWaitedEndsTheCardWhenNoFrameDid(t *testing.T) {
+	s := startWire(t, testDriver())
+	ref, _ := s.send("start a helper", harness.Queue)
+	s.w.frame(agentLaunch("msg_1", "toolu_a", "a0000000000000012")...)
+	s.w.frame(
+		taskSystem("task_notification", `"task_id":"a0000000000000012","tool_use_id":"toolu_a","status":"stopped"`),
+		sendMessage("msg_2", "toolu_s", "a0000000000000012", true)[0],
+	)
+	s.w.frame(sendMessage("msg_2", "toolu_s", "a0000000000000012", true)[1:]...)
+	s.w.frame(
+		toolResultText("toolu_s", "Resumed agent a0000000000000012. Result:\n\nFour tests.", false,
+			`{"inlineHandback":{"displayName":"helper","content":[{"type":"text","text":"Four tests."}]}}`),
+		resultOK(string(ref)),
+	)
+	evs := s.until("the turn's end", endedTurn)
+	snaps := snapshots(evs, "toolu_a")
+	var states []harness.ItemState
+	for _, it := range snaps {
+		states = append(states, it.State)
+	}
+	last := snaps[len(snaps)-1]
+	if !slices.Equal(states[len(states)-3:], []harness.ItemState{harness.ItemInterrupted, harness.ItemRunning, harness.ItemDone}) ||
+		last.Result != "Four tests." || last.Run.ID != "a0000000000000012" {
+		t.Fatalf("a stopped agent resumed in its own turn: %v %s", states, eventsText(evs))
+	}
+}

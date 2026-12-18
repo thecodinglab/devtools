@@ -244,6 +244,10 @@ func (r resultFrame) selfStarted() bool {
 //   - task_notification{task_id, tool_use_id, status, summary, usage},
 //     status completed, failed or stopped, once the task has ended.
 //
+// A task_started also carries awaited, set when the call that started the
+// agent waits for its end (Claude Code 2.1.332), and comes again for an
+// agent that a SendMessage call resumes (agents.go).
+//
 // TaskType is local_agent for an agent, local_workflow for a workflow
 // and local_bash for a command (testdata/steer-plain-during-tool.ndjson);
 // only task_started and background_tasks_changed carry it.
@@ -252,6 +256,7 @@ type taskFrame struct {
 	ToolUseID      string     `json:"tool_use_id"`
 	TaskType       string     `json:"task_type"`
 	IsBackgrounded *bool      `json:"is_backgrounded"`
+	Awaited        bool       `json:"awaited"`
 	WorkflowName   string     `json:"workflow_name"`
 	Status         string     `json:"status"`
 	Summary        string     `json:"summary"`
@@ -324,6 +329,17 @@ const (
 	agentCompleted = "completed"
 	agentLaunched  = "async_launched"
 )
+
+// resumeResult is the tool_use_result of a SendMessage call, cut to what
+// tells that it resumed an agent and waited for its end (Claude Code
+// 2.1.332): inlineHandback, the agent's report as content blocks, which
+// stored marks as read from its saved transcript, the agent not resumed.
+type resumeResult struct {
+	InlineHandback *struct {
+		Content json.RawMessage `json:"content"`
+		Stored  bool            `json:"stored"`
+	} `json:"inlineHandback"`
+}
 
 // modelCost is one model's entry in a result's modelUsage.
 type modelCost struct {
