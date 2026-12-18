@@ -121,6 +121,8 @@ func (p *Pane) Freeze(ctx context.Context) (Frozen, error) {
 	}
 	reply := make(chan result, 1)
 	p.ops.push(func(a *actor) {
+		// what an open paste held goes with the bytes still queued
+		a.endPaste()
 		a.frozen = true
 		var r result
 		r.f.Screen, r.err = vt.Encode(a.term)

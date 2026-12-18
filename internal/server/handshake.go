@@ -126,9 +126,9 @@ func (c *core) admit(nc net.Conn, h proto.Hello) (*conn, string, string) {
 		}),
 		focused: h.Kind == proto.KindInteractive,
 		active:  activeAt(h, time.Now()),
-		colors:  helloColors(h),
 		pasting: map[string]bool{},
 	}
+	cn.colors, cn.colorsKnown = helloColors(h)
 	c.reg.add(cn)
 	c.s.mu.Lock()
 	c.s.conns[cn] = true

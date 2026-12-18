@@ -13,6 +13,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	uv "github.com/charmbracelet/ultraviolet"
 
 	"devtools/internal/client/chrome"
 	"devtools/internal/client/keys"
@@ -78,20 +79,25 @@ const maxBatch = 64
 // fleetEnded: the fleet's updates channel was closed; the program ends.
 type fleetEnded struct{}
 
-// quitAsked: the program was asked to end from outside, by SIGTERM, which
-// bubbletea turns into a tea.QuitMsg; it ends as a detach does, once the
-// images are freed (quitFilter).
+// quitAsked: the program was asked to end from outside, by SIGTERM or
+// SIGINT, which bubbletea turns into a tea.QuitMsg or a tea.InterruptMsg,
+// or by SIGHUP or SIGQUIT, which Run turns into a tea.QuitMsg; it ends as
+// a detach does, once mode 2031 is off and the images are freed
+// (quitFilter).
 type quitAsked struct{}
 
 // quitFilter is the program's filter (tea.WithFilter). bubbletea ends the
-// program at a tea.QuitMsg before Update sees it and leaves the alternate
-// screen at once, so the frees of the images (images.quit) would never be
-// written. A QuitMsg that comes while the model does not quit is
-// therefore turned into quitAsked, and the model quits its own way; once
-// it quits (Model.quitting) a QuitMsg passes, its own tea.Quit or a second
-// one from outside, which does not wait for the frees.
+// program at a tea.QuitMsg or a tea.InterruptMsg before Update sees it
+// and leaves the alternate screen and raw mode at once, so neither the
+// reset of mode 2031 nor the frees of the images (images.quit) would be
+// written while the terminal is still in raw mode. Either message that
+// comes while the model does not quit is therefore turned into quitAsked,
+// and the model quits its own way; once it quits (Model.quitting) they
+// pass, its own tea.Quit or a second one from outside, which does not
+// wait.
 func quitFilter(tm tea.Model, msg tea.Msg) tea.Msg {
-	if _, ok := msg.(tea.QuitMsg); ok {
+	switch msg.(type) {
+	case tea.QuitMsg, tea.InterruptMsg:
 		if m, ok := tm.(*Model); ok && !m.quitting {
 			return quitAsked{}
 		}
@@ -132,6 +138,8 @@ type Model struct {
 	canvas   *screen.Canvas
 	focused  bool // the outer terminal has the focus
 	quitting bool
+	drained  bool       // the quit read what the terminal sent before mode 2031 went off
+	cut      *replyTail // an answer of the terminal cut in two (reply.go)
 
 	// what is displayed (3.5.4): view is "none", "showing" or "stale"
 	view    string
@@ -258,11 +266,12 @@ func NewModel(o Options, h Hooks) (*Model, error) {
 	return m, nil
 }
 
-// Init asks the terminal for its colours, starts the clock of the status
-// row, waits for the alternate screen before any kitty command is written
-// (images.go) and, when the client starts in the hub, opens it.
+// Init enables the terminal's colour scheme reports and asks it for its
+// colours (term.go), starts the clock of the status row, waits for the
+// alternate screen before any kitty command is written (images.go) and,
+// when the client starts in the hub, opens it.
 func (m *Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{m.askColors(), m.nextMinute(), m.awaitScreen()}
+	cmds := []tea.Cmd{enableSchemeReports(), m.askColors(), m.nextMinute(), m.awaitScreen()}
 	if m.o.Hub != nil {
 		cmds = append(cmds, m.openHub(*m.o.Hub))
 	}
@@ -274,8 +283,16 @@ func (m *Model) Init() tea.Cmd {
 // time.
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.quitting {
-		// the quit waits for the frees of the images (images.quit)
+		// the quit waits for the end of the scheme reports
+		// (disableSchemeReports), then for the frees of the images
+		// (images.quit)
 		switch msg := msg.(type) {
+		case uv.PrimaryDeviceAttributesEvent, schemeDrained:
+			if m.drained {
+				return m, nil
+			}
+			m.drained = true
+			return m, m.imgs.quit()
 		case tea.RawMsg:
 			if _, ok := msg.Msg.(imageOutput); ok {
 				return m, m.imgs.written(m.hk)
@@ -297,6 +314,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // update is Update for a program that does not quit.
 func (m *Model) update(msg tea.Msg) tea.Cmd {
+	if msg = m.cutReply(msg); msg == nil {
+		return nil
+	}
 	switch msg.(type) {
 	case tea.KeyPressMsg, tea.PasteMsg, tea.FocusMsg, tea.MouseMsg:
 		m.fleet.Active()
@@ -325,6 +345,8 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		cmd = m.background(msg)
 	case tea.ForegroundColorMsg:
 		cmd = m.foreground(msg)
+	case uv.DarkColorSchemeEvent, uv.LightColorSchemeEvent:
+		cmd = m.schemeChanged()
 	case tea.ColorProfileMsg:
 		cmd = m.profile(msg)
 		m.syncGraphics()
@@ -354,9 +376,11 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 	case tea.MouseMsg:
 		cmd = m.mouse(msg)
 	case tea.RawMsg:
-		if _, ok := msg.Msg.(imageOutput); ok {
+		switch msg.Msg.(type) {
+		case imageOutput:
 			cmd = m.imgs.written(m.hk)
-		} else {
+		case schemeOutput:
+		default:
 			cmd = m.toOverlay(msg)
 		}
 	case tea.ResumeMsg:
@@ -371,11 +395,13 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
-// quit ends the program: at once, or once the frees of the images the
-// outer terminal may hold are written (images.quit).
+// quit ends the program: once the terminal's colour scheme reports are
+// off and what it sent before is read (disableSchemeReports), and then at
+// once, or once the frees of the images the outer terminal may hold are
+// written (images.quit).
 func (m *Model) quit() tea.Cmd {
 	m.quitting = true
-	return m.imgs.quit()
+	return m.disableSchemeReports()
 }
 
 // nextMinute arms the timer of the next full minute (C2).

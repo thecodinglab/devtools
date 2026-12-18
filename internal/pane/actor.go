@@ -1,6 +1,7 @@
 package pane
 
 import (
+	"bytes"
 	"sync/atomic"
 	"time"
 
@@ -38,6 +39,13 @@ type actor struct {
 	pending   []snapReq
 	syncTimer *time.Timer
 	syncC     <-chan time.Time
+
+	// a bracketed paste that is open (pasteHeld): the bytes put while it
+	// is, and the timer that lets them go when its chunks stop coming
+	pasting    bool
+	held       []byte
+	pasteTimer *time.Timer
+	pasteC     <-chan time.Time
 
 	// counters for the tests
 	parsed  atomic.Int64 // chunks parsed
@@ -169,6 +177,9 @@ func (a *actor) run() {
 				break
 			}
 			a.exit(ex)
+		case <-a.pasteC:
+			a.pasteC, a.pasteTimer = nil, nil
+			a.endPaste()
 		case <-a.syncC:
 			a.syncC, a.syncTimer = nil, nil
 			a.flushPending()
@@ -180,6 +191,7 @@ func (a *actor) run() {
 			if a.syncTimer != nil {
 				a.syncTimer.Stop()
 			}
+			a.endPaste()
 			a.flushPending()
 			for _, op := range p.ops.take() {
 				op(a)
@@ -202,9 +214,7 @@ func (a *actor) write(b []byte) {
 // replies moves the terminal's replies (DA, DSR, OSC answers) to the writer
 // queue; called after every Write and every Resize.
 func (a *actor) replies() {
-	if r := a.term.Replies(); len(r) > 0 {
-		a.p.out.put(r)
-	}
+	a.put(a.term.Replies())
 }
 
 // afterChange runs after the terminal changed: the synchronized output
@@ -251,11 +261,80 @@ func (a *actor) input(ev input) {
 	case inMouse:
 		b = a.term.EncodeMouse(ev.mouse)
 	case inPaste:
-		b = a.term.EncodePaste(ev.text, ev.first, ev.last)
+		a.paste(ev)
+		return
 	case inFocus:
 		b = a.term.EncodeFocus(ev.focused)
 	}
+	a.put(b)
+}
+
+// pasteHold is how long a bracketed paste stays open without its next
+// chunk before the bytes held for it go out anyway: a window that went
+// away in the middle of a paste never sends its last chunk.
+const pasteHold = 2 * time.Second
+
+// heldMax bounds the bytes held while a paste is open; past it they go out
+// and the paste holds nothing more.
+const heldMax = 64 << 10
+
+// bracketOpen is the opening bracket of a paste in mode 2004.
+var bracketOpen = []byte("\x1b[200~")
+
+// paste writes one chunk of a paste. Between the opening bracket and the
+// closing one the program reads everything as pasted text, and the chunks
+// come in separate inputs, so whatever else would go to the program in
+// between (the terminal's replies, a colour scheme report of a flip that
+// the paste itself may cause by making its window the owner, a focus
+// report, a key from another window) is held and goes out after the
+// closing bracket (put). A paste in one chunk opens nothing.
+func (a *actor) paste(ev input) {
+	b := a.term.EncodePaste(ev.text, ev.first, ev.last)
 	a.p.out.put(b)
+	switch {
+	case ev.first && !ev.last && bytes.HasPrefix(b, bracketOpen):
+		a.pasting = true
+	case ev.last && !ev.first:
+		a.endPaste()
+		return
+	}
+	if !a.pasting {
+		return
+	}
+	if a.pasteTimer == nil {
+		a.pasteTimer = time.NewTimer(pasteHold)
+		a.pasteC = a.pasteTimer.C
+	} else {
+		a.pasteTimer.Reset(pasteHold)
+	}
+}
+
+// put queues bytes for the program, or holds them while a paste is open.
+func (a *actor) put(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	if !a.pasting {
+		a.p.out.put(b)
+		return
+	}
+	a.held = append(a.held, b...)
+	if len(a.held) > heldMax {
+		a.endPaste()
+	}
+}
+
+// endPaste ends the hold of a paste: the held bytes go out.
+func (a *actor) endPaste() {
+	if a.pasteTimer != nil {
+		a.pasteTimer.Stop()
+		a.pasteTimer, a.pasteC = nil, nil
+	}
+	a.pasting = false
+	if len(a.held) > 0 {
+		a.p.out.put(a.held)
+		a.held = nil
+	}
 }
 
 // resize applies the newest requested size: the terminal first, its

@@ -213,6 +213,15 @@ func TestRepliesCausedByAResizeAreWritten(t *testing.T) {
 	waitScreen(t, p, hex("\x1b[48;30;100;"))
 }
 
+// A program that enabled mode 2031 reads the scheme at once, and the new
+// one when SetColors flips it.
+func TestSchemeReportsCausedBySetColorsAreWritten(t *testing.T) {
+	p, _ := startHelper(t, "modes", `\e[?2031h`)
+	waitScreen(t, p, hex("\x1b[?997;1n"))
+	p.SetColors(vt.Colors{Fg: "#000000", Bg: "#ffffff", Dark: false})
+	waitScreen(t, p, hex("\x1b[?997;2n"))
+}
+
 func TestFloodEndsWithDoneAndBoundedMemory(t *testing.T) {
 	o, _ := options(t, "flood", "64")
 	o.Cols, o.Rows = 80, 24

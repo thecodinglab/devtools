@@ -113,14 +113,15 @@ var rules = []rule{
 		Only: []pattern{"devtools/internal/client", "devtools/internal/client/chrome", "devtools/internal/hub", "devtools/internal/ai/tui"},
 	},
 	{
-		// The view of devtools ai matches answers of the terminal that
-		// bubbletea passes on as ultraviolet's events (tea.Msg is
-		// uv.Event), such as KittyGraphicsEvent; nothing else reaches
-		// past bubbletea to the terminal layer under it.
-		ID: "3", Text: "ultraviolet, the terminal layer of bubbletea, is imported by internal/ai/tui only",
+		// The view of devtools ai and the client match answers of the
+		// terminal that bubbletea passes on as ultraviolet's events (tea.Msg
+		// is uv.Event): KittyGraphicsEvent, and the colour scheme reports
+		// DarkColorSchemeEvent and LightColorSchemeEvent; nothing else
+		// reaches past bubbletea to the terminal layer under it.
+		ID: "3", Text: "ultraviolet, the terminal layer of bubbletea, is imported by internal/ai/tui and internal/client only",
 		In: all, NotTestOnly: true,
 		Of:   []pattern{"github.com/charmbracelet/ultraviolet/..."},
-		Only: []pattern{"devtools/internal/ai/tui"},
+		Only: []pattern{"devtools/internal/ai/tui", "devtools/internal/client"},
 	},
 	{
 		ID: "4", Text: "internal/fleet imports no bubbletea, os/exec, server, pane, vt or client",

@@ -501,6 +501,7 @@ func (c *core) viewColors(cn *conn, m proto.Msg) {
 		return
 	}
 	cn.colors.Fg, cn.colors.Bg, cn.colors.Dark = q.Fg, q.Bg, q.Dark
+	cn.colorsKnown = true
 }
 
 // viewClear is view.clear: frames stop, the state goes on.

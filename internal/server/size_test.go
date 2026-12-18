@@ -186,3 +186,50 @@ func TestColoursFollowTheSizeOwner(t *testing.T) {
 	a.Send(proto.ViewColors{Fg: dark.Fg, Bg: dark.Bg, Dark: dark.Dark})
 	testkit.Eventually(t, 5*time.Second, "the owner's changed colours", func() bool { return last() == dark })
 }
+
+// A window whose hello carries no colours (the devtools client asks its
+// terminal only once it runs) takes the size but not the colours: the
+// panes keep the light ones of the window before it, instead of flipping
+// to the dark defaults and back, until its first view.colors. When the
+// light window detaches, the panes take the colours of the one left.
+func TestAnOwnerWithoutColoursLeavesThePanesColours(t *testing.T) {
+	ts := newTestServer(t)
+	c := ts.oneshot()
+	s, _, p := ts.open(c)
+	light := vt.Colors{Fg: "#1a1b26", Bg: "#e1e2e7", Dark: false}
+	a := prototest.Dial(t, ts.socket, withColors(light.Fg, light.Bg, light.Dark))
+	ts.view(a, s, 80, 24)
+	f := ts.pane(p)
+	if f.o.Colors != light {
+		t.Fatalf("the pane started with %+v, want %+v", f.o.Colors, light)
+	}
+
+	h := prototest.Interactive()
+	h.Colors = nil
+	b := prototest.Dial(t, ts.socket, h)
+	ts.view(b, s, 80, 24)
+	b.Key(p, "x", 0, "x")
+	ts.sync(b)
+	for _, col := range f.colorLog() {
+		if col != light {
+			t.Fatalf("a window without colours painted the pane %+v; log %+v", col, f.colorLog())
+		}
+	}
+	// A pane split now starts with the session's colours too.
+	var got vt.Colors
+	ts.s.onLoop(func(c *core) { got = c.colorsFor(s) })
+	if got != light {
+		t.Fatalf("a new pane would start with %+v, want %+v", got, light)
+	}
+
+	dark := vt.Colors{Fg: "#c0caf5", Bg: "#1a1b26", Dark: true}
+	b.Send(proto.ViewColors{Fg: dark.Fg, Bg: dark.Bg, Dark: dark.Dark})
+	last := func() vt.Colors { l := f.colorLog(); return l[len(l)-1] }
+	testkit.Eventually(t, 5*time.Second, "the colours b reported", func() bool { return len(f.colorLog()) > 0 && last() == dark })
+
+	// a takes over again, then detaches: b's dark colours come back.
+	a.Key(p, "y", 0, "y")
+	testkit.Eventually(t, 5*time.Second, "a's colours", func() bool { return last() == light })
+	a.Close()
+	testkit.Eventually(t, 5*time.Second, "b's colours once a is gone", func() bool { return last() == dark })
+}

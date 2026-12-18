@@ -50,6 +50,9 @@ type conn struct {
 	shown      map[string]*handle // the lane's displayed set
 	cols, rows int                // the pane area of the window
 	colors     vt.Colors          // the colours of the outer terminal
+	// colorsKnown: colors are the window's own, from its hello or a
+	// view.colors, and not defaultColors (size.go).
+	colorsKnown bool
 
 	viewp   atomic.Pointer[viewState] // the view as the reader sees it
 	pasting map[string]bool           // panes with a paste open (the reader's)

@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -124,7 +126,31 @@ func run(o Options, cfg runConfig) error {
 		defer wg.Done()
 		readUpdates(ctx, p, o.Fleet.Updates(), early)
 	}()
+	// SIGHUP and SIGQUIT end the window as SIGTERM does (quitAsked): by
+	// default they would end the process with the terminal in raw mode
+	// and mode 2031 on.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, syscall.SIGHUP, syscall.SIGQUIT)
+	defer signal.Stop(sigs)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-sigs:
+				p.Send(tea.QuitMsg{})
+			}
+		}
+	}()
 	_, err = p.Run()
+	// The quit disabled the terminal's colour scheme reports while it was
+	// still in raw mode (Model.disableSchemeReports). An end that did not
+	// go through the quit (a second signal, a panic) did not: the reset
+	// goes out again however the program ended, so a shell after the
+	// window gets no reports at least from now on.
+	o.Out.WriteString(schemeReportsOff)
 	return err
 }
 

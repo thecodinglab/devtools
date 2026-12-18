@@ -124,6 +124,187 @@ func TestOSC1011AreAnsweredFromTheColoursOfNew(t *testing.T) {
 	}
 }
 
+// The scheme reports of mode 2031, as tmux sends them: the current scheme
+// when the program enables the mode, the new one each time the scheme
+// flips while it is on, and nothing once the program reset it.
+func TestModeSchemeReportsAreSentWhileTheProgramWantsThem(t *testing.T) {
+	dark := Colors{Fg: "#c0caf5", Bg: "#1a1b26", Dark: true}
+	light := Colors{Fg: "#3760bf", Bg: "#e1e2e7", Dark: false}
+	tm := termAt(t, 80, 24, func(o *Options) { o.Colors = dark })
+
+	// Without the mode a flip reports nothing.
+	tm.SetColors(light)
+	if r := tm.Replies(); len(r) != 0 {
+		t.Fatalf("a flip without mode 2031 replied %q", r)
+	}
+	tm.SetColors(dark)
+
+	// Enabling it reports the scheme at once, and so does enabling it
+	// again, as tmux does.
+	tm.Write([]byte("\x1b[?2031h"))
+	if got, want := string(tm.Replies()), "\x1b[?997;1n"; got != want {
+		t.Fatalf("enabling mode 2031 replied %q, want %q", got, want)
+	}
+	tm.Write([]byte("\x1b[?2031h"))
+	if got, want := string(tm.Replies()), "\x1b[?997;1n"; got != want {
+		t.Fatalf("enabling mode 2031 again replied %q, want %q", got, want)
+	}
+	tm.Write([]byte("\x1b[?2031$p"))
+	if got, want := string(tm.Replies()), "\x1b[?2031;1$y"; got != want {
+		t.Fatalf("DECRQM 2031 answered %q, want %q", got, want)
+	}
+
+	// A flip reports the new scheme, after the colours changed: OSC 11 and
+	// 10 and CSI ? 996 n asked straight after it answer the light ones.
+	tm.SetColors(light)
+	if got, want := string(tm.Replies()), "\x1b[?997;2n"; got != want {
+		t.Fatalf("a flip to light replied %q, want %q", got, want)
+	}
+	tm.Write([]byte("\x1b]11;?\x1b\\\x1b]10;?\x1b\\\x1b[?996n"))
+	if got, want := string(tm.Replies()), "\x1b]11;rgb:e1e1/e2e2/e7e7\x1b\\\x1b]10;rgb:3737/6060/bfbf\x1b\\\x1b[?997;2n"; got != want {
+		t.Fatalf("after the flip the queries answered %q, want %q", got, want)
+	}
+
+	// New colours of the same scheme report nothing; OSC 11 has them.
+	tm.SetColors(Colors{Fg: "#000000", Bg: "#ffffff", Dark: false})
+	if r := tm.Replies(); len(r) != 0 {
+		t.Fatalf("new colours of the same scheme replied %q", r)
+	}
+	tm.Write([]byte("\x1b]11;?\x07"))
+	if got, want := string(tm.Replies()), "\x1b]11;rgb:ffff/ffff/ffff\x07"; got != want {
+		t.Fatalf("OSC 11 answered %q, want %q", got, want)
+	}
+	tm.SetColors(dark)
+	if got, want := string(tm.Replies()), "\x1b[?997;1n"; got != want {
+		t.Fatalf("a flip to dark replied %q, want %q", got, want)
+	}
+	// Colours that are no "#rrggbb" change nothing and report nothing.
+	tm.SetColors(Colors{Fg: "white", Bg: "black", Dark: false})
+	if r := tm.Replies(); len(r) != 0 {
+		t.Fatalf("invalid colours replied %q", r)
+	}
+
+	// Reset, then flips report nothing, and CSI ? 996 n still answers.
+	tm.Write([]byte("\x1b[?2031l"))
+	tm.SetColors(light)
+	if r := tm.Replies(); len(r) != 0 {
+		t.Fatalf("a flip after mode 2031 was reset replied %q", r)
+	}
+	tm.Write([]byte("\x1b[?996n"))
+	if got, want := string(tm.Replies()), "\x1b[?997;2n"; got != want {
+		t.Fatalf("CSI ? 996 n answered %q, want %q", got, want)
+	}
+
+	// Set and reset among other modes, in one sequence.
+	tm.Write([]byte("\x1b[?1049;2031h"))
+	if got, want := string(tm.Replies()), "\x1b[?997;2n"; got != want {
+		t.Fatalf("enabling mode 2031 with another mode replied %q, want %q", got, want)
+	}
+	tm.Write([]byte("\x1b[?2031;1049l"))
+	tm.SetColors(dark)
+	if r := tm.Replies(); len(r) != 0 {
+		t.Fatalf("a flip after mode 2031 was reset with another mode replied %q", r)
+	}
+}
+
+// The report of a program that enables mode 2031 comes after the replies to
+// what it wrote before, in the order of its output.
+func TestTheSchemeReportFollowsTheRepliesBeforeIt(t *testing.T) {
+	tm := termAt(t, 80, 24, func(o *Options) { o.Colors = Colors{Fg: "#ffffff", Bg: "#000000", Dark: true} })
+	tm.Write([]byte("\x1b[c\x1b[?2031h"))
+	if got, want := string(tm.Replies()), "\x1b[?62;22c\x1b[?997;1n"; got != want {
+		t.Fatalf("replies %q, want %q", got, want)
+	}
+}
+
+// The report of a DECSET comes at its point of the output, whatever else
+// the same write holds: before the answer to a DA1 written after it (a
+// program that takes DA1's answer as the end of the replies has the report
+// first), once for a reset and a set again in one write, and not at all
+// for a set and a reset in one write. A sequence cut between two writes,
+// DECRQM, another mode, and a set inside a string the parser cancels are
+// found as the parser takes them.
+func TestTheSchemeReportComesAtItsPointOfTheOutput(t *testing.T) {
+	dark := Colors{Fg: "#ffffff", Bg: "#000000", Dark: true}
+	cases := []struct {
+		name   string
+		writes []string
+		want   string
+	}{
+		{"set, then DA1", []string{"\x1b[?2031h\x1b[c"}, "\x1b[?997;1n\x1b[?62;22c"},
+		{"DA1, set, DA1", []string{"\x1b[c\x1b[?2031h\x1b[c"}, "\x1b[?62;22c\x1b[?997;1n\x1b[?62;22c"},
+		{"set, reset, set in one write", []string{"\x1b[?2031h\x1b[?2031l\x1b[?2031h\x1b[c"}, "\x1b[?997;1n\x1b[?997;1n\x1b[?62;22c"},
+		{"set and reset in one write", []string{"\x1b[?2031h\x1b[?2031l\x1b[c"}, "\x1b[?997;1n\x1b[?62;22c"},
+		{"among other modes", []string{"\x1b[?1049;2031;2004h\x1b[c"}, "\x1b[?997;1n\x1b[?62;22c"},
+		{"cut between writes", []string{"\x1b[?20", "31", "h\x1b[c"}, "\x1b[?997;1n\x1b[?62;22c"},
+		{"cut after ESC", []string{"\x1b", "[?2031h\x1b[c"}, "\x1b[?997;1n\x1b[?62;22c"},
+		{"DECRQM sets nothing", []string{"\x1b[?2031$p\x1b[c"}, "\x1b[?2031;2$y\x1b[?62;22c"},
+		{"another mode", []string{"\x1b[?20310h\x1b[?203h\x1b[2031h\x1b[c"}, "\x1b[?62;22c"},
+		{"cancelled by CAN", []string{"\x1b[?2031\x18h\x1b[c"}, "\x1b[?62;22c"},
+		{"inside a title", []string{"\x1b]0;x\x1b[?2031h\x1b[c"}, "\x1b[?997;1n\x1b[?62;22c"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tm := termAt(t, 80, 24, func(o *Options) { o.Colors = dark })
+			var got string
+			for _, w := range c.writes {
+				tm.Write([]byte(w))
+				got += string(tm.Replies())
+			}
+			if got != c.want {
+				t.Fatalf("replies %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// A set and a reset of mode 2031 in one write leave it reset, and the
+// next flip reports nothing; a reset and a set leave it on.
+func TestTheModeAfterSetAndResetInOneWrite(t *testing.T) {
+	light := Colors{Fg: "#000000", Bg: "#ffffff", Dark: false}
+	tm := termAt(t, 80, 24, func(o *Options) { o.Colors = Colors{Fg: "#ffffff", Bg: "#000000", Dark: true} })
+	tm.Write([]byte("\x1b[?2031h\x1b[?2031l"))
+	tm.Replies()
+	tm.SetColors(light)
+	if r := tm.Replies(); len(r) != 0 {
+		t.Fatalf("a flip after set and reset replied %q", r)
+	}
+	tm.Write([]byte("\x1b[?2031l\x1b[?2031h"))
+	tm.Replies()
+	tm.SetColors(Colors{Fg: "#ffffff", Bg: "#000000", Dark: true})
+	if got, want := string(tm.Replies()), "\x1b[?997;1n"; got != want {
+		t.Fatalf("a flip after reset and set replied %q, want %q", got, want)
+	}
+}
+
+// A live upgrade carries mode 2031 in the snapshot: the restored terminal
+// sends no report of its own for it, and reports the next flip.
+func TestASnapshotKeepsModeSchemeReports(t *testing.T) {
+	dark := Colors{Fg: "#ffffff", Bg: "#000000", Dark: true}
+	tm := termAt(t, 80, 24, func(o *Options) { o.Colors = dark })
+	tm.Write([]byte("\x1b[?2031h"))
+	tm.Replies()
+	r := roundTrip(t, tm, func(o *Options) { o.Colors = dark })
+	if got := r.Replies(); len(got) != 0 {
+		t.Fatalf("the restored terminal replied %q", got)
+	}
+	r.Write([]byte("hello"))
+	if got := r.Replies(); len(got) != 0 {
+		t.Fatalf("output to the restored terminal replied %q", got)
+	}
+	r.SetColors(Colors{Fg: "#000000", Bg: "#ffffff", Dark: false})
+	if got, want := string(r.Replies()), "\x1b[?997;2n"; got != want {
+		t.Fatalf("a flip of the restored terminal replied %q, want %q", got, want)
+	}
+	// One without the mode reports nothing.
+	plain := termAt(t, 80, 24, func(o *Options) { o.Colors = dark })
+	r2 := roundTrip(t, plain, func(o *Options) { o.Colors = dark })
+	r2.SetColors(Colors{Fg: "#000000", Bg: "#ffffff", Dark: false})
+	if got := r2.Replies(); len(got) != 0 {
+		t.Fatalf("a flip of a restored terminal without mode 2031 replied %q", got)
+	}
+}
+
 func TestTheOSC7501QueryIsAnswered(t *testing.T) {
 	tm := termAt(t, 80, 24)
 	want := ";?:states=idle,working,done,blocked,error:kinds=permission,question,auth"

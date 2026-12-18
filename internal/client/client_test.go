@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -274,13 +275,16 @@ func TestRunReturnsErrNoServerWithoutTheAlternateScreen(t *testing.T) {
 }
 
 // pipeTerminal is a terminal made of two pipes: what the client writes is
-// collected write by write.
+// collected write by write. It answers DA1 as every terminal does, with
+// beforeDA1 first when that is set.
 type pipeTerminal struct {
 	inR, inW   *os.File
 	outR, outW *os.File
 	mu         sync.Mutex
 	chunks     []string
 	done       chan struct{}
+	da1        int    // the DA1 queries answered
+	beforeDA1  string // written before every answer to DA1
 }
 
 func newPipeTerminal(t *testing.T) *pipeTerminal {
@@ -302,7 +306,14 @@ func newPipeTerminal(t *testing.T) *pipeTerminal {
 			if n > 0 {
 				p.mu.Lock()
 				p.chunks = append(p.chunks, string(buf[:n]))
+				var answers string
+				for asked := strings.Count(strings.Join(p.chunks, ""), "\x1b[c"); p.da1 < asked; p.da1++ {
+					answers += p.beforeDA1 + "\x1b[?62;22c"
+				}
 				p.mu.Unlock()
+				if answers != "" {
+					inW.WriteString(answers)
+				}
 			}
 			if err != nil {
 				return
@@ -395,6 +406,101 @@ func TestRunDoesNotProbeTheTerminal(t *testing.T) {
 	}
 	if !strings.HasPrefix(out, "\x1b[") {
 		t.Errorf("the first bytes are %q, want the start sequence of the program", out[:min(len(out), 20)])
+	}
+}
+
+// The window enables the terminal's colour scheme reports (mode 2031)
+// with its first output and disables them while the terminal is still in
+// raw mode, before it leaves the alternate screen: with DA1 after the
+// reset, whose answer it waits for, so a report the terminal sent before
+// it read the reset is read by the window and reaches no shell after it.
+// Run writes the reset once more at the very end, for an end without the
+// quit.
+func TestRunEnablesSchemeReportsOnlyWhileTheTerminalIsRaw(t *testing.T) {
+	f := clienttest.NewFleet()
+	f.Push(online())
+	term := newPipeTerminal(t)
+	// the terminal flips just as the window quits: its report comes
+	// before the answer to DA1
+	term.mu.Lock()
+	term.beforeDA1 = "\x1b[?997;2n"
+	term.mu.Unlock()
+	wait := runClient(t, f, term)
+	term.waitFor(t, "\x1b[?1049h")
+	before := strings.Count(term.output(), "\x1b]11;?")
+	f.Close()
+	if err := wait(); err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	out := term.output()
+	on, off, ask := strings.Index(out, "\x1b[?2031h"), strings.Index(out, "\x1b[?2031l"), strings.Index(out, "\x1b[?2031l\x1b[c")
+	enter, leave := strings.Index(out, "\x1b[?1049h"), strings.LastIndex(out, "\x1b[?1049l")
+	if on < 0 || on > enter {
+		t.Errorf("mode 2031 is not enabled before the alternate screen: %q", out[:min(len(out), 120)])
+	}
+	if strings.Count(out, "\x1b[?2031h") != 1 {
+		t.Errorf("mode 2031 enabled %d times, want once", strings.Count(out, "\x1b[?2031h"))
+	}
+	if ask < 0 || off != ask || leave < 0 || ask > leave {
+		t.Errorf("mode 2031 is not disabled with DA1 before the alternate screen is left (reset at %d, with DA1 at %d, left at %d): %q", off, ask, leave, out[max(0, len(out)-120):])
+	}
+	if !strings.HasSuffix(out, "\x1b[?2031l") {
+		t.Errorf("Run does not write the reset again at the end: %q", out[max(0, len(out)-60):])
+	}
+	// the report that came while the window quit asked for no colours
+	if n := strings.Count(out, "\x1b]11;?"); n != before {
+		t.Errorf("the background was asked %d times after the quit began", n-before)
+	}
+}
+
+// A terminal that does not answer DA1 holds the quit for schemeDrainMax
+// at most.
+func TestTheQuitDoesNotWaitLongForDA1(t *testing.T) {
+	f := clienttest.NewFleet()
+	f.Push(online())
+	term := newPipeTerminal(t)
+	term.mu.Lock()
+	term.da1 = 1 << 30 // answers nothing
+	term.mu.Unlock()
+	wait := runClient(t, f, term)
+	term.waitFor(t, "\x1b[?1049h")
+	start := time.Now()
+	f.Close()
+	if err := wait(); err != nil {
+		t.Fatalf("Run = %v", err)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("the quit took %v without an answer to DA1", d)
+	}
+	term.waitFor(t, "\x1b[?1049l")
+}
+
+// SIGHUP, SIGQUIT, SIGTERM and SIGINT end the window as a detach does:
+// mode 2031 goes off before the terminal leaves raw mode and the
+// alternate screen.
+func TestASignalDisablesSchemeReportsBeforeTheTerminalIsGivenBack(t *testing.T) {
+	for _, sig := range []syscall.Signal{syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGINT} {
+		t.Run(sig.String(), func(t *testing.T) {
+			f := clienttest.NewFleet()
+			f.Push(online())
+			term := newPipeTerminal(t)
+			wait := runClient(t, f, term)
+			term.waitFor(t, "\x1b[?1049h")
+			// Run catches the signal once the program runs; until its
+			// handler is in place the signal would end the test binary
+			time.Sleep(100 * time.Millisecond)
+			if err := syscall.Kill(os.Getpid(), sig); err != nil {
+				t.Fatal(err)
+			}
+			if err := wait(); err != nil {
+				t.Fatalf("Run after %v = %v, want nil", sig, err)
+			}
+			term.waitFor(t, "\x1b[?1049l")
+			out := term.output()
+			if ask, leave := strings.Index(out, "\x1b[?2031l\x1b[c"), strings.LastIndex(out, "\x1b[?1049l"); ask < 0 || ask > leave {
+				t.Fatalf("after %v mode 2031 is not disabled before the alternate screen is left (at %d, left at %d): %q", sig, ask, leave, out[max(0, len(out)-120):])
+			}
+		})
 	}
 }
 

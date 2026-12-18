@@ -64,6 +64,40 @@ func TestPasteIsBracketedWhenTheProgramAskedForIt(t *testing.T) {
 	waitBytes(t, asked, hex("\x1b[200~hiyo\x1b[201~"))
 }
 
+// While a bracketed paste is open, what else would reach the program (a
+// colour scheme report, a focus report, a key of another window) waits for
+// the closing bracket: inside the brackets the program reads it as text.
+func TestNothingGetsIntoAnOpenPaste(t *testing.T) {
+	p, _ := startHelper(t, "modes", "paste", "focus", `\e[?2031h`)
+	waitBytes(t, p, hex("\x1b[?997;1n"))
+	p.Paste("hi", true, false) // taken by the actor when it returns
+	p.SetColors(vt.Colors{Fg: "#000000", Bg: "#ffffff", Dark: false})
+	probe(p, func(*actor) {}) // the flip is done
+	p.Focus(false)
+	p.Key(vt.Key{Name: "z", Text: "z"})
+	p.Paste("yo", false, true)
+	waitBytes(t, p, hex("\x1b[?997;1n"+"\x1b[200~hiyo\x1b[201~"+"\x1b[?997;2n\x1b[Oz"))
+
+	// a paste in one chunk holds nothing back
+	p.Paste("ab", true, true)
+	p.Key(vt.Key{Name: "z", Text: "z"})
+	waitBytes(t, p, hex("\x1b[?997;1n"+"\x1b[200~hiyo\x1b[201~"+"\x1b[?997;2n\x1b[Oz"+"\x1b[200~ab\x1b[201~z"))
+}
+
+// A paste whose last chunk never comes (its window went away) holds the
+// rest back only for pasteHold.
+func TestAPasteThatNeverEndsHoldsNothingForLong(t *testing.T) {
+	p, _ := startHelper(t, "modes", "paste")
+	waitScreen(t, p, "ready")
+	p.Paste("hi", true, false)
+	p.Key(vt.Key{Name: "z", Text: "z"})
+	start := time.Now()
+	waitBytes(t, p, hex("\x1b[200~hiz"))
+	if d := time.Since(start); d < pasteHold/2 {
+		t.Fatalf("the key came %v after the open paste, want about %v", d, pasteHold)
+	}
+}
+
 func TestMouseArrivesOnlyWhenTheProgramAskedForIt(t *testing.T) {
 	plain, _ := startHelper(t, "hex")
 	waitScreen(t, plain, "ready")

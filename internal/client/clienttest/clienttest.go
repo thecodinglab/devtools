@@ -8,6 +8,7 @@ package clienttest
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -251,6 +252,10 @@ type Driver struct {
 	// hold: the echoes of tea.Raw wait in echoes for Echo
 	hold   bool
 	echoes []tea.RawMsg
+	// queries: the colour queries the model asked, "fg" and "bg"
+	queries []string
+	// initRaw: the Raws of Init, which raw does not hold
+	initRaw []string
 }
 
 // New makes a model with opts and a window of 80 by 24. A nil opts.Fleet
@@ -288,6 +293,7 @@ func New(t *testing.T, opts client.Options) *Driver {
 	}
 	d.M = m
 	d.run(m.Init())
+	d.initRaw, d.raw = d.raw, nil
 	d.Send(tea.WindowSizeMsg{Width: 80, Height: 24})
 	return d
 }
@@ -298,8 +304,13 @@ func (d *Driver) Now() time.Time { return d.now }
 // Quit reports whether the model ended the program.
 func (d *Driver) Quit() bool { return d.quit }
 
-// Raw returns what the model printed past the renderer (tea.Raw), in order.
+// Raw returns what the model printed past the renderer (tea.Raw) since
+// its Init, in order.
 func (d *Driver) Raw() []string { return slices.Clone(d.raw) }
+
+// InitRaw returns what the model printed past the renderer in its Init:
+// the set-up of the terminal every window writes first.
+func (d *Driver) InitRaw() []string { return slices.Clone(d.initRaw) }
 
 // Send hands msg to the model and runs what it starts.
 func (d *Driver) Send(msg tea.Msg) {
@@ -324,6 +335,19 @@ func (d *Driver) run(cmd tea.Cmd) {
 		d.t.Fatal("clienttest: the commands do not end")
 	}
 	msg := cmd()
+	if seq, ok := sequence(msg); ok {
+		// tea.Sequence: the commands one after the other, in order
+		for _, c := range seq {
+			d.run(c)
+		}
+		return
+	}
+	switch msg {
+	case tea.RequestForegroundColor():
+		d.queries = append(d.queries, "fg")
+	case tea.RequestBackgroundColor():
+		d.queries = append(d.queries, "bg")
+	}
 	switch msg := msg.(type) {
 	case nil:
 	case tea.BatchMsg:
@@ -334,18 +358,52 @@ func (d *Driver) run(cmd tea.Cmd) {
 		d.quit = true
 	case tea.RawMsg:
 		// bubbletea writes the Raw and hands it to the model as well
-		d.raw = append(d.raw, fmt.Sprint(msg.Msg))
+		out := fmt.Sprint(msg.Msg)
+		d.raw = append(d.raw, out)
 		if d.hold {
 			d.echoes = append(d.echoes, msg)
-			return
+		} else {
+			_, next := d.M.Update(msg)
+			d.run(next)
 		}
-		_, next := d.M.Update(msg)
-		d.run(next)
+		// the terminal answers DA1, as every terminal does
+		for range strings.Count(out, askDA1) {
+			_, next := d.M.Update(client.TerminalAnswer([]byte(answerDA1)))
+			d.run(next)
+		}
 	default:
 		_, next := d.M.Update(msg)
 		d.run(next)
 	}
 }
+
+// askDA1 is DA1, and answerDA1 the answer of the terminal the Driver
+// plays: a VT220 with ANSI colour, as libghostty answers.
+const (
+	askDA1    = "\x1b[c"
+	answerDA1 = "\x1b[?62;22c"
+)
+
+// sequence returns the commands of a tea.Sequence, whose message type
+// bubbletea does not export: a slice of tea.Cmd that is no tea.BatchMsg.
+func sequence(msg tea.Msg) ([]tea.Cmd, bool) {
+	if _, ok := msg.(tea.BatchMsg); ok || msg == nil {
+		return nil, false
+	}
+	v := reflect.ValueOf(msg)
+	if v.Kind() != reflect.Slice || v.Type().Elem() != reflect.TypeFor[tea.Cmd]() {
+		return nil, false
+	}
+	cmds := make([]tea.Cmd, v.Len())
+	for i := range cmds {
+		cmds[i] = v.Index(i).Interface().(tea.Cmd)
+	}
+	return cmds, true
+}
+
+// ColorQueries returns the colour queries the model asked the terminal so
+// far, in order: "fg" for OSC 10, "bg" for OSC 11.
+func (d *Driver) ColorQueries() []string { return slices.Clone(d.queries) }
 
 // HoldRaw makes the echoes of tea.Raw wait: bubbletea hands the model
 // each Raw as a tea.RawMsg once it queued its bytes, which may be later

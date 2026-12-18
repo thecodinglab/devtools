@@ -335,10 +335,18 @@ func (p *Pane) Resize(cols, rows int) {
 	p.ops.push(func(a *actor) { a.resize() })
 }
 
-// SetColors sets the colours the terminal answers OSC 10 and 11 with. It
-// does not block.
+// SetColors sets the colours the terminal answers OSC 10 and 11 with, and
+// its colour scheme; a program that enabled mode 2031 is sent the report
+// of a flip (vt.Term.SetColors), after the closing bracket of a paste
+// that is open (actor.paste). It does not block. A frozen pane keeps the
+// report in its terminal until it goes on.
 func (p *Pane) SetColors(c vt.Colors) {
-	p.ops.push(func(a *actor) { a.term.SetColors(c) })
+	p.ops.push(func(a *actor) {
+		a.term.SetColors(c)
+		if !a.frozen {
+			a.replies()
+		}
+	})
 }
 
 // Follow and Unfollow are Term.Follow and Term.Unfollow, run on the pane's

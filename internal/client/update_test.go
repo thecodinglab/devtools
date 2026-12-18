@@ -2,10 +2,12 @@ package client_test
 
 import (
 	"image/color"
+	"slices"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	uv "github.com/charmbracelet/ultraviolet"
 
 	"devtools/internal/client"
 	"devtools/internal/client/chrome"
@@ -202,6 +204,165 @@ func TestAColourAnswerReachesTheFleetAndSetsDark(t *testing.T) {
 	dark, _ := ui.NewTheme(ui.ThemeOptions{Known: true, Dark: true, Colors: 16, UTF8: true})
 	if st := client.ChromeStateOf(d.M); st.Theme != dark {
 		t.Fatal("the theme did not turn dark")
+	}
+}
+
+// decodeInput is what bubbletea makes of bytes the terminal sends: the
+// event of its decoder, which the program hands the model as it is when
+// bubbletea has no message of its own for it.
+func decodeInput(t *testing.T, in string) tea.Msg {
+	t.Helper()
+	var dec uv.EventDecoder
+	n, ev := dec.Decode([]byte(in))
+	if n != len(in) {
+		t.Fatalf("%q decoded %d bytes, want %d", in, n, len(in))
+	}
+	return ev
+}
+
+// A colour scheme report of the outer terminal (mode 2031) makes the
+// window ask for its colours again, foreground first; the answers then
+// turn the theme and reach the fleet, which tells the panes. The report
+// itself changes neither before they come.
+func TestASchemeReportAsksForTheColoursAgain(t *testing.T) {
+	d := showOne(t, client.Options{}, proto.Pane{ID: "p1"})
+	if got := d.InitRaw(); !slices.Equal(got, []string{"\x1b[?2031h"}) {
+		t.Fatalf("the start wrote %q, want mode 2031 enabled", got)
+	}
+	if got := d.ColorQueries(); !slices.Equal(got, []string{"fg", "bg"}) {
+		t.Fatalf("the start asked %q, want fg then bg", got)
+	}
+	d.Send(tea.ForegroundColorMsg{Color: color.RGBA{0xc0, 0xca, 0xf5, 0xff}})
+	d.Send(tea.BackgroundColorMsg{Color: color.RGBA{0x1a, 0x1b, 0x26, 0xff}})
+	dark, _ := ui.NewTheme(ui.ThemeOptions{Known: true, Dark: true, Colors: 16, UTF8: true})
+	if st := client.ChromeStateOf(d.M); st.Theme != dark {
+		t.Fatal("the theme is not dark after a dark answer")
+	}
+	d.F.Reset()
+
+	light := decodeInput(t, "\x1b[?997;2n")
+	if _, ok := light.(uv.LightColorSchemeEvent); !ok {
+		t.Fatalf("CSI ? 997 ; 2 n decoded as %T", light)
+	}
+	d.Send(light)
+	if got := d.ColorQueries(); !slices.Equal(got, []string{"fg", "bg", "fg", "bg"}) {
+		t.Fatalf("after a light report the queries are %q, want fg and bg again", got)
+	}
+	if st := client.ChromeStateOf(d.M); st.Theme != dark {
+		t.Fatal("the report turned the theme before the answers came")
+	}
+	if calls := d.F.CallsOf("Colors"); len(calls) != 0 {
+		t.Fatalf("the report sent view.colors %+v before the answers came", calls)
+	}
+
+	// The answers of the light terminal: the theme turns light, and the
+	// fleet hears the new colours and scheme in one view.colors.
+	d.Send(tea.ForegroundColorMsg{Color: color.RGBA{0x37, 0x60, 0xbf, 0xff}})
+	d.Send(tea.BackgroundColorMsg{Color: color.RGBA{0xe1, 0xe2, 0xe7, 0xff}})
+	lightTheme, _ := ui.NewTheme(ui.ThemeOptions{Known: true, Dark: false, Colors: 16, UTF8: true})
+	if st := client.ChromeStateOf(d.M); st.Theme != lightTheme {
+		t.Fatal("the theme did not turn light")
+	}
+	calls := d.F.CallsOf("Colors")
+	var c proto.ViewColors
+	if len(calls) == 0 || calls[len(calls)-1].Msg.Decode(&c) != nil || c != (proto.ViewColors{Fg: "#3760bf", Bg: "#e1e2e7", Dark: false}) {
+		t.Fatalf("view.colors after the light answers: %+v", calls)
+	}
+
+	// A dark report is asked the same way.
+	d.Send(decodeInput(t, "\x1b[?997;1n"))
+	if got := d.ColorQueries(); len(got) != 6 || got[4] != "fg" || got[5] != "bg" {
+		t.Fatalf("after a dark report the queries are %q", got)
+	}
+}
+
+// key is the key the reader makes of in.
+func key(t *testing.T, in string) tea.KeyPressMsg {
+	t.Helper()
+	k, ok := decodeInput(t, in).(uv.KeyPressEvent)
+	if !ok {
+		t.Fatalf("%q is no key", in)
+	}
+	return tea.KeyPressMsg(k)
+}
+
+// An answer of the terminal that a stalled link cut in two, which the
+// reader hands on as an unknown event and then keys after its escape
+// timeout, is gathered and taken as the answer: nothing is typed into the
+// pane. A scheme report so asks for the colours, and a background answer
+// so turns the theme; an update of the fleet in between changes nothing.
+func TestAnAnswerCutInTwoTypesNothing(t *testing.T) {
+	d := showOne(t, client.Options{}, proto.Pane{ID: "p1"})
+	d.Send(tea.ForegroundColorMsg{Color: color.RGBA{0xc0, 0xca, 0xf5, 0xff}})
+	d.Send(tea.BackgroundColorMsg{Color: color.RGBA{0x1a, 0x1b, 0x26, 0xff}})
+	d.F.Reset()
+
+	d.Send(uv.UnknownEvent("\x1b[?997;"))
+	d.Advance(time.Second) // a timer runs in between
+	d.Send(key(t, "2"))
+	d.Send(key(t, "n"))
+	if in := d.F.Inputs(); len(in) != 0 {
+		t.Fatalf("the cut report was typed into the pane: %+v", in)
+	}
+	if got := d.ColorQueries(); !slices.Equal(got, []string{"fg", "bg", "fg", "bg"}) {
+		t.Fatalf("after the cut report the queries are %q, want fg and bg again", got)
+	}
+
+	// the answers, cut too: OSC 10 ending in BEL, OSC 11 in ST
+	d.Send(uv.UnknownEvent("\x1b]10;rgb:3737/6060"))
+	for _, c := range "/bfbf" {
+		d.Send(key(t, string(c)))
+	}
+	d.Send(key(t, "\x07"))
+	d.Send(uv.UnknownEvent("\x1b]11;rgb:e1e1/e2e2"))
+	for _, c := range "/e7e7" {
+		d.Send(key(t, string(c)))
+	}
+	d.Send(tea.KeyPressMsg{Code: '\\', Mod: tea.ModAlt})
+	if in := d.F.Inputs(); len(in) != 0 {
+		t.Fatalf("the cut answers were typed into the pane: %+v", in)
+	}
+	lightTheme, _ := ui.NewTheme(ui.ThemeOptions{Known: true, Dark: false, Colors: 16, UTF8: true})
+	if st := client.ChromeStateOf(d.M); st.Theme != lightTheme {
+		t.Fatal("the cut background answer did not turn the theme light")
+	}
+	calls := d.F.CallsOf("Colors")
+	var c proto.ViewColors
+	if len(calls) == 0 || calls[len(calls)-1].Msg.Decode(&c) != nil || c != (proto.ViewColors{Fg: "#3760bf", Bg: "#e1e2e7", Dark: false}) {
+		t.Fatalf("view.colors after the cut answers: %+v", calls)
+	}
+}
+
+// What follows the start of an answer and cannot continue it is a key,
+// and so is what comes replyWait after it: the start is dropped, as an
+// unknown event always was.
+func TestAKeyAfterTheStartOfAnAnswerIsAKey(t *testing.T) {
+	d := showOne(t, client.Options{}, proto.Pane{ID: "p1"})
+	d.F.Reset()
+	d.Send(uv.UnknownEvent("\x1b[?997;"))
+	d.Send(key(t, "\r"))
+	d.Send(key(t, "2"))
+	if in := d.F.Inputs(); len(in) != 2 {
+		t.Fatalf("enter and 2 after the start of an answer gave %d inputs, want 2: %+v", len(in), in)
+	}
+
+	d.F.Reset()
+	d.Send(uv.UnknownEvent("\x1b]11;rgb:e1e1"))
+	d.Advance(3 * time.Second)
+	d.Send(key(t, "x"))
+	if in := d.F.Inputs(); len(in) != 1 {
+		t.Fatalf("a key long after the start of an answer gave %d inputs, want 1: %+v", len(in), in)
+	}
+}
+
+// A focus gain still asks for the colours, for a terminal without mode
+// 2031 or one reached where its reports do not come through.
+func TestAFocusGainAsksForTheColoursAgain(t *testing.T) {
+	d := showOne(t, client.Options{}, proto.Pane{ID: "p1"})
+	d.Send(tea.BlurMsg{})
+	d.Send(tea.FocusMsg{})
+	if got := d.ColorQueries(); !slices.Equal(got, []string{"fg", "bg", "fg", "bg"}) {
+		t.Fatalf("queries %q, want fg and bg at the start and after the focus gain", got)
 	}
 }
 

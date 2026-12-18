@@ -179,6 +179,9 @@ func Restore(o Options, data []byte, first, base int64) (Term, error) {
 	if err := t.finish(); err != nil {
 		return nil, err
 	}
+	// Mode 2031 comes with the snapshot. Its program had its report from
+	// the terminal it set the mode on, so the restored one sends none.
+	t.schemeReports = t.schemeMode()
 	t.historyState.restore(t, first, base)
 	return t, nil
 }

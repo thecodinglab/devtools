@@ -8,7 +8,8 @@
 package vt
 
 // Colors are the default colours of a terminal, used for the answers to
-// OSC 10 and 11.
+// OSC 10 and 11, and its colour scheme, used for the answer to CSI ? 996 n
+// and for the reports of mode 2031.
 type Colors struct {
 	Fg, Bg string // "#rrggbb"
 	Dark   bool
@@ -108,7 +109,7 @@ type Term interface {
 	Write(p []byte) // feed program output
 	Resize(cols, rows int)
 	Size() (cols, rows int)
-	Replies() []byte                                // bytes to write to the PTY; drains the queue. Call after every Write and every Resize
+	Replies() []byte                                // bytes to write to the PTY; drains the queue. Call after every Write, Resize and SetColors
 	Row(y int) string                               // wire row (4.2.5) of live screen row y
 	Line(abs int64) (row string, ok bool)           // wire row of an absolute line, history or screen
 	Text(abs int64) (text string, wrapped, ok bool) // plain text; wrapped: continues on the next line
@@ -120,6 +121,9 @@ type Term interface {
 	Cursor() Cursor
 	Modes() Modes
 	SyncActive() bool
+	// SetColors sets the colours and the scheme. A program that enabled
+	// mode 2031 is sent CSI ? 997 ; 1 n (dark) or 2 n (light) through
+	// Replies when the scheme flips, and when it enables the mode.
 	SetColors(c Colors)
 	// Input. Each returns nil when there is nothing to send. The engine
 	// reads its own modes; the caller passes none.

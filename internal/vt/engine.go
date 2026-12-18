@@ -325,6 +325,14 @@ type term struct {
 	colors    Colors
 	hasColors bool
 
+	// schemeReports is DEC private mode 2031 (colour scheme updates) as
+	// the program last left it, and schemeScan finds where in its output
+	// it sets and resets the mode (scheme.go). The library keeps the mode,
+	// answers DECRQM for it and carries it in a snapshot, but sends no
+	// report itself.
+	schemeReports bool
+	schemeScan    modeScan
+
 	// onPiece, when set, runs after every piece Write hands the library
 	// (TestWriteFeedsTheLibraryInPieces). Nil in the product.
 	onPiece func()
@@ -464,18 +472,37 @@ func (t *term) Write(p []byte) {
 	t.dirty = true
 	for len(p) > 0 {
 		n := min(len(p), writePiece)
-		if t.o.OnGraphics != nil {
-			t.writeGraphics(p[:n])
-		} else {
-			C.ghostty_terminal_vt_write(t.h, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(p))), C.size_t(n))
+		// Cut after every DECSET and DECRST of mode 2031, so its report
+		// comes at that point among the replies (scheme.go).
+		for piece := p[:n]; len(piece) > 0; {
+			k, set, cut := t.schemeScan.next(piece)
+			t.feed(piece[:k])
+			if cut {
+				t.schemeSet(set)
+			}
+			piece = piece[k:]
 		}
 		t.keepSize()
+		t.watchScheme()
 		t.historyState.afterWrite(t)
 		if t.onPiece != nil {
 			t.onPiece()
 		}
 		p = p[n:]
 	}
+}
+
+// feed hands p to the library, through writeGraphics with
+// Options.OnGraphics set.
+func (t *term) feed(p []byte) {
+	if len(p) == 0 {
+		return
+	}
+	if t.o.OnGraphics != nil {
+		t.writeGraphics(p)
+		return
+	}
+	C.ghostty_terminal_vt_write(t.h, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(p))), C.size_t(len(p)))
 }
 
 // keepSize puts the library back to the pane's size when a program changed
@@ -568,7 +595,11 @@ func (t *term) SyncActive() bool {
 
 // SetColors sets the default colours the library answers OSC 10 and 11
 // with, and the colour scheme it answers CSI ? 996 n with. A colour that is
-// not "#rrggbb" leaves the library's colours as they are.
+// not "#rrggbb" leaves the library's colours as they are. When the scheme
+// flips (Dark changes) and the program enabled mode 2031, a colour scheme
+// report (CSI ? 997 ; 1 n dark, 2 light) is queued for Replies after the
+// colours are set, so that a program that asks OSC 10 and 11 again on the
+// report hears the new ones. A change of the colours alone reports nothing.
 func (t *term) SetColors(c Colors) {
 	if t.h == nil {
 		return
@@ -578,10 +609,17 @@ func (t *term) SetColors(c Colors) {
 	if !ok1 || !ok2 {
 		return
 	}
+	flipped := !t.hasColors || t.colors.Dark != c.Dark
 	t.colors, t.hasColors = c, true
 	t.dirty = true
 	C.dt_set_colors(t.h, C.uint8_t(fg[0]), C.uint8_t(fg[1]), C.uint8_t(fg[2]), C.uint8_t(bg[0]), C.uint8_t(bg[1]), C.uint8_t(bg[2]))
+	if flipped && t.schemeReports {
+		t.reportScheme()
+	}
 }
+
+// schemeMode reads mode 2031 from the library (scheme.go).
+func (t *term) schemeMode() bool { return C.dt_mode(t.h, modeSchemeReports) != 0 }
 
 // parseHex reads "#rrggbb".
 func parseHex(s string) ([3]uint8, bool) {

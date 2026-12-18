@@ -461,6 +461,23 @@ func (x *Term) Resize(cols, rows int) {
 	}
 }
 
+// SetColors changes the colours and the scheme the terminal answers OSC
+// 10, OSC 11 and CSI ? 996 n with, as a terminal that follows the desktop
+// between light and dark does. When the program enabled mode 2031 and the
+// scheme flipped, the engine's report (CSI ? 997 ; 1 n or 2 n) is written
+// to it, as Ghostty writes it, and returned.
+func (x *Term) SetColors(c vt.Colors) []byte {
+	x.t.Helper()
+	x.mu.Lock()
+	x.vt.SetColors(c)
+	out := x.vt.Replies()
+	x.mu.Unlock()
+	if len(out) > 0 && !x.o.Silent {
+		x.master.Write(out)
+	}
+	return out
+}
+
 // Golden returns the screen in the form of the golden files (10.1.2).
 func (x *Term) Golden() golden.Screen {
 	x.mu.Lock()
@@ -703,6 +720,13 @@ func (x *Term) Output() string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return ansi.Strip(x.raw.String())
+}
+
+// Raw returns everything the program wrote so far, as it wrote it.
+func (x *Term) Raw() string {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.raw.String()
 }
 
 // Exited reports whether the program has ended.
