@@ -102,6 +102,7 @@ const (
 	sandboxPolicyFull    = "dangerFullAccess"   // turn/start: SandboxPolicy.type
 	featureUserInput     = "features.default_mode_request_user_input"
 	toolUpdatePlan       = "tools.update_plan.enabled"
+	modelReasoningEffort = "model_reasoning_effort"
 	inputText            = "text"
 	inputLocalImage      = "localImage"
 	clientName           = "devtools"
@@ -185,7 +186,8 @@ type accountEntry struct {
 
 // thread/start and thread/resume. Config holds dotted config keys only,
 // each one in SeenConfigKeys (configkeys.go). Thread/start takes no effort
-// in 0.174.0; the effort goes on every turn/start.
+// field in 0.174.0; the effort goes on every turn/start, and in Config as
+// model_reasoning_effort for a review (threadConfig).
 //
 // DeveloperInstructions are the session's instructions and its rendered
 // preamble (section 5, step 3). Codex stores them in the rollout as a

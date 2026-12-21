@@ -286,7 +286,7 @@ type sentValue struct {
 // sentValues returns what the driver sends, made the way it makes them.
 func sentValues(t *testing.T) []sentValue {
 	t.Helper()
-	cfg, err := threadConfig(everyOption.MCP)
+	cfg, err := threadConfig(everyOption.MCP, everyOption.Effort)
 	if err != nil {
 		t.Fatal(err)
 	}

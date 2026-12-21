@@ -406,7 +406,7 @@ func (d *Driver) Start(ctx context.Context, sp harness.Spawner, o harness.Option
 	if o.Cut != nil && o.Cut.Turn == "" {
 		return nil, fmt.Errorf("codex: a fork is cut before a turn, and Options.Cut names none: %w", harness.ErrNoCut)
 	}
-	cfg, err := threadConfig(o.MCP)
+	cfg, err := threadConfig(o.MCP, o.Effort)
 	if err != nil {
 		return nil, err
 	}

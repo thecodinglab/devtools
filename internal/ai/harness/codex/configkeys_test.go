@@ -25,8 +25,8 @@ var everyOption = harness.Options{
 
 func TestEveryConfigKeyWeSendWasSeenWithCodex(t *testing.T) {
 	for _, k := range SeenConfigKeys {
-		if k.Seen != "Seen with Codex 0.174.0" {
-			t.Errorf("the key %s is not marked as seen with Codex 0.174.0: %q", k.Key, k.Seen)
+		if k.Seen != "Seen with Codex 0.174.0" && k.Seen != "Seen with Codex 0.177.4" {
+			t.Errorf("the key %s is not marked as seen with Codex 0.174.0 or 0.177.4: %q", k.Key, k.Seen)
 		}
 	}
 	fork := withResume(everyOption)
@@ -49,6 +49,12 @@ func TestEveryConfigKeyWeSendWasSeenWithCodex(t *testing.T) {
 			if cfg[key] != true {
 				t.Errorf("%s does not send %s: %s", thread.Method, key, thread.raw)
 			}
+		}
+		// The effort goes in only when there is one, as it is given.
+		if got, ok := cfg[modelReasoningEffort]; o.Effort == "" && ok {
+			t.Errorf("%s without an effort sends %s = %v", thread.Method, modelReasoningEffort, got)
+		} else if o.Effort != "" && got != o.Effort {
+			t.Errorf("%s sends %s = %v, want %q", thread.Method, modelReasoningEffort, got, o.Effort)
 		}
 		if len(o.MCP) == 0 {
 			continue
@@ -102,7 +108,8 @@ func TestOnlyTheListedKeysAreKnown(t *testing.T) {
 		"mcp_servers..command":                     false,
 		"mcp_servers.a.b.command":                  false,
 		"mcp_servers.devtools":                     false,
-		"model_reasoning_effort":                   false,
+		"model_reasoning_effort":                   true,
+		"model_reasoning_summary":                  false,
 		"features.other":                           false,
 	} {
 		if got := KnownConfigKey(key); got != want {
