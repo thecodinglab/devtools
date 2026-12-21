@@ -3,7 +3,7 @@ size 80x24 cursor 0,0 hidden
 │ Modes                                  Transcript                            │|
 │ esc            to normal; close        j k            down, up a line        │|
 │ i a I A o O    normal to insert        ctrl+d ctrl+u  half a page            │|
-│ k              top line: transcript    ctrl+f ctrl+b  a page                 │|
+│ k              top line: go up         ctrl+f ctrl+b  a page                 │|
 │ alt+up         to the transcript       pgup/pgdown    a page, anywhere       │|
 │ ? f1           this list               gg G           top, bottom            │|
 │ ctrl+c         stop, clear or quit     { }            prompts                │|

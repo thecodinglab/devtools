@@ -29,8 +29,9 @@ import (
 // click, which opens or closes the card, and selects nothing; a click there
 // again soon after is another such click, not a double click.
 //
-// With the keyboard: k on the first line of the composer in normal mode,
-// or alt+up, puts a line cursor in the transcript, on the last row shown
+// With the keyboard: k on the first line of the composer in normal mode
+// (by way of the running agents while they are listed over it,
+// agentstrip.go), or alt+up, puts a line cursor in the transcript, on the last row shown
 // (lineMode): the transcript's normal mode, whose keys are vim's
 // (lineKey). It moves over the rows with text, the fold lines of the
 // turns among them; [ and ] jump to the header of the card, or the fold

@@ -206,3 +206,52 @@ func TestTheRunningAgentsGiveTheKeysBackWhenTheConversationEnds(t *testing.T) {
 		t.Fatalf("a key after the end went to a list no longer shown: %+v", m.strip)
 	}
 }
+
+func TestKFromTheComposerGoesThroughTheRunningAgentsToTheTranscript(t *testing.T) {
+	for _, keys := range []struct {
+		name     string
+		up, down tea.KeyPressMsg
+	}{
+		{"k and j", tea.KeyPressMsg{Code: 'k', Text: "k"}, tea.KeyPressMsg{Code: 'j', Text: "j"}},
+		{"the arrows", tea.KeyPressMsg{Code: tea.KeyUp}, tea.KeyPressMsg{Code: tea.KeyDown}},
+	} {
+		t.Run(keys.name, func(t *testing.T) {
+			m := newAgentRig(t, 120, 40, ui.ThemeOptions{UTF8: true}).m
+			press(t, m, keyEsc)
+			// An earlier choice does not matter: up is to the last row.
+			press(t, m, keyCtrlG)
+			press(t, m, keyEsc)
+			for _, id := range []string{"s1", "s4", "w1"} {
+				press(t, m, keys.up)
+				if !m.strip.focused || m.lines.on || m.strip.selID != id {
+					t.Fatalf("up went to %+v (the line cursor %v), want the agent %s", m.strip, m.lines.on, id)
+				}
+			}
+			press(t, m, keys.up)
+			if m.strip.focused || !m.lines.on {
+				t.Fatalf("up from the first agent did not go into the transcript: %+v", m.strip)
+			}
+
+			press(t, m, keyEsc)
+			press(t, m, keys.up)
+			press(t, m, keys.down)
+			if m.strip.focused || m.lines.on || !m.vim.normal {
+				t.Fatalf("down from the last agent did not go back to the composer in normal mode: %+v", m.strip)
+			}
+		})
+	}
+}
+
+func TestKFromTheComposerWithNoAgentRunningGoesIntoTheTranscript(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 160, 30, nil)
+	it := backgroundAgent("s1", "Map the lexer", time.Time{})
+	it.State = harness.ItemDone
+	item(c, it)
+	feed(m)
+	press(t, m, keyEsc)
+	press(t, m, tea.KeyPressMsg{Code: 'k', Text: "k"})
+	if m.strip.focused || !m.lines.on {
+		t.Fatalf("k did not go into the transcript: %+v, the line cursor %v", m.strip, m.lines.on)
+	}
+}

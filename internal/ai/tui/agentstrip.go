@@ -27,11 +27,15 @@ import (
 // sidebar (ctrl+t) keeps them. The list is the main view's: an agent's view has its own bar
 // and no composer, and a conversation that has ended shows none.
 //
-// ctrl+g gives the list the keys: j and k (up and down, tab and shift+tab)
-// choose, gg and G the first and the last, enter and l open the view of
-// the agent chosen (agentview.go), esc, h and ctrl+g give the keys back
-// to the composer. Going back from the agent's view gives the keys to the
-// list again, its row chosen while it still runs. A click on a row opens
+// ctrl+g gives the list the keys, and so does k on the first line of the
+// composer in normal mode, which chooses the last row, the one next to
+// the composer (goUp). j and k (up and down, tab and shift+tab) choose, gg
+// and G the first and the last, enter and l open the view of the agent
+// chosen (agentview.go), esc, h and ctrl+g give the keys back to the
+// composer. k on the first row goes on up into the transcript, and j on
+// the last down into the composer, in normal mode. Going back from the
+// agent's view gives the keys to the list again, its row chosen while it
+// still runs. A click on a row opens
 // its agent at once. An agent whose view cannot be opened (one no harness
 // reads) is scrolled to instead, its card in the transcript.
 //
@@ -151,6 +155,18 @@ func (m *Model) focusStrip() {
 	m.dirty = true
 }
 
+// goUp is k on the first line of the composer: to the last of the running
+// agents over it while they are listed, else into the transcript.
+func (m *Model) goUp() tea.Cmd {
+	if !m.stripShown() {
+		return m.enterLines()
+	}
+	run := m.stripAgents()
+	m.strip.sel, m.strip.selID = len(run)-1, run[len(run)-1].id
+	m.focusStrip()
+	return nil
+}
+
 // stripKey handles a key while the list has the keys (the package's doc).
 // ctrl+c and ctrl+d are the view's, and handled reports false for them;
 // every other key does nothing.
@@ -174,6 +190,18 @@ func (m *Model) stripKey(act action, msg tea.KeyPressMsg) (cmd tea.Cmd, handled 
 		default:
 			act = pickAct(act, msg)
 		}
+	}
+	switch {
+	case act == actUp && m.strip.sel <= 0:
+		// Up from the first row: into the transcript.
+		cmd = m.enterLines()
+		m.strip.focused = !m.lines.on
+		return cmd, true
+	case act == actDown && m.strip.sel >= len(run)-1:
+		// Down from the last row: into the composer.
+		m.strip.focused = false
+		m.toComposer(false)
+		return nil, true
 	}
 	switch act {
 	case actInterrupt, actAgents:

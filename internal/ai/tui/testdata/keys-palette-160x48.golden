@@ -11,7 +11,7 @@ size 160x48 cursor 0,0 hidden
 │ Modes                                  Composer: normal                       Transcript                             Agents                                  │|
 │ esc            to normal; close        h l          left, right               j k            down, up a line         ctrl+t      the list                    │|
 │ i a I A o O    normal to insert        j k          down, up a line           ctrl+d ctrl+u  half a page             ctrl+g      the running agents          │|
-│ k              top line: transcript    w b e        word, back, end           ctrl+f ctrl+b  a page                  j k         choose                      │|
+│ k              top line: go up         w b e        word, back, end           ctrl+f ctrl+b  a page                  j k         choose                      │|
 │ alt+up         to the transcript       W B E        the same over blanks      pgup/pgdown    a page, anywhere        gg G        first, last                 │|
 │ ? f1           this list               0 ^ $        start, text, end          gg G           top, bottom             enter l     open                        │|
 │ ctrl+c         stop, clear or quit     gg G         first, last line          { }            prompts                 h esc       close; back                 │|

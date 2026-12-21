@@ -1600,7 +1600,7 @@ func AICost(usd float64) string {
 // of letters that names no key is typed one letter after another (gg,
 // dw, 3w); a slash joins the keys of a pair (up/down).
 var aiHints = map[string][][2]string{
-	"keys-modes": {{"esc", "to normal; close"}, {"i a I A o O", "normal to insert"}, {"k", "top line: transcript"},
+	"keys-modes": {{"esc", "to normal; close"}, {"i a I A o O", "normal to insert"}, {"k", "top line: go up"},
 		{"alt+up", "to the transcript"}, {"? f1", "this list"}, {"ctrl+c", "stop, clear or quit"},
 		{"ctrl+c ctrl+c", "drop the queue too"}, {"ctrl+d", "quit, empty draft"}, {":q", "quit"}},
 	"keys-insert": {{"enter", "send, or queue"}, {"ctrl+s", "steer into the turn"}, {"shift/alt+enter", "new line"},

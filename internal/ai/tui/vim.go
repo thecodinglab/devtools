@@ -468,8 +468,9 @@ func (m *Model) vimDo(cmd vimCmd, c *composer) tea.Cmd {
 			moved = true
 		}
 		if !moved {
-			// Up from the first line: into the transcript.
-			return m.enterLines()
+			// Up from the first line: to the running agents, or into
+			// the transcript when none run.
+			return m.goUp()
 		}
 		return nil
 	case "j":

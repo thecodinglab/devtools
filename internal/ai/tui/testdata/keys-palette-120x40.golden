@@ -3,7 +3,7 @@ size 120x40 cursor 0,0 hidden
 │ Modes                                  Composer: normal                       Search                                 │|
 │ esc            to normal; close        h l          left, right               /        search                        │|
 │ i a I A o O    normal to insert        j k          down, up a line           enter    to the match                  │|
-│ k              top line: transcript    w b e        word, back, end           up/down  older, newer                  │|
+│ k              top line: go up         w b e        word, back, end           up/down  older, newer                  │|
 │ alt+up         to the transcript       W B E        the same over blanks      n N      next, previous match          │|
 │ ? f1           this list               0 ^ $        start, text, end          esc      close                         │|
 │ ctrl+c         stop, clear or quit     gg G         first, last line                                                 │|
