@@ -32,7 +32,7 @@ import (
 //	subagents/agent-<agentId>.meta.json             its type, model, description, finished, parentAgentId
 //	subagents/workflows/<runId>/journal.jsonl       a workflow's agents as they start and end
 //	subagents/workflows/<runId>/agent-<agentId>.jsonl (+ .meta.json)  one agent of it
-//	workflows/<runId>.json                          the run's final record, once it has ended
+//	workflows/<runId>.json                          the run's final record, once it has ended; a resume leaves it in place
 //	workflows/scripts/<name>-<runId>.js             its script
 //
 // A nested agent, one that an agent started, lies in subagents/ whoever
@@ -122,15 +122,33 @@ func (s *Session) AgentTranscript(ctx context.Context, run harness.AgentRun, sub
 	}
 	s.mu.Lock()
 	id, cwd := s.info.ID, s.info.Cwd
+	live := s.runGoes(run)
 	s.mu.Unlock()
-	return readTranscript(ctx, s.configDir, cwd, id, run, sub)
+	return readTranscript(ctx, s.configDir, cwd, id, run, sub, live)
+}
+
+// runGoes reports whether run is a workflow run an item of the registry
+// still runs. Its files cannot always tell: a run resumed after it ended
+// (resumeFromRunId) goes on under its id beside the final record of its
+// earlier end. mu is held.
+func (s *Session) runGoes(run harness.AgentRun) bool {
+	if run.Kind != harness.AgentWorkflow || run.ID == "" {
+		return false
+	}
+	for _, it := range s.agents {
+		if it.Run.Kind == run.Kind && it.Run.ID == run.ID {
+			return true
+		}
+	}
+	return false
 }
 
 var _ harness.AgentTranscripts = (*Session)(nil)
 
 // readTranscript is AgentTranscript for the session id of claude's
-// configuration directory configDir, whose cwd claude spells cwd.
-func readTranscript(ctx context.Context, configDir, cwd, id string, run harness.AgentRun, sub string) (harness.AgentDoc, error) {
+// configuration directory configDir, whose cwd claude spells cwd. live
+// says that run is a workflow run the session still runs (runGoes).
+func readTranscript(ctx context.Context, configDir, cwd, id string, run harness.AgentRun, sub string, live bool) (harness.AgentDoc, error) {
 	switch run.Kind {
 	case harness.AgentTask:
 		if !agentIDPattern.MatchString(run.ID) {
@@ -168,13 +186,13 @@ func readTranscript(ctx context.Context, configDir, cwd, id string, run harness.
 		}
 		return st.agentDoc(ctx, "subagents", sub, nil)
 	case sub != "":
-		ov, err := st.workflow(ctx, run.ID, false)
+		ov, err := st.workflow(ctx, run.ID, live, false)
 		if err != nil && !errors.Is(err, harness.ErrNoTranscript) {
 			return harness.AgentDoc{}, err
 		}
 		return st.agentDoc(ctx, runDir(run.ID), sub, &ov)
 	}
-	return st.workflow(ctx, run.ID, true)
+	return st.workflow(ctx, run.ID, live, true)
 }
 
 // projectDir returns the name of the project directory of a cwd, as
@@ -571,8 +589,11 @@ func (st *store) settleNested(ctx context.Context, items []harness.Item) {
 
 // journalEntry is one line of a workflow run's journal.jsonl: launched,
 // then started{key, agentId, label, phase} as each agent starts and
-// result{key, agentId, result} as it ends. phase is the title of the
-// agent's phase.
+// result{key, agentId, result} as it ends, or failed{key, agentId} when it
+// failed, without its error, which only the final record tells (2.1.353).
+// phase is the title of the agent's phase. An agent the end of the run cut
+// starts again under its id when the run is resumed: a second started. A
+// call that failed before it had an agent has a failed without an agentId.
 type journalEntry struct {
 	Type    string          `json:"type"`
 	AgentID string          `json:"agentId"`
@@ -645,7 +666,15 @@ func progressState(state string) harness.ItemState {
 // error) and, with metas, what its meta does (its type, and its model
 // when no record gave it); what none tells stays zero. An agent still
 // running when the run has ended was cut by its end.
-func (st *store) workflow(ctx context.Context, runID string, metas bool) (harness.AgentDoc, error) {
+//
+// live says that the run goes on, as its session knows (runGoes). A final
+// record is then that of an earlier end, which claude leaves in place when
+// it resumes the run under the same id, until the run ends again: it still
+// names the phases and describes the agents it lists, those it has running
+// cut by that end, but tells nothing of the run's state, nor of how an
+// agent it does not list, or one that has started again since, goes: the
+// journal does.
+func (st *store) workflow(ctx context.Context, runID string, live, metas bool) (harness.AgentDoc, error) {
 	var w workflowRun
 	final := false
 	b, err := st.readSmall("workflows/"+runID+".json", maxTranscriptRead)
@@ -661,7 +690,7 @@ func (st *store) workflow(ctx context.Context, runID string, metas bool) (harnes
 		hasJournal = true
 		_, err = readLines(ctx, f, info.Size(), maxTranscriptRead, func(line []byte) {
 			var e journalEntry
-			if json.Unmarshal(line, &e) == nil && (e.Type == "started" || e.Type == "result") {
+			if json.Unmarshal(line, &e) == nil && (e.Type == "started" || e.Type == "result" || e.Type == "failed") {
 				journal = append(journal, e)
 			}
 		})
@@ -677,7 +706,7 @@ func (st *store) workflow(ctx context.Context, runID string, metas bool) (harnes
 	}
 
 	doc := harness.AgentDoc{Title: oneLine(w.WorkflowName, agentTitle), State: harness.ItemRunning}
-	if final {
+	if final && !live {
 		doc.State = runState(w.Status)
 	}
 	at := map[string]int{}
@@ -692,7 +721,13 @@ func (st *store) workflow(ctx context.Context, runID string, metas bool) (harnes
 		doc.Agents = append(doc.Agents, harness.WorkflowAgent{ID: id, State: harness.ItemRunning})
 		return &doc.Agents[len(doc.Agents)-1]
 	}
+	names := phaseNames{names: map[string]string{}, taken: map[string]bool{}}
+	w.Phases = w.Phases[:min(len(w.Phases), harness.MaxWorkflowAgents)]
+	for _, p := range w.Phases {
+		names.of(p.Title) // the order the workflow gives them numbers them
+	}
 	var phases []string
+	starts := map[string]int{} // how often the journal has each agent start
 	for _, e := range journal {
 		if e.AgentID == "" {
 			continue
@@ -703,13 +738,17 @@ func (st *store) workflow(ctx context.Context, runID string, metas bool) (harnes
 		}
 		switch e.Type {
 		case "started":
-			a.Label, a.Phase = oneLine(e.Label, agentTitle), oneLine(e.Phase, agentTitle)
+			starts[e.AgentID]++
+			a.State, a.Result = harness.ItemRunning, ""
+			a.Label, a.Phase = oneLine(e.Label, agentTitle), names.of(e.Phase)
 			if a.Phase != "" && !slices.Contains(phases, a.Phase) {
 				phases = append(phases, a.Phase)
 			}
 		case "result":
 			a.State = harness.ItemDone
 			a.Result = resultPreview(e.Result)
+		case "failed":
+			a.State = harness.ItemFailed
 		}
 	}
 	for i, p := range w.WorkflowProgress {
@@ -717,6 +756,9 @@ func (st *store) workflow(ctx context.Context, runID string, metas bool) (harnes
 			continue
 		}
 		id := p.AgentID
+		if id == "" && live {
+			continue // queued at the earlier end; the resumed run queues it anew
+		}
 		if id == "" {
 			id = fmt.Sprintf("#%d", i) // queued, without an agent yet
 		}
@@ -731,12 +773,21 @@ func (st *store) workflow(ctx context.Context, runID string, metas bool) (harnes
 			a.Label = oneLine(p.Label, agentTitle)
 		}
 		if p.PhaseTitle != "" {
-			a.Phase = oneLine(p.PhaseTitle, agentTitle)
+			a.Phase = names.of(p.PhaseTitle)
 		}
 		if p.Model != "" {
 			a.Model = p.Model
 		}
-		a.State = progressState(p.State)
+		if live && starts[p.AgentID] > 1 {
+			// It has started again: what it used and how it ended before
+			// is not what it does now, which the journal has told.
+			continue
+		}
+		if s := progressState(p.State); s != harness.ItemRunning {
+			a.State = s
+		} else if live && a.State == harness.ItemRunning {
+			a.State = harness.ItemInterrupted
+		}
 		a.Tokens, a.Tools = max(p.Tokens, 0), max(p.ToolCalls, 0)
 		if p.DurationMS > 0 {
 			a.Duration = time.Duration(p.DurationMS) * time.Millisecond
@@ -750,7 +801,7 @@ func (st *store) workflow(ctx context.Context, runID string, metas bool) (harnes
 	}
 	if final {
 		for _, p := range w.Phases {
-			if t := oneLine(p.Title, agentTitle); t != "" {
+			if t := names.of(p.Title); t != "" {
 				doc.Phases = append(doc.Phases, t)
 			}
 		}
@@ -758,9 +809,11 @@ func (st *store) workflow(ctx context.Context, runID string, metas bool) (harnes
 			ps := slices.DeleteFunc(slices.Clone(w.WorkflowProgress), func(p workflowProgress) bool { return p.Type != "workflow_phase" })
 			slices.SortStableFunc(ps, func(a, b workflowProgress) int { return a.Index - b.Index })
 			for _, p := range ps {
-				doc.Phases = append(doc.Phases, oneLine(p.Title, agentTitle))
+				doc.Phases = append(doc.Phases, names.of(p.Title))
 			}
 		}
+	}
+	if final && !live {
 		for i := range doc.Agents {
 			if doc.Agents[i].State == harness.ItemRunning {
 				doc.Agents[i].State = harness.ItemInterrupted
@@ -791,6 +844,35 @@ func (st *store) workflow(ctx context.Context, runID string, metas bool) (harnes
 		}
 	}
 	return doc, nil
+}
+
+// phaseNames are the names the phases of a run are shown by, by their
+// whole titles. A view tells phases apart by name, so two titles that
+// would be cut to the same one get names of their own.
+type phaseNames struct {
+	names map[string]string
+	taken map[string]bool
+}
+
+// of returns the name of the phase with this title: the title on one line,
+// at most agentTitle bytes, with a number before it, where a narrow view
+// does not cut it off, when another title has that name already. "" for a
+// title that shows nothing.
+func (n phaseNames) of(title string) string {
+	whole := oneLine(title, len(title))
+	if whole == "" {
+		return ""
+	}
+	if name, ok := n.names[whole]; ok {
+		return name
+	}
+	name := oneLine(whole, agentTitle)
+	for i := 2; n.taken[name]; i++ {
+		number := fmt.Sprintf("(%d) ", i)
+		name = number + oneLine(whole, agentTitle-len(number))
+	}
+	n.names[whole], n.taken[name] = name, true
+	return name
 }
 
 // resultPreview returns what an agent of a workflow returned, as its

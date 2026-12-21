@@ -431,10 +431,12 @@ func scriptName(script string) string {
 // space, trims it, and cuts it to at most max bytes on a rune boundary:
 // what an agent does now (AgentRun.Last) shows on one line, and a title
 // taken from a prompt or a script is no place for a line break or a
-// terminal's escape either.
+// terminal's escape either. A text of nothing but characters that draw
+// nothing (invisible) is "", as an empty one is, so that what falls back to
+// another name for want of one does.
 func oneLine(s string, max int) string {
 	var sb strings.Builder
-	space := false
+	space, shows := false, false
 	for _, r := range s {
 		if unicode.IsSpace(r) || unicode.IsControl(r) || r == utf8.RuneError {
 			space = true
@@ -448,8 +450,18 @@ func oneLine(s string, max int) string {
 			break
 		}
 		sb.WriteRune(r)
+		shows = shows || !invisible(r)
+	}
+	if !shows {
+		return ""
 	}
 	return strings.TrimRight(sb.String(), " ")
+}
+
+// invisible reports whether r draws nothing of its own: a zero-width
+// space or joiner, a direction mark, a variation selector, a filler.
+func invisible(r rune) bool {
+	return unicode.In(r, unicode.Cf, unicode.Variation_Selector, unicode.Other_Default_Ignorable_Code_Point)
 }
 
 // finishAgent ends, or not, a subagent item with the result of its call,

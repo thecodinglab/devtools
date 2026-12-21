@@ -605,6 +605,10 @@ func (t *transcript) phaseElement(e *entry) *widget.Element {
 	name := widget.Label(firstLine(it.Text), title)
 	count := widget.Label(it.Result, st.comment)
 	count.Pad = widget.Insets{Left: 2}
+	if it.Result != "" {
+		// A long title is cut, not the count.
+		count.W = widget.Fixed(2 + ui.Width(it.Result))
+	}
 	row := widget.RowOf(st.markCol(glyph, style, screen.Style{}), name, count)
 	row.Animating = it.State == harness.ItemRunning
 	out := widget.Col(row)

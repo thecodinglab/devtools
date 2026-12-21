@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -55,7 +56,7 @@ func sessionTree(t *testing.T, final bool) (config, dir string) {
 
 func readDisk(t *testing.T, config string, run harness.AgentRun, sub string) (harness.AgentDoc, error) {
 	t.Helper()
-	return readTranscript(context.Background(), config, diskCwd, diskSession, run, sub)
+	return readTranscript(context.Background(), config, diskCwd, diskSession, run, sub, false)
 }
 
 // brief is what the replay tests compare of an item.
@@ -232,6 +233,196 @@ func TestAnEndedWorkflowMergesItsFinalRecordWithItsJournal(t *testing.T) {
 	}
 }
 
+func TestAWorkflowResumedAfterItEndedRunsDespiteItsOldFinalRecord(t *testing.T) {
+	config, dir := sessionTree(t, true)
+	runs := filepath.Join(dir, "subagents", "workflows", diskRun)
+	// The resumed run started an agent the old record does not know.
+	const fresh = "a00000000000000b1"
+	j, err := os.OpenFile(filepath.Join(runs, "journal.jsonl"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = fmt.Fprintf(j, `{"type":"started","key":"v2:4444","agentId":%q,"label":"review again","phase":"Fix"}`+"\n", fresh)
+	if err := errors.Join(err, j.Close()); err != nil {
+		t.Fatal(err)
+	}
+	record := `{"type":"user","uuid":"u1","parentUuid":null,"message":{"content":"Review the fix."}}` + "\n" +
+		`{"type":"assistant","uuid":"u2","parentUuid":"u1","message":{"id":"m1","content":[{"type":"tool_use","id":"toolu_r","name":"Bash","input":{"command":"go test ./..."}}]}}` + "\n"
+	if err := os.WriteFile(filepath.Join(runs, "agent-"+fresh+".jsonl"), []byte(record), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d := testDriver()
+	d.ConfigDir = config
+	s := startWire(t, d)
+	s.w.frame(fmt.Sprintf(`{"type":"system","subtype":"init","session_id":%q,"cwd":%q,"model":"claude-haiku-5-5"}`, diskSession, diskCwd))
+	s.until("the session's id", func(ev harness.Event) bool { return ev.Session != nil && ev.Session.ID == diskSession })
+	ref, _ := s.send("resume the workflow", harness.Queue)
+	s.w.frame(
+		toolStart("msg_1", "toolu_w", "Workflow"),
+		toolUse("msg_1", "toolu_w", "Workflow", fmt.Sprintf(`{"scriptPath":"/x","resumeFromRunId":%q}`, diskRun)),
+		toolResultText("toolu_w", "Workflow launched in background.", false,
+			fmt.Sprintf(`{"status":"async_launched","taskId":"w2","taskType":"local_workflow","workflowName":"tidy-docs","runId":%q}`, diskRun)),
+		textFrame("msg_2", "It runs."), resultOK(string(ref)))
+	s.until("the end of the turn", endedTurn)
+
+	run := harness.AgentRun{Kind: harness.AgentWorkflow, ID: diskRun}
+	read := func(sub string) harness.AgentDoc {
+		t.Helper()
+		doc, err := s.AgentTranscript(context.Background(), run, sub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	states := func(doc harness.AgentDoc) (got []string) {
+		for _, a := range doc.Agents {
+			got = append(got, a.Label+": "+string(a.State))
+		}
+		return got
+	}
+
+	doc := read("")
+	// The agent the old end left queued is gone: the run queues it anew.
+	want := []string{"check a.go: done", "check b.go: done", "fix the comments: failed", "review again: running"}
+	if got := states(doc); doc.State != harness.ItemRunning || !reflect.DeepEqual(got, want) {
+		t.Errorf("the resumed run is %s with %q, want running with %q", doc.State, got, want)
+	}
+	if doc.Agents[0].Tokens != 12000 || !reflect.DeepEqual(doc.Phases, []string{"Check", "Fix"}) {
+		t.Errorf("the resumed run lost what the old record tells: %+v", doc)
+	}
+	agent := read(fresh)
+	if n := len(agent.Items); agent.State != harness.ItemRunning || n == 0 || agent.Items[n-1].State != harness.ItemRunning {
+		t.Errorf("the resumed run's agent: %+v, want it and its call running", agent)
+	}
+
+	// Once the run has ended its final record is the run's own again.
+	s.w.frame(taskSystem("task_notification", `"task_id":"w2","tool_use_id":"toolu_w","status":"failed","summary":"one failed"`))
+	s.until("the end of the run", itemEvent("toolu_w", harness.ItemFailed))
+	doc = read("")
+	want = []string{"check a.go: done", "check b.go: done", "fix the comments: failed", "review the fix: interrupted", "review again: interrupted"}
+	got := states(doc)
+	slices.Sort(got)
+	slices.Sort(want)
+	if doc.State != harness.ItemFailed || !reflect.DeepEqual(got, want) {
+		t.Errorf("the ended run is %s with %q, want failed with %q", doc.State, got, want)
+	}
+}
+
+// workflowTree is a session's directory with a run diskRun of this journal
+// and, unless it is "", this final record. It returns the claude
+// configuration directory.
+func workflowTree(t *testing.T, journal, record string) string {
+	t.Helper()
+	config := t.TempDir()
+	dir := filepath.Join(config, "projects", projectDir(diskCwd), diskSession)
+	files := map[string]string{filepath.Join("subagents", "workflows", diskRun, "journal.jsonl"): journal}
+	if record != "" {
+		files[filepath.Join("workflows", diskRun+".json")] = record
+	}
+	for name, body := range files {
+		path := filepath.Join(dir, name)
+		if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o700), os.WriteFile(path, []byte(body), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return config
+}
+
+// readRun reads the overview of diskRun, live as the session tells.
+func readRun(t *testing.T, config string, live bool) harness.AgentDoc {
+	t.Helper()
+	doc, err := readTranscript(context.Background(), config, diskCwd, diskSession, harness.AgentRun{Kind: harness.AgentWorkflow, ID: diskRun}, "", live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return doc
+}
+
+func TestAWorkflowsAgentIsAsItsJournalTellsWhileTheRunGoes(t *testing.T) {
+	const (
+		launched = `{"type":"launched"}` + "\n"
+		started  = `{"type":"started","key":"v2:1","agentId":"a1","label":"slow","phase":"Slow"}` + "\n"
+		result   = `{"type":"result","key":"v2:1","agentId":"a1","result":"slow done"}` + "\n"
+		failed   = `{"type":"failed","key":"v2:1","agentId":"a1","marksFollowers":true}` + "\n"
+		// A call that failed before it had an agent.
+		noAgent = `{"type":"failed","key":"v2:0","agentId":"","marksFollowers":true}` + "\n"
+	)
+	record := func(state string) string {
+		return fmt.Sprintf(`{"status":"killed","workflowName":"w","phases":[{"title":"Slow"}],"workflowProgress":[`+
+			`{"type":"workflow_agent","index":1,"label":"slow","phaseTitle":"Slow","agentId":"a1","state":%q,"tokens":70,"toolCalls":2,"durationMs":9000,"error":"it was cut","resultPreview":"old"}]}`, state)
+	}
+	for _, tc := range []struct {
+		name, journal, record string
+		live                  bool
+		state                 harness.ItemState
+		result                string
+		tokens                int64
+	}{
+		{"it failed", launched + noAgent + started + failed, "", true, harness.ItemFailed, "", 0},
+		{"it failed and was tried again", launched + started + failed + started, "", true, harness.ItemRunning, "", 0},
+		{"a stop cut it, not started again yet", launched + started, record("progress"), true, harness.ItemInterrupted, "old", 70},
+		{"a stop cut it, started again", launched + started + started, record("progress"), true, harness.ItemRunning, "", 0},
+		{"a stop cut it, started again and done", launched + started + started + result, record("progress"), true, harness.ItemDone, "slow done", 0},
+		{"a stop cut it, started again and failed", launched + started + started + failed, record("progress"), true, harness.ItemFailed, "", 0},
+		{"it had failed, started again", launched + started + failed + started, record("error"), true, harness.ItemRunning, "", 0},
+		{"it had ended before the resume", launched + started + result, record("done"), true, harness.ItemDone, "old", 70},
+		{"the run ended", launched + started + started + result, record("done"), false, harness.ItemDone, "old", 70},
+		{"the run was stopped", launched + started, record("progress"), false, harness.ItemInterrupted, "old", 70},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := readRun(t, workflowTree(t, tc.journal, tc.record), tc.live)
+			if len(doc.Agents) != 1 {
+				t.Fatalf("agents: %+v, want one", doc.Agents)
+			}
+			if a := doc.Agents[0]; a.State != tc.state || a.Result != tc.result || a.Tokens != tc.tokens || a.Label != "slow" || a.Phase != "Slow" {
+				t.Errorf("the agent: %+v, want it %s with the result %q and %d tokens", a, tc.state, tc.result, tc.tokens)
+			}
+		})
+	}
+}
+
+func TestPhasesWhoseTitlesAreCutToTheSameTextStayApart(t *testing.T) {
+	long := strings.Repeat("a very long phase title ", 10)
+	journal := fmt.Sprintf(`{"type":"started","agentId":"a2","label":"two","phase":%q}`+"\n"+`{"type":"started","agentId":"a1","label":"one","phase":%q}`+"\n", long+"TWO", long+"ONE")
+	record := fmt.Sprintf(`{"status":"completed","phases":[{"title":%q},{"title":%q}],"workflowProgress":[{"type":"workflow_agent","agentId":"a2","phaseTitle":%q,"state":"done"},{"type":"workflow_agent","agentId":"a1","phaseTitle":%q,"state":"done"}]}`,
+		long+"ONE", long+"TWO", long+"TWO", long+"ONE")
+	for _, rec := range []string{"", record} {
+		doc := readRun(t, workflowTree(t, journal, rec), rec == "")
+		if len(doc.Phases) != 2 || doc.Phases[0] == doc.Phases[1] {
+			t.Fatalf("the phases: %q, want two apart", doc.Phases)
+		}
+		one, two := doc.Agents[1].Phase, doc.Agents[0].Phase
+		if one == two || !slices.Contains(doc.Phases, one) || !slices.Contains(doc.Phases, two) {
+			t.Errorf("the agents' phases %q and %q, want one each of %q", one, two, doc.Phases)
+		}
+		if rec != "" && one != doc.Phases[0] {
+			t.Errorf("the first phase's agent is in %q, want %q", one, doc.Phases[0])
+		}
+		for _, p := range doc.Phases {
+			if len(p) > agentTitle {
+				t.Errorf("a phase of %d bytes, want at most %d", len(p), agentTitle)
+			}
+		}
+	}
+}
+
+func TestATextThatShowsNothingIsNone(t *testing.T) {
+	for in, want := range map[string]string{
+		"\u200b":           "",
+		" \u200d\u2060\n ": "",
+		"\u202e\ufe0f":     "",
+		"\u3164":           "",
+		"zero\u200bwidth":  "zero\u200bwidth",
+		"👩\u200d🚀":         "👩\u200d🚀",
+		"-":                "-",
+	} {
+		if got := oneLine(in, agentTitle); got != want {
+			t.Errorf("oneLine(%+q) = %+q, want %+q", in, got, want)
+		}
+	}
+}
+
 func TestAWorkflowsAgentIsReadByItsID(t *testing.T) {
 	config, _ := sessionTree(t, false)
 	doc, err := readDisk(t, config, harness.AgentRun{Kind: harness.AgentWorkflow, ID: diskRun}, "a00000000000000a2")
@@ -380,10 +571,10 @@ func TestATranscriptIsReadOnlyByAnIDAndOnlyFromARegularFileUnderTheProjects(t *t
 			t.Errorf("%s: %v, want ErrNoTranscript", tc.name, err)
 		}
 	}
-	if _, err := readTranscript(context.Background(), config, diskCwd, "", task(diskAgent), ""); !errors.Is(err, harness.ErrNoTranscript) {
+	if _, err := readTranscript(context.Background(), config, diskCwd, "", task(diskAgent), "", false); !errors.Is(err, harness.ErrNoTranscript) {
 		t.Errorf("a session without an id: %v", err)
 	}
-	if _, err := readTranscript(context.Background(), "", diskCwd, diskSession, task(diskAgent), ""); !errors.Is(err, harness.ErrNoTranscript) {
+	if _, err := readTranscript(context.Background(), "", diskCwd, diskSession, task(diskAgent), "", false); !errors.Is(err, harness.ErrNoTranscript) {
 		t.Errorf("no configuration directory: %v", err)
 	}
 
@@ -565,7 +756,7 @@ func TestATranscriptIsReadOnlyFromItsOwnSessionsDirectory(t *testing.T) {
 			}
 		}
 		// The sibling's own read of its agent works.
-		if _, err := readTranscript(context.Background(), config, diskCwd, sibling, harness.AgentRun{Kind: harness.AgentTask, ID: "asib"}, ""); err != nil {
+		if _, err := readTranscript(context.Background(), config, diskCwd, sibling, harness.AgentRun{Kind: harness.AgentTask, ID: "asib"}, "", false); err != nil {
 			t.Fatalf("the sibling's own read: %v", err)
 		}
 		return config, dir, other

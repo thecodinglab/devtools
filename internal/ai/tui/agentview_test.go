@@ -1186,3 +1186,17 @@ func TestCtrlFAndCtrlBPageAnAgentsTranscriptAndShowNoSibling(t *testing.T) {
 		t.Fatalf("a page down and up moved the cursor from %+v to %+v", before, child.lines)
 	}
 }
+
+func TestALongPhaseTitleIsCutBeforeItsCount(t *testing.T) {
+	r := newAgentRig(t, 80, 24, ui.ThemeOptions{UTF8: true})
+	long := strings.Repeat("a very long phase title ", 8)
+	r.c.set("w1", "", harness.AgentDoc{Title: "release-notes", State: harness.ItemRunning, Phases: []string{long}, Agents: []harness.WorkflowAgent{
+		{ID: "ag-1", Label: "one", Phase: long, State: harness.ItemDone},
+		{ID: "ag-2", Label: "two", Phase: long, State: harness.ItemRunning},
+	}})
+	child := openAgentOf(t, r.m, "w1")
+	got := screenText(child)
+	if !strings.Contains(got, "a very long phase title") || !strings.Contains(got, "…  1 of 2") {
+		t.Errorf("the phase's row has no cut title and whole count:\n%s", got)
+	}
+}
