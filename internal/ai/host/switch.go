@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
+	"devtools/internal/ai/index"
 	"devtools/internal/ai/proc"
 	"devtools/internal/ai/store"
 	"devtools/internal/ai/wire"
@@ -112,12 +114,14 @@ const summaryShare = 4
 // summaryID is the id of the compaction item that carries the summary.
 const summaryID = "devtools-summary"
 
-// switching is a switch of harness in progress. It is owned by the owner
-// goroutine; done is closed when the switch has ended, whatever came of
-// it.
+// switching is a switch of harness in progress, or a restart of the
+// harness (recover.go), which every call waits for in the same way. It is
+// owned by the owner goroutine; done is closed when the switch has ended,
+// whatever came of it.
 type switching struct {
 	done     chan struct{}
 	swapping bool // the outgoing harness is being closed: every call waits for the end
+	restart  bool // it is a restart: the end of the harness it started is looked at as it ends
 }
 
 // redeliverWait bounds the hand-over of each message taken back from the
@@ -227,7 +231,7 @@ func (h *Host) runSwitch(ctx context.Context, sw *switching, old *live, to conv.
 	c := h.carryPinned(&rec, lr, to.Harness)
 
 	// 5. Its budget, and a summary when it is over.
-	h.fit(ctx, old, &c)
+	carried := c.carried(h.fit(ctx, old, &c))
 
 	// 6. The outgoing harness ends; the host goes on.
 	h.retire(old, sw)
@@ -252,18 +256,19 @@ func (h *Host) runSwitch(ctx context.Context, sw *switching, old *live, to conv.
 		if l, err = h.startLive(old.name, bopts); err != nil {
 			h.logf("starting %s again for %s: %v", old.name, h.id, err)
 			h.Stop()
-			return fmt.Errorf("host: starting %s: %w", to.Harness, startErr)
+			return &StartError{Harness: to.Harness, Err: startErr}
 		}
 		model = back.model
+		carried = back.carried(fitted{})
 	}
-	if err := h.begin(l, model, nil); err != nil {
+	if err := h.begin(l, model, nil, nil, carried); err != nil {
 		return err
 	}
 
 	// 8. The messages taken back, to the new harness, in order.
 	h.redeliver(l, "the new harness")
 	if startErr != nil {
-		return fmt.Errorf("host: starting %s: %w", to.Harness, startErr)
+		return &StartError{Harness: to.Harness, Err: startErr}
 	}
 	return nil
 }
@@ -372,12 +377,17 @@ func (h *Host) retire(old *live, sw *switching) {
 
 // begin appends the segment of l to the record, with fork, the fork of a
 // session it began from (a rewind's; nil for none), tells the views with a
-// segment event, and makes l the live the conversation runs on. The
+// segment event, and makes l the live the conversation runs on. restart,
+// nil for a switch or a rewind, marks a segment that starts the same
+// harness again after it ended (recover.go): the segment is Restarted, and
+// restart is the notice the views get after the session event. The
 // running turns and the refs seen of the outgoing harness are gone with
 // it; the turn ledger keeps what became of its turns, those that had not
 // ended marked cut short, but for the messages step 2 took back, whose
-// refs come to answer for the turns the next harness gives them.
-func (h *Host) begin(l *live, model string, fork *store.SegmentFork) error {
+// refs come to answer for the turns the next harness gives them. carried,
+// nil but for a switch, is what the switch carried to l, which the
+// segment keeps for its divider.
+func (h *Host) begin(l *live, model string, fork *store.SegmentFork, restart *harness.Notice, carried *harness.Carried) error {
 	var ended bool
 	err := h.do(context.Background(), func() {
 		if h.ended || h.isStopping() {
@@ -397,7 +407,7 @@ func (h *Host) begin(l *live, model string, fork *store.SegmentFork) error {
 			h.rec.Segments = h.rec.Segments[:len(h.rec.Segments)-1]
 			h.pending = false
 		}
-		h.rec.Segments = append(h.rec.Segments, store.Segment{Harness: l.name, Model: model, Took: reported, FromTurn: h.rec.Turns, Fork: fork})
+		h.rec.Segments = append(h.rec.Segments, store.Segment{Harness: l.name, Model: model, Took: reported, FromTurn: h.rec.Turns, Fork: fork, Restarted: restart != nil, Carried: carried})
 		// The turns and refs of the outgoing session are gone with it; the
 		// new session's refs may take the same values (turn ids). So are
 		// the messages of the queue the views see: the outgoing driver held
@@ -414,12 +424,15 @@ func (h *Host) begin(l *live, model string, fork *store.SegmentFork) error {
 			h.st.Queue = nil
 			h.emitQueue()
 		}
-		cs := conv.Segment{Harness: l.name, Model: model, Reported: reported != "", AtItem: h.st.Omitted + len(h.st.Items)}
+		cs := conv.Segment{Harness: l.name, Model: model, Reported: reported != "", AtItem: h.st.Omitted + len(h.st.Items), Restarted: restart != nil, Carried: carried}
 		h.st.AddSegment(cs)
 		h.emit(conv.Event{Kind: conv.KindSegment, Segment: &cs})
 		h.install(l, len(h.rec.Segments)-1)
 		info := h.st.Session
 		h.emit(conv.Event{Kind: conv.KindHarness, Harness: &harness.Event{Kind: harness.KindSession, Session: &info}})
+		if restart != nil {
+			h.hostNotice(*restart)
+		}
 		h.writeRecord()
 		h.updateStatus()
 	})
@@ -528,6 +541,10 @@ type carry struct {
 	from   harness.Name   // who held those items; "" for more than one harness
 	max    int            // the budget of their rendering, in bytes
 	unread int            // the turns before items that the log read left out (readLog)
+	// rb says where the turns the rendering leaves out are read whole: this
+	// conversation, with the turns its log held (logRead.turns); nil when
+	// the log read did not say.
+	rb *harness.ReadBack
 }
 
 // options sets the carried context of c in o.
@@ -541,14 +558,36 @@ func (c carry) options(o *harness.Options) {
 	}
 	o.From = c.from
 	o.CarryMax = c.max
+	o.ReadBack = c.rb
 }
 
-// render renders items as c carries them, bounded by max bytes.
-func (c carry) render(items []harness.Item, max int) string {
-	if c.resume != "" {
-		return harness.RenderCatchUp(items, c.from, max)
+// render renders items as c carries them, bounded by max bytes, and says
+// what the rendering kept: the driver renders c.items with c.max as this
+// does (harness.Options.StartInstructions, CatchUpText).
+func (c carry) render(items []harness.Item, max int) (string, harness.CarryStats) {
+	return harness.Carry{Items: items, From: c.from, Max: max, CatchUp: c.resume != "", ReadBack: c.rb}.Render()
+}
+
+// carried is what c carries to the new harness, for the divider of the
+// switch (harness.Carried): the turns its rendering keeps and leaves out,
+// the turns summarized, which fit counted, those the log read left out,
+// and its size against its budget. It is nil when c carries no item.
+func (c carry) carried(f fitted) *harness.Carried {
+	if len(c.items) == 0 && f.summarized == 0 && c.unread == 0 {
+		return nil
 	}
-	return harness.RenderPreamble(items, c.from, max)
+	_, st := c.render(c.items, c.max)
+	out := &harness.Carried{
+		Turns: st.Kept, Summarized: f.summarized, Dropped: st.Left,
+		Tokens: st.Bytes / bytesPerToken, Budget: c.max / bytesPerToken, SummaryFailed: f.failed,
+	}
+	if f.summarized == 0 {
+		// The turns the log read left out are counted by a marker that the
+		// renderer takes as the summary, not as turns; a summary that
+		// came stands for them too.
+		out.Dropped += c.unread
+	}
+	return out
 }
 
 // The bounds of what a switch keeps of the item log (readLog): the items
@@ -573,6 +612,12 @@ type logRead struct {
 	// unread counts, per segment, the user messages of the entries left
 	// out for room: the turns before entries that are not carried.
 	unread map[int]int
+	// id is the conversation whose log it is, and turns the number of
+	// turns the whole log holds, as conversation_read numbers them
+	// (index.TurnCounter): the carried context names the turns it leaves
+	// out by those numbers (harness.ReadBack). id is "" for none.
+	id    string
+	turns int
 }
 
 // readLog reads the whole item log of the conversation, in bounded
@@ -580,14 +625,16 @@ type logRead struct {
 // up to h.carryRead bytes. A log it cannot read is logged and read as far
 // as it went.
 func (h *Host) readLog() *logRead {
-	lr := &logRead{users: map[int]bool{}, unread: map[int]int{}}
+	lr := &logRead{users: map[int]bool{}, unread: map[int]int{}, id: h.id}
 	// all holds the entries kept, from all[0], the one numbered base; an
 	// entry whose item was logged again later is cleared (its ID ""), and
 	// at numbers the last entry of each item kept.
 	var all []store.Entry
 	at := map[string]int{}
 	base, size := 0, 0
+	turns := index.NewTurnCounter()
 	err := h.dir.ScanItems(h.id, func(e store.Entry) {
+		turns.Add(e.Item)
 		if conv.IsContinuedNotice(e.Item) {
 			return // the reference of a source, which tells the new harness nothing
 		}
@@ -630,6 +677,7 @@ func (h *Host) readLog() *logRead {
 	if err != nil {
 		h.logf("the item log of %s: %v", h.id, err)
 	}
+	lr.turns = turns.Turns()
 	for _, e := range all {
 		if e.Item.ID != "" {
 			lr.entries = append(lr.entries, e)
@@ -695,7 +743,11 @@ const (
 // first item. A new session gets the carried context the conversation
 // started with (inherited, nil for none) before every item, unless the
 // log read left turns out: those come after it, and a carried context
-// with a gap after it would misplace the turns that are left.
+// with a gap after it would misplace the turns that are left. Both that
+// first item and the marker of the turns the renderer leaves out name the
+// turns by their numbers in the whole log (lr.turns) and give the
+// arguments of conversation_read that reads them (harness.ReadBack), since
+// the devtools tools of every session read this conversation's own log.
 func carryFor(r *store.Record, lr *logRead, name harness.Name, inherited *store.SpawnCarry) carry {
 	c := carry{max: budgetFor(r, name)}
 	from := -1
@@ -723,12 +775,17 @@ func carryFor(r *store.Record, lr *logRead, name harness.Name, inherited *store.
 			break
 		}
 	}
+	if lr.id != "" {
+		c.rb = &harness.ReadBack{Conversation: lr.id, Turns: lr.turns}
+	}
 	held := map[harness.Name]bool{}
+	carried := index.NewTurnCounter()
 	for _, e := range lr.entries {
 		if e.Segment <= from {
 			continue
 		}
 		c.items = append(c.items, e.Item)
+		carried.Add(e.Item)
 		if e.Segment >= 0 && e.Segment < len(r.Segments) {
 			held[r.Segments[e.Segment].Harness] = true
 		}
@@ -739,8 +796,17 @@ func carryFor(r *store.Record, lr *logRead, name harness.Name, inherited *store.
 		}
 	}
 	if c.unread > 0 {
+		// The turns left out come just before the entries read, which
+		// are the newest of the log, since the log read left out a turn
+		// of a segment after from only once it had left out every turn
+		// before.
+		text := fmt.Sprintf(unreadText, c.unread)
+		end := lr.turns - carried.Turns()
+		if hint := c.rb.Hint(end-c.unread, end-1); hint != "" {
+			text += " " + hint
+		}
 		c.items = append([]harness.Item{{ID: unreadID, Type: harness.ItemCompaction, State: harness.ItemDone,
-			Text: fmt.Sprintf(unreadText, c.unread)}}, c.items...)
+			Text: text}}, c.items...)
 	} else if c.resume == "" && inherited != nil && len(inherited.Items) > 0 {
 		c.items = append(slices.Clone(inherited.Items), c.items...)
 		// A carried context of more than one harness has no From, which
@@ -777,26 +843,47 @@ func budgetFor(r *store.Record, name harness.Name) int {
 // summary, as a compaction item the renderer puts first, and the newer
 // turns whole. When the summary fails, c is left as it is: the renderer
 // drops the oldest turns to fit and says how many in a marker line.
-func (h *Host) fit(ctx context.Context, old *live, c *carry) {
+//
+// The views are told while the summary is asked for, with a notice of
+// code harness.NoticeSummarizing whose Text is the number of turns to
+// summarize, since the hidden turn may take up to SummaryWait; and when it
+// fails, with one of code harness.NoticeSummaryFailed whose Text is why.
+// What came of it is returned for the divider (carry.carried).
+func (h *Host) fit(ctx context.Context, old *live, c *carry) fitted {
 	if len(c.items) == 0 {
-		return
+		return fitted{}
 	}
-	whole := len(c.render(c.items, math.MaxInt32))
-	if whole <= c.max {
-		return
+	whole, _ := c.render(c.items, math.MaxInt32)
+	if len(whole) <= c.max {
+		return fitted{}
 	}
 	room := c.max / summaryShare
-	turns, k, ok := c.cut(whole, room, h.stopping)
+	turns, k, ok := c.cut(len(whole), room, h.stopping)
 	if !ok {
-		return // one turn: the renderer keeps its end
+		return fitted{} // one turn: the renderer keeps its end
 	}
+	n := k + c.unread
+	h.do(ctx, func() {
+		h.hostNotice(harness.Notice{Level: harness.NoticeInfo, Code: harness.NoticeSummarizing, Text: strconv.Itoa(n)})
+	})
 	prompt := summaryPrompt(turns, k, c.unread, c.resume != "", room)
 	summary, err := h.summarize(ctx, old, prompt, room)
 	if err != nil {
-		h.logf("no summary of the %d oldest turns of %s from %s: %v; the oldest turns are left out", k+c.unread, h.id, old.name, err)
-		return
+		h.logf("no summary of the %d oldest turns of %s from %s: %v; the oldest turns are left out", n, h.id, old.name, err)
+		h.do(ctx, func() {
+			h.hostNotice(harness.Notice{Level: harness.NoticeWarn, Code: harness.NoticeSummaryFailed, Text: conv.CutText(err.Error(), wire.TurnErrMax)})
+		})
+		return fitted{failed: true}
 	}
 	c.items = append([]harness.Item{{ID: summaryID, Type: harness.ItemCompaction, State: harness.ItemDone, Text: summary}}, flatten(turns[k:])...)
+	return fitted{summarized: n}
+}
+
+// fitted is what fit did: the turns a summary stands for, or that the
+// summary it asked for failed.
+type fitted struct {
+	summarized int
+	failed     bool
 }
 
 // cut chooses the turns of c to summarize: it returns the turns as the

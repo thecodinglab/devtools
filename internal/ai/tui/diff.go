@@ -298,8 +298,10 @@ type diffView struct {
 }
 
 // diffElements are the parts of the body of a file_change card: per file
-// its name and its diff in a panel, built again only when the files, the
-// layout, the panel's cap or the styles changed.
+// its name and its diff in a panel, no higher than diffRows and with no
+// more than maxDiffRows of its lines but on a card shown whole, built
+// again only when the files, the layout, the panel's cap or the styles
+// changed.
 func (t *transcript) diffElements(e *entry) []*widget.Element {
 	d := e.diff
 	if d == nil {
@@ -307,13 +309,17 @@ func (t *transcript) diffElements(e *entry) []*widget.Element {
 		e.diff = d
 	}
 	files := e.item.Files
-	if d.els != nil && d.side == t.side && d.rows == t.diffRows && d.gen == t.st.gen &&
+	rows := t.diffRows
+	if e.whole {
+		rows = 0 // no cap
+	}
+	if d.els != nil && d.side == t.side && d.rows == rows && d.gen == t.st.gen &&
 		len(d.files) == len(files) && filesEqual(d.files, files) {
 		return d.els
 	}
 	t.vers++
 	ver := t.vers
-	d.files, d.side, d.rows, d.gen = append(d.files[:0], files...), t.side, t.diffRows, t.st.gen
+	d.files, d.side, d.rows, d.gen = append(d.files[:0], files...), t.side, rows, t.st.gen
 	d.els = d.els[:0]
 	clear(d.mirrors)
 	st := t.st
@@ -347,16 +353,17 @@ func (t *transcript) diffElements(e *entry) []*widget.Element {
 				pn.ScrollToLine(0)
 				d.panels[key] = pn
 			}
-			panel, more, mirrors := diffPanel(df, path, t.side, st)
+			panel, more, mirrors := diffPanel(df, path, t.side, rows == 0, st)
 			for _, el := range mirrors {
 				if d.mirrors == nil {
 					d.mirrors = map[*widget.Element]bool{}
 				}
 				d.mirrors[el] = true
 			}
-			panel.Key, panel.Version, panel.Panel, panel.MaxH = key, ver^st.gen, pn, t.diffRows
+			panel.Key, panel.Version, panel.Panel, panel.MaxH = key, ver^st.gen, pn, rows
 			d.els = append(d.els, panel)
 			if more != nil {
+				more.Key = e.item.ID + keyMore + keyMoreDiff + itoa(i) + "/" + itoa(j)
 				d.els = append(d.els, more)
 			}
 		}
@@ -366,11 +373,12 @@ func (t *transcript) diffElements(e *entry) []*widget.Element {
 
 // diffPanel draws the diff of one file: its rows in one column, the panel
 // (its Key, Version, Panel and MaxH are the caller's), the muted line to
-// go after it when the file has more than maxDiffRows lines, else nil,
-// and the text elements that repeat another (diffView.mirrors).
-func diffPanel(df diffFile, path string, side bool, st *styles) (panel, more *widget.Element, mirrors []*widget.Element) {
+// go after it when the file has more than maxDiffRows lines and its card
+// is not shown whole (whole), else nil, and the text elements that repeat
+// another (diffView.mirrors).
+func diffPanel(df diffFile, path string, side, whole bool, st *styles) (panel, more *widget.Element, mirrors []*widget.Element) {
 	lines := df.lines
-	if len(lines) > maxDiffRows {
+	if len(lines) > maxDiffRows && !whole {
 		more = moreLines(len(lines)-maxDiffRows, st)
 		lines = lines[:maxDiffRows]
 	}

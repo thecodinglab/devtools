@@ -148,8 +148,19 @@ func TestTheQuestionAnswerMapsEachQuestionTextToTheChosenLabel(t *testing.T) {
 	if err := s.Answer(ctx, "q-2", harness.Answer{}); err != nil {
 		t.Fatal(err)
 	}
-	if line := s.w.next(); sub(line, "response", "response", "behavior") != "deny" {
+	if line := s.w.next(); sub(line, "response", "response", "behavior") != "deny" || sub(line, "response", "response", "message") != denyQuestion {
 		t.Fatalf("a declined question is answered %v", line)
+	}
+
+	// A reason given with the decline goes after the deny's words, on one
+	// line.
+	s.w.frame(strings.Replace(askFrame, `"q-1"`, `"q-3"`, 1))
+	s.until("the third question", func(ev harness.Event) bool { return ev.Request != nil && ev.Request.ID == "q-3" })
+	if err := s.Answer(ctx, "q-3", harness.Answer{Message: "  not now,\nlater "}); err != nil {
+		t.Fatal(err)
+	}
+	if line := s.w.next(); sub(line, "response", "response", "message") != denyQuestion+" Their reason: not now, later" {
+		t.Fatalf("a question declined with a reason is answered %v", line)
 	}
 }
 
@@ -188,10 +199,10 @@ func TestAnApprovalDespiteBypassIsShownWithTheHarnessesOptionsAndCounted(t *test
 	if s.Approvals() != 2 {
 		t.Fatalf("Approvals = %d, want 2", s.Approvals())
 	}
-	if err := s.Answer(ctx, "p-2", harness.Answer{Decision: "deny"}); err != nil {
+	if err := s.Answer(ctx, "p-2", harness.Answer{Decision: "deny", Message: "it is mine"}); err != nil {
 		t.Fatal(err)
 	}
-	if line := s.w.next(); sub(line, "response", "response", "behavior") != "deny" {
+	if line := s.w.next(); sub(line, "response", "response", "behavior") != "deny" || sub(line, "response", "response", "message") != denyApproval+" Their reason: it is mine" {
 		t.Fatalf("the deny: %v", line)
 	}
 

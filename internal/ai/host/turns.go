@@ -388,6 +388,23 @@ func (lg *ledger) adopt(seg int, t harness.Turn) *turnOut {
 	return o
 }
 
+// refOf returns the driver's ref of a message that maps to the turn id of
+// segment seg, "" when the ledger knows none: the Ref of an end of that
+// turn that the host makes itself, so that the end completes the message
+// (ended).
+func (lg *ledger) refOf(seg int, id string) harness.TurnRef {
+	o := lg.byID[turnKey{seg, id}]
+	if o == nil {
+		return ""
+	}
+	for _, m := range o.msgs {
+		if m.key.seg == seg && m.key.ref != "" && !m.gone {
+			return m.key.ref
+		}
+	}
+	return ""
+}
+
 // hasMessage reports whether a message the driver gave a ref maps to o.
 func (o *turnOut) hasMessage() bool {
 	return slices.ContainsFunc(o.msgs, func(m *turnMsg) bool { return m.key.ref != "" && !m.gone })

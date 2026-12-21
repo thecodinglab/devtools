@@ -1,7 +1,9 @@
 package claude
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -348,4 +350,47 @@ func (s *Session) closeAgents() {
 	clear(s.tasks)
 	clear(s.endedAgents)
 	clear(s.resumes)
+}
+
+var _ harness.AgentStopper = (*Session)(nil)
+
+// StopAgent stops the agent of the running subagent item with this id, the
+// tool_use id of its call (harness.AgentStopper), with claude's stop_task
+// control request, which names the agent's task: for an Agent call the
+// agent's id, which is its task id, else the task id the task frames gave
+// for the item (Session.tasks). claude stops the one task and leaves the turn and
+// the other agents running; its task_notification stopped then interrupts
+// the item (onTask), as any end of the agent does. An item that is no
+// running subagent of the session, or whose task claude has not named
+// yet, wraps harness.ErrNoAgent, and so asks nothing of claude. A claude
+// that does not know stop_task answers with an error, which is returned.
+//
+// stop_task and its task_id come from the binary of 2.1.353, and no
+// recorded session calls it yet: the tests play its frames. Whether it
+// stops a foreground Agent call as it stops a background agent is not
+// checked live, so a caller says only that it asked, and the item ends
+// once claude's task_notification comes.
+func (s *Session) StopAgent(ctx context.Context, item string) error {
+	s.mu.Lock()
+	it, ok := s.agentItem(item)
+	task := ""
+	if ok && it.State == harness.ItemRunning {
+		if it.Run.Kind == harness.AgentTask {
+			task = it.Run.ID
+		}
+		for t, id := range s.tasks {
+			if task == "" && id == item {
+				task = t
+			}
+		}
+	}
+	s.mu.Unlock()
+	switch {
+	case !ok || it.State != harness.ItemRunning:
+		return fmt.Errorf("claude: the item %q is no running agent: %w", item, harness.ErrNoAgent)
+	case task == "":
+		return fmt.Errorf("claude: claude has not named the task of the item %q yet: %w", item, harness.ErrNoAgent)
+	}
+	_, err := s.control(ctx, s.ids(), "stop_task", map[string]any{"task_id": task}, nil)
+	return err
 }

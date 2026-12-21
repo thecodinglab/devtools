@@ -484,7 +484,7 @@ func (h *Host) runRewind(ctx context.Context, sw *switching, old *live, to conv.
 		h.Stop()
 		return fmt.Errorf("host: starting %s: %w", plan.next.Harness, err)
 	}
-	return h.begin(l, model, fork)
+	return h.begin(l, model, fork, nil, nil)
 }
 
 // goOn is the end of a rewind that could not cut, after old has ended:
@@ -498,7 +498,7 @@ func (h *Host) goOn(old *live, err error) error {
 		h.Stop()
 		return fmt.Errorf("host: the rewind: %w", err)
 	}
-	if berr := h.begin(l, model, nil); berr != nil {
+	if berr := h.begin(l, model, nil, nil, nil); berr != nil {
 		return berr
 	}
 	return fmt.Errorf("host: the rewind: %w", err)

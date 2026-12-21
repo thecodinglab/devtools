@@ -47,6 +47,13 @@ type turn struct {
 	// and as the result's text (a /compact in a new session), which the
 	// failed compaction item already shows, so neither is the turn's.
 	refused string
+	// class is the class of the turn's failed request that claude placed
+	// in its synthetic error message, and retryClass that of the last
+	// request claude retried (errClass). A turn that fails takes the first
+	// as its Class, and the second only when nothing of the failure itself
+	// places it: a retry that went well tells nothing of a later failure
+	// (failClass).
+	class, retryClass harness.ErrClass
 }
 
 // message is one assistant message of the turn.
@@ -301,6 +308,18 @@ func (s *Session) dispatch(h head, line []byte) (bool, error) {
 			return true, err
 		}
 		s.onProgress(f)
+	case "rate_limit_event":
+		// Provisional (rateLimitFrame): a frame without rate_limit_info
+		// is counted as unknown.
+		var f rateLimitFrame
+		if err := decode(&f); err != nil {
+			return true, err
+		}
+		l, ok := f.limit()
+		if !ok {
+			return false, nil
+		}
+		s.onRateLimit(l)
 	case "control_request":
 		var f controlRequestFrame
 		if err := decode(&f); err != nil {
@@ -349,11 +368,74 @@ func (s *Session) onInit(f systemInit) {
 	}
 }
 
+// onRateLimit takes in the limit of one window a rate_limit_event told.
+// claude sends one frame per window (rateLimitType), so the frame of a
+// window little used must not hide one that is high or reached: the
+// session keeps the last limit of each window and emits the worst of
+// them (worstLimit), and only when it changes. A window whose reset has
+// passed by the time another frame comes is dropped, as its limit is
+// gone. mu is held.
+func (s *Session) onRateLimit(l harness.Limit) {
+	if s.limits == nil {
+		s.limits = map[string]harness.Limit{}
+	}
+	now := s.now()
+	maps.DeleteFunc(s.limits, func(_ string, o harness.Limit) bool { return o.Expired(now) })
+	s.limits[l.Name] = l
+	w := worstLimit(s.limits)
+	if s.limit != nil && *s.limit == w {
+		return
+	}
+	last := w
+	s.limit = &last
+	s.emit(harness.Event{Limit: &w})
+}
+
+// worstLimit is the limit of limits that holds back most: a reached one
+// first, then one that is high (harness.Limit.High), then the most used,
+// and of equals the one that resets last, as it holds back longest; the
+// window's name settles the rest, so that the choice never depends on the
+// map's order.
+func worstLimit(limits map[string]harness.Limit) harness.Limit {
+	rank := func(l harness.Limit) [3]int {
+		return [3]int{boolInt(l.Reached), boolInt(l.High()), l.UsedPercent}
+	}
+	var w harness.Limit
+	first := true
+	for _, name := range slices.Sorted(maps.Keys(limits)) {
+		l := limits[name]
+		if first {
+			w, first = l, false
+			continue
+		}
+		rl, rw := rank(l), rank(w)
+		switch {
+		case rl != rw:
+			if slices.Compare(rl[:], rw[:]) > 0 {
+				w = l
+			}
+		case l.ResetsAt.After(w.ResetsAt):
+			w = l
+		}
+	}
+	return w
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // onRetry tells a retry of claude's as a warning notice of code
 // harness.NoticeRetry with its numbers. The turn goes on: claude retries by
 // itself, and a failure after the last retry ends the turn with its
 // result. mu is held.
 func (s *Session) onRetry(f apiRetryFrame) {
+	if c := f.class(); c != harness.ErrOther && s.cur != nil {
+		s.cur.retryClass = c
+	}
 	text := f.text()
 	if len(text) > noticeText {
 		text = harness.CutUTF8(text, noticeText) + "…"
@@ -600,6 +682,11 @@ func (s *Session) finishItem(t *turn, id string, phase harness.AgentPhase) {
 // or thinking block, or the whole input of a tool_use block.
 func (s *Session) onAssistant(f assistantFrame) {
 	t := s.running()
+	if f.IsAPIError {
+		if c := f.class(); c != harness.ErrOther {
+			t.class = c
+		}
+	}
 	if t.repeatsRefusal(f.Message) {
 		return
 	}
@@ -1020,6 +1107,10 @@ func (s *Session) onResult(r resultFrame) {
 	if status == harness.TurnOK && t.refused != "" && s.asksCompact(t.ref) {
 		status, errText = harness.TurnFailed, t.refused
 	}
+	class := harness.ErrOther
+	if status == harness.TurnFailed {
+		class = t.failClass(r, errText)
+	}
 	if status == harness.TurnOK {
 		for _, id := range slices.Sorted(maps.Keys(t.msgs)) {
 			s.finishMessage(t, id, "end_turn") // a stream that ended without a message_delta
@@ -1063,7 +1154,7 @@ func (s *Session) onResult(r resultFrame) {
 	s.emit(harness.Event{Usage: &usage})
 	s.emit(harness.Event{Turn: &harness.Turn{
 		ID: t.id, Ref: harness.TurnRef(ref), Phase: harness.TurnEnded, Covers: covers,
-		Status: status, Err: errText, Duration: time.Duration(r.DurationMS) * time.Millisecond, Final: final,
+		Status: status, Err: errText, Class: class, Duration: time.Duration(r.DurationMS) * time.Millisecond, Final: final,
 	}})
 	s.cur = nil
 	s.lastStatus = status
@@ -1123,6 +1214,25 @@ func turnStatus(r resultFrame, interrupting bool) (harness.TurnStatus, string) {
 		return harness.TurnFailed, r.Result
 	}
 	return harness.TurnFailed, r.Subtype
+}
+
+// failClass places the failure of a turn that the result r ends with the
+// error errText: by what claude reported of the request that failed (the
+// turn's class), else by the result's HTTP status, else by the words of
+// the error, else by the request claude last retried (retryClass).
+func (t *turn) failClass(r resultFrame, errText string) harness.ErrClass {
+	if t.class != harness.ErrOther {
+		return t.class
+	}
+	var status int
+	json.Unmarshal(r.APIErrorStatus, &status)
+	if c := harness.ClassifyStatus(status); c != harness.ErrOther {
+		return c
+	}
+	if c := harness.ClassifyText(errText); c != harness.ErrOther {
+		return c
+	}
+	return t.retryClass
 }
 
 // usage is the usage of the turn a result ends, from
@@ -1198,7 +1308,9 @@ func (s *Session) onControlRequest(f controlRequestFrame) bool {
 			return true
 		}
 		s.requests[id] = &openRequest{kind: harness.RequestQuestion, input: r.Input, questions: qs}
-		s.emit(harness.Event{Request: &harness.Request{ID: id, Kind: harness.RequestQuestion, Item: r.ToolUseID, Questions: qs}})
+		req := &harness.Request{ID: id, Kind: harness.RequestQuestion, Item: r.ToolUseID, Questions: qs}
+		s.markAgent(req, r.AgentID)
+		s.emit(harness.Event{Request: req})
 	case r.Subtype == "can_use_tool":
 		s.approvals++
 		decisions := []string{"allow", "deny"}
@@ -1208,10 +1320,7 @@ func (s *Session) onControlRequest(f controlRequestFrame) bool {
 			Title: approvalTitle(r), Text: approvalSubject(r.Input), Reason: strings.TrimSpace(r.DecisionReason),
 			Decisions: decisions,
 		}
-		if r.AgentID != "" {
-			req.Subagent = true
-			req.Agent = s.askingAgent(r.AgentID)
-		}
+		s.markAgent(req, r.AgentID)
 		s.emit(harness.Event{Request: req})
 	case r.Subtype == "elicitation":
 		decisions := []string{"accept", "decline", "cancel"}
@@ -1228,6 +1337,18 @@ func (s *Session) onControlRequest(f controlRequestFrame) bool {
 		return false
 	}
 	return true
+}
+
+// markAgent marks req, a question or an approval, as asked by one of the
+// session's agents when claude names one (agentID), with the subagent
+// item whose agent asks when the driver can tell which (askingAgent). A
+// request of the session's own turn names no agent.
+func (s *Session) markAgent(req *harness.Request, agentID string) {
+	if agentID == "" {
+		return
+	}
+	req.Subagent = true
+	req.Agent = s.askingAgent(agentID)
 }
 
 // approvalTitle names the call an approval is for: the tool's name, and

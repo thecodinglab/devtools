@@ -66,7 +66,8 @@ type Options struct {
 	// Prompt is a first message, sent as the view starts; "" sends none.
 	Prompt string
 	// Draft is a first text of the composer, not sent: the message a fork
-	// was cut before (Result.Forked), for the view of the fork.
+	// was cut before (Result.Forked), for the view of the fork. It takes
+	// precedence over the draft Drafts holds for the conversation.
 	Draft string
 	// Context bounds the view's calls into the conversation; nil is
 	// context.Background. Run cancels it when the view ends.
@@ -91,8 +92,11 @@ type Options struct {
 	Scopes       []index.ScopeKind
 	DefaultScope index.ScopeKind
 	Home         string
-	// Archive is ctrl+x of that picker, as PickOptions has it.
+	// Archive, Preview and Remove are ctrl+x, the preview pane and alt+x
+	// of that picker, as PickOptions has them.
 	Archive ArchiveFunc
+	Preview PreviewFunc
+	Remove  RemoveFunc
 	// Children lists the live conversations a conversation spawned, for
 	// the children sidebar (sidebar.go): the view polls it for Conv's id
 	// on a goroutine every childrenEvery while it runs, each poll bounded
@@ -112,6 +116,10 @@ type Options struct {
 	// of its own named name and returns its path, which the message then
 	// attaches (store.Dir.SaveImage). nil makes such an image a notice.
 	SaveImage func(name string, data []byte) (string, error)
+	// Drafts keeps the composer's draft of each conversation, read as the
+	// view opens it and written as it changes (draft.go): the state
+	// directory (store.Dir). nil keeps no draft past the view.
+	Drafts DraftStore
 	// InPane says that the view runs inside a devtools pane (the cli sets
 	// it from host.InPane). Without PaneGraphics images are then always
 	// drawn in half blocks, and the terminal is not asked about kitty
@@ -146,6 +154,13 @@ type PickOptions struct {
 	// Archive archives a conversation, or takes it out of the archive, for
 	// ctrl+x; nil makes ctrl+x a notice that nothing can be archived here.
 	Archive ArchiveFunc
+	// Preview reads the last messages of the highlighted conversation for
+	// the preview pane of a picker at least previewMinW wide (pickpreview.go);
+	// nil shows no pane.
+	Preview PreviewFunc
+	// Remove deletes a conversation and its files for alt+x pressed twice;
+	// nil makes alt+x a notice that nothing can be deleted here.
+	Remove RemoveFunc
 	// Scopes are the scopes tab steps through, in order (PickScopes),
 	// and Default the one the picker opens on; an empty Scopes is all
 	// only, and a Default not among them the first.

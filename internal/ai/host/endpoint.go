@@ -441,6 +441,34 @@ func (p *peer) request(m proto.Msg) error {
 		return p.startCall(m.ID, func(ctx context.Context) (proto.Msg, error) {
 			return proto.OKReply(m.ID, nil), cv.Command(ctx, r.Name, r.Args)
 		})
+	case wire.TypeUnqueue:
+		var r wire.Unqueue
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		uq, ok := cv.(conv.Unqueuer)
+		if !ok {
+			return p.fail(m.ID, proto.CodeUnsupported, "the conversation takes no queued message back")
+		}
+		return p.startCall(m.ID, func(ctx context.Context) (proto.Msg, error) {
+			in, err := uq.Unqueue(ctx, r.Ref)
+			if err != nil {
+				return proto.Msg{}, err
+			}
+			return wire.UnqueueReplyMsg(m.ID, in), nil
+		})
+	case wire.TypeStopAgent:
+		var r wire.StopAgent
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		as, ok := cv.(conv.AgentStopper)
+		if !ok {
+			return p.fail(m.ID, proto.CodeUnsupported, "the conversation stops no agent")
+		}
+		return p.startCall(m.ID, func(ctx context.Context) (proto.Msg, error) {
+			return proto.OKReply(m.ID, nil), as.StopAgent(ctx, r.Item)
+		})
 	case wire.TypeComplete:
 		var r wire.Complete
 		if err := m.Decode(&r); err != nil {
@@ -472,7 +500,7 @@ func (p *peer) request(m proto.Msg) error {
 		if err := m.Decode(&r); err != nil {
 			return p.fail(m.ID, proto.CodeInvalid, err.Error())
 		}
-		err := cv.Answer(p.ctx, r.Request, harness.Answer{Answers: r.Answers, Decision: r.Decision, Content: r.Content})
+		err := cv.Answer(p.ctx, r.Request, harness.Answer{Answers: r.Answers, Decision: r.Decision, Content: r.Content, Message: r.Message})
 		if err != nil {
 			return p.failWith(m.ID, err)
 		}
@@ -489,6 +517,17 @@ func (p *peer) request(m proto.Msg) error {
 		err := cv.Interrupt(ctx, r.CancelQueued)
 		stop()
 		if err != nil {
+			return p.failWith(m.ID, err)
+		}
+		return p.write(proto.OKReply(m.ID, nil))
+	case wire.TypeTitle:
+		var r wire.Title
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		// The rename reaches no harness: the owner takes it at once,
+		// here on the reader, as an interrupt is taken.
+		if err := cv.SetTitle(p.ctx, r.Title); err != nil {
 			return p.failWith(m.ID, err)
 		}
 		return p.write(proto.OKReply(m.ID, nil))
@@ -546,7 +585,7 @@ func (p *peer) request(m proto.Msg) error {
 		if err := m.Decode(&r); err != nil {
 			return p.fail(m.ID, proto.CodeInvalid, err.Error())
 		}
-		reply, err := p.e.h.takeNote(p.ctx, r.Child, r.Turn)
+		reply, err := p.e.h.takeNote(p.ctx, r.Child, r.Turn, r.Asking)
 		if err != nil {
 			return p.failWith(m.ID, err)
 		}
@@ -811,10 +850,20 @@ func (p *peer) failWith(id uint64, err error) error {
 		return p.fail(id, wire.CodeBusy, err.Error())
 	case errors.Is(err, conv.ErrNotPrompt):
 		return p.fail(id, wire.CodeNotPrompt, err.Error())
+	case errors.Is(err, conv.ErrNoTitle):
+		return p.fail(id, wire.CodeNoTitle, err.Error())
+	case errors.Is(err, conv.ErrNotQueued):
+		return p.fail(id, wire.CodeNotQueued, err.Error())
+	case errors.Is(err, harness.ErrNoAgent):
+		return p.fail(id, wire.CodeNoAgent, err.Error())
 	case errors.Is(err, ErrNoTurn):
 		return p.fail(id, wire.CodeNoTurn, err.Error())
 	case errors.Is(err, harness.ErrNoTranscript):
 		return p.fail(id, wire.CodeNoTranscript, err.Error())
+	case errors.Is(err, harness.ErrNotInstalled):
+		return p.fail(id, wire.CodeNotInstalled, err.Error())
+	case errors.Is(err, harness.ErrTooOld):
+		return p.fail(id, wire.CodeTooOld, err.Error())
 	case errors.Is(err, errors.ErrUnsupported):
 		return p.fail(id, wire.CodeNotOffered, err.Error())
 	}

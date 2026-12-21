@@ -1099,3 +1099,54 @@ func TestAWaitOfSixteenLongAnswersIsCutToFitTheWire(t *testing.T) {
 		t.Fatalf("a small result = %+v, %v", res.Value, err)
 	}
 }
+
+// TestTheCarriedContextsPointerReadsTheCallersOwnEarlierSegments checks
+// what the marker of the turns a switch of harness leaves out relies on
+// (harness.ReadBack): the arguments it gives are ones conversation_read
+// takes, and a conversation reads its own turns with them, those of its
+// earlier segments, on another harness, included.
+func TestTheCarriedContextsPointerReadsTheCallersOwnEarlierSegments(t *testing.T) {
+	if harness.ReadTool != NameRead {
+		t.Fatalf("the carried context points at %q, the tool is %q", harness.ReadTool, NameRead)
+	}
+	w := newWorld(t)
+	id := w.conv(w.plain, "Question 0", "Answer 0", "Question 1", "Answer 1")
+	l, err := w.state.OpenItemLog(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range []harness.Item{
+		{ID: "u-2", Turn: "turn-2", Type: harness.ItemUser, State: harness.ItemDone, Text: "Question 2"},
+		{ID: "a-2", Turn: "turn-2", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Answer 2", Phase: harness.PhaseFinal},
+	} {
+		if err := l.Append(store.Entry{Segment: 1, At: w.clock, Item: it}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l.Close()
+	rec, err := w.state.ReadRecord(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	two := 2
+	rec.Turns = 3
+	rec.Segments = []store.Segment{{Harness: harness.Claude, ToTurn: &two}, {Harness: harness.Codex, FromTurn: 2}}
+	if err := w.state.WriteRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	hint := (&harness.ReadBack{Conversation: id, Turns: 3}).Hint(0, 1)
+	args := hint[strings.Index(hint, "{") : strings.LastIndex(hint, "}")+1]
+	res, err := w.tools.Run(context.Background(), Caller{Conversation: id, Cwd: w.plain}, NameRead, json.RawMessage(args))
+	if err != nil {
+		t.Fatalf("the arguments %s: %v", args, err)
+	}
+	var got []string
+	for _, m := range res.Value.(readOutput).Turns {
+		got = append(got, fmt.Sprintf("%d %s %s", m.Turn, m.Harness, m.Text))
+	}
+	want := []string{"0 claude Question 0", "0 claude Answer 0", "1 claude Question 1", "1 claude Answer 1", "2 codex Question 2", "2 codex Answer 2"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("the conversation reads itself as %q, want %q", got, want)
+	}
+}

@@ -28,6 +28,9 @@
 //	ai.agent      -> ok AgentReply   the transcript of a subagent, read from the harness
 //	ai.rewind     -> ok              once the conversation goes on from before a message
 //	ai.fork       -> ok ForkReply    a new conversation of this one, cut before a message
+//	ai.title      -> ok              renames the conversation
+//	ai.unqueue    -> ok UnqueueReply takes a queued message back from the harness
+//	ai.stopagent  -> ok              stops one agent of the harness
 //
 // A view's connection takes every request but ai.tool; a tool's takes
 // ai.tool only. A tool's hello is accepted only with the credential of the
@@ -104,6 +107,30 @@
 // message one of code not-prompt, and a rewind during a switch one of
 // code switching; a host older than them answers unsupported.
 //
+// ai.title renames the conversation (conv.Conversation.SetTitle): the
+// host answers it on its reader, at once, as it answers ai.interrupt,
+// since it reaches no harness and waits for nothing; its watchers see an
+// ai.event of kind title. A title that holds nothing is an err of code
+// no-title, which Remote returns as conv.ErrNoTitle; a host older than
+// ai.title answers unsupported, which Remote returns as
+// errors.ErrUnsupported.
+//
+// ai.unqueue takes one queued message back from the harness before its
+// turn starts (conv.Unqueuer), as a switch takes the queue: the reply
+// holds its text and the paths of its images (UnqueueReplyMsg). The host
+// runs it off its reader, in the line of the connection's messages and
+// control calls, so that it comes after the ai.send that queued the
+// message. A ref that is not queued is an err of code not-queued, which
+// Remote returns as conv.ErrNotQueued, and a switch that runs one of
+// code switching.
+//
+// ai.stopagent asks the harness to stop the agent of one running
+// subagent item (conv.AgentStopper), off the reader too. An item that is
+// no running agent is an err of code no-agent, which Remote returns as
+// harness.ErrNoAgent, and a harness that cannot stop one agent one of
+// code not-offered. A host older than either answers unsupported, which
+// Remote returns as errors.ErrUnsupported.
+//
 // ai.turn answers for the turn of a ref that ai.send returned (section 7
 // of the plan, "Turn semantics"): working, needs_you, idle with how it
 // ended and its final message, or ended when the harness ended first. A
@@ -124,7 +151,10 @@
 // with the reason NotifyBusy otherwise: a parent that is busy learns of
 // the turn through conversation_wait or conversation_status. A turn it
 // queued a note of already is not noted again (NotifyNoted), so a request
-// sent twice starts no second turn of the parent. A host older
+// sent twice starts no second turn of the parent. The child sends it too
+// when it starts to wait on the user for a request (Notify.Asking), which
+// the parent checks against the request its record says it waits for
+// (NotifyNoRequest) and notes once in the same way. A host older
 // than ai.notify answers it with an err of code unsupported.
 //
 // No message has a member "id" of its own: the envelope's "id" is the
@@ -184,6 +214,9 @@ const (
 	TypeAgent     = "ai.agent"
 	TypeRewind    = "ai.rewind"
 	TypeFork      = "ai.fork"
+	TypeTitle     = "ai.title"
+	TypeUnqueue   = "ai.unqueue"
+	TypeStopAgent = "ai.stopagent"
 )
 
 // Error codes of the family besides those of internal/proto
@@ -223,6 +256,22 @@ const (
 	// user message of the conversation (conv.ErrNotPrompt).
 	CodeBusy      = "busy"
 	CodeNotPrompt = "not-prompt"
+	// CodeNoTitle answers ai.title for a title that holds nothing but
+	// blanks and control characters (conv.ErrNoTitle).
+	CodeNoTitle = "no-title"
+	// CodeNotInstalled and CodeTooOld answer an ai.switch (or ai.rewind)
+	// whose harness did not start because it is not installed
+	// (harness.ErrNotInstalled) or older than devtools ai supports
+	// (harness.ErrTooOld); Remote returns errors that are those, so that
+	// a remote view words them as a local one does. A host older than
+	// them answers proto.CodeInternal with the error's text.
+	CodeNotInstalled = "not-installed"
+	CodeTooOld       = "too-old"
+	// CodeNotQueued answers ai.unqueue for a ref that is not queued
+	// (conv.ErrNotQueued), CodeNoAgent ai.stopagent for an item that is no
+	// running agent of the harness that runs now (harness.ErrNoAgent).
+	CodeNotQueued = "not-queued"
+	CodeNoAgent   = "no-agent"
 )
 
 // The variables the host gives the devtools MCP process of each harness
@@ -370,12 +419,15 @@ type SendReply struct {
 	Ref harness.TurnRef `json:"ref"`
 }
 
-// Answer answers a request of the harness.
+// Answer answers a request of the harness. Message is the reason given
+// with a decline (harness.Answer.Message); a host of a build before it
+// decodes the Answer without it and declines without the reason.
 type Answer struct {
 	Request  string              `json:"request"`
 	Answers  map[string][]string `json:"answers,omitempty"`
 	Decision string              `json:"decision,omitempty"`
 	Content  json.RawMessage     `json:"content,omitempty"`
+	Message  string              `json:"message,omitempty"`
 }
 
 func (Answer) Type() string { return TypeAnswer }
@@ -455,6 +507,56 @@ type Fork struct {
 }
 
 func (Fork) Type() string { return TypeFork }
+
+// Title renames the conversation (conv.Conversation.SetTitle).
+type Title struct {
+	Title string `json:"title"`
+}
+
+func (Title) Type() string { return TypeTitle }
+
+// Unqueue takes the queued message of Ref back from the harness
+// (conv.Unqueuer).
+type Unqueue struct {
+	Ref harness.TurnRef `json:"ref"`
+}
+
+func (Unqueue) Type() string { return TypeUnqueue }
+
+// UnqueueReply is the ok reply to Unqueue: the message taken back, its
+// text and the paths of its images, cut to fit (UnqueueReplyMsg).
+type UnqueueReply struct {
+	Text   string   `json:"text"`
+	Images []string `json:"images,omitempty"`
+}
+
+// UnqueueTextMax bounds the text of an UnqueueReply, in bytes: JSON spells
+// a byte in at most six, so a text of this length and the paths of
+// harness.MaxImages images still fit one message. A message queued over
+// the wire came in one message already, so only a longer one a local view
+// queued is cut.
+const UnqueueTextMax = (proto.MaxMessage - 64<<10) / 6
+
+// UnqueueReplyMsg returns the reply to Unqueue for the message in: its
+// text cut to UnqueueTextMax at a UTF-8 boundary, and its images by their
+// paths, those too long for the wire left out.
+func UnqueueReplyMsg(id uint64, in harness.Input) proto.Msg {
+	r := UnqueueReply{Text: conv.CutText(in.Text, UnqueueTextMax)}
+	for _, im := range in.Images {
+		if im.Path != "" && len(im.Path) <= harness.MaxImagePath && len(r.Images) < harness.MaxImages {
+			r.Images = append(r.Images, im.Path)
+		}
+	}
+	return proto.OKReply(id, r)
+}
+
+// StopAgent stops the agent of the running subagent item Item
+// (conv.AgentStopper).
+type StopAgent struct {
+	Item string `json:"item"`
+}
+
+func (StopAgent) Type() string { return TypeStopAgent }
 
 // ForkReply names the conversation a Fork made.
 type ForkReply struct {
@@ -702,12 +804,15 @@ type ToolReply struct {
 }
 
 // Notify tells the parent's host that the turn Turn of the conversation
-// Child has ended, and asks it to queue a note of it. It carries no text
-// of the turn: whatever the note says, the parent reads from the child's
-// record.
+// Child has ended, or, with Asking set, that Child waits on the user for
+// the request of that id, and asks it to queue a note of it. It carries no
+// text of the turn or the request: whatever the note says, the parent
+// reads from the child's record. A host older than Asking takes such a
+// Notify for one of no turn, and refuses it.
 type Notify struct {
-	Child string          `json:"child"`
-	Turn  harness.TurnRef `json:"turn"`
+	Child  string          `json:"child"`
+	Turn   harness.TurnRef `json:"turn"`
+	Asking string          `json:"asking,omitempty"`
 }
 
 func (Notify) Type() string { return TypeNotify }
@@ -733,8 +838,11 @@ const (
 	// keeps, under its ref or one of its other refs.
 	NotifyNoTurn = "no-turn"
 	// NotifyNoted: the parent queued a note of that turn already, asked
-	// under any of its refs; a turn is noted once.
+	// under any of its refs, or of that request; each is noted once.
 	NotifyNoted = "noted"
+	// NotifyNoRequest: the request is not the one the child's record says
+	// it waits on the user for, or the child no longer waits.
+	NotifyNoRequest = "no-request"
 )
 
 // Turn asks how the turn of a ref stands: the ref ai.send returned for a
@@ -1238,11 +1346,12 @@ func (c *Client) Call(ctx context.Context, req proto.Typed, reply any) error {
 
 // mayWait reports whether a request of type t may wait in the host, and so
 // is given up with ai.cancel: ai.send and the control calls wait for a
-// switch to end, ai.switch for the running turn, and ai.agent for the
-// harness to read a transcript.
+// switch to end, ai.switch for the running turn, ai.agent for the harness
+// to read a transcript, ai.unqueue for a switch that swaps the harness, and
+// ai.stopagent for the harness to take the stop.
 func mayWait(t string) bool {
 	switch t {
-	case TypeSend, TypeSwitch, TypeModel, TypeCompact, TypeCommand, TypeComplete, TypeAgent, TypeRewind, TypeFork:
+	case TypeSend, TypeSwitch, TypeModel, TypeCompact, TypeCommand, TypeComplete, TypeAgent, TypeRewind, TypeFork, TypeUnqueue, TypeStopAgent:
 		return true
 	}
 	return false
@@ -1379,6 +1488,15 @@ func (c *Client) Notify(ctx context.Context, child string, turn harness.TurnRef)
 	return r, err
 }
 
+// NotifyAsking asks the parent's host to queue a note that the
+// conversation child waits on the user for the request of id request
+// (Notify.Asking); the reply says whether it did.
+func (c *Client) NotifyAsking(ctx context.Context, child, request string) (NotifyReply, error) {
+	var r NotifyReply
+	err := c.Call(ctx, Notify{Child: child, Asking: request}, &r)
+	return r, err
+}
+
 // State returns the snapshot.
 func (c *Client) State(ctx context.Context) (StateReply, error) {
 	var r StateReply
@@ -1402,7 +1520,7 @@ func (c *Client) Send(ctx context.Context, in harness.Input) (harness.TurnRef, e
 
 // Answer answers the request with this id.
 func (c *Client) Answer(ctx context.Context, requestID string, a harness.Answer) error {
-	return c.Call(ctx, Answer{Request: requestID, Answers: a.Answers, Decision: a.Decision, Content: a.Content}, nil)
+	return c.Call(ctx, Answer{Request: requestID, Answers: a.Answers, Decision: a.Decision, Content: a.Content, Message: a.Message}, nil)
 }
 
 // Interrupt ends the running turn.
@@ -1435,6 +1553,31 @@ func (c *Client) Fork(ctx context.Context, at conv.ForkAt) (string, error) {
 	var r ForkReply
 	err := c.Call(ctx, Fork{Item: at.Item}, &r)
 	return r.Conversation, err
+}
+
+// SetTitle renames the conversation.
+func (c *Client) SetTitle(ctx context.Context, title string) error {
+	return c.Call(ctx, Title{Title: title}, nil)
+}
+
+// Unqueue takes the queued message of ref back from the harness and
+// returns it as the host gave it back. The end of ctx gives the call up
+// in the host too (Call).
+func (c *Client) Unqueue(ctx context.Context, ref harness.TurnRef) (harness.Input, error) {
+	var r UnqueueReply
+	if err := c.Call(ctx, Unqueue{Ref: ref}, &r); err != nil {
+		return harness.Input{}, err
+	}
+	in := harness.Input{Text: r.Text}
+	for _, p := range r.Images {
+		in.Images = append(in.Images, harness.Image{Path: p})
+	}
+	return in, nil
+}
+
+// StopAgent stops the agent of the running subagent item with this id.
+func (c *Client) StopAgent(ctx context.Context, item string) error {
+	return c.Call(ctx, StopAgent{Item: item}, nil)
 }
 
 // SetModel sets the model and the effort of the next turns. The end of ctx

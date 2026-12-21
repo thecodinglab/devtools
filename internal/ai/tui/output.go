@@ -93,7 +93,8 @@ func (o *outputView) append(runs []screen.Run) {
 }
 
 // outputElement is the output of e's item in its panel, nil when it has
-// none. The panel's version is that of the stream with its resets, the
+// none: at most outputRows high, or as high as the output of a card shown
+// whole. The panel's version is that of the stream with its resets, the
 // panel's cap and the styles' generation, so a tick of the card's spinner
 // lays nothing of it out again.
 func (t *transcript) outputElement(e *entry) *widget.Element {
@@ -111,25 +112,34 @@ func (t *transcript) outputElement(e *entry) *widget.Element {
 	if e.outPanel == nil {
 		e.outPanel = &widget.Panel{}
 	}
+	rows := t.outputRows
+	if e.whole {
+		rows = 0 // no cap
+	}
 	return &widget.Element{
 		Key:     e.item.ID + keyOutput,
-		Version: (e.out.resets<<48 | e.out.stream.Version()<<8 | uint64(t.outputRows&0xff)) ^ t.st.gen,
+		Version: (e.out.resets<<48 | e.out.stream.Version()<<8 | uint64(rows&0xff)) ^ t.st.gen,
 		Stream:  e.out.stream,
 		Panel:   e.outPanel,
-		MaxH:    t.outputRows,
+		MaxH:    rows,
 	}
 }
 
-// commandElement is a command line highlighted as Bash, at most bodyLines
-// lines of it.
-func (t *transcript) commandElement(cmd string) []*widget.Element {
+// commandElement is the command line of e's item highlighted as Bash, at
+// most bodyLines lines of it, or all of them on a card shown whole.
+func (t *transcript) commandElement(e *entry) []*widget.Element {
+	cmd := e.item.Command
 	if strings.TrimSpace(cmd) == "" {
 		return nil
 	}
-	shown, more := codeLines(cmd, bodyLines)
+	n := bodyLines
+	if e.whole {
+		n = -1
+	}
+	shown, more := codeLines(cmd, n)
 	el := widget.Text(codeSpans(shown, syntax.Highlight(commandLang, []byte(shown)), t.st.ink, t.st)...)
 	if more > 0 {
-		return []*widget.Element{el, moreLines(more, t.st)}
+		return []*widget.Element{el, cardMore(e.item.ID, keyMoreCmd, more, t.st)}
 	}
 	return []*widget.Element{el}
 }

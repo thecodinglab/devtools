@@ -27,19 +27,23 @@ import (
 //
 // Failures stay. A turn that failed gets a row in the error colour at its
 // end, after the last item of the turn, on its rail; the toast of the
-// failure comes too, as before. The view no longer quits when the
-// conversation ends: the transcript stays, with a last row that says what
-// happened, the composer says that nothing more can be sent, and ctrl+c (a
-// draft first cleared) or ctrl+d quit. The row tells three ends apart:
-// the harness exited unexpectedly (the exited notice of its driver, with
-// the reason the driver gave, else the error of the turn the exit cut
-// short), the conversation ended (the host said so: its status ended
-// came before the end of the events), or, for a view over a connection,
-// the connection was lost (the events ended without that status, or the
-// conversation says that it lost its connection: Lost, whatever its
-// status). A turn the driver ended because its harness exited
-// (Turn.Exited) gets neither the row nor the toast of a failed turn: the
-// last row tells it.
+// failure comes too, as before. Both say what to do instead of the
+// harness's words when the driver placed the failure (harness.Turn.Class:
+// log in again, wait for the usage limit or the API, compact; limit.go).
+// The view no longer quits when the conversation ends: the transcript
+// stays, with a last row that says what happened, the composer says that
+// nothing more can be sent, and ctrl+c (a draft first cleared) or ctrl+d
+// quit. The row tells three ends apart: the harness exited unexpectedly
+// (the exited notice of its driver, with the reason the driver gave, else
+// the error of the turn the exit cut short), the conversation ended (the
+// host said so: its status ended came before the end of the events), or,
+// for a view over a connection, the connection was lost (the events ended
+// without that status, or the conversation says that it lost its
+// connection: Lost, whatever its status). A turn the driver ended because
+// its harness exited (Turn.Exited) gets neither the row nor the toast of
+// a failed turn: the last row tells it, or, when the host starts the
+// harness again, the row of the restart (recover.go), which puts the
+// messages the exit cut short back into the composer.
 
 // activityMax bounds the title of a running agent over the composer, in
 // cells (agentstrip.go).
@@ -141,16 +145,26 @@ func (m *Model) jumpKey(act action, msg tea.KeyPressMsg) bool {
 // driver ended because its harness exited keeps its error for the last
 // row of the conversation instead.
 func (m *Model) turnEnded(t *harness.Turn) {
+	// An interrupt that did not stop the turn is moot once it has ended.
+	m.dropToast(m.stuckToast)
+	m.stuckToast = ""
 	if t.Exited {
 		m.exitErr = t.Err
+		m.cutBack = m.cutMessages(t)
 		return
 	}
 	switch t.Status {
 	case harness.TurnInterrupted:
 		m.toast(ui.AI("interrupted-turn"), toastNotice)
 	case harness.TurnFailed:
-		m.toast(ui.AI("turn-failed", t.Err), toastError)
-		m.tr.addFail(failAnchor(&m.st, t.ID), ui.AI("turn-failed", t.Err), t.ID)
+		// A failure the driver placed says what to do; the harness's own
+		// words stay in its error item or notice (limit.go).
+		text := ui.AI("turn-failed", t.Err)
+		if hint := failHint(t.Class, m.st.Harness, m.st.Limit, m.now()); hint != "" {
+			text = ui.AI("turn-failed-hint", hint)
+		}
+		m.toast(text, toastError)
+		m.tr.addFail(failAnchor(&m.st, t.ID), text, t.ID)
 	}
 }
 

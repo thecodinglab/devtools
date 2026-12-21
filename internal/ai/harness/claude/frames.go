@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"devtools/internal/ai/harness"
 )
@@ -118,10 +119,29 @@ func (u apiUsage) context() int64 {
 // assistantFrame carries one finished content block of a message.
 // IsAPIError marks the synthetic message (model <synthetic>, never
 // streamed) claude writes with the error of a request that failed, such
-// as a 529 after its retries ran out.
+// as a 529 after its retries ran out; it carries claude's category of the
+// failure in Error ("server_error" for that 529), the HTTP status in
+// APIErrorStatus and the API's error type in APIErrorType
+// ("overloaded_error"), as testdata/api-error.ndjson recorded them with
+// 2.1.336 (errClass).
 type assistantFrame struct {
-	Message    apiMessage `json:"message"`
-	IsAPIError bool       `json:"is_api_error_message"`
+	Message        apiMessage      `json:"message"`
+	IsAPIError     bool            `json:"is_api_error_message"`
+	Error          json.RawMessage `json:"error"`
+	APIErrorStatus json.RawMessage `json:"api_error_status"`
+	APIErrorType   json.RawMessage `json:"api_error_type"`
+}
+
+// class places the failure of claude's synthetic error message. The
+// fields are taken as any JSON, so that a shape other than the recorded
+// one tells nothing rather than make the frame unreadable.
+func (f assistantFrame) class() harness.ErrClass {
+	var category, apiType string
+	var status int
+	json.Unmarshal(f.Error, &category)
+	json.Unmarshal(f.APIErrorStatus, &status)
+	json.Unmarshal(f.APIErrorType, &apiType)
+	return errClass(category, status, apiType)
 }
 
 // userFrame is a user message as claude writes it: the echo of one of the
@@ -205,6 +225,10 @@ type resultFrame struct {
 	Usage            *apiUsage            `json:"usage"`
 	ModelUsage       map[string]modelCost `json:"modelUsage"`
 	SinceLastResult  map[string]modelCost `json:"model_usage_since_last_result"`
+	// APIErrorStatus is the HTTP status of the request that failed a turn
+	// with terminal_reason api_error (529 in testdata/api-error.ndjson),
+	// taken as any JSON.
+	APIErrorStatus json.RawMessage `json:"api_error_status"`
 	// Origin is set on the result of a turn claude started by itself
 	// rather than for a message of the driver's: Kind "task-notification"
 	// for the turn that takes in the end of a background agent (recorded
@@ -395,6 +419,91 @@ func (f apiRetryFrame) text() string {
 		parts = append(parts, fmt.Sprintf("HTTP %d", *f.ErrorStatus))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// class places the failure a retry is about by claude's category and the
+// HTTP status, ErrOther when neither tells.
+func (f apiRetryFrame) class() harness.ErrClass {
+	var category string
+	json.Unmarshal(f.Error, &category) // a category that is no string tells nothing
+	status := 0
+	if f.ErrorStatus != nil {
+		status = *f.ErrorStatus
+	}
+	return errClass(category, status, "")
+}
+
+// errClass places a failed request by what claude reports of it: the
+// category of its synthetic error message or of a retry (error, which the
+// 2.1.336 bundle's SDK schema spells authentication_failed,
+// billing_error, rate_limit, invalid_request, server_error, unknown or
+// max_output_tokens), the HTTP status the API answered, and the API's
+// own error type (overloaded_error). A category that tells nothing of
+// the kind (server_error, unknown, invalid_request) leaves it to the
+// status and the type; the caller falls back to the words of the error
+// (harness.ClassifyText) when this answers ErrOther, which is how "prompt
+// is too long", an invalid_request, is told a context failure.
+func errClass(category string, status int, apiType string) harness.ErrClass {
+	switch category {
+	case "authentication_failed":
+		return harness.ErrAuth
+	case "rate_limit", "billing_error":
+		return harness.ErrLimit
+	}
+	if apiType == "overloaded_error" {
+		return harness.ErrOverloaded
+	}
+	return harness.ClassifyStatus(status)
+}
+
+// rateLimitFrame is rate_limit_event: how much of the account's usage
+// limit is used, which claude sends when it changes (a claude.ai login;
+// an API key has no such limit). None is recorded yet, so the shape is
+// provisional, read from the SDK types of Claude Code (SDKRateLimitInfo)
+// and the descriptions in the 2.1.353 bundle: Status is allowed,
+// allowed_warning once past a warning threshold, or rejected while
+// requests are refused; Utilization the share of the limiting window
+// used, a fraction usually from 0 to 1 (more when usage runs past the
+// limit); ResetsAt the window's reset in unix seconds; RateLimitType the
+// window, five_hour, seven_day, seven_day_opus, seven_day_sonnet or
+// overage. Every field may be missing, and a missing one is unknown.
+type rateLimitFrame struct {
+	Info *struct {
+		Status        string   `json:"status"`
+		ResetsAt      *float64 `json:"resetsAt"`
+		RateLimitType string   `json:"rateLimitType"`
+		Utilization   *float64 `json:"utilization"`
+	} `json:"rate_limit_info"`
+}
+
+// limit is the normalized limit of the frame, and false when it carries
+// no rate_limit_info.
+func (f rateLimitFrame) limit() (harness.Limit, bool) {
+	i := f.Info
+	if i == nil {
+		return harness.Limit{}, false
+	}
+	l := harness.Limit{
+		Reached: i.Status == "rejected",
+		Warning: i.Status == "allowed_warning",
+		Name:    i.RateLimitType,
+		Window:  limitWindows[i.RateLimitType],
+	}
+	if u := i.Utilization; u != nil && *u > 0 {
+		l.UsedPercent = int(min(*u*100+0.5, 1000))
+	}
+	if r := i.ResetsAt; r != nil && *r > 0 && *r < 1<<40 {
+		l.ResetsAt = time.Unix(int64(*r), 0).UTC()
+	}
+	return l, true
+}
+
+// limitWindows are the lengths of the windows rateLimitType names.
+var limitWindows = map[string]time.Duration{
+	"five_hour":        5 * time.Hour,
+	"seven_day":        7 * 24 * time.Hour,
+	"seven_day_opus":   7 * 24 * time.Hour,
+	"seven_day_sonnet": 7 * 24 * time.Hour,
 }
 
 // statusFrame is system/status: what claude is doing between messages.

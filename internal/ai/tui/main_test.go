@@ -84,7 +84,7 @@ func exec(t *testing.T, m *Model, cmd tea.Cmd) {
 		for _, c := range msg {
 			exec(t, m, c)
 		}
-	case doneMsg, infosMsg, attachedMsg, childMsg, completedMsg, clipboardMsg:
+	case doneMsg, infosMsg, attachedMsg, childMsg, completedMsg, clipboardMsg, draftDueMsg:
 		_, next := m.Update(msg)
 		exec(t, m, next)
 	}

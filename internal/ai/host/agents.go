@@ -157,3 +157,54 @@ func (h *Host) closeRunning(l *live) {
 	clear(h.bgAgents)
 	h.keepAwake()
 }
+
+var _ conv.AgentStopper = local{}
+
+// StopAgent asks the harness session that runs the conversation to stop
+// the agent of the running subagent item with this id (conv.AgentStopper),
+// within agentWait and ctx. The item is looked up in the host's state in
+// the same step that picks the session, as Agent does: it must be a
+// running subagent whose agent is of the harness that runs now. A session
+// that cannot stop one agent (codex's) returns errors.ErrUnsupported. The
+// agent's end comes as its item does, from the harness.
+func (l local) StopAgent(ctx context.Context, item string) error {
+	ctx, cancel := context.WithTimeout(ctx, agentWait)
+	defer cancel()
+	h := l.h
+	var none error
+	var name harness.Name
+	s, err := l.session(ctx, callOther, func() <-chan struct{} {
+		name = h.cur.name
+		none = h.runningAgent(item, name)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	st, ok := s.(harness.AgentStopper)
+	switch {
+	case !ok:
+		return fmt.Errorf("host: %s cannot stop one of its agents: %w", name, errors.ErrUnsupported)
+	case none != nil:
+		return none
+	}
+	return st.StopAgent(ctx, item)
+}
+
+// runningAgent returns nil when the item with this id is a running
+// subagent of the harness name, else an error that wraps
+// harness.ErrNoAgent. Owner goroutine.
+func (h *Host) runningAgent(id string, name harness.Name) error {
+	it, ok := h.st.Find(id)
+	shown := conv.CutText(id, refShown)
+	switch {
+	case !ok || it.Type != harness.ItemSubagent:
+		return fmt.Errorf("host: no agent %q: %w", shown, harness.ErrNoAgent)
+	case it.State != harness.ItemRunning:
+		return fmt.Errorf("host: the agent %q has ended: %w", shown, harness.ErrNoAgent)
+	}
+	if of, ok := agentHarness[it.Run.Kind]; ok && of != name {
+		return fmt.Errorf("host: the agent %q ran on %s, and the conversation runs on %s now: %w", shown, of, name, harness.ErrNoAgent)
+	}
+	return nil
+}

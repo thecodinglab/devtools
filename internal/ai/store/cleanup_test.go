@@ -15,7 +15,7 @@ var cleanupNow = time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
 // writeConv writes a record updated at when, with the files a
 // conversation leaves beside it: an item log, a carried context, a
-// headless log, and a file of its MCP session.
+// headless log, a draft of its composer, and a file of its MCP session.
 func writeConv(t *testing.T, d Dir, when time.Time, mut func(*Record)) string {
 	t.Helper()
 	id := NewID()
@@ -33,6 +33,9 @@ func writeConv(t *testing.T, d Dir, when time.Time, mut func(*Record)) string {
 	if err := os.MkdirAll(d.MCP(), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(d.Drafts(), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	for _, p := range convFiles(d, id) {
 		if p == d.RecordPath(id) {
 			continue
@@ -47,7 +50,7 @@ func writeConv(t *testing.T, d Dir, when time.Time, mut func(*Record)) string {
 // convFiles are the paths a conversation of writeConv has.
 func convFiles(d Dir, id string) []string {
 	return []string{d.RecordPath(id), d.ItemsPath(id), d.CarriedPath(id), d.LogPath(id),
-		d.LockPath(id), filepath.Join(d.MCP(), Key(id)+".json")}
+		d.LockPath(id), d.DraftPath(id), filepath.Join(d.MCP(), Key(id)+".json")}
 }
 
 func exists(path string) bool {
@@ -238,6 +241,21 @@ func TestEmptyIsTrueOnlyForARecordWithNoMessageAnywhere(t *testing.T) {
 	log(r, cmd)
 	if !d.Empty(r) {
 		t.Error("a record whose log holds only a command is not empty")
+	}
+
+	// A draft not sent; removed, it leaves the conversation empty again.
+	r = rec(nil)
+	if err := d.WriteDraft(r.ID, Draft{Parts: []DraftPart{{Text: "not sent yet"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if d.Empty(r) {
+		t.Error("a record with a draft is empty")
+	}
+	if err := d.WriteDraft(r.ID, Draft{}); err != nil {
+		t.Fatal(err)
+	}
+	if !d.Empty(r) {
+		t.Error("a record whose draft was removed is not empty")
 	}
 
 	// A message of the user or of the agent in the log.

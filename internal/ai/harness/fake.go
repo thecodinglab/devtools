@@ -38,9 +38,10 @@ type Fake struct {
 	running  map[string]bool // the turns pushed started and not ended
 	held     []Held
 	advance  bool
-	commands bool // Compact and Command are held as slash commands, as claude's driver holds them
-	noCtx    bool // calls do not look at their context
-	mute     bool // Interrupt is recorded and then waits for its context: the harness does not answer it
+	commands bool   // Compact and Command are held as slash commands, as claude's driver holds them
+	noCtx    bool   // calls do not look at their context
+	mute     bool   // Interrupt is recorded and then waits for its context: the harness does not answer it
+	onTake   func() // OnWithdraw: runs as Withdraw returns
 }
 
 // Call is one recorded call of a Fake's methods. Method is the method's
@@ -49,6 +50,7 @@ type Call struct {
 	Method       string
 	Input        Input        // Send
 	Ref          TurnRef      // Send: the ref it returned
+	Refs         []TurnRef    // Withdraw: the refs it was given, nil for all
 	CancelQueued bool         // Interrupt
 	RequestID    string       // Answer
 	Answer       Answer       // Answer
@@ -119,6 +121,15 @@ func (f *Fake) Push(ev Event) bool {
 		return f.em.Emit(Event{Turn: &Turn{ID: "held-" + string(next.Ref), Ref: next.Ref, Phase: TurnStarted}})
 	}
 	return true
+}
+
+// OnWithdraw makes fn run as each Withdraw returns, after it took the
+// messages back: a test gives up a call there, while the driver held
+// them. fn must not call the Fake.
+func (f *Fake) OnWithdraw(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onTake = fn
 }
 
 // SetAdvance makes the Fake start the first held message when the end of
@@ -257,15 +268,31 @@ func (f *Fake) Interrupt(ctx context.Context, cancelQueued bool) error {
 	return nil
 }
 
-// Withdraw records the call and takes the held messages back.
-func (f *Fake) Withdraw() ([]Held, error) {
+// Withdraw records the call and takes the held messages back, or those of
+// refs alone, the others kept held in order.
+func (f *Fake) Withdraw(refs ...TurnRef) ([]Held, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.record(context.Background(), Call{Method: CallWithdraw}); err != nil {
+	if fn := f.onTake; fn != nil {
+		defer fn()
+	}
+	if err := f.record(context.Background(), Call{Method: CallWithdraw, Refs: slices.Clone(refs)}); err != nil {
 		return nil, err
 	}
-	out := f.held
-	f.held = nil
+	if len(refs) == 0 {
+		out := f.held
+		f.held = nil
+		return out, nil
+	}
+	var out, kept []Held
+	for _, h := range f.held {
+		if slices.Contains(refs, h.Ref) {
+			out = append(out, h)
+		} else {
+			kept = append(kept, h)
+		}
+	}
+	f.held = kept
 	return out, nil
 }
 

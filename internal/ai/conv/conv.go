@@ -26,6 +26,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -106,6 +107,13 @@ type Conversation interface {
 	// conversation is left as it is. A running turn or a queued message
 	// makes it ErrBusy, an item that is no user message ErrNotPrompt.
 	Fork(ctx context.Context, at ForkAt) (string, error)
+	// SetTitle renames the conversation: its record keeps title in place
+	// of the one its first message gave it, and every view gets an event
+	// of KindTitle. The host takes the first line of title that is not
+	// blank, without its control characters, cut to the length of a title
+	// a first message gives; a title left empty by that is ErrNoTitle. The
+	// harness is not told: the title is devtools's.
+	SetTitle(ctx context.Context, title string) error
 	// Item returns the whole item with this id, as the host holds it; the
 	// events and the snapshot of a remote view carry items cut to fit the
 	// wire.
@@ -210,6 +218,13 @@ var (
 	// ErrNotPrompt is what Rewind and Fork return for an item that is no
 	// user message of the conversation.
 	ErrNotPrompt = errors.New("conv: not a message of the user in this conversation")
+	// ErrNoTitle is what SetTitle returns for a title that holds nothing
+	// but blanks and control characters.
+	ErrNoTitle = errors.New("conv: the title is empty")
+	// ErrNotQueued is what Unqueuer.Unqueue returns for a ref that is not
+	// queued: its turn has started, it was steered into the running turn,
+	// or it was never one of the queue.
+	ErrNotQueued = errors.New("conv: the message is not queued: it went to the harness")
 )
 
 // EventKind names the payload of an Event.
@@ -261,11 +276,22 @@ type Event struct {
 // that model whatever the session reports later: a /model in the middle
 // of the segment changes the session's model (State.Session), not the
 // one the divider says took over at the switch.
+//
+// Restarted marks a segment that is no switch: the host started the same
+// harness again after it exited or was ended (store.Segment.Restarted). A
+// view draws no divider for it, and the state keeps the usage and the
+// usage limit across it, which are the same harness's.
+//
+// Carried is what the switch carried to the session (harness.Carried,
+// store.Segment.Carried), which the divider says after the harness and the
+// model; nil for a segment no switch began.
 type Segment struct {
-	Harness  harness.Name `json:"harness"`
-	Model    string       `json:"model,omitempty"`
-	Reported bool         `json:"reported,omitempty"`
-	AtItem   int          `json:"at_item"`
+	Harness   harness.Name     `json:"harness"`
+	Model     string           `json:"model,omitempty"`
+	Reported  bool             `json:"reported,omitempty"`
+	AtItem    int              `json:"at_item"`
+	Restarted bool             `json:"restarted,omitempty"`
+	Carried   *harness.Carried `json:"carried,omitempty"`
 }
 
 // Rewind is where a rewind cut the conversation: before the item Item,
@@ -362,6 +388,32 @@ type State struct {
 	// segment clears it: the devtools tools of the session before are gone
 	// with it.
 	MCPFailed string `json:"mcp_failed,omitempty"`
+	// Limit is the account's usage limit as the harness session the
+	// conversation runs on last reported it (harness.Limit), nil while it
+	// reported none. A turn that fails for the limit (harness.ErrLimit)
+	// marks it reached, with the reset an earlier report told, if any;
+	// a turn that ends ok marks it no longer reached, since a failure
+	// that told no reset would otherwise stay reached for good, and a 429
+	// may pass long before the reset told. The state keeps it, as it keeps the usage, so that a view that
+	// subscribes later tells it too; a view takes one whose reset has
+	// passed as gone (harness.Limit.Expired), since no harness says so by
+	// itself. A new segment clears it: the limit was the outgoing
+	// harness's.
+	Limit *harness.Limit `json:"limit,omitempty"`
+	// Stall is the host's warning that stands about the turn that runs: a
+	// harness that has sent nothing for long (harness.NoticeStalled), or
+	// one that has retried for long (harness.NoticeRetryStalled); nil while
+	// none stands. A harness.NoticeStallCleared and a new segment clear it.
+	// The state keeps it so that a view that subscribes during the stall
+	// tells it too.
+	Stall *harness.Notice `json:"stall,omitempty"`
+	// Cut holds the ids of the items Items holds cut to fit the wire, as
+	// a remote view got them (StateReply.Cut of internal/ai/wire, and the
+	// events marked Truncated: NoteCut); Conversation.Item reads them
+	// whole. It is the view's own and never on the wire: the reply of
+	// ai.state carries it beside the state. nil for a local view, whose
+	// items are whole.
+	Cut map[string]bool `json:"-"`
 
 	index map[string]int // item id -> position in Items; nil until needed
 }
@@ -377,8 +429,46 @@ func (s *State) Clone() State {
 		u := *s.Usage
 		c.Usage = &u
 	}
+	if s.Limit != nil {
+		l := *s.Limit
+		c.Limit = &l
+	}
+	if s.Stall != nil {
+		n := *s.Stall
+		c.Stall = &n
+	}
+	if s.Cut != nil {
+		c.Cut = maps.Clone(s.Cut)
+	}
 	c.index = nil
 	return c
+}
+
+// NoteCut folds into Cut what ev says of the item it carries: an item
+// snapshot marked Truncated is held cut, one that is not is whole again,
+// and a delta marked Truncated leaves its item cut, whatever it was
+// before. Every other event leaves Cut as it is.
+func (s *State) NoteCut(ev Event) {
+	if ev.Kind != KindHarness || ev.Harness == nil {
+		return
+	}
+	id := ""
+	switch {
+	case ev.Harness.Item != nil:
+		id = ev.Harness.Item.ID
+		if !ev.Truncated {
+			delete(s.Cut, id)
+			return
+		}
+	case ev.Harness.Delta != nil && ev.Truncated:
+		id = ev.Harness.Delta.Item
+	default:
+		return
+	}
+	if s.Cut == nil {
+		s.Cut = map[string]bool{}
+	}
+	s.Cut[id] = true
 }
 
 // Find returns the item with this id.
@@ -427,8 +517,10 @@ func (s *State) Put(it harness.Item) {
 // dropping the oldest beyond MaxSegments, and makes seg's harness the
 // conversation's. What belonged to the harness session before goes with
 // it: its running turn, its requests, which nobody can answer any more,
-// its usage, whose context window is not the new one's, and the failure of
-// its devtools tools.
+// its usage, whose context window is not the new one's, its usage limit,
+// the failure of its devtools tools and a stall the host warned of. A
+// restarted segment (Segment.Restarted) runs the same harness again, and
+// keeps the usage and the limit.
 func (s *State) AddSegment(seg Segment) {
 	s.Segments = append(s.Segments, seg)
 	if n := len(s.Segments) - MaxSegments; n > 0 {
@@ -437,8 +529,12 @@ func (s *State) AddSegment(seg Segment) {
 	s.Harness = seg.Harness
 	s.Turn = ""
 	s.Requests = nil
-	s.Usage = nil
+	if !seg.Restarted {
+		s.Usage = nil
+		s.Limit = nil
+	}
 	s.MCPFailed = ""
+	s.Stall = nil
 }
 
 // Apply folds an event of the harness into s. Status, the title and the
@@ -447,7 +543,10 @@ func (s *State) AddSegment(seg Segment) {
 // it is of the same harness: a segment begins with the model asked for,
 // "" or an alias, and the harness reports the model it resolved later,
 // which the divider then names. A later model, set with /model, is the
-// session's alone (Segment.Reported).
+// session's alone (Segment.Reported). A Limit event replaces the limit,
+// a turn that failed for it marks it reached and a turn that ended ok
+// marks it no longer reached (State.Limit). The
+// host's notices of a stall set and clear State.Stall.
 func (s *State) Apply(ev harness.Event) {
 	switch {
 	case ev.Session != nil:
@@ -460,6 +559,26 @@ func (s *State) Apply(ev harness.Event) {
 			s.Turn = ev.Turn.ID
 		} else if s.Turn == ev.Turn.ID || ev.Turn.ID == "" {
 			s.Turn = ""
+		}
+		if ev.Turn.Status == harness.TurnFailed && ev.Turn.Class == harness.ErrLimit {
+			// The reset an earlier report told still holds, unless it
+			// passed before the turn ended: that was the window before.
+			l := harness.Limit{}
+			if s.Limit != nil && !s.Limit.Expired(ev.At) {
+				l = *s.Limit
+			}
+			l.Reached = true
+			s.Limit = &l
+		}
+		if ev.Turn.Status == harness.TurnOK && s.Limit != nil && s.Limit.Reached {
+			// The turn ran, so the limit holds nothing back, whatever
+			// marked it reached. What is left goes when it tells nothing.
+			l := *s.Limit
+			l.Reached = false
+			s.Limit = &l
+			if l == (harness.Limit{}) {
+				s.Limit = nil
+			}
 		}
 	case ev.Item != nil:
 		s.Put(*ev.Item)
@@ -482,8 +601,16 @@ func (s *State) Apply(ev harness.Event) {
 	case ev.Usage != nil:
 		u := *ev.Usage
 		s.Usage = &u
+	case ev.Limit != nil:
+		l := *ev.Limit
+		s.Limit = &l
 	case ev.Notice != nil && ev.Notice.Code == harness.NoticeMCPFailed:
 		s.MCPFailed = CutText(ev.Notice.Text, MCPFailedMax)
+	case ev.Notice != nil && (ev.Notice.Code == harness.NoticeStalled || ev.Notice.Code == harness.NoticeRetryStalled):
+		n := *ev.Notice
+		s.Stall = &n
+	case ev.Notice != nil && ev.Notice.Code == harness.NoticeStallCleared:
+		s.Stall = nil
 	}
 }
 

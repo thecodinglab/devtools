@@ -2,7 +2,7 @@ size 160x48 cursor 0,0 hidden
                                                                                                                         │ Agents|
  › Find who calls lex, update the tokens and draft the notes.                                                           │|
  │                                                                                                                      │  ● release-notes|
- ▸ ● thinking                                                                                                           │    running  3m 10s|
+ ▸ ● thinking · 0s                                                                                                      │    running  3m 10s|
  ● Agent  Explore: find the callers of lex ▸                                                   14 tools  1m 12s  › open │ ▌● Explore: watch the benchmarks|
  │        Grep "lex(" internal/                                                                                         │    running  40s  Bash go test -bench…|
  ✓ Agent  general-purpose: update the token table ▸                                            31 tools  2m 03s  › open │  ● Explore: find the callers of lex|
@@ -58,7 +58,7 @@ styles
 2 122 2 p4
 3 1 1 p8
 3 3 2 p4
-3 5 8 p8
+3 5 13 p8
 3 120 1 p4
 3 125 7 p4
 3 132 8 p8

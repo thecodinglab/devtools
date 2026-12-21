@@ -20,5 +20,6 @@
 {"seq":20,"kind":"delta","delta":{"item":"msg_0010","field":"text","text":"."}}
 {"seq":21,"kind":"item","item":{"id":"msg_0010","turn":"00000000-0000-4000-8000-000000000008","type":"agent","state":"done","text":"BLUEHERON-42\nAs text inside system/developer instructions.","phase":"final"}}
 {"seq":22,"kind":"usage","usage":{"in":26001,"cached_in":6912,"out":18,"context_used":26019,"context_max":258400}}
-{"seq":23,"kind":"status","status":{"state":"idle","text":"idle"}}
-{"seq":24,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000008","ref":"00000000-0000-4000-8000-000000000008","phase":"ended","status":"ok","duration":2196000000}}
+{"seq":23,"kind":"limit","limit":{"used_percent":8,"window":604800000000000,"resets_at":"2026-01-01T00:00:00Z","name":"codex"}}
+{"seq":24,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":25,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000008","ref":"00000000-0000-4000-8000-000000000008","phase":"ended","status":"ok","duration":2196000000}}

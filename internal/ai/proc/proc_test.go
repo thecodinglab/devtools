@@ -159,8 +159,10 @@ func TestTheProgramIsFoundOnThePathOfTheHarnessEnvironment(t *testing.T) {
 	if got, err := lookPath("fake-harness", []string{"PATH=/nowhere", "PATH=rel:" + dir}); err != nil || got != filepath.Join(dir, "fake-harness") {
 		t.Fatalf("lookPath: %q, %v", got, err)
 	}
-	if _, err := lookPath("fake-harness", []string{"PATH=/usr/bin"}); !errors.Is(err, exec.ErrNotFound) {
+	if _, err := lookPath("fake-harness", []string{"PATH=/usr/bin"}); !errors.Is(err, exec.ErrNotFound) || !errors.Is(err, harness.ErrNotInstalled) {
 		t.Fatalf("a PATH without the program: %v", err)
+	} else if err.Error() != "proc: fake-harness: "+exec.ErrNotFound.Error() {
+		t.Fatalf("a program not found says %q", err)
 	}
 	// A relative entry is never searched, even when it holds the program.
 	t.Chdir(dir)

@@ -104,6 +104,7 @@ var wireTypes = []wireType{
 	{tokenUsageNote{}, "v2/ThreadTokenUsageUpdatedNotification.json"},
 	{resolvedNote{}, "v2/ServerRequestResolvedNotification.json"},
 	{errorNote{}, "v2/ErrorNotification.json"},
+	{rateLimitsNote{}, "v2/AccountRateLimitsUpdatedNotification.json"},
 	{statusNote{}, "v2/ThreadStatusChangedNotification.json"},
 	{mcpStatusNote{}, "v2/McpServerStatusUpdatedNotification.json"},
 	{userInputParams{}, "ToolRequestUserInputParams.json"},
@@ -154,7 +155,7 @@ var (
 			noteFileChangeDelta: "FileChangeOutputDeltaNotification", noteReasoningDelta: "ReasoningTextDeltaNotification",
 			noteSummaryDelta: "ReasoningSummaryTextDeltaNotification", noteTokenUsage: "ThreadTokenUsageUpdatedNotification",
 			noteRequestResolved: "ServerRequestResolvedNotification", noteError: "ErrorNotification",
-			noteMCPStatus: "McpServerStatusUpdatedNotification",
+			noteMCPStatus: "McpServerStatusUpdatedNotification", noteRateLimits: "AccountRateLimitsUpdatedNotification",
 		}
 		for _, n := range ignoredNotes {
 			m[n] = ""

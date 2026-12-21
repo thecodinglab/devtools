@@ -52,6 +52,7 @@ const (
 	noteRequestResolved    = "serverRequest/resolved"
 	noteError              = "error"
 	noteMCPStatus          = "mcpServer/startupStatus/updated"
+	noteRateLimits         = "account/rateLimits/updated"
 	requestUserInput       = "item/tool/requestUserInput"
 	requestCommandApproval = "item/commandExecution/requestApproval"
 	requestFileApproval    = "item/fileChange/requestApproval"
@@ -66,7 +67,6 @@ const (
 // like unknown frames and never fatal.
 var ignoredNotes = []string{
 	"turn/moderationMetadata",
-	"account/rateLimits/updated",
 	"account/updated",
 	"thread/readState/changed",
 	"thread/settings/updated",
@@ -743,10 +743,52 @@ type fuzzyMatch struct {
 // errorNote is the error notification: a failure of the turn TurnID, after
 // which the turn fails unless WillRetry says Codex retries by itself.
 type errorNote struct {
-	ThreadID  string    `json:"threadId"`
-	TurnID    string    `json:"turnId"`
-	Error     turnError `json:"error"`
-	WillRetry bool      `json:"willRetry"`
+	ThreadID  string     `json:"threadId"`
+	TurnID    string     `json:"turnId"`
+	Error     notedError `json:"error"`
+	WillRetry bool       `json:"willRetry"`
+}
+
+// notedError is the error of an error notification: a turnError with
+// CodexErrorInfo, Codex's own code of the failure, which the driver places
+// the failure by (errorInfoClass). The code is a string ("usageLimitExceeded",
+// "unauthorized") or an object of one member that names it and holds the
+// HTTP status ({"responseStreamDisconnected": {"httpStatusCode": null}});
+// it is taken as any JSON, so that a code of a later version tells
+// nothing rather than make the notification unreadable.
+type notedError struct {
+	Message           string          `json:"message"`
+	AdditionalDetails *string         `json:"additionalDetails"`
+	CodexErrorInfo    json.RawMessage `json:"codexErrorInfo"`
+}
+
+// rateLimitsNote is account/rateLimits/updated: how much of the account's
+// usage limits is used, which Codex sends after the token usage of every
+// model request (recorded with 0.174.0: every scenario has some, with
+// usedPercent alone moving). Primary and Secondary are the limit's two
+// windows (a short and a long one), either null when the update does not
+// carry it: the update is sparse, and a null keeps what an earlier one
+// said (the schema's own words). RateLimitReachedType names the limit
+// that is reached ("rate_limit_reached",
+// "workspace_member_usage_limit_reached" and others), null while none is.
+type rateLimitsNote struct {
+	RateLimits rateLimitSnapshot `json:"rateLimits"`
+}
+
+type rateLimitSnapshot struct {
+	LimitID              *string          `json:"limitId"`
+	Primary              *rateLimitWindow `json:"primary"`
+	Secondary            *rateLimitWindow `json:"secondary"`
+	RateLimitReachedType *string          `json:"rateLimitReachedType"`
+}
+
+// rateLimitWindow is one window of a limit: the share of it used, in
+// percent, its length in minutes and when it resets, in unix seconds;
+// either of the last two null when not known.
+type rateLimitWindow struct {
+	UsedPercent        int    `json:"usedPercent"`
+	WindowDurationMins *int64 `json:"windowDurationMins"`
+	ResetsAt           *int64 `json:"resetsAt"`
 }
 
 // mcpStatusNote is mcpServer/startupStatus/updated, the state of one MCP

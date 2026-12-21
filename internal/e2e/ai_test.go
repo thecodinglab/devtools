@@ -846,8 +846,9 @@ func cardHeader(rows []string, cmd string) (y, x int, open, ok bool) {
 }
 
 // foldLine returns the row and the column of the closed fold line of a
-// turn on screen, its mark and the steps it counts; ok is false when none
-// is on screen.
+// turn on screen, its mark and what it counts first (the steps, or the
+// reads, commands, tools, web searches, agents or failures of the turn);
+// ok is false when none is on screen.
 func foldLine(rows []string) (y, x int, ok bool) {
 	mark := glyph(ui.GlyphRight) + " "
 	for i, r := range rows {
@@ -857,8 +858,10 @@ func foldLine(rows []string) (y, x int, ok bool) {
 		}
 		rest := r[j+len(mark):]
 		for n := 1; n <= 100; n++ {
-			if strings.HasPrefix(rest, ui.AI("fold-steps", strconv.Itoa(n))) {
-				return i, len([]rune(r[:j])), true
+			for _, w := range []string{"fold-steps", "fold-read", "fold-commands", "fold-tools", "fold-web", "fold-agents", "fold-failed"} {
+				if strings.HasPrefix(rest, ui.AI(w, strconv.Itoa(n))) {
+					return i, len([]rune(r[:j])), true
+				}
 			}
 		}
 	}

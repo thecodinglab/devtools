@@ -4,8 +4,9 @@
 {"seq":4,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000003","turn":"00000000-0000-4000-8000-000000000002","type":"user","state":"running","text":"Call the sleep tool of the devtools MCP server with seconds=30, then also run the shell command `sleep 40; echo late > late.txt`, then say done."}}
 {"seq":5,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000003","turn":"00000000-0000-4000-8000-000000000002","type":"user","state":"done","text":"Call the sleep tool of the devtools MCP server with seconds=30, then also run the shell command `sleep 40; echo late > late.txt`, then say done."}}
 {"seq":6,"kind":"usage","usage":{"in":13754,"out":41,"context_used":13795,"context_max":258400}}
-{"seq":7,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000002","type":"mcp","state":"running","server":"devtools","tool":"sleep","input":"{\"seconds\":30}"}}
-{"seq":8,"kind":"usage","usage":{"in":27644,"cached_in":13568,"out":84,"context_used":13933,"context_max":258400}}
-{"seq":9,"kind":"status","status":{"state":"idle","text":"idle"}}
-{"seq":10,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000002","type":"mcp","state":"interrupted","server":"devtools","tool":"sleep","input":"{\"seconds\":30}"}}
-{"seq":11,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000002","ref":"00000000-0000-4000-8000-000000000002","phase":"ended","status":"interrupted","duration":31042000000}}
+{"seq":7,"kind":"limit","limit":{"used_percent":8,"window":604800000000000,"resets_at":"2026-01-01T00:00:00Z","name":"codex"}}
+{"seq":8,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000002","type":"mcp","state":"running","server":"devtools","tool":"sleep","input":"{\"seconds\":30}"}}
+{"seq":9,"kind":"usage","usage":{"in":27644,"cached_in":13568,"out":84,"context_used":13933,"context_max":258400}}
+{"seq":10,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":11,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000002","type":"mcp","state":"interrupted","server":"devtools","tool":"sleep","input":"{\"seconds\":30}"}}
+{"seq":12,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000002","ref":"00000000-0000-4000-8000-000000000002","phase":"ended","status":"interrupted","duration":31042000000}}

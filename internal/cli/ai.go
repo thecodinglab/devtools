@@ -190,6 +190,8 @@ func (a *app) aiResumePicked() error {
 	res, err := aiPick(context.Background(), tui.PickOptions{
 		Search:  aiSearch(ix, cwd),
 		Archive: aiArchiver(ix.Dir),
+		Preview: aiPreview(ix.Dir),
+		Remove:  aiRemover(ix.Dir),
 		Scopes:  scopes,
 		Default: def,
 		Home:    home,
@@ -466,11 +468,13 @@ func (a *app) runAIRemote(id, socket, draft string) (next *aiNext, attached bool
 	if ix, err := a.aiIndex(); err == nil && cwd != "" {
 		view.Search = aiSearch(ix, cwd)
 		view.Archive = aiArchiver(ix.Dir)
+		view.Preview, view.Remove = aiPreview(ix.Dir), aiRemover(ix.Dir)
 		view.Scopes, view.DefaultScope = aiPickScopes(ix.Roots, cwd)
 		view.Home, _ = os.UserHomeDir()
 	}
 	aiSidebar(&view, store.Dir{})
 	aiImages(&view, os.Environ(), store.Dir{})
+	aiDrafts(&view, store.Dir{})
 	res, runErr := aiView(viewCtx, view)
 	r.Close()
 	if res.Gone || hungUp.Load() {
@@ -567,11 +571,13 @@ func (a *app) runAIOnce(o host.Options, prompt, draft string) (*aiNext, error) {
 	if ix, err := a.aiIndex(); err == nil && cwd != "" {
 		view.Search = aiSearch(ix, cwd)
 		view.Archive = aiArchiver(ix.Dir)
+		view.Preview, view.Remove = aiPreview(ix.Dir), aiRemover(ix.Dir)
 		view.Scopes, view.DefaultScope = aiPickScopes(ix.Roots, cwd)
 		view.Home, _ = os.UserHomeDir()
 	}
 	aiSidebar(&view, o.Dir)
 	aiImages(&view, os.Environ(), o.Dir)
+	aiDrafts(&view, o.Dir)
 	res, runErr := aiView(viewCtx, view)
 	close(viewDone)
 	// The terminal is gone outside a pane: the view may have seen its EIO
@@ -647,6 +653,19 @@ func aiSidebar(view *tui.Options, d store.Dir) {
 	}
 	view.Children = aiChildren(d)
 	view.Attach = aiAttach(d)
+}
+
+// aiDrafts keeps the drafts of a view's composer in the state directory
+// d, the resolved one when d is zero (store.Dir.WriteDraft); a state
+// directory that cannot be resolved keeps none past the view.
+func aiDrafts(view *tui.Options, d store.Dir) {
+	if d.Root() == "" {
+		var err error
+		if d, err = store.Resolve(); err != nil {
+			return
+		}
+	}
+	view.Drafts = d
 }
 
 // aiImages lets a view attach images from the clipboard (ctrl+v): the
@@ -815,7 +834,9 @@ func aiLimits() spawn.Limits {
 }
 
 // aiStart starts a host as o says, within aiStartTimeout, and words the
-// errors of its start for the person.
+// errors of its start for the person: a harness that is not installed or
+// is too old with what to do about it (tui.HarnessProblem), naming the
+// harness that did not start (host.StartError).
 func aiStart(o host.Options) (*host.Host, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), aiStartTimeout)
 	h, err := host.Start(ctx, o)
@@ -824,11 +845,20 @@ func aiStart(o host.Options) (*host.Host, error) {
 	if name == "" {
 		name = string(harness.Claude)
 	}
-	switch {
+	// The harness that did not start: a resume names none in o, its
+	// record does.
+	var se *host.StartError
+	if errors.As(err, &se) {
+		name = string(se.Harness)
+	}
+	switch problem := tui.HarnessProblem(err, harness.Name(name)); {
 	case errors.Is(err, host.ErrBusy):
 		return nil, aiBusy(o)
 	case errors.Is(err, host.ErrNoRecord):
 		return nil, words(ui.AI("no-record", o.ID))
+	case problem != "":
+		// Not installed, or too old: what to do, not the error.
+		return nil, words(problem)
 	case err != nil:
 		return nil, words(ui.AI("not-started", name, err.Error()))
 	}

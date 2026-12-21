@@ -332,10 +332,10 @@ func hunkHeader(l string) (old, oldN, nw, newN int, ok bool) {
 }
 
 // codeLines is code cut to at most n lines, with the number of lines left
-// out.
+// out; all of it, and none left out, when n is negative.
 func codeLines(code string, n int) (string, int) {
 	lines := strings.Split(strings.TrimSuffix(code, "\n"), "\n")
-	if len(lines) <= n {
+	if n < 0 || len(lines) <= n {
 		return strings.Join(lines, "\n"), 0
 	}
 	return strings.Join(lines[:n], "\n"), len(lines) - n
@@ -344,4 +344,13 @@ func codeLines(code string, n int) (string, int) {
 // moreLines is the muted line that says how many lines a card leaves out.
 func moreLines(n int, st *styles) *widget.Element {
 	return widget.Label(st.theme.Glyph(ui.GlyphEllipsis)+" "+ui.AI("more-lines", itoa(n)), st.muted)
+}
+
+// cardMore is moreLines in the card of the item id, keyed by the id,
+// keyMore and part, which tells it from the card's other such lines: a
+// click on it shows the card whole (transcript.showWhole).
+func cardMore(id, part string, n int, st *styles) *widget.Element {
+	el := moreLines(n, st)
+	el.Key = id + keyMore + part
+	return el
 }

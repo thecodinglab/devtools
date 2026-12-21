@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"path/filepath"
 	"strings"
 
@@ -282,6 +283,24 @@ func (b *turnsBuilder) add(id, turn string, p rawPart) {
 		b.full = true
 	}
 }
+
+// TurnCounter counts the turns of a devtools item log as Read numbers
+// them, an item at a time, keeping none of their text: a switch of harness
+// numbers by it the turns it leaves out, for the line that tells the new
+// harness to read them with conversation_read (harness.ReadBack). It
+// holds the ids of the turns and of the user messages seen.
+type TurnCounter struct{ b *turnsBuilder }
+
+// NewTurnCounter returns a counter of no turns.
+func NewTurnCounter() *TurnCounter {
+	return &TurnCounter{b: newTurnsBuilder(math.MaxInt, 0)}
+}
+
+// Add counts the item it, in the order of the log.
+func (c *TurnCounter) Add(it harness.Item) { addItem(c.b, it, "") }
+
+// Turns is the number of turns counted.
+func (c *TurnCounter) Turns() int { return c.b.n }
 
 // keep is what a Read keeps of a source: readKeep, or the tests' own.
 func (ix *Index) keep() int64 {

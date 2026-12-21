@@ -301,8 +301,17 @@ func (m *Model) paletteChoose(i int) tea.Cmd {
 			return m.composerChanged()
 		}
 	}
+	// What is sent comes back should its send fail (putBack): the text as
+	// typed, or the command of the row chosen in its place, not the filter
+	// typed to find it.
+	sent := m.comp.snap()
+	if i >= 0 && i < len(rows) {
+		sent = draftSnap{s: text, cur: len(text)}
+	}
+	m.outgoing = &sent
 	m.comp.Reset()
 	cmd := m.runText(text, harness.Queue)
+	m.outgoing = nil
 	if m.comp.Empty() {
 		m.restoreDraft()
 	}

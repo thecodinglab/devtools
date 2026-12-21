@@ -2,11 +2,11 @@ size 160x48 cursor 0,0 hidden
 |
  › Fix the failing test.|
  │|
- ▾ ● Run go test ./...|
+ ▾ ● Run go test ./... · 4s|
  ✓ Run    go test ./internal/config ▸                                                                                                                      1.4s|
  ✗ Run    go vet ./... ▸                                                                                                                            exit 1 3.2s|
  ○ WebFetch https://example.com/spec ▸                                                                                                          interrupted 12s|
- ✓ Edit   internal/config/parse.go ▾|
+ ✓ Edit   internal/config/parse.go ▾                                                                                                                      +1 −2|
  │   ── @@ -10,4 +10,3 @@ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
  │   10   func parse(src string) error {                                         │10   func parse(src string) error {|
  │   11 -     return nil                                                         │11 +     return nil|
@@ -53,7 +53,7 @@ styles
 2 1 1 p8
 3 1 1 p8
 3 3 2 p4
-3 5 17 p8
+3 5 22 p8
 4 1 1 p4
 4 3 3 bold
 4 36 1 p8
@@ -69,6 +69,7 @@ styles
 7 1 1 p4
 7 3 4 bold
 7 35 1 p8
+7 154 5 p8
 8 1 1 p8
 8 5 153 p8
 9 1 1 p8

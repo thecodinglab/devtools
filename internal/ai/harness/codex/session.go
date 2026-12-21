@@ -100,6 +100,10 @@ type Session struct {
 	// carries it. The turn that message starts holds the block (carried)
 	// for the user item Codex echoes it in.
 	catchUp string
+	// limits is the account's usage limit as account/rateLimits/updated
+	// last told it, each sparse update merged in (onRateLimits).
+	limits rateLimitSnapshot
+	limit  *harness.Limit // the limit emitted last, nil before any
 	// children holds what the driver knows of the child threads of the
 	// session's agents, by thread id (agents.go).
 	children map[string]*child
@@ -121,6 +125,7 @@ type Session struct {
 var (
 	_ harness.Session  = (*Session)(nil)
 	_ harness.Reviewer = (*Session)(nil)
+	_ harness.Killer   = (*Session)(nil)
 )
 
 // eventQueue bounds the events the reader queues before it waits for the
@@ -182,6 +187,13 @@ type turn struct {
 	noBase       bool
 	interrupting bool
 	diff         string // the last turn/diff/updated
+	// class is the class of the last error notification of the turn that
+	// Codex placed (errorInfoClass) and that ended its request, and
+	// retryClass that of the last one Codex retried after (willRetry). A
+	// turn that fails takes the first as its Class, and the second only
+	// when neither the first nor the words of its error place it: a retry
+	// that went well tells nothing of a later failure (endTurn).
+	class, retryClass harness.ErrClass
 	// carried is the catch-up block the turn/start of this turn put
 	// before the user's text, "" when it put none. The first userMessage
 	// item that starts with it is the one that carried it: carriedItem
@@ -264,7 +276,7 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options) *Session {
 		stderrDone: make(chan struct{}),
 		model:      o.Model,
 		effort:     o.Effort,
-		catchUp:    strings.TrimRight(harness.RenderCatchUp(o.CatchUp, o.From, o.CarryMax), "\n"),
+		catchUp:    strings.TrimRight(o.CatchUpText(), "\n"),
 		info: harness.SessionInfo{
 			Harness: harness.Codex, ID: resumedID(o), Cwd: o.Cwd, Model: o.Model, Effort: o.Effort, Pid: p.Pid(),
 		},
@@ -581,6 +593,13 @@ func (s *Session) kill() {
 	s.pipe.Kill()
 }
 
+// Kill ends the app-server at once on purpose (harness.Killer): its exit
+// is no crash, and the turn that ran ends as one the exit cut short.
+func (s *Session) Kill() error {
+	s.kill()
+	return nil
+}
+
 // handle handles one line of stdout. A message the driver does not know,
 // or knows and leaves alone, is counted and, under DEVTOOLS_AI_DEBUG,
 // kept; a line that is not the JSON it should be is shown as a notice.
@@ -760,6 +779,13 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 		if d := n.Error.AdditionalDetails; d != nil && *d != "" {
 			text += ": " + *d
 		}
+		if t, c := s.cur, errorInfoClass(n.Error.CodexErrorInfo); c != harness.ErrOther && t != nil && t.is(n.TurnID) {
+			if n.WillRetry {
+				t.retryClass = c
+			} else {
+				t.class = c
+			}
+		}
 		if n.WillRetry {
 			s.setStatus(harness.StatusRetrying, noteError)
 			attempt, of := retryNumbers(n.Error.Message)
@@ -779,10 +805,106 @@ func (s *Session) onNotification(m rpcMessage) (bool, error) {
 			break // a child thread starts servers of its own; their failures are not the conversation's
 		}
 		s.onMCPStatus(n)
+	case noteRateLimits:
+		var n rateLimitsNote
+		if err := decode(&n); err != nil {
+			return true, err
+		}
+		s.onRateLimits(n.RateLimits)
 	default:
 		return false, nil
 	}
 	return true, nil
+}
+
+// errorInfoClass places a failure by the codexErrorInfo of Codex's error
+// (notedError): its code, and the HTTP status a connection failure
+// carries, which tells a refused request (429, 401) from a network that
+// failed. The codes are those of the 0.174.0 schema; a code it does not
+// know, or none, is ErrOther, and the caller falls back to the words of
+// the error.
+func errorInfoClass(raw json.RawMessage) harness.ErrClass {
+	var code string
+	status := 0
+	if json.Unmarshal(raw, &code) != nil {
+		var obj map[string]struct {
+			HTTPStatusCode *int `json:"httpStatusCode"`
+		}
+		if json.Unmarshal(raw, &obj) != nil || len(obj) != 1 {
+			return harness.ErrOther
+		}
+		for k, v := range obj {
+			code = k
+			if v.HTTPStatusCode != nil {
+				status = *v.HTTPStatusCode
+			}
+		}
+	}
+	switch code {
+	case "unauthorized":
+		return harness.ErrAuth
+	case "usageLimitExceeded", "rateLimitExceeded", "sessionBudgetExceeded", "apiKeySpendLimitExceeded",
+		"projectSpendLimitExceeded", "organizationSpendLimitExceeded", "gatewaySpendLimitExceeded":
+		return harness.ErrLimit
+	case "serverOverloaded":
+		return harness.ErrOverloaded
+	case "contextWindowExceeded":
+		return harness.ErrContext
+	case "httpConnectionFailed", "responseStreamConnectionFailed", "responseStreamDisconnected", "responseTooManyFailedAttempts":
+		if c := harness.ClassifyStatus(status); c != harness.ErrOther {
+			return c
+		}
+		return harness.ErrNetwork
+	}
+	return harness.ErrOther
+}
+
+// onRateLimits merges a sparse account/rateLimits/updated into the limit
+// the session knows (a window left null keeps the one before) and emits
+// the normalized limit: the window of the two that is used most, reached
+// when Codex names a limit reached or the window is used whole. An update
+// that leaves the session knowing no window, or one that changes nothing
+// of the limit emitted last (Codex repeats it after every request),
+// emits nothing. mu is held.
+func (s *Session) onRateLimits(r rateLimitSnapshot) {
+	if r.LimitID != nil {
+		s.limits.LimitID = r.LimitID
+	}
+	if r.Primary != nil {
+		s.limits.Primary = r.Primary
+	}
+	if r.Secondary != nil {
+		s.limits.Secondary = r.Secondary
+	}
+	// rateLimitReachedType null is taken as no limit reached, though the
+	// schema lets a sparse update leave it out: kept, a limit that passed
+	// would stay reached on every later update, with the next window's
+	// reset, while an update that leaves out a limit still reached is
+	// unlikely, since nothing runs that would make one.
+	s.limits.RateLimitReachedType = r.RateLimitReachedType
+	w := s.limits.Primary
+	if sec := s.limits.Secondary; w == nil || sec != nil && sec.UsedPercent > w.UsedPercent {
+		w = sec
+	}
+	if w == nil {
+		return
+	}
+	l := harness.Limit{UsedPercent: max(w.UsedPercent, 0), Reached: s.limits.RateLimitReachedType != nil || w.UsedPercent >= 100}
+	if m := w.WindowDurationMins; m != nil && *m > 0 && *m < 1<<30 {
+		l.Window = time.Duration(*m) * time.Minute
+	}
+	if at := w.ResetsAt; at != nil && *at > 0 && *at < 1<<40 {
+		l.ResetsAt = time.Unix(*at, 0).UTC()
+	}
+	if id := s.limits.LimitID; id != nil {
+		l.Name = *id
+	}
+	if s.limit != nil && *s.limit == l {
+		return
+	}
+	last := l
+	s.limit = &last
+	s.emit(harness.Event{Limit: &l})
 }
 
 // retryNumbers reads the numbers of a retry from the message of an error
@@ -1068,8 +1190,21 @@ func (s *Session) onTurnCompleted(e turnEntry) {
 
 // endTurn closes the items the turn left running, which an interrupt
 // leaves without item/completed (P0), and the requests of the turn, and
-// emits its end. mu is held.
+// emits its end. A turn that failed takes the class of its error
+// notification (turn.class), else the class the words of its error give
+// (harness.ClassifyText), else that of the error Codex last retried after
+// (turn.retryClass): the final error tells the failure better than a
+// retry before it, which may have had another cause. mu is held.
 func (s *Session) endTurn(t *turn, status harness.TurnStatus, errText string, d time.Duration) {
+	class := harness.ErrOther
+	if status == harness.TurnFailed {
+		if class = t.class; class == harness.ErrOther {
+			class = harness.ClassifyText(errText)
+		}
+		if class == harness.ErrOther {
+			class = t.retryClass
+		}
+	}
 	// The plan of turn/plan/updated has no end of its own: it is done
 	// with a turn that ended well, and interrupted with any other.
 	if it, ok := t.items.Get(planID(t.id)); ok && status == harness.TurnOK && it.State == harness.ItemRunning {
@@ -1083,7 +1218,7 @@ func (s *Session) endTurn(t *turn, status harness.TurnStatus, errText string, d 
 	s.closeRequests(t)
 	s.emit(harness.Event{Turn: &harness.Turn{
 		ID: t.id, Ref: harness.TurnRef(t.ref), Phase: harness.TurnEnded, Covers: t.covers,
-		Status: status, Err: errText, Duration: d,
+		Status: status, Err: errText, Class: class, Duration: d,
 	}})
 	s.lastDiff = TurnDiff{Turn: t.id, Diff: t.diff}
 	if s.cur == t {
@@ -1394,22 +1529,31 @@ func (s *Session) Interrupt(ctx context.Context, cancelQueued bool) error {
 	return err
 }
 
-// Withdraw takes back the held messages, which Codex has not seen: the
-// turn/completed that ends the running turn finds none to start
-// (advance), since both take mu. A message of a Send with Now whose
-// interrupt is still in flight is among them; the caller withdraws with
-// no Send in progress.
-func (s *Session) Withdraw() ([]harness.Held, error) {
+// Withdraw takes back the held messages, which Codex has not seen, or
+// those of refs alone: the turn/completed that ends the running turn
+// finds none of them to start (advance), since both take mu. A message of
+// a Send with Now whose interrupt is still in flight is among them; the
+// caller withdraws with no Send in progress.
+func (s *Session) Withdraw(refs ...harness.TurnRef) ([]harness.Held, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ended {
 		return nil, harness.ErrClosed
 	}
-	out := make([]harness.Held, 0, len(s.held))
+	var out []harness.Held
+	kept := s.held[:0]
 	for _, h := range s.held {
+		if len(refs) > 0 && !slices.Contains(refs, harness.TurnRef(h.ref)) {
+			kept = append(kept, h)
+			continue
+		}
 		out = append(out, harness.Held{Ref: harness.TurnRef(h.ref), Input: h.in})
 	}
-	s.held = nil
+	clear(s.held[len(kept):])
+	s.held = kept
+	if len(s.held) == 0 {
+		s.held = nil
+	}
 	return out, nil
 }
 

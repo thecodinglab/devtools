@@ -113,6 +113,11 @@ type entry struct {
 	since    time.Time // when the item was first seen running; Item.Started comes first
 	el       *widget.Element
 	elVer    uint64 // the version el was built at
+	// whole says that an open card shows its body whole, past the caps of
+	// its parts (showWhole); cut that the item is held cut to fit the
+	// wire (transcript.cut), and loading that its whole item is being
+	// read.
+	whole, cut, loading bool
 	// out is the converted output of a command or a tool, and outPanel
 	// the panel it is shown in; diff is the diff view of a file_change.
 	// Each keeps what the reader scrolled across every build of el.
@@ -187,13 +192,22 @@ type transcript struct {
 	// groupIdx the turn of each key, and step says which items a closed
 	// fold hides. opened holds the keys of the turns whose fold is open;
 	// working says that the conversation works, which runs the newest turn
-	// of a view that names none (an agent's).
-	groups   []turnGroup
-	groupOf  map[string]int
-	groupIdx map[string]int
-	step     map[string]bool
-	opened   map[string]bool
-	working  bool
+	// of a view that names none (an agent's). turnTimes are the times of
+	// the turns by their keys, as far as the view knows them (turnTime),
+	// and diffStats the lines the diffs of each file_change item add and
+	// remove, counted once per change of its files.
+	groups    []turnGroup
+	groupOf   map[string]int
+	groupIdx  map[string]int
+	step      map[string]bool
+	opened    map[string]bool
+	working   bool
+	turnTimes map[string]turnTime
+	diffStats map[string]diffStat
+
+	// cut holds the ids of the items the state holds cut to fit the wire
+	// (conv.State.Cut), the state's own map.
+	cut map[string]bool
 
 	// mq is what the search marks, nil while none is open.
 	mq *markQuery
@@ -205,7 +219,8 @@ type transcript struct {
 	imageRows int
 
 	// fails are the rows of the turns that failed, oldest first, at most
-	// maxFails, each after the item it follows (progress.go), and failSeq
+	// maxFails, each after the item it follows (progress.go), the notes of
+	// a harness started again among them (recover.go), and failSeq
 	// numbers them for their keys; end is the last row of a conversation
 	// that has ended, nil before.
 	fails   []turnFail
@@ -215,11 +230,16 @@ type transcript struct {
 
 // turnFail is the row of a turn that failed: the item it goes after ("" for
 // the top), its words, the number in its key, and whether it hangs on the
-// rail of the item above it (linkRail).
+// rail of the item above it (linkRail). A note is the row of the host
+// starting the harness again (recover.go), of no turn, drawn as a line
+// across the transcript in the warning colour; a quiet note, the model or
+// the effort set in the middle of a segment (modelNote), is drawn muted as
+// a divider is.
 type turnFail struct {
 	after, text, turn string
 	seq               uint64
 	up                bool
+	note, quiet       bool
 }
 
 // endRow is the last row of a conversation that has ended: its words, and
@@ -301,7 +321,7 @@ func (t *transcript) bump(e *entry) {
 // sync takes the items of s: an entry is made for a new item and bumped
 // for a changed one; the entries of items that are gone are dropped.
 func (t *transcript) sync(s *conv.State) {
-	t.items, t.omitted = s.Items, s.Omitted
+	t.items, t.omitted, t.cut = s.Items, s.Omitted, s.Cut
 	t.working = s.Status == conv.Working
 	t.segs = slices.Clone(s.Segments)
 	if s.Turn != t.turn {
@@ -340,15 +360,18 @@ func (t *transcript) sync(s *conv.State) {
 	t.linkRail()
 }
 
-// put records the latest snapshot of one item.
+// put records the latest snapshot of one item, and whether it is held cut
+// (cut).
 func (t *transcript) put(it harness.Item) *entry {
 	e := t.entries[it.ID]
+	cut := t.cut[it.ID]
 	if e == nil {
 		e = &entry{}
 		t.entries[it.ID] = e
-	} else if sameItem(e.item, it) {
+	} else if sameItem(e.item, it) && e.cut == cut {
 		return e
 	}
+	e.cut = cut
 	if it.State == harness.ItemRunning && e.since.IsZero() {
 		e.since = t.now()
 	}
@@ -439,10 +462,9 @@ func (t *transcript) planSpins(it harness.Item) bool {
 }
 
 // running reports whether an item is running, a child it spawned works or
-// waits on a question (spawnActive), or a plan spins (planSpins) after its
-// item has ended while its turn goes on. The fold
-// line of a turn that runs asks for no ticks of its own: it spins with
-// those of the turn's time in the status bar, or of its running items.
+// waits on a question (spawnActive), a plan spins (planSpins) after its
+// item has ended while its turn goes on, or the fold line of a turn that
+// runs shows its spinner and its elapsed time.
 func (t *transcript) running() bool {
 	for _, it := range t.items {
 		if it.State == harness.ItemRunning || it.Type == harness.ItemPlan && t.planSpins(it) {
@@ -452,7 +474,7 @@ func (t *transcript) running() bool {
 			return true
 		}
 	}
-	return false
+	return t.foldRunning()
 }
 
 // close frees what the entries hold outside Go memory: the Docs of
@@ -510,7 +532,9 @@ func (t *transcript) layoutRows() {
 	s := 1
 	for i := range t.items {
 		for ; s < len(t.segs) && t.segs[s].AtItem-t.omitted <= i; s++ {
-			t.rows = append(t.rows, row{kind: rowDivider, i: s})
+			if !t.segs[s].Restarted {
+				t.rows = append(t.rows, row{kind: rowDivider, i: s})
+			}
 		}
 		if gi, ok := before[i]; ok {
 			t.rows = append(t.rows, row{kind: rowFold, i: gi})
@@ -526,7 +550,9 @@ func (t *transcript) layoutRows() {
 		}
 	}
 	for ; s < len(t.segs); s++ {
-		t.rows = append(t.rows, row{kind: rowDivider, i: s})
+		if !t.segs[s].Restarted {
+			t.rows = append(t.rows, row{kind: rowDivider, i: s})
+		}
 	}
 	if t.end != nil {
 		t.rows = append(t.rows, row{kind: rowEnd})
@@ -536,8 +562,37 @@ func (t *transcript) layoutRows() {
 // addFail adds the row of failed turn turn, with text, after the item
 // after; the oldest goes once there are maxFails.
 func (t *transcript) addFail(after, text, turn string) {
+	t.addRow(turnFail{after: after, text: text, turn: turn})
+}
+
+// addNote adds the note text after the item after: the row of the host
+// starting the harness again. It counts against maxFails with the rows of
+// failed turns.
+func (t *transcript) addNote(after, text string) {
+	t.addRow(turnFail{after: after, text: text, note: true})
+}
+
+// addQuiet adds the quiet note text after the item after: the model or
+// the effort set in the middle of a segment. It counts against maxFails
+// as a note does. A quiet note that is the last row added, after the same
+// item, takes text in place of a second row: one /model with an effort
+// is reported as two changes, the model's and then the effort's, and the
+// first would name the old effort.
+func (t *transcript) addQuiet(after, text string) {
+	if n := len(t.fails); n > 0 && t.fails[n-1].quiet && t.fails[n-1].after == after {
+		t.fails[n-1].text = text
+		t.layoutRows()
+		return
+	}
+	t.addRow(turnFail{after: after, text: text, note: true, quiet: true})
+}
+
+// addRow adds the row f, numbered; the oldest goes once there are
+// maxFails.
+func (t *transcript) addRow(f turnFail) {
 	t.failSeq++
-	t.fails = append(t.fails, turnFail{after: after, text: text, turn: turn, seq: t.failSeq})
+	f.seq = t.failSeq
+	t.fails = append(t.fails, f)
 	if len(t.fails) > maxFails {
 		t.fails = slices.Delete(t.fails, 0, len(t.fails)-maxFails)
 	}
@@ -598,9 +653,30 @@ func (t *transcript) dividerKey(s int) string {
 	return keyDivider + strconv.Itoa(t.segs[s].AtItem) + "/" + strconv.Itoa(n)
 }
 
-// dividerLabel is the label of the divider of segment s.
+// dividerLabel is the label of the divider of segment s: the harness and
+// the model that took over, and what the switch carried to it when the
+// segment says (conv.Segment.Carried). A switch back that carried no turn
+// says only who took over.
 func (t *transcript) dividerLabel(s int) string {
-	return ui.AI("switched", string(t.segs[s].Harness), t.segs[s].Model)
+	seg := t.segs[s]
+	c := seg.Carried
+	if c == nil || c.Turns == 0 && c.Summarized == 0 && c.Dropped == 0 {
+		return ui.AI("switched", string(seg.Harness), seg.Model)
+	}
+	failed := ""
+	if c.SummaryFailed {
+		failed = "1"
+	}
+	return ui.AI("switched-carried", string(seg.Harness), seg.Model, strconv.Itoa(c.Turns), strconv.Itoa(c.Summarized),
+		strconv.Itoa(c.Dropped), strconv.Itoa(c.Tokens), strconv.Itoa(c.Budget), failed)
+}
+
+// dividerWarns reports whether the divider of segment s is drawn in the
+// warning colour: the summary its switch asked for failed, so that older
+// turns were dropped with nothing in their place.
+func (t *transcript) dividerWarns(s int) bool {
+	c := t.segs[s].Carried
+	return c != nil && c.SummaryFailed
 }
 
 func (t *transcript) Version(i int) uint64 {
@@ -620,6 +696,12 @@ func (t *transcript) Version(i int) uint64 {
 		if r.kind == rowFail {
 			h.Write([]byte(t.fails[r.i].text))
 			flag = t.fails[r.i].up
+			if t.fails[r.i].note {
+				h.Write([]byte{2})
+			}
+			if t.fails[r.i].quiet {
+				h.Write([]byte{3})
+			}
 		} else {
 			h.Write([]byte(t.end.text))
 			flag = t.end.failed
@@ -646,6 +728,9 @@ func (t *transcript) Element(i int) *widget.Element {
 		return el
 	case rowDivider:
 		el := t.dividerElement(t.dividerLabel(r.i))
+		if t.dividerWarns(r.i) {
+			el = t.ruleRow(t.dividerLabel(r.i), t.st.warning)
+		}
 		el.Key, el.Version = t.Key(i), t.Version(i)
 		return el
 	case rowFail:
@@ -835,6 +920,12 @@ func (t *transcript) dividerElement(label string) *widget.Element {
 // the turn, and the words in the error colour, wrapped.
 func (t *transcript) failElement(f turnFail) *widget.Element {
 	st := t.st
+	if f.quiet {
+		return t.ruleRow(f.text, st.muted)
+	}
+	if f.note {
+		return t.ruleRow(f.text, st.warning)
+	}
 	text := widget.Text(widget.Span{Text: f.text, Style: st.err})
 	text.W = widget.Fill(1)
 	text.Pad = widget.Insets{Top: 1}
@@ -941,8 +1032,37 @@ func (t *transcript) toggle(id string) bool {
 		return false
 	}
 	e.expanded = !e.expanded
+	if !e.expanded {
+		e.whole = false
+	}
 	t.bump(e)
 	return true
+}
+
+// showWhole shows the card of the item id whole, open and past the caps
+// of its body (bodyLines, the panels of its output and its diffs,
+// maxDiffRows), or, on a card shown whole already, as before; false for
+// an item that is no card. Closing the card ends it too.
+func (t *transcript) showWhole(id string) bool {
+	e := t.entries[id]
+	if e == nil || !isCard(e.item.Type) {
+		return false
+	}
+	if e.expanded && e.whole {
+		e.whole = false
+	} else {
+		e.expanded, e.whole = true, true
+	}
+	t.bump(e)
+	return true
+}
+
+// setLoading notes that the whole item id is being read, or no longer.
+func (t *transcript) setLoading(id string, on bool) {
+	if e := t.entries[id]; e != nil && e.loading != on {
+		e.loading = on
+		t.bump(e)
+	}
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }

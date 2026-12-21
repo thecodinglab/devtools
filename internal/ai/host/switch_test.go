@@ -647,12 +647,32 @@ func TestACarriedContextOverItsBudgetAsksTheOutgoingHarnessForASummary(t *testin
 		t.Fatalf("the carried context of %d bytes, bound %d, does not carry the summary and the newest turns whole", len(text), co.CarryMax)
 	}
 
-	// The hidden turn was neither shown nor logged nor counted.
+	// The hidden turn was neither shown nor logged nor counted; the views
+	// were told that the summary was asked for, and the divider of the
+	// switch says what it carried.
+	summarizing := false
+	var seg *conv.Segment
 	for sub.Len() > 0 {
 		ev := next(t, sub, "an event", func(conv.Event) bool { return true })
 		if ev.Harness != nil && (ev.Harness.Item != nil && ev.Harness.Item.Text == "THE SUMMARY" || ev.Harness.Turn != nil && ev.Harness.Turn.ID == "hidden") {
 			t.Fatalf("a view saw the hidden turn: %+v", ev.Harness)
 		}
+		if ev.Harness != nil && ev.Harness.Notice != nil && ev.Harness.Notice.Code == harness.NoticeSummarizing {
+			summarizing = ev.Harness.Notice.Text == "3" && seg == nil
+		}
+		if ev.Segment != nil {
+			seg = ev.Segment
+		}
+	}
+	if !summarizing {
+		t.Fatal("the views were not told of the summary of 3 turns before the segment")
+	}
+	want := harness.Carried{Turns: 3, Summarized: 3, Tokens: len(text) / 4, Budget: harness.DefaultCarryMax / 4}
+	if seg == nil || seg.Carried == nil || *seg.Carried != want {
+		t.Fatalf("the segment says it carried %+v, want %+v", seg, want)
+	}
+	if rec, _ := o.Dir.ReadRecord(h.ID()); len(rec.Segments) != 2 || rec.Segments[1].Carried == nil || *rec.Segments[1].Carried != want {
+		t.Fatalf("the record's segments say they carried %+v, want %+v", rec.Segments, want)
 	}
 	if _, ok := func() (harness.Item, bool) { s := c.Snapshot(); return s.Find("hidden-a") }(); ok {
 		t.Fatal("the snapshot holds the summary")
@@ -700,6 +720,27 @@ func TestASummaryThatTimesOutFallsBackToDroppingTheOldestTurns(t *testing.T) {
 	if len(text) > co.CarryMax || !strings.Contains(text, "earlier turns left out]") || strings.Contains(text, "question 1\n") ||
 		!strings.Contains(text, "question 6") {
 		t.Fatalf("the carried context of %d bytes, bound %d, does not drop the oldest turns with a marker", len(text), co.CarryMax)
+	}
+	// The marker says where the turns left out are read whole, from the
+	// first; the divider says that the summary failed, and so does a
+	// notice.
+	rec, _ := o.Dir.ReadRecord(h.ID())
+	last, _ := rec.Last()
+	cr := last.Carried
+	if cr == nil || !cr.SummaryFailed || cr.Summarized != 0 || cr.Dropped == 0 || cr.Turns+cr.Dropped != 6 {
+		t.Fatalf("the segment says it carried %+v", cr)
+	}
+	hint := fmt.Sprintf(`the devtools tool conversation_read reads them whole with {"ref":{"source":"devtools","id":"%s"},"mode":"transcript","from_turn":0}, and goes on to the newest turn`, h.ID())
+	if !strings.Contains(text, fmt.Sprintf("[They are turns 0 to %d of the devtools conversation %s; ", cr.Dropped-1, h.ID())) || !strings.Contains(text, hint) {
+		t.Fatalf("the marker does not say where the %d turns left out are read:\n%s", cr.Dropped, text)
+	}
+	failed := false
+	for sub.Len() > 0 {
+		ev := next(t, sub, "an event", func(conv.Event) bool { return true })
+		failed = failed || ev.Harness != nil && ev.Harness.Notice != nil && ev.Harness.Notice.Code == harness.NoticeSummaryFailed && ev.Harness.Notice.Level == harness.NoticeWarn
+	}
+	if !failed {
+		t.Fatal("no notice says that the summary failed")
 	}
 }
 
@@ -1030,6 +1071,9 @@ func TestTurnsTheLogReadLeavesOutAreSaidToBeNotCarried(t *testing.T) {
 	if text := co.StartInstructions(); !strings.Contains(text, fmt.Sprintf("The %d earliest turns", left)) {
 		t.Fatalf("the carried context does not say what was left out:\n%s", text)
 	}
+	if want := fmt.Sprintf(`[They are turns 0 to %d of the devtools conversation %s; the devtools tool conversation_read reads them whole with {"ref":{"source":"devtools","id":"%s"},"mode":"transcript","from_turn":0}, and goes on to the newest turn: past turn %d it returns what is here already]`, left-1, h.ID(), h.ID(), left-1); !strings.Contains(co.Preamble[0].Text, want) {
+		t.Fatalf("the first item does not say where the turns left out are read: %q", co.Preamble[0].Text)
+	}
 }
 
 func TestASummaryForASwitchBackAsksOnlyForTheTurnsSince(t *testing.T) {
@@ -1093,7 +1137,7 @@ func TestChoosingTheTurnsToSummarizeRendersEachTurnOnce(t *testing.T) {
 			harness.Item{ID: "a" + turn, Turn: turn, Type: harness.ItemAgent, State: harness.ItemDone, Text: strings.Repeat("z", 1600)})
 	}
 	c := carry{items: items, max: harness.DefaultCarryMax}
-	whole := len(c.render(items, math.MaxInt32))
+	whole := len(renderText(c, items, math.MaxInt32))
 	room := c.max / summaryShare
 	begin := time.Now()
 	turns, k, ok := c.cut(whole, room, nil)
@@ -1104,10 +1148,10 @@ func TestChoosingTheTurnsToSummarizeRendersEachTurnOnce(t *testing.T) {
 		t.Fatalf("cut = %d turns, %v", len(turns), ok)
 	}
 	// The turns kept and a summary fit; one more would not.
-	if kept := len(c.render(flatten(turns[k:]), math.MaxInt32)); kept+room > c.max {
+	if kept := len(renderText(c, flatten(turns[k:]), math.MaxInt32)); kept+room > c.max {
 		t.Fatalf("the %d turns kept take %d bytes and the summary %d, over %d", len(turns)-k, kept, room, c.max)
 	}
-	if more := len(c.render(flatten(turns[k-1:]), math.MaxInt32)); more+room <= c.max-2 {
+	if more := len(renderText(c, flatten(turns[k-1:]), math.MaxInt32)); more+room <= c.max-2 {
 		t.Fatalf("one turn more than the %d kept, %d bytes, would fit too", len(turns)-k, more)
 	}
 
@@ -1393,4 +1437,10 @@ func TestASummaryIsTheTurnOfItsOwnMessageNotABackgroundAgentsEnd(t *testing.T) {
 	if _, ok := findItem(c, "self-a"); ok {
 		t.Fatal("the state holds the turn claude took the agent's end in with")
 	}
+}
+
+// renderText is the text of c.render.
+func renderText(c carry, items []harness.Item, max int) string {
+	s, _ := c.render(items, max)
+	return s
 }

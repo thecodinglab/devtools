@@ -481,3 +481,55 @@ func TestCarryTurnsSplitsAsTheRendererKeepsAndSizesEachTurn(t *testing.T) {
 		}
 	}
 }
+
+func TestTheMarkerOfTurnsLeftOutSaysWhereTheyAreRead(t *testing.T) {
+	var items []Item
+	for i := 1; i <= 50; i++ {
+		turn := fmt.Sprintf("t%d", i)
+		items = append(items,
+			Item{Turn: turn, Type: ItemUser, State: ItemDone, Text: fmt.Sprintf("Question %d: %s", i, strings.Repeat("words ", 80))},
+			Item{Turn: turn, Type: ItemAgent, State: ItemDone, Text: fmt.Sprintf("Answer %d: %s", i, strings.Repeat("reply ", 80))},
+		)
+	}
+	const max = 12 << 10
+	// The log holds 60 turns: the 50 carried are its newest.
+	rb := &ReadBack{Conversation: "0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b", Turns: 60}
+	out, st := Carry{Items: items, From: Codex, Max: max, ReadBack: rb}.Render()
+	if len(out) > max || st.Bytes != len(out) || st.Kept == 0 || st.Kept+st.Left != 50 || st.Cut || st.Summary {
+		t.Fatalf("the rendering of %d bytes says %+v", len(out), st)
+	}
+	body := splitFence(t, out).body
+	first, last := 10, 60-st.Kept-1
+	want := fmt.Sprintf("[%d earlier turns left out]\n[They are turns %d to %d of the devtools conversation %s; the devtools tool conversation_read reads them whole with "+
+		`{"ref":{"source":"devtools","id":"%s"},"mode":"transcript","from_turn":%d}, and goes on to the newest turn: past turn %d it returns what is here already]`, st.Left, first, last, rb.Conversation, rb.Conversation, first, last)
+	if !strings.Contains(body, want+"\n\n[user] Question") {
+		t.Fatalf("the marker does not say where the turns are read:\n%.600s", body)
+	}
+	if n := strings.Count(body, "[user] Question"); n != st.Kept {
+		t.Fatalf("%d turns are rendered, %d said kept", n, st.Kept)
+	}
+	// The driver's rendering of the same options is the same.
+	o := Options{Preamble: items, From: Codex, CarryMax: max, ReadBack: rb}
+	if o.StartInstructions() != out {
+		t.Fatal("StartInstructions renders otherwise than Render")
+	}
+	o = Options{Resume: "s", CatchUp: items, From: Codex, CarryMax: max, ReadBack: rb}
+	if c, _ := (Carry{Items: items, From: Codex, Max: max, CatchUp: true, ReadBack: rb}).Render(); o.CatchUpText() != c || !strings.Contains(c, "conversation_read") {
+		t.Fatal("CatchUpText renders otherwise than Render")
+	}
+
+	// An id that is not a plain word, and a range before the log's
+	// first turn, are not written; a range that begins before it begins
+	// at 0.
+	for _, bad := range []*ReadBack{nil, {Conversation: "x\ny", Turns: 60}, {Conversation: "x`y", Turns: 60}, {Conversation: "", Turns: 60}} {
+		if h := bad.Hint(0, 3); h != "" {
+			t.Errorf("%+v hints %q", bad, h)
+		}
+	}
+	if h := rb.Hint(-5, -1); h != "" {
+		t.Errorf("a range before the first turn hints %q", h)
+	}
+	if h := rb.Hint(-5, 0); !strings.HasPrefix(h, "[It is turn 0 of") || !strings.Contains(h, "reads it whole") || !strings.Contains(h, `"from_turn":0}`) || !strings.HasSuffix(h, "past turn 0 it returns what is here already]") {
+		t.Errorf("one turn hints %q", h)
+	}
+}

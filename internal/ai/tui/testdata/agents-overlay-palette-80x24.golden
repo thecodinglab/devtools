@@ -2,7 +2,7 @@ size 80x24 cursor 0,0 hidden
 |
  › Find who calls lex, update the tokens and draft the notes.|
  │|
- ▸ ● thinking|
+ ▸ ● thinking · 0s|
  ● Agent  Explore: find the callers of lex ▸           14 tools  1m 12s  › open|
 ╭──────────────────────────────────────────────────────────────────────────────╮|
 │ Agents                                                                       │|
@@ -29,7 +29,7 @@ styles
 2 1 1 p8
 3 1 1 p8
 3 3 2 p4
-3 5 8 p8
+3 5 13 p8
 4 1 1 p4
 4 3 5 bold
 4 43 1 p8

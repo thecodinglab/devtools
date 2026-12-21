@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"devtools/internal/ai/harness"
 	"devtools/internal/screen"
@@ -23,16 +24,33 @@ import (
 // row of its error says what it came to. Everything else of the turn (the
 // tool cards, the commands, the file changes, the reasoning, the plans
 // and the commentary between the tools) is a step, hidden in the fold.
-// The fold line says how many steps there are and the names of the files
-// the turn changed; a turn without steps has none. The row of a failed
-// turn stays, whatever it follows.
+// The fold line says what the turn did (foldParts): how many files it
+// read or searched, commands it ran, tools it called (MCP's and the
+// harness's others), web searches and agents, how many of its cards
+// failed, in the error colour, the files it changed, each with the lines
+// its diffs added and removed, and their total when there are several,
+// and how long the turn took, when the view saw it end. A turn whose
+// steps are none of those (reasoning and commentary alone) says how many
+// steps it has. Where the line is too short for all of it, the parts
+// that tell least go first: the reads, then the tools, the web searches,
+// the agents and the names of the files, then the commands and the time;
+// the failures and the total of the files go last. A turn without steps
+// has no fold line. The row of a failed turn stays, whatever it follows.
 //
 // While a turn runs, its fold line is the line of its activity: the
 // spinner and what runs now, as the status bar says it (itemActivity),
 // leaving out the cards of its agents, which show what their agents do on
-// a line of their own; its newest message of the agent streams under
-// them. When the turn ends it folds as above. Questions and approvals
-// wait in their card over the composer, never in a fold.
+// a line of their own, and how long the turn has run so far, which keeps
+// its cells while the activity gives way; its newest message of the agent
+// streams under them. When the turn ends it folds as above. Questions and
+// approvals wait in their card over the composer, never in a fold.
+//
+// The times of the turns are the view's own (turnTime): a turn's start is
+// when the view saw it start, or, for one that ran before the view
+// attached, the host's start of its oldest running item, else when the
+// view first saw it run; its length is the one the end of the turn
+// reports. A turn that ended before the view attached has no time on its
+// fold line: neither the host nor its item log keeps one.
 //
 // A fold opens and closes per turn: a click on its line, ctrl+o for the
 // newest turn, the line cursor's toggle on the fold line or the turn's
@@ -60,6 +78,15 @@ const foldFiles = 3
 // shown.
 const itemFold harness.ItemType = "devtools-fold"
 
+// readTools are the tools of a harness (claude's) whose cards read or
+// search files, counted apart from the other tools on the fold line;
+// webTools those that search or fetch the web, counted with codex's web
+// searches. Names, never shown.
+var (
+	readTools = map[string]bool{"Read": true, "Grep": true, "Glob": true, "LS": true, "NotebookRead": true}
+	webTools  = map[string]bool{"WebSearch": true, "WebFetch": true}
+)
+
 // turnGroup is one turn of the transcript, and its fold.
 type turnGroup struct {
 	key  string // the turn's id, or anonTurn and the id of the message that opened it
@@ -68,11 +95,38 @@ type turnGroup struct {
 	// user, which the fold line goes under; -1 when none is held, and
 	// the line goes before the turn's first item, first.
 	head, first int
-	steps       int      // the items the fold hides while it is closed
-	files       []string // the base names of the files the turn changed, in order
+	steps       int        // the items the fold hides while it is closed
+	files       []foldFile // the files the turn changed, in order
+	counts      foldCounts // the cards of the turn, by what they did
 	running     bool
-	activity    string // what the turn does now, while it runs
-	up, down    bool   // the rail joins the fold line to the row above, and goes on below it
+	activity    string        // what the turn does now, while it runs
+	since       time.Time     // when the turn started, while it runs; zero when not known
+	took        time.Duration // how long the turn took, once it ended; 0 when not known
+	up, down    bool          // the rail joins the fold line to the row above, and goes on below it
+}
+
+// foldFile is a file a turn changed, as its fold line names it: its base
+// name, and the lines the diffs of the turn added to it and removed from
+// it; diffed says that any of them had a diff to count.
+type foldFile struct {
+	path, name string
+	add, del   int
+	diffed     bool
+}
+
+// foldCounts are the cards of a turn by what they did, for its fold line:
+// files read or searched, commands run, tools called (MCP's and the
+// harness's others), web searches, agents spawned, and how many of them
+// failed.
+type foldCounts struct {
+	read, commands, tools, web, agents, failed int
+}
+
+// turnTime is what the view knows of the time of a turn: when it started,
+// as far as the view could tell, and how long it took once it ended.
+type turnTime struct {
+	start time.Time
+	took  time.Duration
 }
 
 // folded reports whether g has a fold line: it has steps, or it runs.
@@ -117,6 +171,14 @@ func (t *transcript) groupTurns() {
 		}
 		prev = g
 	}
+	// The times of the turns that are gone (a rewind, the items dropped
+	// from the front) go with them; the turn that runs keeps its start
+	// while it has no item yet.
+	for key := range t.turnTimes {
+		if _, ok := t.groupIdx[key]; !ok && key != t.turn {
+			delete(t.turnTimes, key)
+		}
+	}
 	if len(t.groups) == 0 {
 		return
 	}
@@ -127,14 +189,49 @@ func (t *transcript) groupTurns() {
 			members[g] = append(members[g], i)
 		}
 	}
+	stats := t.diffStats
+	t.diffStats = make(map[string]diffStat, len(stats))
 	for gi := range t.groups {
-		t.classify(gi, members[gi], gi == len(t.groups)-1)
+		t.classify(gi, members[gi], gi == len(t.groups)-1, stats)
 	}
 }
 
-// classify sets the steps, the files, the running and the activity of
-// turn gi, whose items are members; last says it is the newest turn.
-func (t *transcript) classify(gi int, members []int, last bool) {
+// turnBegan notes that turn id started now.
+func (t *transcript) turnBegan(id string) {
+	if id == "" {
+		return
+	}
+	if t.turnTimes == nil {
+		t.turnTimes = map[string]turnTime{}
+	}
+	t.turnTimes[id] = turnTime{start: t.now()}
+}
+
+// turnTook notes that turn id ended after took, which the end of the turn
+// reported; one that reported none took the time since its start, when
+// the view knows it.
+func (t *transcript) turnTook(id string, took time.Duration) {
+	if id == "" {
+		return
+	}
+	if t.turnTimes == nil {
+		t.turnTimes = map[string]turnTime{}
+	}
+	tt := t.turnTimes[id]
+	if took <= 0 && !tt.start.IsZero() {
+		took = t.now().Sub(tt.start)
+	}
+	if took > 0 {
+		tt.took = took
+		t.turnTimes[id] = tt
+	}
+}
+
+// classify sets the steps, the files, the counts, the running, the
+// activity and the time of turn gi, whose items are members; last says it
+// is the newest turn. stats are the counts of the diffs of the pass
+// before, which an unchanged file_change keeps.
+func (t *transcript) classify(gi int, members []int, last bool, stats map[string]diffStat) {
 	g := &t.groups[gi]
 	// A turn runs while the state says so; one without an id while the
 	// conversation works and it is the newest (an agent's view, which
@@ -165,25 +262,55 @@ func (t *transcript) classify(gi int, members []int, last bool) {
 			}
 		}
 	}
-	var seen map[string]bool
+	var seen map[string]int // the index into g.files of each path
 	for _, i := range members {
 		it := t.items[i]
-		if it.State == harness.ItemDone {
-			for _, f := range it.Files {
-				if !seen[f.Path] {
+		if it.State == harness.ItemDone && len(it.Files) > 0 {
+			st := t.diffStat(it, stats)
+			for k, f := range it.Files {
+				at, ok := seen[f.Path]
+				if !ok {
 					if seen == nil {
-						seen = map[string]bool{}
+						seen = map[string]int{}
 					}
-					seen[f.Path] = true
-					g.files = append(g.files, path.Base(f.Path))
+					at = len(g.files)
+					seen[f.Path] = at
+					g.files = append(g.files, foldFile{path: f.Path, name: path.Base(f.Path)})
 				}
+				ff := &g.files[at]
+				ff.add += st.lines[k][0]
+				ff.del += st.lines[k][1]
+				ff.diffed = ff.diffed || f.Diff != ""
 			}
 		}
+		g.counts.add(it)
 		if i == tail || t.isResult(it, i, g.running, final, newest) {
 			continue
 		}
 		t.step[it.ID] = true
 		g.steps++
+	}
+	if tt := t.turnTimes[g.key]; g.running {
+		// A turn the view did not see start started with its oldest
+		// running item, as the host saw it, else now, as far as the
+		// view can tell, which is kept for the next pass.
+		if tt.start.IsZero() {
+			for _, i := range members {
+				if s := t.items[i].Started; !s.IsZero() && (tt.start.IsZero() || s.Before(tt.start)) {
+					tt.start = s
+				}
+			}
+			if tt.start.IsZero() {
+				tt.start = t.now()
+			}
+			if t.turnTimes == nil {
+				t.turnTimes = map[string]turnTime{}
+			}
+			t.turnTimes[g.key] = tt
+		}
+		g.since = tt.start
+	} else {
+		g.took = tt.took
 	}
 	if g.running {
 		// The card of an agent shows what it does on a line of its own,
@@ -257,21 +384,246 @@ func (t *transcript) shown(i int) bool {
 	return t.opened[t.groups[t.groupOf[id]].key]
 }
 
-// foldText is the fold line's text after its mark: the activity of a turn
-// that runs, else its steps and the names of the files it changed, the
-// first foldFiles of them and how many more.
-func (g *turnGroup) foldText() string {
-	if g.running {
-		return g.activity
+// add counts item it among the cards of its turn: a command, a read or a
+// search of files, a web search, an agent spawned (codex's other tools of
+// its agents are no agent of their own), or another tool; a failed card
+// counts as failed too. Messages, reasoning, plans and file changes,
+// which the files of the fold line tell, count as none of them.
+func (c *foldCounts) add(it harness.Item) {
+	switch it.Type {
+	case harness.ItemCommand:
+		c.commands++
+	case harness.ItemWebSearch:
+		c.web++
+	case harness.ItemMCP:
+		c.tools++
+	case harness.ItemTool:
+		switch {
+		case readTools[it.Tool]:
+			c.read++
+		case webTools[it.Tool]:
+			c.web++
+		default:
+			c.tools++
+		}
+	case harness.ItemSubagent:
+		if it.Run.Kind != harness.AgentThread || it.Tool == "" || it.Tool == toolSpawnAgent {
+			c.agents++
+		}
 	}
-	s := ui.AI("fold-steps", strconv.Itoa(g.steps))
-	if len(g.files) == 0 {
+	if it.State == harness.ItemFailed && isCard(it.Type) {
+		c.failed++
+	}
+}
+
+// diffStat is what the transcript keeps of the diffs of a file_change
+// item between two passes of groupTurns: the files it counted, and the
+// lines each file's diff adds and removes.
+type diffStat struct {
+	files []harness.File
+	lines [][2]int
+}
+
+// diffStat counts the lines the diffs of it add and remove, per file,
+// taking the counts of the pass before (stats) when its files are the
+// same, and keeps them for the next pass.
+func (t *transcript) diffStat(it harness.Item, stats map[string]diffStat) diffStat {
+	if s, ok := stats[it.ID]; ok && len(s.files) == len(it.Files) && filesEqual(s.files, it.Files) {
+		t.diffStats[it.ID] = s
 		return s
 	}
-	names := g.files[:min(len(g.files), foldFiles)]
-	s += "  " + strings.Join(names, ", ")
-	if n := len(g.files) - len(names); n > 0 {
-		s += " " + ui.AI("fold-more", strconv.Itoa(n))
+	s := diffStat{files: slices.Clone(it.Files), lines: make([][2]int, len(it.Files))}
+	for k, f := range it.Files {
+		s.lines[k][0], s.lines[k][1] = diffLines(f.Diff)
+	}
+	t.diffStats[it.ID] = s
+	return s
+}
+
+// diffLines counts the lines a unified diff adds and removes, its files'
+// headers left out (parseDiff).
+func diffLines(diff string) (add, del int) {
+	if diff == "" {
+		return 0, 0
+	}
+	for _, df := range parseDiff(diff) {
+		for _, l := range df.lines {
+			switch l.sign {
+			case '+':
+				add++
+			case '-':
+				del++
+			}
+		}
+	}
+	return add, del
+}
+
+// foldPart is one part of the fold line of a turn that ended: its text,
+// whether it is drawn in the error colour, and how much it tells (rank):
+// where the line is short, the parts of the lowest rank go first.
+type foldPart struct {
+	text string
+	err  bool
+	rank int
+}
+
+// The ranks of the parts of a fold line, least telling first.
+const (
+	rankRead = iota
+	rankTools
+	rankWeb
+	rankAgents
+	rankNames
+	rankCommands
+	rankTime
+	rankFiles
+	rankFailed
+)
+
+// foldParts are the parts of the fold line of turn g after its mark, in
+// order, that fit in w cells (any number when w is not positive) with the
+// separators between them: what a turn that runs does now, else what the
+// turn did (the counts of its cards, its failures, the files it changed
+// and their total, how long it took), dropping the parts of the lowest
+// rank first and the names of the files one by one, until they fit. A
+// turn that runs keeps its elapsed time apart (foldElapsed).
+func (t *transcript) foldParts(g *turnGroup, w int) []foldPart {
+	if g.running {
+		return []foldPart{{text: g.activity}}
+	}
+	c := g.counts
+	var parts []foldPart
+	add := func(n int, text string, rank int) {
+		if n > 0 {
+			parts = append(parts, foldPart{text: text, rank: rank})
+		}
+	}
+	add(c.read, ui.AI("fold-read", strconv.Itoa(c.read)), rankRead)
+	add(c.commands, ui.AI("fold-commands", strconv.Itoa(c.commands)), rankCommands)
+	add(c.tools, ui.AI("fold-tools", strconv.Itoa(c.tools)), rankTools)
+	add(c.web, ui.AI("fold-web", strconv.Itoa(c.web)), rankWeb)
+	add(c.agents, ui.AI("fold-agents", strconv.Itoa(c.agents)), rankAgents)
+	if len(parts) == 0 && len(g.files) == 0 {
+		// reasoning and commentary alone
+		add(g.steps, ui.AI("fold-steps", strconv.Itoa(g.steps)), rankCommands)
+	}
+	if c.failed > 0 {
+		parts = append(parts, foldPart{text: ui.AI("fold-failed", strconv.Itoa(c.failed)), err: true, rank: rankFailed})
+	}
+	names := -1 // the index of the names of the files in parts
+	switch len(g.files) {
+	case 0:
+	case 1:
+		parts = append(parts, foldPart{text: fileText(g.files[0]), rank: rankFiles})
+	default:
+		names = len(parts)
+		parts = append(parts, foldPart{text: fileNames(g.files, foldFiles), rank: rankNames})
+		var tot foldFile
+		for _, f := range g.files {
+			tot.add, tot.del, tot.diffed = tot.add+f.add, tot.del+f.del, tot.diffed || f.diffed
+		}
+		tot.name = ui.AI("fold-files", strconv.Itoa(len(g.files)))
+		parts = append(parts, foldPart{text: fileText(tot), rank: rankFiles})
+	}
+	if g.took >= time.Second {
+		parts = append(parts, foldPart{text: ui.AIElapsed(g.took), rank: rankTime})
+	}
+	if w <= 0 {
+		return parts
+	}
+	sep := ui.Width(t.foldSep())
+	width := func() int {
+		n := 0
+		for i, p := range parts {
+			if i > 0 {
+				n += sep
+			}
+			n += ui.Width(p.text)
+		}
+		return n
+	}
+	shown := min(len(g.files), foldFiles)
+	for len(parts) > 1 && width() > w {
+		low := 0
+		for i, p := range parts {
+			if p.rank < parts[low].rank {
+				low = i
+			}
+		}
+		if low == names && shown > 1 {
+			// the names give way one by one before they go
+			shown--
+			parts[names].text = fileNames(g.files, shown)
+			continue
+		}
+		if low == names {
+			names = -1
+		} else if names > low {
+			names--
+		}
+		parts = slices.Delete(parts, low, low+1)
+	}
+	return parts
+}
+
+// fileText is a file of the fold line, by name, and the lines its diffs
+// added and removed, when it had any diff.
+func fileText(f foldFile) string {
+	if !f.diffed {
+		return f.name
+	}
+	return f.name + " " + ui.AI("fold-lines", strconv.Itoa(f.add), strconv.Itoa(f.del))
+}
+
+// fileNames are the first n of files, each with its lines (fileText), and
+// how many more there are.
+func fileNames(files []foldFile, n int) string {
+	n = min(n, len(files))
+	names := make([]string, n)
+	for i, f := range files[:n] {
+		names[i] = fileText(f)
+	}
+	s := strings.Join(names, ", ")
+	if more := len(files) - n; more > 0 {
+		s += " " + ui.AI("fold-more", strconv.Itoa(more))
+	}
+	return s
+}
+
+// foldSep is what goes between two parts of a fold line.
+func (t *transcript) foldSep() string { return " " + t.st.theme.Glyph(ui.GlyphPad) + " " }
+
+// foldWidth is the cells the text of a fold line has: the main column
+// less the column of the rail; 0 (any) before the view has a size.
+func (t *transcript) foldWidth() int {
+	if t.width <= 0 {
+		return 0
+	}
+	return max(t.width-2, 1)
+}
+
+// foldElapsed is how long turn g has run so far while it runs, "" when it
+// does not or the view knows no start.
+func (t *transcript) foldElapsed(g *turnGroup) string {
+	if !g.running || g.since.IsZero() {
+		return ""
+	}
+	return ui.AIElapsed(t.now().Sub(g.since))
+}
+
+// foldText is the text of the fold line of turn g after its mark, as it
+// is shown at the transcript's width: its parts (foldParts) and, while it
+// runs, its elapsed time.
+func (t *transcript) foldText(g *turnGroup) string {
+	parts := t.foldParts(g, t.foldWidth())
+	texts := make([]string, len(parts))
+	for i, p := range parts {
+		texts[i] = p.text
+	}
+	s := strings.Join(texts, t.foldSep())
+	if e := t.foldElapsed(g); e != "" {
+		s += t.foldSep() + e
 	}
 	return s
 }
@@ -282,7 +634,14 @@ func (t *transcript) foldVersion(g *turnGroup) uint64 {
 	h := fnv.New64a()
 	h.Write([]byte(g.key))
 	h.Write([]byte{0})
-	h.Write([]byte(g.foldText()))
+	for _, p := range t.foldParts(g, t.foldWidth()) {
+		h.Write([]byte(p.text))
+		if p.err {
+			h.Write([]byte{1})
+		}
+		h.Write([]byte{0})
+	}
+	h.Write([]byte(t.foldElapsed(g)))
 	var flags byte
 	for k, b := range []bool{t.opened[g.key], g.running, g.up, g.down} {
 		if b {
@@ -297,9 +656,10 @@ func (t *transcript) foldVersion(g *turnGroup) uint64 {
 }
 
 // foldElement is the fold line of turn g, one row on its rail: the open or
-// closed mark in the column of the rail, then, in comment, the steps and
-// the files of a turn that ended, or the spinner and the activity of one
-// that runs. Its text is written, so the line cursor of the transcript
+// closed mark in the column of the rail, then, in comment, what a turn
+// that ended did (foldParts), its failures in the error colour, or the
+// spinner, the activity and the elapsed time of one that runs, the time
+// keeping its cells. Its text is written, so the line cursor of the transcript
 // (select.go) stops on it and a copy takes it; the search counts the
 // items, never it. Its key is the fold's with keyHeader: a click on it
 // opens or closes the fold, as one on a card's header does.
@@ -313,9 +673,26 @@ func (t *transcript) foldElement(g *turnGroup) *widget.Element {
 	if g.running {
 		spans = append(spans, widget.Span{Text: st.theme.Glyph(spinner[t.frame%len(spinner)]) + " ", Style: st.accent})
 	}
-	spans = append(spans, widget.Span{Text: g.foldText(), Style: st.comment})
+	for i, p := range t.foldParts(g, t.foldWidth()) {
+		if i > 0 {
+			spans = append(spans, widget.Span{Text: t.foldSep(), Style: st.comment})
+		}
+		style := st.comment
+		if p.err {
+			style = st.err
+		}
+		spans = append(spans, widget.Span{Text: p.text, Style: style})
+	}
 	text := &widget.Element{Spans: spans, Truncate: true, W: widget.Fill(1), H: widget.Fixed(1)}
-	row := widget.RowOf(st.railCol(st.theme.Glyph(open), st.comment, screen.Style{}, 0, g.up, g.down), text)
+	children := []*widget.Element{st.railCol(st.theme.Glyph(open), st.comment, screen.Style{}, 0, g.up, g.down), text}
+	if e := t.foldElapsed(g); e != "" {
+		// the activity takes what it needs, and the time follows it
+		text.W = widget.Fit()
+		e = t.foldSep() + e
+		took := &widget.Element{Spans: []widget.Span{{Text: e, Style: st.comment}}, Truncate: true, H: widget.Fixed(1), MinW: ui.Width(e)}
+		children = append(children, took, &widget.Element{W: widget.Fill(1), H: widget.Fixed(1)})
+	}
+	row := widget.RowOf(children...)
 	row.Key = keyFold + g.key + keyHeader
 	row.Animating = g.running
 	return widget.Col(row)

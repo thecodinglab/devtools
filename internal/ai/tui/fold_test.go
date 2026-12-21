@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -58,8 +59,9 @@ func TestATurnThatEndedShowsItsPromptAFoldLineItsAgentsAndItsResult(t *testing.T
 		t.Fatalf("the rows are %q, want %q", got, want)
 	}
 	g := m.tr.groups[m.tr.groupIdx["t1"]]
-	if want := ui.AI("fold-steps", "6") + "  lexer.go, lexer_test.go"; g.foldText() != want {
-		t.Fatalf("the fold line says %q, want %q", g.foldText(), want)
+	fold := ui.AI("fold-commands", "1") + foldSep + ui.AI("fold-agents", "1") + foldSep + "lexer.go, lexer_test.go" + foldSep + ui.AI("fold-files", "2")
+	if want := fold; m.tr.foldText(&g) != want {
+		t.Fatalf("the fold line says %q, want %q", m.tr.foldText(&g), want)
 	}
 	s := screenText(m)
 	for _, gone := range []string{"go test", "I'll run the tests", "The tests pass now.", "splits on spaces", "Take tabs", "Grep lex("} {
@@ -67,7 +69,7 @@ func TestATurnThatEndedShowsItsPromptAFoldLineItsAgentsAndItsResult(t *testing.T
 			t.Errorf("the folded turn shows %q:\n%s", gone, s)
 		}
 	}
-	for _, want := range []string{"Fix the lexer.", ui.AI("fold-steps", "6") + "  lexer.go, lexer_test.go", "find the callers of lex", "The lexer takes tabs as whitespace."} {
+	for _, want := range []string{"Fix the lexer.", fold, "find the callers of lex", "The lexer takes tabs as whitespace."} {
 		if !strings.Contains(s, want) {
 			t.Errorf("the folded turn lacks %q:\n%s", want, s)
 		}
@@ -137,7 +139,7 @@ func TestARunningTurnShowsItsActivityAndFoldsOnceItEnds(t *testing.T) {
 	item(c, harness.Item{ID: "u1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: "Fix the lexer."})
 	feed(m)
 	g := m.tr.groups[0]
-	if !g.running || g.foldText() != ui.AI("activity-thinking") || !slices.Contains(rowKeys(m), keyFold+"t1") {
+	if !g.running || g.activity != ui.AI("activity-thinking") || !slices.Contains(rowKeys(m), keyFold+"t1") {
 		t.Fatalf("a turn without items does not think: %+v, rows %q", g, rowKeys(m))
 	}
 	item(c, harness.Item{ID: "m1", Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseCommentary, Text: "First the tests."})
@@ -179,7 +181,7 @@ func TestARunningTurnShowsItsActivityAndFoldsOnceItEnds(t *testing.T) {
 		t.Fatalf("the ended turn's rows are %q, want %q", got, want)
 	}
 	s = screenText(m)
-	if !strings.Contains(s, ui.AI("fold-steps", "3")) || strings.Contains(s, "Grep lex(") || strings.Contains(s, "go test") {
+	if !strings.Contains(s, ui.AI("fold-commands", "1")+foldSep+ui.AI("fold-agents", "1")) || strings.Contains(s, "Grep lex(") || strings.Contains(s, "go test") {
 		t.Fatalf("the ended turn did not fold:\n%s", s)
 	}
 }
@@ -204,23 +206,143 @@ func TestATurnWithoutStepsHasNoFoldLine(t *testing.T) {
 	}
 }
 
+// foldSep is what goes between two parts of a fold line in the UTF-8
+// glyphs of the tests.
+const foldSep = " · "
+
 // The fold line names the files a turn changed by their base names, the
-// first few and how many more; a file change that failed changed nothing.
+// first few and how many more; a file change that failed changed nothing,
+// and counts as failed.
 func TestTheFoldLineNamesTheFilesChanged(t *testing.T) {
-	g := turnGroup{steps: 7, files: []string{"a.go", "b.go", "c.go", "d.go", "e.go"}}
-	if got, want := g.foldText(), ui.AI("fold-steps", "7")+"  a.go, b.go, c.go "+ui.AI("fold-more", "2"); got != want {
-		t.Fatalf("the fold line says %q, want %q", got, want)
-	}
 	c := aitest.NewConversation(fakeState(harness.Codex))
 	m := newModel(t, c, 100, 30, nil)
+	g := turnGroup{steps: 7}
+	for _, name := range []string{"a.go", "b.go", "c.go", "d.go", "e.go"} {
+		g.files = append(g.files, foldFile{path: name, name: name})
+	}
+	if got, want := m.tr.foldText(&g), "a.go, b.go, c.go "+ui.AI("fold-more", "2")+foldSep+ui.AI("fold-files", "5"); got != want {
+		t.Fatalf("the fold line says %q, want %q", got, want)
+	}
 	userSaid(c, "u1", "Tidy up.")
 	item(c, harness.Item{ID: "f1", Type: harness.ItemFileChange, State: harness.ItemDone, Files: []harness.File{{Path: "cmd/x/main.go", Op: harness.FileAdd}}})
 	item(c, harness.Item{ID: "f2", Type: harness.ItemFileChange, State: harness.ItemFailed, Files: []harness.File{{Path: "cmd/y/main.go", Op: harness.FileUpdate}}})
 	item(c, harness.Item{ID: "f3", Type: harness.ItemFileChange, State: harness.ItemDone, Files: []harness.File{{Path: "cmd/x/main.go", Op: harness.FileUpdate}, {Path: "README.md", Op: harness.FileUpdate}}})
 	item(c, harness.Item{ID: "a1", Type: harness.ItemAgent, State: harness.ItemDone, Text: "Tidied."})
 	feed(m)
-	if got, want := m.tr.groups[0].foldText(), ui.AI("fold-steps", "3")+"  main.go, README.md"; got != want {
+	if got, want := m.tr.foldText(&m.tr.groups[0]), ui.AI("fold-failed", "1")+foldSep+"main.go, README.md"+foldSep+ui.AI("fold-files", "2"); got != want {
 		t.Fatalf("the fold line says %q, want %q", got, want)
+	}
+}
+
+// The fold line says what a turn did: its cards by what they did, the
+// failed ones in the error colour, the files with the lines their diffs
+// added and removed, summed over the turn's changes of a file, the total
+// of the files, and how long the turn took. The file's card says its
+// lines too.
+func TestTheFoldLineSaysWhatTheTurnDid(t *testing.T) {
+	clk := newClock()
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 160, 30, clk)
+	one := 1
+	runTurn(t, c, m)
+	for _, it := range []harness.Item{
+		{ID: "u1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: "Fix the lexer."},
+		{ID: "r1", Turn: "t1", Type: harness.ItemTool, State: harness.ItemDone, Tool: "Read", Input: `{"file_path":"lex.go"}`},
+		{ID: "r2", Turn: "t1", Type: harness.ItemTool, State: harness.ItemDone, Tool: "Grep", Input: `{"pattern":"lex("}`},
+		{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemFailed, Command: "go test ./...", ExitCode: &one},
+		{ID: "c2", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemDone, Command: "go vet ./..."},
+		{ID: "w1", Turn: "t1", Type: harness.ItemTool, State: harness.ItemDone, Tool: "WebFetch", Input: `{"url":"https://go.dev"}`},
+		{ID: "x1", Turn: "t1", Type: harness.ItemMCP, State: harness.ItemDone, Server: "devtools", Tool: "worktrees_list"},
+		{ID: "f1", Turn: "t1", Type: harness.ItemFileChange, State: harness.ItemDone, Files: []harness.File{
+			{Path: "internal/lex/lex.go", Op: harness.FileUpdate, Diff: "@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n"}}},
+		{ID: "f2", Turn: "t1", Type: harness.ItemFileChange, State: harness.ItemDone, Files: []harness.File{
+			{Path: "internal/lex/lex.go", Op: harness.FileUpdate, Diff: "@@ -5 +5 @@\n-e\n+f\n"},
+			{Path: "internal/lex/lex_test.go", Op: harness.FileAdd, Diff: "@@ -0,0 +1,2 @@\n+g\n+h\n"}}},
+		{ID: "a1", Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal, Text: "Fixed."},
+	} {
+		item(c, it)
+	}
+	feed(m)
+	clk.advance(134 * time.Second)
+	c.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t1", Phase: harness.TurnEnded, Status: harness.TurnOK, Duration: 134 * time.Second}})
+	feed(m)
+	g := &m.tr.groups[m.tr.groupIdx["t1"]]
+	want := ui.AI("fold-read", "2") + foldSep + ui.AI("fold-commands", "2") + foldSep + ui.AI("fold-tools", "1") + foldSep +
+		ui.AI("fold-web", "1") + foldSep + ui.AI("fold-failed", "1") + foldSep +
+		"lex.go " + ui.AI("fold-lines", "3", "2") + ", lex_test.go " + ui.AI("fold-lines", "2", "0") + foldSep +
+		ui.AI("fold-files", "2") + " " + ui.AI("fold-lines", "5", "2") + foldSep + "2m 14s"
+	if got := m.tr.foldText(g); got != want {
+		t.Fatalf("the fold line says\n%q, want\n%q", got, want)
+	}
+	if s := screenText(m); !strings.Contains(s, want) {
+		t.Fatalf("the screen lacks the fold line %q:\n%s", want, s)
+	}
+	// The failures are drawn in the error colour.
+	var failed bool
+	for _, sp := range m.tr.foldElement(g).Children[0].Children[1].Spans {
+		failed = failed || sp.Text == ui.AI("fold-failed", "1") && sp.Style == m.styles.err
+	}
+	if !failed {
+		t.Error("the failed count is not in the error colour")
+	}
+	// Narrower, the least telling parts go first: the reads, the tools,
+	// the web, the names one by one, the commands, the time; the
+	// failures and the total stay.
+	total := ui.AI("fold-files", "2") + " " + ui.AI("fold-lines", "5", "2")
+	for _, w := range []struct {
+		width int
+		want  string
+	}{
+		{80, ui.AI("fold-commands", "2") + foldSep + ui.AI("fold-failed", "1") + foldSep + "lex.go " + ui.AI("fold-lines", "3", "2") +
+			", lex_test.go " + ui.AI("fold-lines", "2", "0") + foldSep + total + foldSep + "2m 14s"},
+		{70, ui.AI("fold-commands", "2") + foldSep + ui.AI("fold-failed", "1") + foldSep + "lex.go " + ui.AI("fold-lines", "3", "2") + " " + ui.AI("fold-more", "1") +
+			foldSep + total + foldSep + "2m 14s"},
+		{45, ui.AI("fold-failed", "1") + foldSep + total + foldSep + "2m 14s"},
+		{30, ui.AI("fold-failed", "1") + foldSep + total},
+	} {
+		var texts []string
+		for _, p := range m.tr.foldParts(g, w.width) {
+			texts = append(texts, p.text)
+		}
+		if got := strings.Join(texts, foldSep); got != w.want {
+			t.Errorf("at %d cells the fold line says\n%q, want\n%q", w.width, got, w.want)
+		}
+	}
+	// The card of the change of two files says their lines.
+	e := m.tr.entries["f2"]
+	if got := m.tr.cardTail(e); !strings.Contains(got, ui.AI("fold-lines", "3", "1")) {
+		t.Errorf("the file's card says %q", got)
+	}
+}
+
+// While a turn runs its fold line counts the time it has run, from when
+// the view saw it start, with the tick; a view that attached later counts
+// it from the oldest running item.
+func TestTheFoldLineOfARunningTurnCountsItsTime(t *testing.T) {
+	clk := newClock()
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 100, 30, clk)
+	runTurn(t, c, m)
+	item(c, harness.Item{ID: "u1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: "Fix the lexer."})
+	feed(m)
+	clk.advance(75 * time.Second)
+	if !m.animating() {
+		t.Fatal("a turn that runs asks for no ticks")
+	}
+	m.tick()
+	if s := screenText(m); !strings.Contains(s, ui.AI("activity-thinking")+foldSep+"1m 15s") {
+		t.Fatalf("the running turn does not count its time:\n%s", s)
+	}
+
+	c2 := aitest.NewConversation(fakeState(harness.Claude))
+	started := clk.now().Add(-42 * time.Second)
+	c2.PushHarness(harness.Event{Turn: &harness.Turn{ID: "t9", Phase: harness.TurnStarted}})
+	item(c2, harness.Item{ID: "u9", Turn: "t9", Type: harness.ItemUser, State: harness.ItemDone, Text: "Go on."})
+	item(c2, harness.Item{ID: "c9", Turn: "t9", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "make", Started: started})
+	late := newModel(t, c2, 100, 30, clk)
+	feed(late)
+	if s := screenText(late); !strings.Contains(s, foldSep+"42s") {
+		t.Fatalf("a view attached later does not count from the running item:\n%s", s)
 	}
 }
 
@@ -316,7 +438,7 @@ func TestAnAgentsViewIsFolded(t *testing.T) {
 	if got, want := rowKeys(done), []string{"p1", keyFold + anonTurn + "p1", "m2"}; !slices.Equal(got, want) {
 		t.Fatalf("the done agent's rows are %q, want %q", got, want)
 	}
-	if s := screenText(done); !strings.Contains(s, ui.AI("fold-steps", "1")+"  tokens.go") || strings.Contains(s, "COMMA") {
+	if s := screenText(done); !strings.HasPrefix(done.tr.foldText(&done.tr.groups[0]), "tokens.go") || !strings.Contains(s, "tokens.go") || strings.Contains(s, "COMMA") {
 		t.Fatalf("the done agent's view:\n%s", s)
 	}
 	press(t, r.m, keyEsc)
@@ -352,7 +474,7 @@ func TestTheFoldOfARunningTurnFollowsAnItemThatChangesInPlace(t *testing.T) {
 	item(c, harness.Item{ID: "u1", Turn: "t1", Type: harness.ItemUser, State: harness.ItemDone, Text: "Fix the lexer."})
 	item(c, harness.Item{ID: "c1", Turn: "t1", Type: harness.ItemCommand, State: harness.ItemRunning, Command: "go test ./internal/lex", Started: clk.now()})
 	feed(m)
-	if a := m.tr.groups[0].foldText(); !strings.Contains(a, "go test") {
+	if a := m.tr.groups[0].activity; !strings.Contains(a, "go test") {
 		t.Fatalf("the fold of the running command says %q", a)
 	}
 	zero := 0
@@ -361,7 +483,7 @@ func TestTheFoldOfARunningTurnFollowsAnItemThatChangesInPlace(t *testing.T) {
 	if !m.busy() {
 		t.Fatal("the turn ended")
 	}
-	if a := m.tr.groups[0].foldText(); a != ui.AI("activity-thinking") {
+	if a := m.tr.groups[0].activity; a != ui.AI("activity-thinking") {
 		t.Fatalf("the fold after the command finished says %q", a)
 	}
 	if s := screenText(m); strings.Contains(s, "go test") {

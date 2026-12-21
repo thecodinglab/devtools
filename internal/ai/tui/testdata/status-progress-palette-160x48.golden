@@ -2,7 +2,7 @@ size 160x48 cursor 0,0 hidden
 |
  › Run the tests of the parser.|
  │|
- ▸ ● Run go test ./parser/...|
+ ▸ ● Run go test ./parser/... · 2m 14s|
  │|
  ● Running them now.|
 |
@@ -53,7 +53,7 @@ styles
 2 1 1 p8
 3 1 1 p8
 3 3 2 p4
-3 5 24 p8
+3 5 33 p8
 4 1 1 p8
 5 1 1 p4
 44 1 158 p8

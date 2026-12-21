@@ -74,8 +74,9 @@ var interruptSpec = Spec{
 	Description: "Interrupt (stop, cancel, abort) the running turn of an AI agent conversation this conversation " +
 		"spawned with conversation_spawn, or of one that such a sub-agent spawned in turn: only descendants, " +
 		"never itself, its parent or another conversation. The conversation stays open and takes the next " +
-		"message of conversation_send; a message queued for it is kept. Use conversation_status to see how " +
-		"its turn ended.",
+		"message of conversation_send; a message queued for it is kept. When its harness did not stop the turn " +
+		"for an earlier interrupt, this one ends the harness's process instead, and the conversation goes on " +
+		"with its session resumed. Use conversation_status to see how its turn ended.",
 	InputSchema: schema(`{
 		"type": "object",
 		"properties": {

@@ -6,9 +6,10 @@
 {"seq":6,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000005","turn":"00000000-0000-4000-8000-000000000003","type":"command","state":"running","command":"/bin/zsh -lc 'touch marker.txt'","cwd":"/tmp/p0cx.w1"}}
 {"seq":7,"kind":"item","item":{"id":"exec-00000000-0000-4000-8000-000000000005","turn":"00000000-0000-4000-8000-000000000003","type":"command","state":"done","command":"/bin/zsh -lc 'touch marker.txt'","cwd":"/tmp/p0cx.w1","exit_code":0}}
 {"seq":8,"kind":"usage","usage":{"in":13962,"out":28,"context_used":13990,"context_max":258400}}
-{"seq":9,"kind":"item","item":{"id":"msg_0006","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"running","phase":"final"}}
-{"seq":10,"kind":"delta","delta":{"item":"msg_0006","field":"text","text":"done"}}
-{"seq":11,"kind":"item","item":{"id":"msg_0006","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"done","text":"done","phase":"final"}}
-{"seq":12,"kind":"usage","usage":{"in":27975,"cached_in":13824,"out":33,"context_used":14018,"context_max":258400}}
-{"seq":13,"kind":"status","status":{"state":"idle","text":"idle"}}
-{"seq":14,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000003","ref":"00000000-0000-4000-8000-000000000003","phase":"ended","status":"ok","duration":4164000000}}
+{"seq":9,"kind":"limit","limit":{"used_percent":15,"window":604800000000000,"resets_at":"2026-01-01T00:00:00Z","name":"codex"}}
+{"seq":10,"kind":"item","item":{"id":"msg_0006","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"running","phase":"final"}}
+{"seq":11,"kind":"delta","delta":{"item":"msg_0006","field":"text","text":"done"}}
+{"seq":12,"kind":"item","item":{"id":"msg_0006","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"done","text":"done","phase":"final"}}
+{"seq":13,"kind":"usage","usage":{"in":27975,"cached_in":13824,"out":33,"context_used":14018,"context_max":258400}}
+{"seq":14,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":15,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000003","ref":"00000000-0000-4000-8000-000000000003","phase":"ended","status":"ok","duration":4164000000}}

@@ -358,15 +358,43 @@ func (l local) Answer(ctx context.Context, requestID string, a harness.Answer) e
 // message of a Send that holds the claim of its turn's base (cutClaim,
 // turnbase.go), which the harness has not seen yet, and then whatever
 // the harness runs or is about to.
+//
+// The harness's answer is waited for at most InterruptWait (recover.go):
+// one that does not answer within it is no error once the turn has ended
+// or the views have been told that it did not stop (harness.NoticeStuck),
+// after which the next Interrupt ends the harness's process instead of
+// asking again (endStuck), and the host starts it again. That holds for
+// every caller alike, a view's ctrl+c, a remote view, a parent's
+// conversation_interrupt: each means the turn to stop, asking did not
+// stop it, and ending the process, with the session resumed, is the stop
+// left. conversation_interrupt's description says so.
 func (l local) Interrupt(ctx context.Context, cancelQueued bool) error {
-	if err := l.h.cutClaim(ctx, cancelQueued); err != nil {
+	h := l.h
+	if err := h.cutClaim(ctx, cancelQueued); err != nil {
 		return err
 	}
-	s, err := l.session(ctx, callOther, nil)
+	var end bool
+	s, err := l.session(ctx, callOther, func() <-chan struct{} {
+		end = h.askStop()
+		return nil
+	})
 	if err != nil {
 		return err
 	}
-	if err := s.Interrupt(ctx, cancelQueued); err != nil {
+	if end {
+		return h.endStuck(ctx, cancelQueued)
+	}
+	wait, cancel := context.WithTimeout(ctx, h.interruptWait)
+	err = s.Interrupt(wait, cancelQueued)
+	cancel()
+	if err != nil && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		settled := false
+		h.do(context.Background(), func() { settled = h.markStuck() })
+		if settled {
+			err = nil
+		}
+	}
+	if err != nil {
 		return err
 	}
 	if cancelQueued {
@@ -376,18 +404,7 @@ func (l local) Interrupt(ctx context.Context, cancelQueued bool) error {
 		// a turn/start is in flight is held whatever its delivery). The
 		// messages a switch took back from the driver are the queue's too:
 		// they are dropped with it, here.
-		h := l.h
-		h.do(context.Background(), func() {
-			for _, m := range h.taken {
-				h.turns.drop(m.seg, m.Ref, harness.TurnInterrupted, "")
-			}
-			h.taken = nil
-			if len(h.st.Queue) > 0 {
-				h.st.Queue = nil
-				h.emitQueue()
-				h.updateStatus()
-			}
-		})
+		h.dropQueue()
 	}
 	return nil
 }
@@ -538,6 +555,10 @@ func (l local) Complete(ctx context.Context, prefix string) ([]string, error) {
 }
 
 func (l local) Rewind(ctx context.Context, to conv.RewindTo) error { return l.h.rewind(ctx, to) }
+
+// SetTitle renames the conversation (Host.setTitle). It reaches no
+// harness, so it waits for no switch and no turn.
+func (l local) SetTitle(ctx context.Context, title string) error { return l.h.setTitle(ctx, title) }
 
 func (l local) Fork(ctx context.Context, at conv.ForkAt) (string, error) {
 	return l.h.forkConv(ctx, at)

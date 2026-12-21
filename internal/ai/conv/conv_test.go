@@ -333,3 +333,75 @@ func TestADropLeavesTheOtherItemsInTheirOrder(t *testing.T) {
 		t.Fatal("an item kept cannot be found")
 	}
 }
+
+// NoteCut marks the item of an event cut to fit, and whole again when a
+// later snapshot of it comes whole; a cut delta leaves its item cut, and
+// a clone shares no mark.
+func TestNoteCutFollowsTheItemsTheWireCut(t *testing.T) {
+	var s State
+	it := harness.Item{ID: "i1", Type: harness.ItemCommand}
+	s.NoteCut(Event{Kind: KindHarness, Truncated: true, Harness: &harness.Event{Item: &it}})
+	if !s.Cut["i1"] {
+		t.Fatal("a cut item is not marked")
+	}
+	c := s.Clone()
+	s.NoteCut(Event{Kind: KindHarness, Harness: &harness.Event{Item: &it}})
+	if s.Cut["i1"] || !c.Cut["i1"] {
+		t.Fatalf("a whole item is still marked (%v), or the clone lost its mark (%v)", s.Cut["i1"], c.Cut["i1"])
+	}
+	s.NoteCut(Event{Kind: KindHarness, Harness: &harness.Event{Delta: &harness.Delta{Item: "i1", Text: "a"}}})
+	if s.Cut["i1"] {
+		t.Fatal("a whole delta marks its item")
+	}
+	s.NoteCut(Event{Kind: KindHarness, Truncated: true, Harness: &harness.Event{Delta: &harness.Delta{Item: "i1", Text: "a"}}})
+	s.NoteCut(Event{Kind: KindTitle, Truncated: true, Title: "x"})
+	if !s.Cut["i1"] || len(s.Cut) != 1 {
+		t.Fatalf("the marks are %v", s.Cut)
+	}
+}
+
+func TestTheStateKeepsTheUsageLimitAndATurnThatFailedForItMarksItReached(t *testing.T) {
+	at := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	var s State
+	s.Apply(harness.Event{Limit: &harness.Limit{UsedPercent: 85, ResetsAt: at.Add(time.Hour)}})
+	if s.Limit == nil || s.Limit.UsedPercent != 85 || s.Limit.Reached {
+		t.Fatalf("the limit is %+v", s.Limit)
+	}
+	c := s.Clone()
+	c.Limit.UsedPercent = 1
+	if s.Limit.UsedPercent != 85 {
+		t.Fatal("a clone shares the limit")
+	}
+	// A failure of another kind leaves it; one for the limit marks it
+	// reached, keeping the reset.
+	s.Apply(harness.Event{At: at, Turn: &harness.Turn{ID: "t", Phase: harness.TurnEnded, Status: harness.TurnFailed, Class: harness.ErrNetwork}})
+	if s.Limit.Reached {
+		t.Fatal("a network failure marked the limit reached")
+	}
+	s.Apply(harness.Event{At: at, Turn: &harness.Turn{ID: "t", Phase: harness.TurnEnded, Status: harness.TurnFailed, Class: harness.ErrLimit}})
+	if !s.Limit.Reached || !s.Limit.ResetsAt.Equal(at.Add(time.Hour)) {
+		t.Fatalf("after a failure for the limit it is %+v", s.Limit)
+	}
+	// A reset that passed before the failure was the window before.
+	s.Limit = &harness.Limit{UsedPercent: 90, ResetsAt: at.Add(-time.Minute)}
+	s.Apply(harness.Event{At: at, Turn: &harness.Turn{ID: "t", Phase: harness.TurnEnded, Status: harness.TurnFailed, Class: harness.ErrLimit}})
+	if *s.Limit != (harness.Limit{Reached: true}) {
+		t.Fatalf("a failure after the last reset kept it: %+v", s.Limit)
+	}
+	// A turn that ends ok ends a reached limit that tells no reset, which
+	// nothing else would, and keeps what else a report told.
+	s.Apply(harness.Event{At: at, Turn: &harness.Turn{ID: "u", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	if s.Limit != nil {
+		t.Fatalf("a turn that ran kept the limit %+v", s.Limit)
+	}
+	s.Limit = &harness.Limit{UsedPercent: 95, Reached: true, ResetsAt: at.Add(time.Hour)}
+	s.Apply(harness.Event{At: at, Turn: &harness.Turn{ID: "u", Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	if *s.Limit != (harness.Limit{UsedPercent: 95, ResetsAt: at.Add(time.Hour)}) {
+		t.Fatalf("after a turn that ran the limit is %+v", s.Limit)
+	}
+	// A new segment drops it: it was the outgoing harness's.
+	s.AddSegment(Segment{Harness: harness.Codex})
+	if s.Limit != nil {
+		t.Fatalf("a switch kept the limit %+v", s.Limit)
+	}
+}

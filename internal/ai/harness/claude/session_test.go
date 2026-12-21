@@ -300,6 +300,21 @@ func TestAnExitCodeOfOneAfterAnInterruptedOrFailedTurnIsNotACrash(t *testing.T) 
 	if n := noticeOf(s.rest(), NoticeExited); n != nil {
 		t.Fatalf("a kill is reported as a crash: %+v", n)
 	}
+
+	// Nor one the host had killed during a turn (harness.Killer): the
+	// turn ends as one the exit cut short, with no exited notice.
+	s = startWire(t, testDriver())
+	s.send("long", harness.Queue)
+	if err := s.Session.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	evs = s.rest()
+	if n := noticeOf(evs, NoticeExited); n != nil {
+		t.Fatalf("a kill during a turn is reported as a crash: %+v", n)
+	}
+	if i := slices.IndexFunc(evs, endedTurn); i < 0 || !evs[i].Turn.Exited {
+		t.Fatalf("the killed turn does not end as one the exit cut short: %s", eventsText(evs))
+	}
 }
 
 func TestUnknownFramesAreCountedAndNeverFatal(t *testing.T) {
@@ -624,4 +639,32 @@ func TestWithdrawTakesTheHeldMessagesBackAndTheResultStartsNone(t *testing.T) {
 	if held, err := s.Withdraw(); err != nil || len(held) != 0 {
 		t.Fatalf("a second Withdraw = %+v, %v", held, err)
 	}
+}
+
+func TestWithdrawOfARefTakesThatMessageAloneAndTheOthersRunInOrder(t *testing.T) {
+	s := startWire(t, testDriver())
+	ctx := context.Background()
+	one, _ := s.send("one", harness.Queue)
+	two, _ := s.Send(ctx, harness.Input{Text: "two"})
+	three, _ := s.Send(ctx, harness.Input{Text: "three"})
+	s.w.quiet(50*time.Millisecond, "two messages are queued during a turn")
+
+	held, err := s.Withdraw(three)
+	if err != nil || len(held) != 1 || held[0].Ref != three || held[0].Input.Text != "three" {
+		t.Fatalf("Withdraw(three) = %+v, %v", held, err)
+	}
+	// A ref that is not held any more gives nothing back.
+	if held, err := s.Withdraw(three); err != nil || len(held) != 0 {
+		t.Fatalf("a second Withdraw(three) = %+v, %v", held, err)
+	}
+	// The result of the running turn writes the message left held, and
+	// only that one.
+	s.w.frame(resultOK(string(one)))
+	line := s.w.next()
+	if line["uuid"] != string(two) {
+		t.Fatalf("after the turn the driver wrote %v, want the message two", line)
+	}
+	s.w.frame(resultOK(string(two)))
+	s.until("the end of the turn of two", endedTurn)
+	s.w.quiet(50*time.Millisecond, "the message taken back is not written")
 }

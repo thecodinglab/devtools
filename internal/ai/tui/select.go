@@ -78,6 +78,7 @@ type dragState struct {
 	moved  bool   // the selection followed a motion: the press is no click
 	header string // the item whose card header the press was on, "" none
 	open   string // the item whose open affordance the press was on, "" none
+	more   string // the item one of whose lines that say what its card leaves out (keyMore) the press was on, "" none
 	last   widget.Mouse
 	edge   int       // rows past the edge at the last motion; 0 inside
 	stepAt time.Time // the last scroll step
@@ -103,6 +104,9 @@ func (m *Model) pressTranscript(ev widget.Mouse, res widget.Result) tea.Cmd {
 	if _, sel := m.p.Selection(); !sel {
 		if id, ok := strings.CutSuffix(res.Target, keyHeader); ok {
 			m.drag.header = id
+		}
+		if i := strings.LastIndex(res.Target, keyMore); i > 0 {
+			m.drag.more = res.Target[:i]
 		}
 		if id, ok := strings.CutSuffix(res.Target, keyOpen); ok {
 			m.drag.open = id
@@ -132,6 +136,11 @@ func (m *Model) dragMouse(ev widget.Mouse) tea.Cmd {
 		if r.Done {
 			m.dirty = true
 			return m.copySelection()
+		}
+		if !d.moved && d.more != "" {
+			// a click on a line of a card that says what it leaves out
+			m.p.ForgetClicks()
+			return m.moreWhole(d.more)
 		}
 		if !d.moved && d.open != "" {
 			// a click on the open affordance of an agent's card
@@ -322,8 +331,9 @@ var lineNames = map[string]string{"up": "k", "down": "j", "left": "h", "right": 
 // and the bottom, { and } to the message of the user before and after
 // it, [ and ] to the card or the fold line before and after it, a count
 // before any of them repeating it. enter, l and o open (toggleLine, or the
-// view of an agent), space opens or closes, zo, zc and za open, close or
-// toggle the fold of the turn under the cursor, zR and zM every fold. V
+// view of an agent), space opens or closes, e shows the card whole or as
+// before (wholeLine), zo, zc and za open, close or toggle the fold of
+// the turn under the cursor, zR and zM every fold. V
 // and v start or end a selection that j and k extend, y copies it (or
 // the cursor's line) and puts it in the register of the composer too. /
 // searches, n and N go to the next older and newer match of the search.
@@ -430,6 +440,8 @@ func (m *Model) lineKey(act action, msg tea.KeyPressMsg) (tea.Cmd, bool) {
 		m.toggleLine()
 	case " ":
 		m.toggleLine()
+	case "e":
+		return m.wholeLine(), true
 	case "zo", "zc", "za", "zR", "zM":
 		m.foldKey(cmd)
 	case "v", "V":
@@ -574,6 +586,23 @@ func (m *Model) toggleLine() {
 	if i := m.rowIndex(l.key); i >= 0 {
 		m.showLine(i, l.line)
 	}
+}
+
+// wholeLine shows the card the line cursor is on whole, or as before
+// (Model.toggleWhole), and puts the cursor on its header, as toggleLine
+// does; on any other row it does nothing.
+func (m *Model) wholeLine() tea.Cmd {
+	l := &m.lines
+	if e := m.tr.entries[l.key]; e == nil || !isCard(e.item.Type) {
+		return nil
+	}
+	cmd := m.toggleWhole(l.key)
+	l.line, l.extend = 0, false
+	m.selectLines()
+	if i := m.rowIndex(l.key); i >= 0 {
+		m.showLine(i, l.line)
+	}
+	return cmd
 }
 
 // isCardRow reports whether row i of the transcript is a card, whose

@@ -93,8 +93,8 @@ type Pipe interface {
 // ExitError is how Wait reports an exit other than code 0. Code is -1 when
 // a signal ended the process; Signal then names it ("killed").
 type ExitError struct {
-	Code   int
-	Signal string
+	Code   int    `json:"code"`
+	Signal string `json:"signal,omitempty"`
 }
 
 func (e *ExitError) Error() string {
@@ -173,7 +173,7 @@ type Options struct {
 	Preamble []Item
 
 	// CatchUp holds the turns since this harness last held the
-	// conversation. The driver renders it with RenderCatchUp and puts the
+	// conversation. The driver renders it with CatchUpText and puts the
 	// block before the text of the first message it writes after the
 	// start, never into the instructions. A Send that fails before its
 	// message is written keeps the block for the next one.
@@ -188,6 +188,11 @@ type Options struct {
 	// of text; 0 is DefaultCarryMax. The host sets it to a share of the
 	// new model's context window (section 5).
 	CarryMax int
+
+	// ReadBack says where the turns that the rendered Preamble or CatchUp
+	// leaves out can be read whole, so that its marker of them points
+	// there (Carry.ReadBack); nil says nothing of it.
+	ReadBack *ReadBack
 
 	// Files writes the files a driver hands to its harness by path:
 	// claude's instructions and its MCP config. It is needed by a claude
@@ -295,7 +300,13 @@ type Session interface {
 	// progress. A slash command the driver held as a message (Command, and
 	// Compact where it is one) comes back marked as one (Held.Command). It
 	// returns ErrClosed once the session has ended.
-	Withdraw() ([]Held, error)
+	//
+	// Given refs, it takes back only the held messages of those refs, and
+	// leaves the others held, in order: a view that pulls one queued
+	// message back to edit it, or drops it, takes that one alone. A ref
+	// that is not held (its turn has started, or it was never queued) is
+	// left out of what it returns, which is then empty for it.
+	Withdraw(refs ...TurnRef) ([]Held, error)
 	// Answer answers the Request with this id.
 	Answer(ctx context.Context, requestID string, a Answer) error
 	SetModel(ctx context.Context, model, effort string) error
@@ -331,6 +342,18 @@ type Session interface {
 // ended answers ErrClosed.
 type Reviewer interface {
 	Review(ctx context.Context, t ReviewTarget) (TurnRef, error)
+}
+
+// Killer is the optional interface of a Session whose driver can end its
+// harness at once on purpose: the host's answer to an interrupt the
+// harness does not obey (section 8 of the plan, Interrupt). Kill marks the
+// end as the driver's own before it kills the harness's process group, so
+// that the exit is no crash and gets no exited notice; the turn that ran
+// ends as one the exit cut short (Turn.Exited), which the host, knowing it
+// asked for the end, folds in as interrupted. The session then ends as it
+// does after any exit, its events closed.
+type Killer interface {
+	Kill() error
 }
 
 // ErrReviewBusy is a Review refused because a turn of the session runs or
@@ -556,14 +579,20 @@ func CutCommands(cs []Command) []Command {
 }
 
 // Answer answers a Request. A question takes Answers: for every question
-// id, the chosen option labels or the free text. An approval or an
-// elicitation takes Decision, which must be one of the Request's Decisions
-// as the harness spelled it; an accepted elicitation also takes Content,
-// the JSON object its schema asks for.
+// id, the chosen option labels or the free text; none declines it. An
+// approval or an elicitation takes Decision, which must be one of the
+// Request's Decisions as the harness spelled it; an accepted elicitation
+// also takes Content, the JSON object its schema asks for.
+//
+// Message is the user's reason for a decline, one line: a question
+// declined, or an approval denied. Claude Code gets it in the message of
+// its deny, which the model reads; Codex's answers carry no text, and its
+// driver leaves it out.
 type Answer struct {
 	Answers  map[string][]string
 	Decision string
 	Content  json.RawMessage
+	Message  string
 }
 
 // IDs makes the ids a driver puts on the wire: claude request ids and user

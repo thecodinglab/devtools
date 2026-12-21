@@ -14,7 +14,10 @@ import (
 
 // The question card and the approval dialog: what a request of the harness
 // asks the user, drawn above the composer while it waits, in place of the
-// composer's keys.
+// composer's keys. Requests are asked one at a time, the oldest first: the
+// title of its card counts the requests that wait behind it, and says
+// which agent asks a question when one of the agents does (an approval
+// names its agent in its title).
 //
 // A question shows its options as buttons, one per line: one is chosen
 // with enter (or a click), several are selected with space (or clicks) and
@@ -23,7 +26,27 @@ import (
 // typing goes to; the field of a secret question shows masks. A request of
 // several questions asks them one after the other and answers them all at
 // once, through Conversation.Answer, with the labels of the options chosen
-// or the text typed, by question id.
+// or the text typed, by question id. The digits 1 to 9 choose the option
+// (or the decision) of their number as enter on it would; [ and shift+tab
+// go back to the question before, its answer chosen again as it was given,
+// and the answers given so far stay until the last question is answered.
+//
+// ctrl+x declines the request, without interrupting the turn: a line
+// opens under the buttons, enter declines and esc goes back to them. A
+// question is declined with no answer, an approval or an elicitation with
+// the first of the decisions it offers that refuses without cancelling the
+// turn (declineDecisions): Claude Code's deny, Codex's decline or denied,
+// an MCP server's decline, else its cancel. Where the harness passes a
+// reason on (Claude Code's deny of a question or a call, whose message the
+// model reads), the line takes one, typed on one line and optional; Codex
+// takes none, and the line only asks.
+//
+// A request that can no longer be answered is not dropped silently: when
+// the harness that asked exits, which takes its requests with it, or the
+// conversation ends, or an answer fails because the request is no longer
+// open, its card stays, grayed, and says why (card.gone). It takes no
+// answer; esc, enter, space or ctrl+x put it away, and a request that
+// waits behind it comes in its place.
 //
 // The card is at most half the screen high. Its buttons always fit: the text above them gives way, and the buttons of a question that
 // has more than fit scroll, keeping the highlighted one in view.
@@ -38,7 +61,8 @@ import (
 type card struct {
 	req     harness.Request
 	harness harness.Name        // the harness that asks
-	agent   string              // the title of the agent that asks for an approval, when the conversation holds its item
+	agent   string              // the title of the agent that asks, when the conversation holds its item
+	waiting int                 // the requests that wait behind this one (Model.syncCard)
 	qi      int                 // the question asked now
 	answers map[string][]string // the answers of the questions before
 	sel     int                 // the highlighted button: an option, then the field, then the answer button
@@ -49,10 +73,118 @@ type card struct {
 	// until is the end of the card's guard (guard), zero when it has
 	// none.
 	until time.Time
+	// declining is set while the line of a decline is open (ctrl+x), and
+	// reason is the reason typed into it.
+	declining bool
+	reason    composer
+	// gone says why the request can no longer be answered, "" while it
+	// can: the card is drawn grayed with it and takes no answer.
+	gone string
 }
 
 func newCard(r harness.Request, h harness.Name) *card {
-	return &card{req: r, harness: h, answers: map[string][]string{}, picked: map[int]bool{}, other: composer{want: -1}}
+	return &card{req: r, harness: h, answers: map[string][]string{}, picked: map[int]bool{}, other: composer{want: -1}, reason: composer{want: -1}}
+}
+
+// declineDecisions are the decisions that decline an approval or an
+// elicitation without cancelling the turn, in the order a decline takes
+// the first a request offers: Claude Code's deny, Codex's decline (its
+// cancel interrupts the turn) and denied (its abort does), and an MCP
+// server's decline, else its cancel, which ends nothing but the request.
+var declineDecisions = []string{"deny", "decline", "denied", "cancel"}
+
+// declineDecision is the decision a decline of the approval or the
+// elicitation answers with, "" when it offers none of declineDecisions.
+func (c *card) declineDecision() string {
+	for _, d := range declineDecisions {
+		if slices.Contains(c.req.Decisions, d) {
+			return d
+		}
+	}
+	return ""
+}
+
+// canDecline reports whether the request can be declined: a question
+// always can, an approval or an elicitation that offers a decision of
+// declineDecisions.
+func (c *card) canDecline() bool {
+	return c.isQuestion() || c.declineDecision() != ""
+}
+
+// takesReason reports whether a decline passes a reason on to the model:
+// Claude Code's deny of a question or of a call carries a message.
+func (c *card) takesReason() bool {
+	return c.harness == harness.Claude && (c.isQuestion() || c.req.Kind == harness.RequestApproval && c.declineDecision() == "deny")
+}
+
+// decline is the answer that declines the request, with the reason typed
+// when the harness takes one.
+func (c *card) decline() harness.Answer {
+	var a harness.Answer
+	if !c.isQuestion() {
+		a.Decision = c.declineDecision()
+	}
+	if c.takesReason() {
+		a.Message = strings.Join(strings.Fields(c.reason.Text()), " ")
+	}
+	return a
+}
+
+// back goes back to the question before the one asked now, its answer
+// chosen again as it was given. It reports false on the first question.
+func (c *card) back() bool {
+	if !c.isQuestion() || c.qi == 0 {
+		return false
+	}
+	c.qi--
+	c.recall()
+	return true
+}
+
+// recall sets the choices of the question asked now as its answer given
+// before chose them, or as new when it has none: the options whose labels
+// it holds selected (the first of them highlighted), and a label no
+// option has typed into the field.
+func (c *card) recall() {
+	c.sel, c.top, c.picked = 0, 0, map[int]bool{}
+	c.other.Reset()
+	q := c.question()
+	labels, ok := c.answers[q.ID]
+	if !ok {
+		return
+	}
+	first := -1
+	for _, l := range labels {
+		i := slices.IndexFunc(q.Options, func(o harness.Option) bool { return o.Label == l })
+		switch {
+		case i >= 0 && q.Multi:
+			c.picked[i] = true
+		case i < 0 && c.hasField():
+			c.other.Insert(l)
+			if first < 0 {
+				first = c.fieldIndex()
+			}
+			continue
+		case i < 0:
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+	}
+	if first >= 0 {
+		c.sel = first
+	}
+}
+
+// pick is the digit n, from 1: the option, or the decision, of that
+// number, chosen as choose does. A number past the last does nothing.
+func (c *card) pick(n int) (harness.Answer, bool) {
+	i := n - 1
+	if c.isQuestion() && (i < 0 || i >= len(c.question().Options)) || !c.isQuestion() && (i < 0 || i >= len(c.req.Decisions)) {
+		return harness.Answer{}, false
+	}
+	return c.choose(i)
 }
 
 // The guard of a card. A card takes the keys the moment it comes, with
@@ -148,8 +280,12 @@ func (c *card) move(d int) {
 	c.sel = ((c.sel+d)%n + n) % n
 }
 
-// onField reports whether the highlight is on the free-text field.
-func (c *card) onField() bool { return c.isQuestion() && c.sel == c.fieldIndex() }
+// onField reports whether the highlight is on the free-text field, which
+// then has the keys: not while the line of a decline is open, nor on a
+// card whose request is gone.
+func (c *card) onField() bool {
+	return c.isQuestion() && c.sel == c.fieldIndex() && !c.declining && c.gone == ""
+}
 
 // toggle selects or unselects option i of a multi-select question.
 func (c *card) toggle(i int) {
@@ -228,8 +364,9 @@ func (c *card) pickedLabels() []string {
 }
 
 // answer records the answer of the question asked now and goes to the
-// next one; after the last it returns the answer of the request, a copy
-// the card keeps no hold of.
+// next one, chosen as it was answered when the user came back from it
+// (back); after the last it returns the answer of the request, a copy the
+// card keeps no hold of.
 func (c *card) answer(labels []string) (harness.Answer, bool) {
 	if len(labels) == 0 {
 		return harness.Answer{}, false
@@ -237,8 +374,7 @@ func (c *card) answer(labels []string) (harness.Answer, bool) {
 	c.answers[c.question().ID] = labels
 	if c.qi+1 < len(c.req.Questions) {
 		c.qi++
-		c.sel, c.top, c.picked = 0, 0, map[int]bool{}
-		c.other.Reset()
+		c.recall()
 		return harness.Answer{}, false
 	}
 	out := make(map[string][]string, len(c.answers))
@@ -255,7 +391,7 @@ func (c *card) answer(labels []string) (harness.Answer, bool) {
 func (c *card) element(w, maxH int, st *styles) *widget.Element {
 	maxH = max(maxH, 3)
 	room := maxH - 2 // less the blank line and the title
-	if c.sent {
+	if c.sent || c.declining {
 		room--
 	}
 	var col *widget.Element
@@ -265,19 +401,26 @@ func (c *card) element(w, maxH int, st *styles) *widget.Element {
 	} else {
 		col, title = c.decisionBody(room, st)
 	}
-	if c.sent {
+	switch {
+	case c.gone != "":
+		col = c.goneBody(st)
+	case c.sent:
 		col.Children = append(col.Children, line(widget.Label(ui.AI("answering"), st.comment)))
+	case c.declining:
+		col.Children = append(col.Children, c.declineLine(w, st))
 	}
-	ts := st.warning
-	ts.Attrs |= screen.Bold
-	col.Children = append([]*widget.Element{line(widget.Label(title, ts))}, col.Children...)
+	col.Children = append([]*widget.Element{c.titleRow(title, st)}, col.Children...)
 	col.W = widget.Fill(1)
 	col.Pad = widget.Insets{Left: 1, Right: 1}
 	// The card is a sheet on the raised ground where the theme has one,
-	// its edge in the warning colour: what wants the reader.
+	// its edge in the warning colour: what wants the reader; grayed when
+	// its request is gone.
 	ground := st.codeGround
 	bar := st.theme.Glyph(ui.GlyphHere)
 	edgeStyle := st.warning
+	if c.gone != "" {
+		edgeStyle = st.comment
+	}
 	edgeStyle.Bg = ground.Bg
 	edge := &widget.Element{W: widget.Fixed(1), Draw: func(cv *screen.Canvas) {
 		_, h := cv.Size()
@@ -300,6 +443,40 @@ func (c *card) element(w, maxH int, st *styles) *widget.Element {
 func line(e *widget.Element) *widget.Element {
 	e.MinH = 1
 	return e
+}
+
+// titleRow is the title line of the card: title in bold warning, then in
+// comment who asks a question when one of the agents does (an approval
+// names its agent in its title already), and how many more requests wait
+// behind this one, which keep their cells while the title gives way.
+func (c *card) titleRow(title string, st *styles) *widget.Element {
+	ts := st.warning
+	if c.gone != "" {
+		ts = st.comment
+	}
+	ts.Attrs |= screen.Bold
+	head := widget.Label(title, ts)
+	var meta []string
+	if c.isQuestion() {
+		switch {
+		case c.agent != "":
+			meta = append(meta, ui.AI("card-agent", c.agent))
+		case c.req.Subagent:
+			meta = append(meta, ui.AI("card-subagent"))
+		}
+	}
+	if c.waiting > 0 {
+		meta = append(meta, ui.AI("card-waiting", strconv.Itoa(c.waiting)))
+	}
+	if len(meta) == 0 {
+		return line(head)
+	}
+	text := strings.Join(meta, "  ")
+	tail := widget.Label(text, st.comment)
+	tail.Pad = widget.Insets{Left: 2}
+	tail.MinW = ui.Width(text) + 2
+	row := widget.RowOf(head, tail, &widget.Element{W: widget.Fill(1)})
+	return line(row)
 }
 
 // questionBody is the body of a question card and its title, with room
@@ -535,6 +712,40 @@ func (c *card) decisionBody(room int, st *styles) (*widget.Element, string) {
 	}
 	col.Children = append(col.Children, line(row))
 	return col, title
+}
+
+// goneBody is the body of a card whose request is gone: what it asked, on
+// one line, and why it can no longer be answered, both grayed.
+func (c *card) goneBody(st *styles) *widget.Element {
+	text := c.req.Text
+	switch {
+	case c.isQuestion() && strings.TrimSpace(c.question().Text) != "":
+		text = c.question().Text
+	case !c.isQuestion() && c.req.Kind != harness.RequestElicitation && c.req.Title != "":
+		text = c.req.Title
+	}
+	col := widget.Col()
+	if t := oneLine(strings.TrimSpace(text)); t != "" {
+		col.Children = append(col.Children, line(widget.Label(t, st.comment)))
+	}
+	why := widget.Text(widget.Span{Text: c.gone, Style: st.muted})
+	why.MinH = 1
+	col.Children = append(col.Children, why)
+	return col
+}
+
+// declineLine is the line of a decline under the buttons, w the width of
+// the card: the word for it, then the field of the reason where the
+// harness takes one, else what enter does.
+func (c *card) declineLine(w int, st *styles) *widget.Element {
+	word := ui.AI("card-decline")
+	label := widget.Label(word, st.warning)
+	if !c.takesReason() {
+		return line(widget.RowOf(label, buttonSpace(), widget.Label(ui.AI("card-decline-ask"), st.comment)))
+	}
+	fw := max(w-1-ui.Width(word)-buttonGap, 1)
+	field := c.reason.element(keyReason, fw, 1, ui.AI("card-decline-hint"), st.ink, st.comment, st.ink, st.mode2027)
+	return line(widget.RowOf(label, buttonSpace(), field))
 }
 
 // buttonOf returns the index of the button a key of the hit map names.

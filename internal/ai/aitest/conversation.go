@@ -35,18 +35,20 @@ type Conversation struct {
 // the arguments it set.
 type ConvCall struct {
 	Method       string
-	Input        harness.Input  // Send
-	RequestID    string         // Answer
-	Answer       harness.Answer // Answer
-	CancelQueued bool           // Interrupt
-	Switch       conv.SwitchTo  // Switch
-	Rewind       conv.RewindTo  // Rewind
-	Fork         conv.ForkAt    // Fork
-	ItemID       string         // Item
-	Model        string         // SetModel
-	Effort       string         // SetModel
-	Name, Args   string         // Command
-	Prefix       string         // Complete
+	Input        harness.Input   // Send
+	RequestID    string          // Answer
+	Answer       harness.Answer  // Answer
+	CancelQueued bool            // Interrupt
+	Switch       conv.SwitchTo   // Switch
+	Rewind       conv.RewindTo   // Rewind
+	Fork         conv.ForkAt     // Fork
+	ItemID       string          // Item, StopAgent
+	Model        string          // SetModel
+	Effort       string          // SetModel
+	Name, Args   string          // Command
+	Title        string          // SetTitle
+	Prefix       string          // Complete
+	Ref          harness.TurnRef // Unqueue
 }
 
 // The names of the methods of a Conversation, as ConvCall.Method and
@@ -63,9 +65,16 @@ const (
 	ConvComplete  = "Complete"
 	ConvRewind    = "Rewind"
 	ConvFork      = "Fork"
+	ConvSetTitle  = "SetTitle"
+	ConvUnqueue   = "Unqueue"
+	ConvStopAgent = "StopAgent"
 )
 
-var _ conv.Conversation = (*Conversation)(nil)
+var (
+	_ conv.Conversation = (*Conversation)(nil)
+	_ conv.Unqueuer     = (*Conversation)(nil)
+	_ conv.AgentStopper = (*Conversation)(nil)
+)
 
 // NewConversation returns a Conversation whose snapshot starts as st; its
 // Seq is where the numbering of pushed events goes on from.
@@ -133,6 +142,8 @@ func kindOf(ev harness.Event) harness.Kind {
 		return harness.KindUsage
 	case ev.Status != nil:
 		return harness.KindStatus
+	case ev.Limit != nil:
+		return harness.KindLimit
 	}
 	return harness.KindNotice
 }
@@ -311,4 +322,36 @@ func (c *Conversation) Complete(ctx context.Context, prefix string) ([]string, e
 		return nil, err
 	}
 	return conv.CutCompletions(complete(prefix)), nil
+}
+
+// SetTitle records the title. It changes nothing in the snapshot: a test
+// pushes the title event a host would send.
+func (c *Conversation) SetTitle(ctx context.Context, title string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.record(ctx, ConvCall{Method: ConvSetTitle, Title: title})
+}
+
+// Unqueue records the ref and returns the text the snapshot's queue holds
+// for it, conv.ErrNotQueued for a ref it does not hold. It changes nothing
+// in the snapshot: a test pushes the queue event a host would send.
+func (c *Conversation) Unqueue(ctx context.Context, ref harness.TurnRef) (harness.Input, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.record(ctx, ConvCall{Method: ConvUnqueue, Ref: ref}); err != nil {
+		return harness.Input{}, err
+	}
+	i := slices.IndexFunc(c.st.Queue, func(q conv.Queued) bool { return q.Ref == ref })
+	if i < 0 {
+		return harness.Input{}, conv.ErrNotQueued
+	}
+	return harness.Input{Text: c.st.Queue[i].Text}, nil
+}
+
+// StopAgent records the item. It stops nothing: a test pushes the item's
+// end a harness would send.
+func (c *Conversation) StopAgent(ctx context.Context, item string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.record(ctx, ConvCall{Method: ConvStopAgent, ItemID: item})
 }

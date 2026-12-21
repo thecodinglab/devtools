@@ -61,7 +61,7 @@ func TestASlashInAnEmptyComposerOpensThePaletteWithTheViewsAndTheHarnesssCommand
 	if m.pal == nil || m.comp.Text() != "/" {
 		t.Fatalf("a / did not open the palette (composer %q)", m.comp.Text())
 	}
-	want := []string{"harness", "model", "compact", "rewind", "fork", "resume", "copy-ref", "keys", "q", "clear", "review", "deploy", "rea:trace"}
+	want := []string{"harness", "model", "compact", "rewind", "fork", "title", "resume", "copy-ref", "keys", "q", "clear", "review", "deploy", "rea:trace"}
 	if got := paletteNames(m); !slices.Equal(got, want) {
 		t.Fatalf("the palette lists %q, want %q", got, want)
 	}
@@ -137,7 +137,7 @@ func TestASlashInAnEmptyComposerOpensThePaletteWithTheViewsAndTheHarnesssCommand
 func TestThePaletteFiltersFuzzilyAndEnterRunsACommandWithoutArguments(t *testing.T) {
 	entries := paletteEntries(paletteCommands)
 	for q, want := range map[string][]string{
-		"":    {"harness", "model", "compact", "rewind", "fork", "resume", "copy-ref", "keys", "q", "clear", "review", "deploy", "rea:trace"},
+		"":    {"harness", "model", "compact", "rewind", "fork", "title", "resume", "copy-ref", "keys", "q", "clear", "review", "deploy", "rea:trace"},
 		"re":  {"rewind", "resume", "review", "rea:trace", "copy-ref", "harness"},
 		"RVW": {"review"},
 		"es":  {"resume", "harness", "keys"},
@@ -160,7 +160,7 @@ func TestThePaletteFiltersFuzzilyAndEnterRunsACommandWithoutArguments(t *testing
 	for _, step := range []struct {
 		k   tea.KeyPressMsg
 		sel int
-	}{{keyDown, 1}, {keyDown, 2}, {keyUp, 1}, {keyUp, 0}, {keyUp, 12}, {keyDown, 0}} {
+	}{{keyDown, 1}, {keyDown, 2}, {keyUp, 1}, {keyUp, 0}, {keyUp, 13}, {keyDown, 0}} {
 		press(t, m, step.k)
 		if m.pal == nil || m.pal.sel != step.sel {
 			t.Fatalf("after %s the highlight is on %+v, want %d", step.k, m.pal, step.sel)
@@ -290,7 +290,7 @@ func TestAPaletteCommandRunsAsIfTyped(t *testing.T) {
 func TestCodexListsOnlyTheViewsCommands(t *testing.T) {
 	_, m := paletteModel(t, harness.Codex, nil)
 	typeText(t, m, "/")
-	if got, want := paletteNames(m), []string{"harness", "model", "compact", "rewind", "fork", "resume", "copy-ref", "keys", "q"}; !slices.Equal(got, want) {
+	if got, want := paletteNames(m), []string{"harness", "model", "compact", "rewind", "fork", "title", "resume", "copy-ref", "keys", "q"}; !slices.Equal(got, want) {
 		t.Fatalf("the palette of Codex lists %q, want %q", got, want)
 	}
 	// A switch to Codex leaves the commands of Claude Code behind.
@@ -298,7 +298,7 @@ func TestCodexListsOnlyTheViewsCommands(t *testing.T) {
 	c.Push(conv.Event{Kind: conv.KindSegment, Segment: &conv.Segment{Harness: harness.Codex, Model: "gpt-6-sol", AtItem: 0}})
 	feed(m)
 	typeText(t, m, "/")
-	if got := paletteNames(m); len(got) != 9 {
+	if got := paletteNames(m); len(got) != 10 {
 		t.Fatalf("after a switch to Codex the palette lists %q", got)
 	}
 }

@@ -31,11 +31,11 @@ import (
 // composer in normal mode, which chooses the last row, the one next to
 // the composer (goUp). j and k (up and down, tab and shift+tab) choose, gg
 // and G the first and the last, enter and l open the view of the agent
-// chosen (agentview.go), esc, h and ctrl+g give the keys back to the
-// composer. k on the first row goes on up into the transcript, and j on
-// the last down into the composer, in normal mode. Going back from the
-// agent's view gives the keys to the list again, its row chosen while it
-// still runs. A click on a row opens
+// chosen (agentview.go), x pressed twice stops it (agentstop.go), esc, h
+// and ctrl+g give the keys back to the composer. k on the first row goes
+// on up into the transcript, and j on the last down into the composer, in
+// normal mode. Going back from the agent's view gives the keys to the list
+// again, its row chosen while it still runs. A click on a row opens
 // its agent at once. An agent whose view cannot be opened (one no harness
 // reads) is scrolled to instead, its card in the transcript.
 //
@@ -187,6 +187,17 @@ func (m *Model) stripKey(act action, msg tea.KeyPressMsg) (cmd tea.Cmd, handled 
 			act = actInterrupt
 		case "l":
 			act = actSend
+		case "x":
+			if m.strip.sel >= 0 && m.strip.sel < len(run) {
+				if run[m.strip.sel].child != nil {
+					// A spawned conversation is no agent of the harness:
+					// x has nothing to stop there.
+					m.toast(ui.AI("agent-stop-child"), toastNotice)
+					return nil, true
+				}
+				return m.stopAgentKey(run[m.strip.sel].id), true
+			}
+			return nil, true
 		default:
 			act = pickAct(act, msg)
 		}

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"devtools/internal/ai/harness"
 	"devtools/internal/ai/index"
 	"devtools/internal/ai/store"
 	"devtools/internal/ai/tui"
@@ -197,5 +198,38 @@ func aiArchiver(d store.Dir) tui.ArchiveFunc {
 	return func(ctx context.Context, r index.Result, archived bool) error {
 		_, err := d.SetArchived([]string{r.Ref.String()}, archived, time.Now())
 		return err
+	}
+}
+
+// aiPreview is the preview pane of the picker: the items of the end of the
+// item log in d of a conversation of devtools ai, its last tui.PreviewBytes.
+// The picker asks it only for those, and reads it on a goroutine of its
+// own; ctx is not heeded, since the read is bounded.
+func aiPreview(d store.Dir) tui.PreviewFunc {
+	return func(ctx context.Context, r index.Result) ([]harness.Item, error) {
+		if r.Ref.Source != index.SourceDevtools {
+			return nil, nil
+		}
+		entries, err := d.ReadItems(r.Ref.ID, tui.PreviewBytes)
+		if err != nil {
+			return nil, err
+		}
+		items := make([]harness.Item, 0, len(entries))
+		for _, e := range entries {
+			items = append(items, e.Item)
+		}
+		return items, nil
+	}
+}
+
+// aiRemover is alt+x pressed twice in the picker: the conversation of
+// devtools ai goes out of d with every file of it (store.Dir.Remove),
+// unless a host runs it (store.ErrBusy).
+func aiRemover(d store.Dir) tui.RemoveFunc {
+	return func(ctx context.Context, r index.Result) error {
+		if r.Ref.Source != index.SourceDevtools || r.Remote {
+			return errors.New(ui.AI("pick-delete-foreign"))
+		}
+		return d.Remove(r.Ref.ID)
 	}
 }

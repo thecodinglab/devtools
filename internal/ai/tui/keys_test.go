@@ -303,6 +303,12 @@ func listKeys(k string) [][]string {
 		if len(tok) > 1 && strings.Contains(tok, "/") {
 			parts = strings.Split(tok, "/")
 		}
+		if len(tok) == 3 && tok[1] == '-' && tok[0] >= '0' && tok[2] <= '9' && tok[0] < tok[2] {
+			parts = nil
+			for d := tok[0]; d <= tok[2]; d++ {
+				parts = append(parts, string(d))
+			}
+		}
 		for _, p := range parts {
 			if _, named := keyCodes[p]; named || len([]rune(p)) == 1 || strings.Contains(p, "+") {
 				out = append(out, []string{p})
@@ -330,6 +336,8 @@ func TestListKeysReadsTheLinesOfTheList(t *testing.T) {
 		":q":              {{":", "q"}},
 		"/":               {{"/"}},
 		"? f1":            {{"?"}, {"f1"}},
+		"1-3":             {{"1"}, {"2"}, {"3"}},
+		"xx":              {{"x", "x"}},
 	} {
 		if got := listKeys(k); fmt.Sprint(got) != fmt.Sprint(want) {
 			t.Errorf("listKeys(%q) = %q, want %q", k, got, want)
@@ -498,18 +506,33 @@ func keyModes() map[string]keyMode {
 		return m
 	}
 	question := request(harness.Request{ID: "q1", Kind: harness.RequestQuestion, Questions: []harness.Question{{ID: "q", Text: "Where?", Options: options}}})
+	var nine []harness.Option
+	for i := range 9 {
+		nine = append(nine, harness.Option{Label: "option " + itoa(i+1)})
+	}
+	ninefold := request(harness.Request{ID: "q1", Kind: harness.RequestQuestion, Questions: []harness.Question{{ID: "q", Text: "Which?", Options: nine}}})
+	second := func(t *testing.T) *Model {
+		m := request(harness.Request{ID: "q1", Kind: harness.RequestQuestion, Questions: []harness.Question{
+			{ID: "q", Text: "Where?", Options: options}, {ID: "r", Text: "And then?", Options: options}}})(t)
+		press(t, m, keyEnter)
+		if m.card == nil || m.card.qi != 1 {
+			t.Fatal("enter did not go on to the second question")
+		}
+		return m
+	}
 	multi := request(harness.Request{ID: "q1", Kind: harness.RequestQuestion, Questions: []harness.Question{{ID: "q", Text: "Where?", Options: options, Multi: true}}})
 	return map[string]keyMode{
 		"modes": {setup: normal,
 			setupFor: map[string]func(t *testing.T) *Model{"esc": insert, "k": normalEmpty, "ctrl+c": busy, "ctrl+d": empty, "f1": insert}},
-		"insert": {setup: insert, pre: map[string][]string{"end": {"home"}, "alt+d": {"home"}, "/": {"ctrl+u"}}},
+		"insert": {setup: insert, pre: map[string][]string{"end": {"home"}, "alt+d": {"home"}, "/": {"ctrl+u"}, "down": {"up"}},
+			setupFor: map[string]func(t *testing.T) *Model{"up": empty, "down": empty}},
 		"normal": {setup: normal, pre: map[string][]string{
 			"l": {"0"}, "j": {"k"}, "w": {"0"}, "e": {"0"}, "W": {"0"}, "E": {"0"}, "$": {"0"}, "G": {"g", "g"},
 			"p": {"x"}, "P": {"x"}, "u": {"x"}, "ctrl+r": {"x", "u"}, "3": {"0"},
 		}},
 		"transcript": {setup: transcript, pre: map[string][]string{
 			"ctrl+d": {"g", "g"}, "ctrl+f": {"g", "g"}, "pgdown": {"g", "g"}, "G": {"g", "g"},
-			"}": {"{", "{"}, "]": {"[", "["}, "enter": {"["}, "l": {"["}, "o": {"["}, "space": {"["},
+			"}": {"{", "{"}, "]": {"[", "["}, "enter": {"["}, "l": {"["}, "o": {"["}, "space": {"["}, "e": {"["},
 		}},
 		"folds": {setup: folds, pre: map[string][]string{"zc": {"z", "o"}, "zM": {"z", "R"}}},
 		"search": {setup: searching,
@@ -517,9 +540,10 @@ func keyModes() map[string]keyMode {
 		"agents": {setup: agentList, pre: map[string][]string{"k": {"j"}, "g": {"j"}},
 			setupFor: map[string]func(t *testing.T) *Model{"left": agentView, "right": agentView}},
 		"questions": {setup: question, pre: map[string][]string{"h": {"j"}, "k": {"j"}},
-			setupFor: map[string]func(t *testing.T) *Model{"space": multi}},
+			setupFor: map[string]func(t *testing.T) *Model{"space": multi, "[": second, "shift+tab": second,
+				"1": ninefold, "2": ninefold, "3": ninefold, "4": ninefold, "5": ninefold, "6": ninefold, "7": ninefold, "8": ninefold, "9": ninefold}},
 		"pickers": {setup: harnessPicker, pre: map[string][]string{"k": {"j"}, "up": {"down"}, "ctrl+p": {"ctrl+n"}, "h": {"l"}},
-			setupFor: map[string]func(t *testing.T) *Model{"h": modelPicker, "l": modelPicker, "ctrl+n": resume, "ctrl+p": resume, "tab": resume, "ctrl+x": resume, "ctrl+o": resume}},
+			setupFor: map[string]func(t *testing.T) *Model{"h": modelPicker, "l": modelPicker, "ctrl+n": resume, "ctrl+p": resume, "tab": resume, "ctrl+x": resume, "alt+x": resume, "ctrl+o": resume}},
 		"commands": {setup: palette, setupFor: map[string]func(t *testing.T) *Model{"tab": completing}},
 	}
 }

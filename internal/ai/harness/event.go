@@ -3,6 +3,7 @@ package harness
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -26,6 +27,7 @@ type Event struct {
 	Usage    *Usage       `json:"usage,omitempty"`
 	Status   *Status      `json:"status,omitempty"`
 	Notice   *Notice      `json:"notice,omitempty"`
+	Limit    *Limit       `json:"limit,omitempty"`
 }
 
 // Kind names the payload of an Event.
@@ -41,6 +43,7 @@ const (
 	KindUsage    Kind = "usage"
 	KindStatus   Kind = "status"
 	KindNotice   Kind = "notice"
+	KindLimit    Kind = "limit"
 )
 
 // payloads lists the kinds whose payload is set, in the order of Kind.
@@ -60,6 +63,7 @@ func (e Event) payloads() []Kind {
 	add(e.Usage != nil, KindUsage)
 	add(e.Status != nil, KindStatus)
 	add(e.Notice != nil, KindNotice)
+	add(e.Limit != nil, KindLimit)
 	return ks
 }
 
@@ -90,6 +94,13 @@ type Turn struct {
 	Status   TurnStatus    `json:"status,omitempty"`
 	Err      string        `json:"err,omitempty"`
 	Duration time.Duration `json:"duration,omitempty"`
+
+	// Class says why a turn that failed did, as far as the driver can
+	// tell from what the harness reports of the failure (its category, an
+	// HTTP status, its own error code), and from Err's words only when it
+	// reports none (ClassifyText). It is ErrOther, the zero value, on a
+	// failure the driver cannot place and on every turn that did not fail.
+	Class ErrClass `json:"class,omitempty"`
 
 	// Final is the harness's own text of the answer of a turn that ended
 	// ok, when it reports one apart from the items (claude's
@@ -135,6 +146,146 @@ const (
 	TurnInterrupted TurnStatus = "interrupted"
 	TurnFailed      TurnStatus = "failed"
 )
+
+// ErrClass is why a turn failed, in the few kinds a view has advice for
+// (Turn.Class): what the user can do about it differs by kind, not by the
+// harness's words.
+type ErrClass string
+
+const (
+	// ErrOther is a failure the driver cannot place; a view tells the
+	// harness's own words alone, as it always did.
+	ErrOther ErrClass = ""
+	// ErrAuth: the harness has no valid credential, or the API refused it
+	// (claude's authentication_failed, HTTP 401 or 403, codex's
+	// unauthorized). Logging in again fixes it.
+	ErrAuth ErrClass = "auth"
+	// ErrLimit: the account's usage limit, a rate limit or the credits
+	// ran out (claude's rate_limit and billing_error, HTTP 429, codex's
+	// usageLimitExceeded and the spend limits). It passes with time, or
+	// with the account's plan; the Limit event tells when, if the harness
+	// says.
+	ErrLimit ErrClass = "limit"
+	// ErrOverloaded: the API is overloaded (HTTP 529 or 503, codex's
+	// serverOverloaded). Trying again later fixes it.
+	ErrOverloaded ErrClass = "overloaded"
+	// ErrContext: the conversation no longer fits the model's context
+	// window (codex's contextWindowExceeded, claude's "prompt is too
+	// long"). A compaction or a rewind fixes it.
+	ErrContext ErrClass = "context"
+	// ErrNetwork: the API could not be reached, or the connection broke
+	// before the answer was whole, after the harness's own retries.
+	ErrNetwork ErrClass = "network"
+)
+
+// ClassifyText places a failure by its words alone: the fallback of a
+// driver whose harness reported no category, status or code for it. The
+// words are the harness's and may change with any version, so it is
+// provisional, and it answers ErrOther for anything it does not know
+// rather than guess. The kinds are tried from the most particular: a
+// "429 Too Many Requests" names a limit, not a network failure.
+func ClassifyText(text string) ErrClass {
+	t := strings.ToLower(text)
+	has := func(words ...string) bool {
+		for _, w := range words {
+			if strings.Contains(t, w) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case t == "":
+		return ErrOther
+	case has("prompt is too long", "context window", "context length", "maximum context", "context_length_exceeded"):
+		return ErrContext
+	case has("usage limit", "rate limit", "rate_limit", "too many requests", "credit balance", "spend limit", "quota") || hasCode(t, "429"):
+		return ErrLimit
+	case has("overloaded", "service unavailable") || hasCode(t, "529") || hasCode(t, "503"):
+		return ErrOverloaded
+	case has("not logged in", "please run /login", "unauthorized", "authentication", "invalid api key", "invalid x-api-key",
+		"oauth token") || hasCode(t, "401") || hasCode(t, "403"):
+		return ErrAuth
+	case has("connection error", "connection refused", "connection reset", "connection failed", "could not resolve",
+		"network", "stream disconnected", "error sending request", "timed out", "timeout"):
+		return ErrNetwork
+	}
+	return ErrOther
+}
+
+// hasCode reports whether t holds the number code on its own: not as a
+// part of a longer number ("port 4013" holds no 401).
+func hasCode(t, code string) bool {
+	digit := func(i int) bool { return i >= 0 && i < len(t) && t[i] >= '0' && t[i] <= '9' }
+	for i := 0; ; {
+		j := strings.Index(t[i:], code)
+		if j < 0 {
+			return false
+		}
+		j += i
+		if !digit(j-1) && !digit(j+len(code)) {
+			return true
+		}
+		i = j + 1
+	}
+}
+
+// ClassifyStatus places a failure by the HTTP status the API answered,
+// ErrOther for one that tells nothing of the kind (0 for none).
+func ClassifyStatus(code int) ErrClass {
+	switch code {
+	case 401, 403:
+		return ErrAuth
+	case 429:
+		return ErrLimit
+	case 503, 529:
+		return ErrOverloaded
+	}
+	return ErrOther
+}
+
+// Limit is how much of the account's usage limit is used, as the harness
+// last reported it: claude's rate_limit_event, codex's
+// account/rateLimits/updated. Each event carries the whole state, which
+// replaces the one before.
+//
+//   - UsedPercent is the share of the limit's window used, 0 to 100 (more
+//     when the harness lets usage run past the limit); 0 also when the
+//     harness did not say.
+//   - Window is the length of the limit's window (five hours, a week), 0
+//     when not known.
+//   - ResetsAt is when the window starts again and the usage with it; the
+//     zero time when not known. A view takes a Limit whose ResetsAt has
+//     passed as gone (Expired), since no harness says so by itself.
+//   - Reached is set when the limit is reached: the next turns fail until
+//     ResetsAt.
+//   - Warning is set when the harness says the usage is past a warning
+//     threshold of its own, whatever UsedPercent says.
+//   - Name is the harness's word for which limit it is (claude's
+//     five_hour or seven_day, codex's limit id), for debug views only.
+type Limit struct {
+	UsedPercent int           `json:"used_percent,omitempty"`
+	Window      time.Duration `json:"window,omitempty"`
+	ResetsAt    time.Time     `json:"resets_at,omitzero"`
+	Reached     bool          `json:"reached,omitempty"`
+	Warning     bool          `json:"warning,omitempty"`
+	Name        string        `json:"name,omitempty"`
+}
+
+// LimitHigh is the share of a limit used from which a view warns of it.
+const LimitHigh = 80
+
+// High reports whether the limit is worth telling: reached, past the
+// harness's warning threshold, or used to LimitHigh percent or more.
+func (l Limit) High() bool {
+	return l.Reached || l.Warning || l.UsedPercent >= LimitHigh
+}
+
+// Expired reports whether the limit's window has started again by now:
+// ResetsAt is known and not after now.
+func (l Limit) Expired(now time.Time) bool {
+	return !l.ResetsAt.IsZero() && !now.Before(l.ResetsAt)
+}
 
 // Delta is a piece of streamed text appended to one field of an item; the
 // next Item snapshot of that item supersedes every delta before it.
@@ -276,6 +427,9 @@ type Notice struct {
 	// is 0 when the harness did not say.
 	Attempt    int `json:"attempt,omitempty"`
 	MaxRetries int `json:"max_retries,omitempty"`
+	// Exit is set on a NoticeResumed when the host knows how the harness
+	// that exited ended: its exit code, or the signal that ended it.
+	Exit *ExitError `json:"exit,omitempty"`
 }
 
 // NoticeLevel orders notices; debug notices are shown only when
@@ -321,6 +475,52 @@ const (
 	// numbers when the harness gives them, Text the harness's own words
 	// for the failure, untrusted.
 	NoticeRetry = "retry"
+
+	// The notices below are made by the host about the harness it runs
+	// (internal/ai/host, recover.go), not by a driver.
+
+	// NoticeStalled, at level warn: a turn runs and the harness has sent
+	// nothing at all, no frame of any kind, for the host's threshold, five
+	// minutes by default, which Text holds as Go writes a duration
+	// ("5m0s"). It stands until a NoticeStallCleared.
+	NoticeStalled = "stalled"
+	// NoticeRetryStalled, at level warn: the harness has retried a request
+	// to the model's API (NoticeRetry, StatusRetrying) for longer than the
+	// host's threshold, fifteen minutes by default, which Text holds as
+	// NoticeStalled's does; such a retry may never succeed. It stands
+	// until a NoticeStallCleared.
+	NoticeRetryStalled = "retry_stalled"
+	// NoticeStallCleared, at level debug: what a NoticeStalled or
+	// NoticeRetryStalled said no longer holds: the harness sent something
+	// again, stopped retrying, or the turn ended.
+	NoticeStallCleared = "stall_cleared"
+	// NoticeStuck, at level warn: an interrupt has not ended the turn
+	// within the host's wait, five seconds by default, which Text holds as
+	// NoticeStalled's does. The next interrupt ends the harness's process
+	// instead of asking again, and the host resumes its session
+	// (NoticeRestarted).
+	NoticeStuck = "interrupt_stuck"
+	// NoticeResumed, at level warn: the harness exited unexpectedly, and
+	// the host started it again, resuming its session. Exit says how it
+	// ended when the host knows; Text is the driver's words for the exit,
+	// untrusted. The message whose turn the exit cut short is not sent
+	// again: what it did may have happened already.
+	NoticeResumed = "resumed"
+	// NoticeRestarted, at level info: the host ended a harness that did
+	// not stop after an interrupt, as the user asked with a second one
+	// (NoticeStuck), and started it again, resuming its session.
+	NoticeRestarted = "restarted"
+	// NoticeSummarizing, at level info, made by a switch of harness
+	// (internal/ai/host, switch.go): it asks the outgoing harness, in a
+	// hidden turn, for a summary of the oldest turns that do not fit the
+	// new harness's budget, which may take up to the host's summary wait
+	// (90 s by default). Text is the number of turns to summarize, in
+	// decimal. The switch's segment event, or its failure, ends it.
+	NoticeSummarizing = "summarizing"
+	// NoticeSummaryFailed, at level warn, made by a switch of harness:
+	// that summary failed or did not come in time, so the switch carries
+	// the newest turns alone and leaves the oldest out. Text is why.
+	NoticeSummaryFailed = "summary_failed"
 )
 
 // Emitter numbers the events of one Session and hands them to the channel

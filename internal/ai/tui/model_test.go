@@ -351,7 +351,7 @@ func TestCtrlOOpensTheFoldOfTheNewestTurn(t *testing.T) {
 			Output: "ok  \tdevtools/internal/ui\t0.4s\nok  \tdevtools/internal/widget\t1.2s\n", ExitCode: &code, Duration: 2 * time.Second,
 		}})
 		r.push(harness.Event{Item: &harness.Item{ID: "a1", Turn: "t1", Type: harness.ItemAgent, State: harness.ItemDone, Phase: harness.PhaseFinal, Text: "The tests pass."}})
-		waitUntil(t, r.m, "the fold line", func() bool { return strings.Contains(screenText(r.m), ui.AI("fold-steps", "1")) })
+		waitUntil(t, r.m, "the fold line", func() bool { return strings.Contains(screenText(r.m), ui.AI("fold-commands", "1")) })
 		if s := screenText(r.m); strings.Contains(s, "go test ./...") || !strings.Contains(s, "The tests pass.") {
 			t.Fatalf("the turn does not show its result alone before ctrl+o:\n%s", s)
 		}
@@ -1640,5 +1640,96 @@ func TestCtrlDDoesNotQuitOverAnAnswerOrAQueryBeingTyped(t *testing.T) {
 	press(t, m, keyMsg(t, "ctrl+d"))
 	if m.quitting || m.find == nil || m.find.field.Text() != "needle" {
 		t.Fatalf("ctrl+d over a typed query: quit %v, the search %v", m.quitting, m.find != nil)
+	}
+}
+
+func TestTheDividerOfASwitchSaysWhatItCarriedAndWarnsOfAFailedSummary(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 160, 30, newClock())
+	userSaid(c, "u1", "Hello.")
+	feed(m)
+
+	// While the switch waits for the summary, the toast and the status
+	// bar say so, until the segment comes.
+	c.PushHarness(harness.Event{Notice: &harness.Notice{Level: harness.NoticeInfo, Code: harness.NoticeSummarizing, Text: "3"}})
+	feed(m)
+	if s := screenText(m); !strings.Contains(s, ui.AI("summarizing", "3")) || !statusBarSays(m, ui.AI("status-summarizing")) {
+		t.Fatalf("the summary for the switch is not shown:\n%s", s)
+	}
+	c.Push(conv.Event{Kind: conv.KindSegment, Segment: &conv.Segment{Harness: harness.Codex, Model: "gpt-6-sol", AtItem: 1,
+		Carried: &harness.Carried{Turns: 12, Summarized: 3, Dropped: 2, Tokens: 38000, Budget: 64000}}})
+	feed(m)
+	want := "Codex takes over with gpt-6-sol · carried 12 turns (3 summarized, 2 dropped) · 38.0k of 64.0k tokens"
+	if l := m.tr.dividerLabel(1); l != want || m.tr.dividerWarns(1) {
+		t.Fatalf("the divider says %q, warning %v", l, m.tr.dividerWarns(1))
+	}
+	if s := screenText(m); !strings.Contains(s, want) || strings.Contains(s, ui.AI("summarizing", "3")) || statusBarSays(m, ui.AI("status-summarizing")) {
+		t.Fatalf("the screen does not show the divider alone:\n%s", s)
+	}
+
+	// A summary that failed is a notice that stays, and a divider in the
+	// warning colour.
+	c.PushHarness(harness.Event{Notice: &harness.Notice{Level: harness.NoticeInfo, Code: harness.NoticeSummarizing, Text: "4"}})
+	c.PushHarness(harness.Event{Notice: &harness.Notice{Level: harness.NoticeWarn, Code: harness.NoticeSummaryFailed, Text: "no summary within 1m30s"}})
+	c.Push(conv.Event{Kind: conv.KindSegment, Segment: &conv.Segment{Harness: harness.Claude, AtItem: 1,
+		Carried: &harness.Carried{Turns: 8, Dropped: 4, Tokens: 30000, Budget: 32000, SummaryFailed: true}}})
+	feed(m)
+	if l := m.tr.dividerLabel(2); !strings.HasSuffix(l, "· the summary failed") || !m.tr.dividerWarns(2) {
+		t.Fatalf("the divider of a failed summary says %q, warning %v", l, m.tr.dividerWarns(2))
+	}
+	if !slices.ContainsFunc(m.toasts, func(o toast) bool {
+		return o.kind == toastError && o.text == ui.AI("summary-failed", "no summary within 1m30s")
+	}) || statusBarSays(m, ui.AI("status-summarizing")) {
+		t.Fatalf("the failed summary is not a notice that stays:\n%s", screenText(m))
+	}
+}
+
+func TestAModelSetInTheMiddleOfASegmentIsANoteUnderTheLastItem(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Codex))
+	m := newModel(t, c, 100, 30, newClock())
+	c.PushHarness(harness.Event{Session: &harness.SessionInfo{Harness: harness.Codex, ID: "th-1", Model: "gpt-6-sol", Effort: "medium"}})
+	userSaid(c, "u1", "Hello.")
+	feed(m)
+	if s := screenText(m); strings.Contains(s, "from here on") {
+		t.Fatalf("the first report of the session is a note:\n%s", s)
+	}
+	c.PushHarness(harness.Event{Session: &harness.SessionInfo{Harness: harness.Codex, ID: "th-1", Model: "gpt-6-sol", Effort: "high"}})
+	feed(m)
+	if s := screenText(m); !strings.Contains(s, ui.AI("model-set", "gpt-6-sol", "high")) {
+		t.Fatalf("the effort set is no note:\n%s", s)
+	}
+	// Another session, a switch's, is no change of model.
+	c.Push(conv.Event{Kind: conv.KindSegment, Segment: &conv.Segment{Harness: harness.Claude, AtItem: 1}})
+	c.PushHarness(harness.Event{Session: &harness.SessionInfo{Harness: harness.Claude, ID: "s-1", Model: "claude-opus-5-5"}})
+	feed(m)
+	if s := screenText(m); strings.Contains(s, ui.AI("model-set", "claude-opus-5-5", "")) {
+		t.Fatalf("the switch's session is a note:\n%s", s)
+	}
+}
+
+func TestAModelSetWithItsEffortIsOneNoteThatNamesTheNewEffort(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 100, 30, newClock())
+	c.PushHarness(harness.Event{Session: &harness.SessionInfo{Harness: harness.Claude, ID: "s-1", Model: "claude-opus-5-5", Effort: "medium"}})
+	userSaid(c, "u1", "Hello.")
+	feed(m)
+	// One /model with an effort: claude reports the model, then the effort.
+	c.PushHarness(harness.Event{Session: &harness.SessionInfo{Harness: harness.Claude, ID: "s-1", Model: "claude-sonnet-5-5", Effort: "medium"}})
+	feed(m)
+	c.PushHarness(harness.Event{Session: &harness.SessionInfo{Harness: harness.Claude, ID: "s-1", Model: "claude-sonnet-5-5", Effort: "high"}})
+	feed(m)
+	s := screenText(m)
+	if !strings.Contains(s, ui.AI("model-set", "claude-sonnet-5-5", "high")) || strings.Contains(s, ui.AI("model-set", "claude-sonnet-5-5", "medium")) {
+		t.Fatalf("the model and its effort are not one note naming the new effort:\n%s", s)
+	}
+	if n := strings.Count(s, "from here on"); n != 1 {
+		t.Fatalf("%d notes for one /model:\n%s", n, s)
+	}
+	// After the next item, a change is a note of its own.
+	userSaid(c, "u2", "Go on.")
+	c.PushHarness(harness.Event{Session: &harness.SessionInfo{Harness: harness.Claude, ID: "s-1", Model: "claude-sonnet-5-5", Effort: "low"}})
+	feed(m)
+	if n := strings.Count(screenText(m), "from here on"); n != 2 {
+		t.Fatalf("%d notes after a second change below another item:\n%s", n, screenText(m))
 	}
 }

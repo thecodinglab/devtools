@@ -213,6 +213,15 @@ type Options struct {
 	// outgoing harness for a summary of the oldest turns; zero is
 	// DefaultSummaryWait.
 	SummaryWait time.Duration
+	// StallAfter is how long a turn may run with nothing at all from its
+	// harness, no event and no frame, before the views are warned
+	// (harness.NoticeStalled); RetryStallAfter how long the harness may
+	// retry a request to its API before they are (harness.NoticeRetryStalled);
+	// InterruptWait how long an interrupt may take to end the turn before
+	// the next one ends the harness instead (harness.NoticeStuck). Zero is
+	// DefaultStallAfter, DefaultRetryStallAfter and DefaultInterruptWait
+	// (recover.go).
+	StallAfter, RetryStallAfter, InterruptWait time.Duration
 
 	// Live finds the endpoint of the host that runs the conversation id,
 	// for the note a conversation spawned with notify sends its parent at
@@ -262,6 +271,24 @@ var (
 	// of the host runs. A SIGHUP outside a pane does not stop a start.
 	ErrStopped = errors.New("host: stopped by a signal while starting")
 )
+
+// StartError is the error of a harness that did not start: Start's, for
+// the harness the conversation starts or resumes on, and Switch's, for
+// the harness it was to switch to. Harness names it, since a resume does
+// not say which harness its record runs on; Err is the driver's or the
+// spawner's, which tells a harness that is not installed
+// (harness.ErrNotInstalled) or too old (harness.ErrTooOld) from one
+// that failed otherwise.
+type StartError struct {
+	Harness harness.Name
+	Err     error
+}
+
+func (e *StartError) Error() string {
+	return fmt.Sprintf("host: starting %s: %v", e.Harness, e.Err)
+}
+
+func (e *StartError) Unwrap() error { return e.Err }
 
 // BusyError is the error of a Start refused because another host runs
 // the conversation; it matches ErrBusy. ID is the conversation's id.
@@ -319,7 +346,10 @@ type Host struct {
 	sigStop func()
 
 	summaryWait time.Duration
-	carryRead   int // the bytes of the item log a switch keeps (readLog): carryRead, less in tests
+	// The thresholds of recover.go: Options.StallAfter, RetryStallAfter and
+	// InterruptWait, or their defaults.
+	stallAfter, retryStallAfter, interruptWait time.Duration
+	carryRead                                  int // the bytes of the item log a switch keeps (readLog): carryRead, less in tests
 
 	// A spawned conversation (spawned.go). spec is the spawn spec Start
 	// took, nil for every other start; strictMCP is set for a conversation
@@ -363,6 +393,7 @@ type Host struct {
 	logFull   bool
 	idleWait  chan struct{} // closed and cleared when the status changes, for a switch that waits
 	hidden    bool          // a switch's hidden summary turn runs: the machine is kept awake (keepAwake)
+	watch     watchdog      // the stall watch, the wait of an interrupt and the restarts (recover.go)
 
 	// The note of a turn to the parent (notify.go), also owned by the
 	// owner goroutine: noteRef is the ref of the last turn a note was
@@ -372,8 +403,16 @@ type Host struct {
 	// earlier host was the one to note. As a parent: noted holds, for each
 	// child, the ref of the last turn of it this host queued a note of,
 	// and notedOrder the children in the order they came, at most
-	// maxNoted of them, the oldest let go first.
+	// maxNoted of them, the oldest let go first; the request a child
+	// waits on the user for is kept the same way, under the child's id
+	// and askKey. noteAsk is the request of the record's Asking the last
+	// note of a request was started for. askRetryFor is the request a busy
+	// parent did not queue the note of, and askRetry the wait before it is
+	// sent again the next time (askAgain).
 	noteRef     harness.TurnRef
+	noteAsk     string
+	askRetryFor string
+	askRetry    time.Duration
 	noting      bool
 	notePending bool
 	noted       map[string]harness.TurnRef
@@ -460,6 +499,16 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	}
 	if h.summaryWait <= 0 {
 		h.summaryWait = DefaultSummaryWait
+	}
+	h.stallAfter, h.retryStallAfter, h.interruptWait = o.StallAfter, o.RetryStallAfter, o.InterruptWait
+	if h.stallAfter <= 0 {
+		h.stallAfter = DefaultStallAfter
+	}
+	if h.retryStallAfter <= 0 {
+		h.retryStallAfter = DefaultRetryStallAfter
+	}
+	if h.interruptWait <= 0 {
+		h.interruptWait = DefaultInterruptWait
 	}
 
 	// 1. The signals, before anything else is started. Until Start
@@ -633,7 +682,7 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		for at < len(entries) && entries[at].Segment < i {
 			at++
 		}
-		cs := conv.Segment{Harness: sg.Harness, Model: sg.Model, AtItem: at}
+		cs := conv.Segment{Harness: sg.Harness, Model: sg.Model, AtItem: at, Restarted: sg.Restarted, Carried: sg.Carried}
 		if sg.Took != "" {
 			cs.Model, cs.Reported = sg.Took, true
 		}
@@ -695,7 +744,7 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		return nil, cut() // release closes a session that started
 	}
 	if err != nil {
-		return nil, fmt.Errorf("host: starting %s: %w", seg.Harness, err)
+		return nil, &StartError{Harness: seg.Harness, Err: err}
 	}
 	w.end() // a signal from here on waits in sigs for watchSignals
 
@@ -1125,20 +1174,32 @@ func (h *Host) do(ctx context.Context, fn func()) error {
 }
 
 // own is the owner goroutine: it folds the events of the live the
-// conversation runs on in and runs what do hands it, until the stop
-// sequence closes quit.
+// conversation runs on in, runs what do hands it and the timers of the
+// watch of recover.go, until the stop sequence closes quit.
 func (h *Host) own() {
 	defer close(h.ownerDone)
+	defer h.watch.stopWatch()
 	for {
 		var events <-chan harness.Event
 		if c := h.cur; !c.ended {
 			events = c.events
 		}
-		var idle <-chan time.Time
+		var idle, stall, stopped <-chan time.Time
 		if h.idleT != nil {
 			idle = h.idleT.C
 		}
+		if h.watch.tick != nil {
+			stall = h.watch.tick.C
+		}
+		if h.watch.stopT != nil {
+			stopped = h.watch.stopT.C
+		}
 		select {
+		case <-stall:
+			h.stallTicked()
+		case <-stopped:
+			h.watch.stopT = nil
+			h.markStuck()
 		case <-idle:
 			h.idleT = nil
 			h.logf("%s had nothing to do for %v with nothing attached: ending", h.id, h.idleExit)
@@ -1158,11 +1219,20 @@ func (h *Host) own() {
 }
 
 // liveEnded is the end of the events of l, the live the conversation runs
-// on. It is the end of the host, unless a switch is closing l.
+// on. It is the end of the host, unless a switch is closing l, or the
+// harness crashed or was ended by the host after an interrupt, and is
+// started again (recover.go).
 func (h *Host) liveEnded(l *live) {
 	l.ended = true
 	l.eventsEnded()
-	if !l.retired.Load() {
+	switch {
+	case l.retired.Load():
+	case h.sw != nil && h.sw.restart:
+		// The restart that made l the live has not ended yet: it looks at
+		// l's end once it has (runRestart).
+	case h.restartable(l):
+		h.restart(l)
+	default:
 		h.Stop() // the harness ended by itself, or is being stopped
 	}
 }
@@ -1173,8 +1243,16 @@ func (h *Host) liveEnded(l *live) {
 // hidden turn is one, and the item is the conversation's own, shown to
 // the views, such as the card of a background agent that ends while the
 // summary is written (agents.go), which closeRunning would otherwise
-// take for cut by the switch.
+// take for cut by the switch. An event of the end of l's harness is
+// looked at first (exitEvent), and any event of the live the conversation
+// runs on counts as heard by the stall watch (recover.go).
 func (h *Host) fromLive(l *live, ev harness.Event) {
+	if !h.exitEvent(l, &ev) {
+		return
+	}
+	if l == h.cur {
+		h.heard(ev)
+	}
 	if l.hidden != nil && ev.Item != nil {
 		if _, ok := h.st.Find(ev.Item.ID); ok {
 			h.apply(l, ev)
@@ -1345,6 +1423,34 @@ func (h *Host) sent(ref harness.TurnRef, in harness.Input, wasIdle bool) {
 	}
 }
 
+// setTitle renames the conversation (conv.Conversation.SetTitle): the
+// record and the state take the title of text made as a first message's is
+// (titleOf), without the control characters a view's composer would have
+// kept out but the wire might carry, and the views, the record and the
+// registration with the server hear of it as of the first title. Once
+// set, a first message sent later gives no title of its own (sent). The
+// name unchanged changes nothing.
+func (h *Host) setTitle(ctx context.Context, text string) error {
+	t := titleOf(strings.Map(func(r rune) rune {
+		if r != '\n' && (r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0)) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(text, "\uFFFD")))
+	if t == "" {
+		return conv.ErrNoTitle
+	}
+	return h.do(ctx, func() {
+		if t == h.rec.Title {
+			return
+		}
+		h.rec.Title, h.st.Title = t, t
+		h.emit(conv.Event{Kind: conv.KindTitle, Title: t})
+		h.writeRecord()
+		h.report()
+	})
+}
+
 // titleOf makes a title of a first message: its first line that is not
 // blank, cut to maxTitle runes.
 func titleOf(text string) string {
@@ -1408,6 +1514,7 @@ func (h *Host) emit(ev conv.Event) {
 // so it also wakes a switch that waits for the turn to end (idleWait).
 func (h *Host) updateStatus() {
 	defer h.checkIdle()
+	defer h.watchStatus()
 	s := conv.Idle
 	switch {
 	case h.ended:
@@ -1423,7 +1530,19 @@ func (h *Host) updateStatus() {
 		close(h.idleWait)
 		h.idleWait = nil
 	}
+	// The request the record says the conversation waits for follows the
+	// oldest open one, also while the status stays blocked, and a parent
+	// to notify hears of each (notify.go).
+	ask := asking(s, h.st.Requests)
+	asked := !sameAsking(ask, h.rec.Asking)
+	if asked {
+		h.rec.Asking = ask
+	}
 	if s == h.st.Status {
+		if asked {
+			h.writeRecord()
+			h.notifyParent()
+		}
 		return
 	}
 	h.st.Status = s
@@ -1433,6 +1552,9 @@ func (h *Host) updateStatus() {
 	h.emit(conv.Event{Kind: conv.KindStatus, Status: s})
 	h.rec.StatusLast = string(s)
 	h.writeRecord()
+	if asked {
+		h.notifyParent()
+	}
 }
 
 // report hands the registration with the server (register.go) the
@@ -1564,9 +1686,12 @@ type live struct {
 	retired atomic.Bool // a switch is past its point of no return and closes it; its end is not the host's
 
 	// Owned by the owner goroutine.
-	seg    int                // the index of its segment in the record
-	ended  bool               // its events have ended
-	hidden chan harness.Event // set by a switch that asks it for a summary: its events go there, not to the views
+	seg      int                // the index of its segment in the record
+	ended    bool               // its events have ended
+	hidden   chan harness.Event // set by a switch that asks it for a summary: its events go there, not to the views
+	killed   bool               // the host ended its harness after an interrupt (recover.go)
+	crashed  bool               // its driver said its harness exited unexpectedly
+	exitText string             // the driver's words for that exit
 }
 
 // session returns the driver's session, nil before Start returned one.
@@ -1666,4 +1791,7 @@ func (h *Host) install(l *live, seg int) {
 	h.mu.Unlock()
 	h.noteSession(l, info)
 	h.report() // the harness may have changed
+	// The stall watch hears the new harness from now on.
+	h.watch.heard = time.Now()
+	h.watch.frames, _ = frameCount(l.session())
 }

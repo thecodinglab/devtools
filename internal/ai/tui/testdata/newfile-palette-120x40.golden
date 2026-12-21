@@ -2,7 +2,7 @@ size 120x40 cursor 0,0 hidden
 |
  › Write a hello world.|
  │|
- ✓ Write  cmd/hello/main.go ▾|
+ ✓ Write  cmd/hello/main.go ▾                                                                                     +8 −0|
      ── @@ -0,0 +1,8 @@ ──────────────────────────────────────────────────────────────────────────────────────────────|
        1 + package main|
        2 +|
@@ -46,6 +46,7 @@ styles
 3 1 1 p4
 3 3 5 bold
 3 28 1 p8
+3 114 5 p8
 4 5 113 p8
 5 5 4 p8
 5 9 9 p4

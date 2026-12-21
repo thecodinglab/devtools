@@ -8,5 +8,6 @@
 {"seq":8,"kind":"delta","delta":{"item":"msg_0006","field":"text","text":"ed"}}
 {"seq":9,"kind":"item","item":{"id":"msg_0006","turn":"00000000-0000-4000-8000-000000000004","type":"agent","state":"done","text":"forked","phase":"final"}}
 {"seq":10,"kind":"usage","usage":{"in":16126,"cached_in":14592,"out":6,"context_used":16132,"context_max":258400}}
-{"seq":11,"kind":"status","status":{"state":"idle","text":"idle"}}
-{"seq":12,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000004","ref":"00000000-0000-4000-8000-000000000004","phase":"ended","status":"ok","duration":2903000000}}
+{"seq":11,"kind":"limit","limit":{"used_percent":15,"window":604800000000000,"resets_at":"2026-01-01T00:00:00Z","name":"codex"}}
+{"seq":12,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":13,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000004","ref":"00000000-0000-4000-8000-000000000004","phase":"ended","status":"ok","duration":2903000000}}

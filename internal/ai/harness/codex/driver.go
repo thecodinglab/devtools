@@ -379,7 +379,7 @@ func (c *probeConn) call(method string, params, result any) error {
 //     become developerInstructions on thread/start, never on
 //     thread/resume: a resumed thread has them already, and whether a
 //     resend duplicates them is unknown.
-//   - o.CatchUp, rendered by harness.RenderCatchUp, goes before the text of
+//   - o.CatchUp, rendered by Options.CatchUpText, goes before the text of
 //     the first turn/start.
 //   - o.Fork sends thread/fork in place of thread/resume, with the same
 //     config, policies and excludeTurns (threadForkParams). The session's

@@ -769,12 +769,20 @@ func Message(kind string, args ...string) string {
 //	interrupted, declined, failed                       the end of a tool card
 //	exit           the exit code of a command
 //	more-lines     the number of lines a card does not show
+//	item-cut, item-loading   none: the line of a card whose item the connection cut, and of one whose whole item loads
+//	not-loaded     the reason: the notice of a whole item that could not be loaded
 //	question, other, other-hint, answer, answering      the question card
 //	question-of    the number of the question, the number of questions
 //	approval       the harness's name
 //	elicitation    the name of the MCP server that asks
+//	card-agent     the agent's title: who asks the question of a card
+//	card-subagent  none: a question one of the agents asks, which the conversation does not name
+//	card-waiting   the number of requests that wait behind the card's
 //	fold-steps     the number of steps a closed fold hides: the fold line of a turn, under its prompt
 //	fold-more      the number of changed files the fold line of a turn does not name
+//	fold-read, fold-commands, fold-tools, fold-web, fold-agents, fold-failed   a number of cards of a turn: files read or searched, commands, other tools, web searches, agents, failed ones
+//	fold-files     the number of files a turn changed
+//	fold-lines     the lines added, the lines removed: of a file, or of the files of a turn
 //	interrupted-turn, queue-dropped, ended              notices
 //	turn-failed, not-sent, not-answered, not-interrupted    notices: the reason ("" for a turn that failed without one); turn-failed is also the row at the end of a failed turn
 //	lost           the conversation's id: the connection of a view to a conversation was lost, which may go on
@@ -789,6 +797,13 @@ func Message(kind string, args ...string) string {
 //	no-harness     the name asked for
 //	not-started    the harness's name, the reason
 //	switched       the harness taking over, its model ("" when not known): the divider
+//	switched-carried the harness, its model, then what the switch carried: the turns, the turns summarized, the turns dropped, the tokens carried, the budget in tokens, "1" when the summary failed: the divider of a switch that carried turns
+//	model-set      the model, its effort ("" when none is reported): the note of a model or effort set in the middle of a segment
+//	summarizing    the number of turns: the notice of a switch that asks the outgoing harness for a summary of them
+//	status-summarizing none: the status bar while that summary is asked for
+//	summary-failed the reason: the notice of a summary for a switch that failed
+//	child-waits    the child's title ("" for none): the toast of a spawned conversation that started to wait on the user
+//	agent-waits    the agent's title ("" when not known): the toast of a request of one of the conversation's agents
 //	picker-title, picker-default, picker-last, picker-current, picker-listing   the harness picker
 //	ask-title      the harness switched to: the dialog of a switch while a turn runs
 //	ask-text, ask-wait, ask-interrupt                                           that dialog
@@ -802,6 +817,11 @@ func Message(kind string, args ...string) string {
 //	resume-title, resume-placeholder, searching   the conversation picker
 //	archive-title  none: the conversation picker showing the archive
 //	pick-archived, pick-unarchived, pick-archive-remote, no-archive   the picker: what ctrl+x did, or why it did nothing
+//	pick-delete-confirm   the title: the picker asks for alt+x again to delete a conversation
+//	pick-deleted, pick-delete-remote, pick-delete-foreign, pick-delete-live, no-delete   the picker: what alt+x did, or why it did nothing
+//	not-deleted    the reason a delete in the picker failed
+//	preview-none, preview-loading, preview-empty, preview-you, preview-agent   none: the preview pane of the picker
+//	preview-failed   the reason the preview could not be read
 //	bad-days       the most days: the refusal of devtools ai cleanup --days past them
 //	machines-archive, no-cleanup                        refusals of devtools ai list --archived and devtools ai cleanup
 //	archived, unarchived                                the number of conversations devtools ai archive or unarchive changed
@@ -845,8 +865,11 @@ func Message(kind string, args ...string) string {
 //	search-count   the number of the current match and of all: where the search is
 //	search-count-more the same while the search goes on through the transcript
 //	search-none    none: the search found nothing
-//	palette-harness, palette-model, palette-compact, palette-rewind, palette-fork, palette-resume   the palette: what the view's own commands do
-//	palette-harness-args, palette-model-args            the palette: the arguments those commands take
+//	palette-harness, palette-model, palette-compact, palette-rewind, palette-fork, palette-resume, palette-title   the palette: what the view's own commands do
+//	palette-harness-args, palette-model-args, palette-title-args   the palette: the arguments those commands take
+//	title-is       the conversation's title: the notice of /title alone
+//	title-none, titled, title-unsupported               notices of /title: no title yet, renamed, a host too old for it
+//	not-titled     the reason: the notice of a /title that failed
 //	palette-copy-ref none: the palette: what /copy-ref does
 //	ref-copied     the conversation's reference: the notice of /copy-ref
 //	copy-ref-usage none: the notice of a /copy-ref with arguments
@@ -868,6 +891,15 @@ func Message(kind string, args ...string) string {
 //	queue-queued, queue-steered                         the list above the composer: a queued and a steered message
 //	queue-more     the number of messages the list has no room for
 //	retrying       the harness's name, the attempt and the most attempts ("" when not known), its text: the toast of a retry
+//	turn-failed-hint the hint of the failure's kind: the row at the end of a failed turn whose kind is known, and its notice
+//	hint-auth      the harness's name: the hint of a turn that failed for the login
+//	hint-limit     the time the usage limit resets ("" when not known): the hint of a turn that failed for it
+//	hint-overloaded, hint-context, hint-network         none: the hints of a turn that failed for an overloaded API, a full context, the network
+//	limit-until    the time the usage limit resets ("" when not known): the status bar while it is reached
+//	limit-used     the share of the usage limit used, in percent ("" when only the harness says it is high): the status bar while it is high
+//	limit-reset    the harness's name: the notice of a usage limit whose reset has come
+//	not-installed  the harness's name: a harness that could not be started because its program is not on PATH
+//	too-old        the harness's name, its version and the oldest supported ("" when not known): a harness that could not be started because it is too old
 //	no-completion  the harness's name: the notice of a harness that does not complete paths
 //	not-completed  the reason: the notice of a completion of paths that failed
 //	image-chip     the image's file name: the chip of an attached image in the composer
@@ -1019,10 +1051,52 @@ func AI(kind string, args ...string) string {
 		return harnessName(arg(0)) + " asks for approval in a subagent"
 	case "elicitation":
 		return oneLine(arg(0)) + " asks for input"
+	case "card-agent":
+		return "in " + oneLine(arg(0))
+	case "card-subagent":
+		return "in a subagent"
+	case "card-waiting":
+		return "+" + count(arg(0)) + " waiting"
+	case "card-decline":
+		return "Decline"
+	case "card-decline-hint":
+		return "Why, optional; the model reads it"
+	case "card-decline-ask":
+		return "Decline this request? The turn goes on."
+	case "card-no-decline":
+		return "This request offers no way to decline it"
+	case "card-gone-exited":
+		return harnessName(arg(0)) + " exited; this request can no longer be answered."
+	case "card-gone-ended":
+		return "The conversation has ended; this request can no longer be answered."
+	case "card-gone":
+		return "This request can no longer be answered: " + oneLine(arg(0))
 	case "fold-steps":
 		return plural(arg(0), "step", "steps")
 	case "fold-more":
 		return "+" + count(arg(0)) + " more"
+	case "fold-read":
+		return count(arg(0)) + " read"
+	case "fold-commands":
+		return plural(arg(0), "command", "commands")
+	case "fold-tools":
+		return plural(arg(0), "tool", "tools")
+	case "fold-web":
+		return plural(arg(0), "web search", "web searches")
+	case "fold-agents":
+		return plural(arg(0), "agent", "agents")
+	case "fold-failed":
+		return count(arg(0)) + " failed"
+	case "fold-files":
+		return plural(arg(0), "file", "files")
+	case "fold-lines":
+		return "+" + count(arg(0)) + " −" + count(arg(1))
+	case "item-cut":
+		return "Cut to fit the connection"
+	case "item-loading":
+		return "Loading the whole card…"
+	case "not-loaded":
+		return "Not loaded whole: " + oneLine(arg(0))
 	case "interrupted-turn":
 		return "Interrupted"
 	case "queue-dropped":
@@ -1042,6 +1116,30 @@ func AI(kind string, args ...string) string {
 		return "Not answered: " + oneLine(arg(0))
 	case "not-interrupted":
 		return "Not interrupted: " + oneLine(arg(0))
+	case "stalled":
+		return "No output from " + harnessName(arg(0)) + " for " + arg(1) + "; ctrl+c to interrupt"
+	case "retry-stalled":
+		return harnessName(arg(0)) + " has been retrying for " + arg(1) + " and may never get through; ctrl+c to interrupt"
+	case "status-stalled":
+		return "no output for " + arg(0)
+	case "status-retry-stalled":
+		return "retrying for " + arg(0)
+	case "interrupt-stuck":
+		return harnessName(arg(0)) + " did not stop; ctrl+c again to end it"
+	case "resumed":
+		// The harness, and how it ended: its exit code, or else the
+		// signal that ended it, either "" when not known.
+		switch {
+		case arg(1) != "":
+			return harnessName(arg(0)) + " exited (code " + oneLine(arg(1)) + "); resumed the session"
+		case arg(2) != "":
+			return harnessName(arg(0)) + " exited (" + oneLine(arg(2)) + "); resumed the session"
+		}
+		return harnessName(arg(0)) + " exited; resumed the session"
+	case "restarted":
+		return "Ended " + harnessName(arg(0)) + "; resumed the session"
+	case "cut-back":
+		return oneLine(arg(0)) + ". What it was working on is back in the composer, not sent again."
 	case "provisional":
 		return harnessName(arg(0)) + " is newer than devtools was tested with; some things may not show."
 	case "unreadable":
@@ -1076,6 +1174,53 @@ func AI(kind string, args ...string) string {
 			return harnessName(arg(0)) + " takes over with " + m
 		}
 		return harnessName(arg(0)) + " takes over"
+	case "switched-carried":
+		// The divider, then what the switch carried: the turns whole,
+		// those a summary stands for, those left out, the size of the
+		// carried text against its budget in tokens, and whether the
+		// summary failed ("1" or "").
+		parts := []string{AI("switched", arg(0), arg(1)), "carried " + plural(arg(2), "turn", "turns")}
+		var more []string
+		if n, _ := strconv.Atoi(arg(3)); n > 0 {
+			more = append(more, count(arg(3))+" summarized")
+		}
+		if n, _ := strconv.Atoi(arg(4)); n > 0 {
+			more = append(more, count(arg(4))+" dropped")
+		}
+		if len(more) > 0 {
+			parts[1] += " (" + strings.Join(more, ", ") + ")"
+		}
+		tokens, _ := strconv.ParseInt(arg(5), 10, 64)
+		if budget, _ := strconv.ParseInt(arg(6), 10, 64); budget > 0 {
+			parts = append(parts, strings.TrimSuffix(AITokens(tokens), " tokens")+" of "+AITokens(budget))
+		}
+		if arg(7) != "" {
+			parts = append(parts, "the summary failed")
+		}
+		return strings.Join(parts, " · ")
+	case "model-set":
+		// The note of a /model in the middle of a segment: the model, and
+		// its effort ("" when the harness reports none).
+		if e := oneLine(arg(1)); e != "" {
+			return oneLine(arg(0)) + ", " + e + " effort from here on"
+		}
+		return oneLine(arg(0)) + " from here on"
+	case "summarizing":
+		return "Summarizing the " + plural(arg(0), "oldest turn", "oldest turns") + " for the switch…"
+	case "status-summarizing":
+		return "summarizing for the switch"
+	case "summary-failed":
+		return "No summary for the switch, so the oldest turns are dropped: " + oneLine(arg(0))
+	case "child-waits":
+		if t := oneLine(arg(0)); t != "" {
+			return "The spawned conversation " + t + " waits for you"
+		}
+		return "A spawned conversation waits for you"
+	case "agent-waits":
+		if t := oneLine(arg(0)); t != "" {
+			return "The agent " + t + " waits for you"
+		}
+		return "An agent waits for you"
 	case "picker-title":
 		return "Switch harness"
 	case "picker-default":
@@ -1346,6 +1491,35 @@ func AI(kind string, args ...string) string {
 		return "A conversation of another machine is archived there."
 	case "no-archive":
 		return "Conversations cannot be archived here."
+	case "pick-delete-confirm":
+		if t := oneLine(arg(0)); t != "" {
+			return "Delete " + t + " and its files for good? Press alt+x again; any other key keeps it."
+		}
+		return "Delete this conversation and its files for good? Press alt+x again; any other key keeps it."
+	case "pick-deleted":
+		return "Deleted."
+	case "pick-delete-remote":
+		return "A conversation of another machine is deleted there."
+	case "pick-delete-foreign":
+		return "Only a conversation of devtools ai is deleted here; Claude Code and Codex keep their own."
+	case "pick-delete-live":
+		return "It runs: stop it before deleting it."
+	case "no-delete":
+		return "Conversations cannot be deleted here."
+	case "not-deleted":
+		return "It could not be deleted: " + oneLine(arg(0))
+	case "preview-none":
+		return "No preview: only a conversation of devtools ai of this machine has one."
+	case "preview-loading":
+		return "Loading the preview…"
+	case "preview-failed":
+		return "The preview could not be read: " + oneLine(arg(0))
+	case "preview-empty":
+		return "No messages yet."
+	case "preview-you":
+		return "You"
+	case "preview-agent":
+		return "Agent"
 	case "no-mode":
 		return "There is no mode " + oneLine(arg(0)) + ". Use summary or transcript."
 	case "bad-from-turn":
@@ -1399,6 +1573,20 @@ func AI(kind string, args ...string) string {
 		return "Rewind to before a message"
 	case "palette-fork":
 		return "Fork the conversation into a new one"
+	case "palette-title":
+		return "Rename the conversation, or show its title"
+	case "palette-title-args":
+		return "[title]"
+	case "title-is":
+		return "Title: " + oneLine(arg(0))
+	case "title-none":
+		return "The conversation has no title yet; /title <title> gives it one."
+	case "titled":
+		return "Renamed."
+	case "title-unsupported":
+		return "This conversation's devtools ai is older than /title; resume it in a newer one to rename it."
+	case "not-titled":
+		return "Not renamed: " + oneLine(arg(0))
 	case "palette-resume":
 		return "Resume another conversation"
 	case "palette-copy-ref":
@@ -1469,6 +1657,34 @@ func AI(kind string, args ...string) string {
 		return "steered"
 	case "queue-more":
 		return "and " + count(arg(0)) + " more"
+	case "queue-edit":
+		return "The queued message is back in the composer"
+	case "queue-dropped-one":
+		return "Dropped the queued message"
+	case "queue-gone":
+		return "That message has gone to the harness already"
+	case "queue-steered-kept":
+		return "A steered message is with the harness already and can't be taken back"
+	case "queue-empty":
+		return "No message is queued"
+	case "not-unqueued":
+		return "Not taken back: " + oneLine(arg(0))
+	case "agent-stop-confirm":
+		return "Press x again to stop " + oneLine(arg(0)) + "; the turn and the other agents go on."
+	case "agent-stopping":
+		return "Asked " + harnessName(arg(0)) + " to stop " + oneLine(arg(1))
+	case "agent-not-running":
+		return "That agent is not running"
+	case "agent-stop-unsupported":
+		return "Can't stop agents on " + harnessName(arg(0))
+	case "agent-stop-child":
+		return "x stops an agent of the harness; open the spawned conversation to interrupt it"
+	case "agent-stop-nested":
+		return "Only an agent the conversation started can be stopped; this one runs inside another agent"
+	case "not-stopped":
+		return "Not stopped: " + oneLine(arg(0))
+	case "unqueue-unsupported":
+		return "the conversation runs on an older devtools ai, which cannot take queued messages back"
 	case "retrying":
 		text := harnessName(arg(0)) + " retries a failed request"
 		switch n, most := arg(1), arg(2); {
@@ -1481,6 +1697,41 @@ func AI(kind string, args ...string) string {
 			text += ": " + t
 		}
 		return text
+	case "turn-failed-hint":
+		return "The turn failed. " + oneLine(arg(0))
+	case "hint-auth":
+		return harnessName(arg(0)) + " is not logged in, or its login expired: run " + loginCommand(arg(0)) + ", then try again."
+	case "hint-limit":
+		if c := oneLine(arg(0)); c != "" {
+			return "The usage limit is reached; it resets at " + c + "."
+		}
+		return "The usage limit is reached; try again once it resets."
+	case "hint-overloaded":
+		return "The API is overloaded; try again shortly."
+	case "hint-context":
+		return "The conversation no longer fits the model's context: /compact it, or rewind to an earlier message."
+	case "hint-network":
+		return "The API could not be reached; check the network, then try again."
+	case "limit-until":
+		if c := oneLine(arg(0)); c != "" {
+			return "limited until " + c
+		}
+		return "limited"
+	case "limit-used":
+		if p := oneLine(arg(0)); p != "" {
+			return "usage " + p + "%"
+		}
+		return "usage high"
+	case "limit-reset":
+		return "The usage limit of " + harnessName(arg(0)) + " has reset."
+	case "not-installed":
+		return harnessName(arg(0)) + " is not installed: no " + programName(arg(0)) + " was found on PATH. Install it, or put it on PATH, then try again."
+	case "too-old":
+		text := harnessName(arg(0)) + " is older than devtools ai supports"
+		if got, least := oneLine(arg(1)), oneLine(arg(2)); got != "" && least != "" {
+			text = harnessName(arg(0)) + " " + got + " is older than " + least + ", the oldest devtools ai supports"
+		}
+		return text + ": " + updateAdvice(arg(0)) + ", then try again."
 	case "no-completion":
 		return "Path completion is not offered by " + harnessName(arg(0)) + "."
 	case "not-completed":
@@ -1515,6 +1766,35 @@ func harnessName(name string) string {
 	return oneLine(name)
 }
 
+// programName is the program a harness runs as, for the advice of one
+// that is not installed.
+func programName(name string) string {
+	switch name {
+	case "claude", "codex":
+		return name
+	}
+	return oneLine(name)
+}
+
+// loginCommand is the command that logs a harness in.
+func loginCommand(name string) string {
+	switch name {
+	case "claude":
+		return "claude auth login"
+	case "codex":
+		return "codex login"
+	}
+	return "its login"
+}
+
+// updateAdvice is how a harness that is too old is updated.
+func updateAdvice(name string) string {
+	if name == "claude" {
+		return "update it (claude update)"
+	}
+	return "update it"
+}
+
 // AIUpdated is when a conversation of devtools ai list last changed, in
 // local time to the minute: "2026-12-10 14:05".
 func AIUpdated(t time.Time) string {
@@ -1522,6 +1802,27 @@ func AIUpdated(t time.Time) string {
 		return "-"
 	}
 	return t.Local().Format("2006-01-02 15:04")
+}
+
+// AIClock is when something to come happens, as the status bar and the
+// advice of devtools ai say it, in local time to the minute: the time
+// alone on the day of now ("14:30"), with the day of the week within the
+// six days after ("Mon 09:00"), with the date beyond ("Jan 2 09:00"); ""
+// for the zero time, which is not known.
+func AIClock(at, now time.Time) string {
+	if at.IsZero() {
+		return ""
+	}
+	at, now = at.Local(), now.Local()
+	y, m, d := at.Date()
+	ny, nm, nd := now.Date()
+	switch {
+	case y == ny && m == nm && d == nd:
+		return at.Format("15:04")
+	case at.Sub(now) < 6*24*time.Hour:
+		return at.Format("Mon 15:04")
+	}
+	return at.Format("Jan 2 15:04")
 }
 
 // AIAgo is how long ago a conversation of the picker last changed, d
@@ -1562,6 +1863,32 @@ func AIDuration(d time.Duration) string {
 		return fmt.Sprintf("%dm %02ds", int(d/time.Minute), int(d%time.Minute/time.Second))
 	}
 	return fmt.Sprintf("%dh %02dm", int(d/time.Hour), int(d%time.Hour/time.Minute))
+}
+
+// AISpan is a span of time a warning of devtools ai names, such as how
+// long a harness has sent nothing, in its largest units and no zero
+// ones: "45s", "5m", "1m 30s", "1h", "1h 30m" (seconds left out from an
+// hour on). A span of parts of a second, a test's, reads as AIDuration
+// has it.
+func AISpan(d time.Duration) string {
+	d = max(d, 0)
+	switch {
+	case d%time.Second != 0:
+		return AIDuration(d)
+	case d < time.Minute:
+		return strconv.Itoa(int(d/time.Second)) + "s"
+	case d < time.Hour:
+		m, s := int(d/time.Minute), int(d%time.Minute/time.Second)
+		if s == 0 {
+			return strconv.Itoa(m) + "m"
+		}
+		return fmt.Sprintf("%dm %02ds", m, s)
+	}
+	h, m := int(d/time.Hour), int(d%time.Hour/time.Minute)
+	if m == 0 {
+		return strconv.Itoa(h) + "h"
+	}
+	return fmt.Sprintf("%dh %02dm", h, m)
 }
 
 // AIElapsed is how long a turn has run so far, in whole seconds, for the
@@ -1607,14 +1934,17 @@ func AICost(usd float64) string {
 // that names the keys. A key is written as it is typed: a space separates
 // the keys of one line, a key written twice is pressed twice, and a run
 // of letters that names no key is typed one letter after another (gg,
-// dw, 3w); a slash joins the keys of a pair (up/down).
+// dw, 3w); a slash joins the keys of a pair (up/down), and a dash the
+// first and the last of a range of digits (1-9).
 var aiHints = map[string][][2]string{
 	"keys-modes": {{"esc", "to normal; close"}, {"i a I A o O", "normal to insert"}, {"k", "top line: go up"},
-		{"alt+up", "to the transcript"}, {"? f1", "this list"}, {"ctrl+c", "stop, clear or quit"},
-		{"ctrl+c ctrl+c", "drop the queue too"}, {"ctrl+d", "quit, empty draft"}, {":q", "quit"}},
+		{"alt+up", "to the transcript"}, {"? f1", "this list"}, {"ctrl+c", "stop/end, clear, quit"},
+		{"ctrl+c ctrl+c", "drop the queue too"}, {"alt+e", "edit the last queued"}, {"alt+x", "drop the last queued"},
+		{"ctrl+d", "quit, empty draft"}, {":q", "quit"}},
 	"keys-insert": {{"enter", "send, or queue"}, {"ctrl+s", "steer into the turn"}, {"shift/alt+enter", "new line"},
 		{"/", "commands"}, {"@", "mention a file"}, {"ctrl+v", "paste an image"}, {"home/end", "line start, end"},
-		{"ctrl+u", "delete to start"}, {"alt+d", "delete to end"}, {"ctrl+w", "delete a word"}, {"ctrl+r", "search"}},
+		{"ctrl+u", "delete to start"}, {"alt+d", "delete to end"}, {"ctrl+w", "delete a word"}, {"up/down", "earlier messages"},
+		{"ctrl+r", "search"}},
 	"keys-normal": {{"h l", "left, right"}, {"j k", "down, up a line"}, {"w b e", "word, back, end"}, {"W B E", "the same over blanks"},
 		{"0 ^ $", "start, text, end"}, {"gg G", "first, last line"}, {"x X", "delete a character"}, {"dd D", "delete line, to end"},
 		{"dw de db d$", "delete a motion"}, {"cw ce cc C", "change a motion"}, {"s S", "change char, line"}, {"rx", "replace with x"},
@@ -1622,15 +1952,17 @@ var aiHints = map[string][][2]string{
 		{"enter", "send"}, {":", "commands"}, {"/", "search"}},
 	"keys-transcript": {{"j k", "down, up a line"}, {"ctrl+d ctrl+u", "half a page"}, {"ctrl+f ctrl+b", "a page"},
 		{"pgup/pgdown", "a page, anywhere"}, {"gg G", "top, bottom"}, {"{ }", "prompts"}, {"[ ]", "cards and folds"},
-		{"enter l o", "open, enter an agent"}, {"space", "open or close"}, {"V v", "select lines"}, {"y", "copy"},
+		{"enter l o", "open, enter an agent"}, {"space e", "open or close, whole"}, {"V v", "select lines"}, {"y", "copy"},
 		{"rr f", "rewind, fork before"},
 		{"i a I A", "to insert"}, {"h esc", "back"}},
-	"keys-folds":     {{"zo zc za", "open, close, toggle"}, {"zR zM", "open, close all"}, {"ctrl+o", "last turn, or the row"}},
-	"keys-search":    {{"/", "search"}, {"enter", "to the match"}, {"up/down", "older, newer"}, {"n N", "next, previous match"}, {"esc", "close"}},
-	"keys-agents":    {{"ctrl+t", "the list"}, {"ctrl+g", "the running agents"}, {"j k", "choose"}, {"gg G", "first, last"}, {"enter l", "open"}, {"h esc", "close; back"}, {"left/right", "sibling agents"}},
-	"keys-questions": {{"h l j k", "choose"}, {"space", "select one of several"}, {"enter", "answer"}},
+	"keys-folds":  {{"zo zc za", "open, close, toggle"}, {"zR zM", "open, close all"}, {"ctrl+o", "last turn, or the row"}},
+	"keys-search": {{"/", "search"}, {"enter", "to the match"}, {"up/down", "older, newer"}, {"n N", "next, previous match"}, {"esc", "close"}},
+	"keys-agents": {{"ctrl+t", "the list"}, {"ctrl+g", "the running agents"}, {"j k", "choose"}, {"gg G", "first, last"}, {"enter l", "open"}, {"xx", "stop the agent"}, {"h esc", "close; back"}, {"left/right", "sibling agents"}},
+	"keys-questions": {{"h l j k", "choose"}, {"1-9", "choose by number"}, {"space", "select one of several"}, {"enter", "answer"},
+		{"[ shift+tab", "the question before"}, {"ctrl+x", "decline, with a reason"}},
 	"keys-pickers": {{"j k", "choose"}, {"h l", "effort of /model"}, {"ctrl+n ctrl+p", "choose, with a query"}, {"up/down", "choose"},
-		{"tab", "scope of /resume"}, {"ctrl+x", "archive in /resume"}, {"ctrl+o", "the archive of /resume"},
+		{"tab", "scope of /resume"}, {"ctrl+x", "archive in /resume"}, {"alt+x", "delete in /resume"},
+		{"ctrl+o", "the archive of /resume"},
 		{"enter", "take"}, {"esc", "close"}},
 	"keys-commands": {{"ctrl+n ctrl+p", "choose"}, {"tab", "complete"}, {"enter", "run or fill in"}, {"esc", "close"}},
 }

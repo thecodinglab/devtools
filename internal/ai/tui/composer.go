@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"unicode"
@@ -54,6 +55,10 @@ var cmdCopyRef = "/copy-ref"
 // context (Model.compact).
 var cmdModel, cmdCompact = "/model", "/compact"
 
+// cmdTitle renames the conversation (Model.slashTitle): with a title it
+// sets it, alone it says the title the conversation has.
+var cmdTitle = "/title"
+
 // cmdKeys opens the list of every key (keys.go), as f1 does; cmdQuit
 // quits, as ctrl+d on an empty draft does (:q in normal mode).
 var cmdKeys, cmdQuit = "/keys", "/q"
@@ -73,6 +78,7 @@ func viewCommands() []viewCommand {
 		{name: cmdCompact, desc: ui.AI("palette-compact")},
 		{name: cmdRewind, desc: ui.AI("palette-rewind")},
 		{name: cmdFork, desc: ui.AI("palette-fork")},
+		{name: cmdTitle, desc: ui.AI("palette-title"), args: ui.AI("palette-title-args")},
 		{name: cmdResume, desc: ui.AI("palette-resume")},
 		{name: cmdCopyRef, desc: ui.AI("palette-copy-ref")},
 		{name: cmdKeys, desc: ui.AI("palette-keys")},
@@ -115,6 +121,9 @@ func (m *Model) runText(text string, d harness.Delivery) tea.Cmd {
 			return nil
 		}
 		return m.slashFork()
+	}
+	if _, ok := slashCommand(cmdTitle, text); ok {
+		return m.slashTitle(strings.TrimSpace(strings.TrimPrefix(text, cmdTitle)))
 	}
 	if args, ok := slashCommand(cmdModel, text); ok {
 		return m.slashModel(args)
@@ -176,6 +185,41 @@ func (m *Model) compact() tea.Cmd {
 	return m.call(opCompact, func(ctx context.Context) doneMsg {
 		return doneMsg{op: opCompact, err: c.Compact(ctx)}
 	})
+}
+
+// slashTitle is /title: alone it says the conversation's title (none
+// before a first message gave one); with a title it renames the
+// conversation through the host, in the order of the calls, which takes
+// the title's first line, cut as a first message's is, and tells every
+// view (an event of kind title): the window title, the header of a view
+// shown in place and the picker of /resume follow it. A host older than
+// /title says so.
+func (m *Model) slashTitle(title string) tea.Cmd {
+	if title == "" {
+		if t := strings.TrimSpace(oneLine(m.st.Title)); t != "" {
+			m.toast(ui.AI("title-is", t), toastNotice)
+		} else {
+			m.toast(ui.AI("title-none"), toastNotice)
+		}
+		return nil
+	}
+	c := m.conv
+	return m.call(opTitle, func(ctx context.Context) doneMsg {
+		return doneMsg{op: opTitle, err: c.SetTitle(ctx, title)}
+	})
+}
+
+// titled takes the end of a /title: a notice of the new title, which the
+// event of kind title brings to the state, or of what failed.
+func (m *Model) titled(msg doneMsg) {
+	switch {
+	case errors.Is(msg.err, errors.ErrUnsupported):
+		m.toast(ui.AI("title-unsupported"), toastError)
+	case msg.err != nil:
+		m.toast(ui.AI("not-titled", msg.err.Error()), toastError)
+	default:
+		m.toast(ui.AI("titled"), toastNotice)
+	}
 }
 
 // compactState: the status bar says compacting from a /compact until the

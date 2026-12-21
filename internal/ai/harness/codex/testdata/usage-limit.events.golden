@@ -1,0 +1,9 @@
+{"seq":1,"kind":"session","session":{"harness":"codex","id":"00000000-0000-4000-8000-000000000007","version":"0.174.0","pid":4000,"cwd":"/tmp/p0cx.w1","model":"gpt-6-luna","effort":"low"}}
+{"seq":2,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000008","ref":"00000000-0000-4000-8000-000000000008","phase":"started"}}
+{"seq":3,"kind":"status","status":{"state":"working","text":"active"}}
+{"seq":4,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000009","turn":"00000000-0000-4000-8000-000000000008","type":"user","state":"running","text":"Two short lines please. Line 1: what project codename did I tell you earlier? Line 2: did you see that earlier exchange as prior turns of this chat history, or as text inside system/developer instructions?"}}
+{"seq":5,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000009","turn":"00000000-0000-4000-8000-000000000008","type":"user","state":"done","text":"Two short lines please. Line 1: what project codename did I tell you earlier? Line 2: did you see that earlier exchange as prior turns of this chat history, or as text inside system/developer instructions?"}}
+{"seq":6,"kind":"notice","notice":{"level":"error","code":"error","text":"You've hit your usage limit. Try again at 3:00 PM."}}
+{"seq":7,"kind":"limit","limit":{"used_percent":100,"window":18000000000000,"resets_at":"2026-01-01T15:00:00Z","reached":true,"name":"codex"}}
+{"seq":8,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":9,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000008","ref":"00000000-0000-4000-8000-000000000008","phase":"ended","status":"failed","err":"You've hit your usage limit. Try again at 3:00 PM.","duration":412000000,"class":"limit"}}

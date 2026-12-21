@@ -5,15 +5,16 @@
 {"seq":5,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000004","turn":"00000000-0000-4000-8000-000000000003","type":"user","state":"done","text":"Use your update_plan tool: first set a plan of two steps, 'Pick a word' (in progress) and 'Reply with it' (pending); then call update_plan again with the first step completed and the second in progress. Then reply with only the word planned."}}
 {"seq":6,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000003/plan","turn":"00000000-0000-4000-8000-000000000003","type":"plan","state":"running","steps":[{"text":"Pick a word","status":"in_progress"},{"text":"Reply with it","status":"pending"}]}}
 {"seq":7,"kind":"usage","usage":{"in":13944,"out":48,"context_used":13992,"context_max":258400}}
-{"seq":8,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000003/plan","turn":"00000000-0000-4000-8000-000000000003","type":"plan","state":"running","steps":[{"text":"Pick a word","status":"completed"},{"text":"Reply with it","status":"in_progress"}]}}
-{"seq":9,"kind":"usage","usage":{"in":27960,"cached_in":13824,"out":96,"context_used":14064,"context_max":258400}}
-{"seq":10,"kind":"item","item":{"id":"msg_0005","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"running","phase":"final"}}
-{"seq":11,"kind":"delta","delta":{"item":"msg_0005","field":"text","text":"Ser"}}
-{"seq":12,"kind":"delta","delta":{"item":"msg_0005","field":"text","text":"end"}}
-{"seq":13,"kind":"delta","delta":{"item":"msg_0005","field":"text","text":"ip"}}
-{"seq":14,"kind":"delta","delta":{"item":"msg_0005","field":"text","text":"ity"}}
-{"seq":15,"kind":"item","item":{"id":"msg_0005","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"done","text":"Serendipity","phase":"final"}}
-{"seq":16,"kind":"usage","usage":{"in":42048,"cached_in":27648,"out":104,"context_used":14096,"context_max":258400}}
-{"seq":17,"kind":"status","status":{"state":"idle","text":"idle"}}
-{"seq":18,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000003/plan","turn":"00000000-0000-4000-8000-000000000003","type":"plan","state":"done","steps":[{"text":"Pick a word","status":"completed"},{"text":"Reply with it","status":"in_progress"}]}}
-{"seq":19,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000003","ref":"00000000-0000-4000-8000-000000000003","phase":"ended","status":"ok","duration":6315000000}}
+{"seq":8,"kind":"limit","limit":{"used_percent":15,"window":604800000000000,"resets_at":"2026-01-01T00:00:00Z","name":"codex"}}
+{"seq":9,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000003/plan","turn":"00000000-0000-4000-8000-000000000003","type":"plan","state":"running","steps":[{"text":"Pick a word","status":"completed"},{"text":"Reply with it","status":"in_progress"}]}}
+{"seq":10,"kind":"usage","usage":{"in":27960,"cached_in":13824,"out":96,"context_used":14064,"context_max":258400}}
+{"seq":11,"kind":"item","item":{"id":"msg_0005","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"running","phase":"final"}}
+{"seq":12,"kind":"delta","delta":{"item":"msg_0005","field":"text","text":"Ser"}}
+{"seq":13,"kind":"delta","delta":{"item":"msg_0005","field":"text","text":"end"}}
+{"seq":14,"kind":"delta","delta":{"item":"msg_0005","field":"text","text":"ip"}}
+{"seq":15,"kind":"delta","delta":{"item":"msg_0005","field":"text","text":"ity"}}
+{"seq":16,"kind":"item","item":{"id":"msg_0005","turn":"00000000-0000-4000-8000-000000000003","type":"agent","state":"done","text":"Serendipity","phase":"final"}}
+{"seq":17,"kind":"usage","usage":{"in":42048,"cached_in":27648,"out":104,"context_used":14096,"context_max":258400}}
+{"seq":18,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":19,"kind":"item","item":{"id":"00000000-0000-4000-8000-000000000003/plan","turn":"00000000-0000-4000-8000-000000000003","type":"plan","state":"done","steps":[{"text":"Pick a word","status":"completed"},{"text":"Reply with it","status":"in_progress"}]}}
+{"seq":20,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000003","ref":"00000000-0000-4000-8000-000000000003","phase":"ended","status":"ok","duration":6315000000}}

@@ -133,7 +133,7 @@ func TestAClickOnACardHeaderStillTogglesTheCard(t *testing.T) {
 	feed(m)
 	// The card is a step of the turn: a click on the fold line opens the
 	// fold, which shows it.
-	fx, fy := cellOf(t, m, ui.AI("fold-steps", "1"))
+	fx, fy := cellOf(t, m, ui.AI("fold-commands", "1"))
 	mouse(m, widget.Press, fx, fy)
 	mouse(m, widget.Release, fx, fy)
 	if !m.tr.foldOpen(anonTurn + "u1") {

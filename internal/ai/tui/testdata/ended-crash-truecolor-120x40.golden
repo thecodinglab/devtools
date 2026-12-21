@@ -2,7 +2,7 @@ size 120x40 cursor 0,0 hidden
 |
  › Refactor the lexer.|
  │|
- ▸ 1 step|
+ ▸ 1 command|
  │|
  ● Starting with the token types.|
 |
@@ -44,7 +44,7 @@ styles
 1 2 117 on #30323a
 2 1 1 p8
 3 1 1 p8
-3 3 6 p8
+3 3 9 p8
 4 1 1 p8
 5 1 1 p4
 7 1 2 p8

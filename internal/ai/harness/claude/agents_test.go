@@ -1,10 +1,13 @@
 package claude
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"devtools/internal/ai/harness"
 )
@@ -339,6 +342,29 @@ func TestAnApprovalOfASubagentShowsWhatRunsWhyClaudeAsksAndWhichAgentAsks(t *tes
 	}
 }
 
+func TestAQuestionOfASubagentNamesWhichAgentAsks(t *testing.T) {
+	s := startWire(t, testDriver())
+	ref, _ := s.send("start a helper", harness.Queue)
+	s.w.frame(agentLaunch("msg_1", "toolu_a", "a0000000000000007")...)
+	s.w.frame(textFrame("msg_2", "It runs."), resultOK(string(ref)))
+	s.until("the end of the turn", endedTurn)
+
+	ask := strings.Replace(askFrame, `"requires_user_interaction":true`, `"requires_user_interaction":true,"agent_id":"a0000000000000007"`, 1)
+	s.w.frame(ask)
+	evs := s.until("the question", func(ev harness.Event) bool { return ev.Request != nil })
+	req := evs[len(evs)-1].Request
+	if req.Kind != harness.RequestQuestion || len(req.Questions) != 2 || !req.Subagent || req.Agent != "toolu_a" {
+		t.Fatalf("the question of the agent: %+v", req)
+	}
+
+	// The session's own question names no agent.
+	s.w.frame(strings.Replace(askFrame, `"request_id":"q-1"`, `"request_id":"q-2"`, 1))
+	evs = s.until("the second question", func(ev harness.Event) bool { return ev.Request != nil && ev.Request.ID == "q-2" })
+	if req := evs[len(evs)-1].Request; req.Subagent || req.Agent != "" {
+		t.Fatalf("the session's own question: %+v", req)
+	}
+}
+
 func TestAnApprovalOfTheSessionsOwnTurnNamesNoAgent(t *testing.T) {
 	s := startWire(t, testDriver())
 	s.send("look", harness.Queue)
@@ -492,5 +518,52 @@ func TestTheReportOfASendMessageThatWaitedEndsTheCardWhenNoFrameDid(t *testing.T
 	if !slices.Equal(states[len(states)-3:], []harness.ItemState{harness.ItemInterrupted, harness.ItemRunning, harness.ItemDone}) ||
 		last.Result != "Four tests." || last.Run.ID != "a0000000000000012" {
 		t.Fatalf("a stopped agent resumed in its own turn: %v %s", states, eventsText(evs))
+	}
+}
+
+func TestStopAgentSendsStopTaskForTheAgentsTaskAndItsNotificationInterruptsIt(t *testing.T) {
+	s := startWire(t, testDriver())
+	ref, _ := s.send("start a helper", harness.Queue)
+	s.w.frame(agentLaunch("msg_1", "toolu_a", "a0000000000000001")...)
+	s.w.frame(textFrame("msg_2", "It runs."), resultOK(string(ref)))
+	s.until("the end of the turn", endedTurn)
+
+	// No such item, or one that is no agent, asks nothing of claude.
+	if err := s.StopAgent(context.Background(), "toolu_none"); !errors.Is(err, harness.ErrNoAgent) {
+		t.Fatalf("StopAgent of no item = %v", err)
+	}
+	s.w.quiet(50*time.Millisecond, "a StopAgent of no agent")
+
+	done := make(chan error, 1)
+	go func() { done <- s.StopAgent(context.Background(), "toolu_a") }()
+	req := s.w.next()
+	if req["type"] != "control_request" || sub(req, "request", "subtype") != "stop_task" || sub(req, "request", "task_id") != "a0000000000000001" {
+		t.Fatalf("StopAgent wrote %v", req)
+	}
+	s.w.frame(`{"type":"control_response","response":{"subtype":"success","request_id":"` + req["request_id"].(string) + `"}}`)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	s.w.frame(taskSystem("task_notification", `"task_id":"a0000000000000001","tool_use_id":"toolu_a","status":"stopped","summary":"stopped"`))
+	s.until("the stop", itemEvent("toolu_a", harness.ItemInterrupted))
+
+	// The agent has ended: a second stop asks nothing of claude.
+	if err := s.StopAgent(context.Background(), "toolu_a"); !errors.Is(err, harness.ErrNoAgent) {
+		t.Fatalf("StopAgent of an agent that ended = %v", err)
+	}
+}
+
+func TestStopAgentReturnsClaudesRefusal(t *testing.T) {
+	s := startWire(t, testDriver())
+	ref, _ := s.send("start a helper", harness.Queue)
+	s.w.frame(agentLaunch("msg_1", "toolu_a", "a0000000000000001")...)
+	s.w.frame(textFrame("msg_2", "It runs."), resultOK(string(ref)))
+	s.until("the end of the turn", endedTurn)
+	done := make(chan error, 1)
+	go func() { done <- s.StopAgent(context.Background(), "toolu_a") }()
+	req := s.w.next()
+	s.w.frame(`{"type":"control_response","response":{"subtype":"error","request_id":"` + req["request_id"].(string) + `","error":"Unsupported control request subtype: stop_task"}}`)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "stop_task") {
+		t.Fatalf("a refused StopAgent = %v", err)
 	}
 }

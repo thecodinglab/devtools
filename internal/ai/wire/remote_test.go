@@ -433,6 +433,7 @@ func TestTheErrorsOfTheHostAreTheConversationsOwn(t *testing.T) {
 	for code, want := range map[string]error{
 		CodeEnded: conv.ErrEnded, CodeNoItem: conv.ErrNoItem, CodeSameHarness: conv.ErrSameHarness,
 		CodeNoHarness: conv.ErrNoHarness, CodeSwitching: conv.ErrSwitching,
+		CodeNotInstalled: harness.ErrNotInstalled, CodeTooOld: harness.ErrTooOld,
 	} {
 		if got := convError(&Error{Code: code, Text: "x"}); !errors.Is(got, want) {
 			t.Errorf("the code %s is %v, want %v", code, got, want)
@@ -598,5 +599,36 @@ func TestARemoteViewRefusesImagesToAHostOlderThanThem(t *testing.T) {
 	// Text alone goes as before.
 	if ref, err := r.Send(ctx, harness.Input{Text: "words"}); err != nil || ref != "ref-1" {
 		t.Fatalf("Send of text = %q, %v", ref, err)
+	}
+}
+
+// A remote's snapshot marks the items the host cut to fit (StateReply.Cut,
+// Event.Truncated), and an item that comes whole again is no longer
+// marked.
+func TestARemoteMarksTheItemsTheHostCut(t *testing.T) {
+	h, cl := newScripted(t, nil)
+	h.mu.Lock()
+	h.st.Seq = 1
+	h.st.Items = []harness.Item{
+		{ID: "big", Type: harness.ItemCommand, State: harness.ItemDone, Output: strings.Repeat("x", 2*StateItemMax)},
+		{ID: "small", Type: harness.ItemCommand, State: harness.ItemDone, Output: "ok"},
+	}
+	h.mu.Unlock()
+	r := open(t, cl)
+	if s := r.Snapshot(); !s.Cut["big"] || s.Cut["small"] {
+		t.Fatalf("the snapshot marks %v as cut", s.Cut)
+	}
+	sub := r.Subscribe()
+	defer sub.Close()
+	whole := harness.Item{ID: "big", Type: harness.ItemCommand, State: harness.ItemDone, Output: "short now"}
+	h.write(EncodeEvent(conv.Event{Seq: 2, Kind: conv.KindHarness, Harness: &harness.Event{Kind: harness.KindItem, Item: &whole}}))
+	nextOf(t, sub)
+	cut := harness.Item{ID: "small", Type: harness.ItemCommand, State: harness.ItemDone, Output: "o"}
+	h.write(EncodeEvent(conv.Event{Seq: 3, Kind: conv.KindHarness, Truncated: true, Harness: &harness.Event{Kind: harness.KindItem, Item: &cut}}))
+	if ev := nextOf(t, sub); !ev.Truncated {
+		t.Fatalf("the subscriber got %+v", ev)
+	}
+	if s := r.Snapshot(); s.Cut["big"] || !s.Cut["small"] {
+		t.Fatalf("after the events the snapshot marks %v as cut", s.Cut)
 	}
 }

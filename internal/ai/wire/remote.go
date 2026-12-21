@@ -67,6 +67,8 @@ type Remote struct {
 var (
 	_ conv.Conversation = (*Remote)(nil)
 	_ conv.AgentReader  = (*Remote)(nil)
+	_ conv.AgentStopper = (*Remote)(nil)
+	_ conv.Unqueuer     = (*Remote)(nil)
 )
 
 // stateWait bounds an ai.state the pump sends to resync. A host answers
@@ -115,7 +117,7 @@ func OpenConversation(ctx context.Context, c *Client) (*Remote, error) {
 		welcome: w,
 		done:    make(chan struct{}),
 		items:   make(chan struct{}, 1),
-		st:      sr.State,
+		st:      stateOf(sr),
 		subs:    map[*conv.Sub]struct{}{},
 	}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
@@ -204,9 +206,24 @@ func (r *Remote) apply(ev conv.Event) (ended bool) {
 	return r.hostEnded
 }
 
+// stateOf is the snapshot of the reply to ai.state, with the items the
+// host cut to fit marked as cut (State.Cut).
+func stateOf(sr StateReply) conv.State {
+	s := sr.State
+	s.Cut = nil
+	for _, id := range sr.Cut {
+		if s.Cut == nil {
+			s.Cut = map[string]bool{}
+		}
+		s.Cut[id] = true
+	}
+	return s
+}
+
 // fold folds one event into s, as the host folds it into its own state:
 // the harness's events through State.Apply, and the host's status, title,
-// queue, segments and rewinds as they come.
+// queue, segments and rewinds as they come; the items an event carries
+// cut are marked as cut (State.NoteCut).
 func fold(s *conv.State, ev conv.Event) {
 	if ev.Seq != 0 {
 		s.Seq = ev.Seq
@@ -215,6 +232,7 @@ func fold(s *conv.State, ev conv.Event) {
 	case conv.KindHarness:
 		if ev.Harness != nil {
 			s.Apply(*ev.Harness)
+			s.NoteCut(ev)
 		}
 	case conv.KindStatus:
 		s.Status = ev.Status
@@ -257,7 +275,7 @@ func (r *Remote) resync() bool {
 	if r.ended {
 		return false
 	}
-	r.st = sr.State
+	r.st = stateOf(sr)
 	for sub := range r.subs {
 		// A full queue drops what it holds and resyncs all the same.
 		sub.Push(conv.Event{Kind: conv.KindResync})
@@ -386,6 +404,34 @@ func (r *Remote) Fork(ctx context.Context, at conv.ForkAt) (string, error) {
 	return id, convError(err)
 }
 
+// SetTitle renames the conversation (Client.SetTitle); the title event
+// that follows comes as every event does.
+func (r *Remote) SetTitle(ctx context.Context, title string) error {
+	if r.isEnded() {
+		return conv.ErrEnded
+	}
+	return convError(r.c.SetTitle(ctx, title))
+}
+
+// Unqueue takes the queued message of ref back from the harness
+// (conv.Unqueuer, Client.Unqueue).
+func (r *Remote) Unqueue(ctx context.Context, ref harness.TurnRef) (harness.Input, error) {
+	if r.isEnded() {
+		return harness.Input{}, conv.ErrEnded
+	}
+	in, err := r.c.Unqueue(ctx, ref)
+	return in, convError(err)
+}
+
+// StopAgent stops the agent of a running subagent item
+// (conv.AgentStopper, Client.StopAgent).
+func (r *Remote) StopAgent(ctx context.Context, item string) error {
+	if r.isEnded() {
+		return conv.ErrEnded
+	}
+	return convError(r.c.StopAgent(ctx, item))
+}
+
 // Item reads the whole item with this id from the host, in chunks of one
 // snapshot of it, starting over when the item changed between two chunks
 // (Client.Item). The reads of one Remote run one at a time: the host keeps
@@ -481,9 +527,10 @@ func (e hostErr) Unwrap() []error { return []error{e.is, e.err} }
 // convError is err as a conv.Conversation returns it: the end of the
 // connection and an err of code ended are conv.ErrEnded, the codes of
 // the conversation's own errors their conv errors, and the codes
-// not-offered and unsupported errors.ErrUnsupported, and the code
-// no-transcript harness.ErrNoTranscript. Anything else is returned as it
-// is.
+// not-offered and unsupported errors.ErrUnsupported, the code
+// no-transcript harness.ErrNoTranscript, and the codes not-installed and
+// too-old harness.ErrNotInstalled and harness.ErrTooOld. Anything else is
+// returned as it is.
 func convError(err error) error {
 	if err == nil {
 		return nil
@@ -510,10 +557,20 @@ func convError(err error) error {
 		return conv.ErrBusy
 	case CodeNotPrompt:
 		return conv.ErrNotPrompt
+	case CodeNoTitle:
+		return conv.ErrNoTitle
+	case CodeNotQueued:
+		return conv.ErrNotQueued
+	case CodeNoAgent:
+		return hostErr{harness.ErrNoAgent, we}
 	case CodeNotOffered, proto.CodeUnsupported:
 		return hostErr{errors.ErrUnsupported, we}
 	case CodeNoTranscript:
 		return hostErr{harness.ErrNoTranscript, we}
+	case CodeNotInstalled:
+		return hostErr{harness.ErrNotInstalled, we}
+	case CodeTooOld:
+		return hostErr{harness.ErrTooOld, we}
 	}
 	return err
 }

@@ -2,7 +2,7 @@ size 160x48 cursor 0,0 hidden
                                                                                                                                             ╭──────────────────╮|
  › Why does the parser fail on tabs?                                                                                                        │ ▸ Copied 3 lines │|
  │                                                                                                                                          ╰──────────────────╯|
- ▸ 1 step|
+ ▸ 1 command|
  │|
  ● The lexer splits on spaces only, so a tab ends up inside a token.|
 |
@@ -59,7 +59,7 @@ styles
 2 1 1 p8
 2 140 20 p8
 3 1 1 p8
-3 3 6 on #3a4150
+3 3 9 on #3a4150
 4 1 1 p8
 5 1 1 p4
 5 3 4 on #3a4150

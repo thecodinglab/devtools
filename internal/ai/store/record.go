@@ -96,8 +96,29 @@ type Record struct {
 	// queues a note only for a child whose record has it.
 	NotifyParent bool `json:"notify_parent,omitempty"`
 
+	// Asking is the request the conversation waits on the user for while
+	// its status is blocked, nil while it is not: the oldest open one,
+	// which a view's card shows first. A conversation spawned with notify
+	// asks its parent's host to queue a note of it (ai.notify with a
+	// request), and the parent composes that note from this record.
+	Asking *Asking `json:"asking,omitempty"`
+
 	Segments []Segment `json:"segments"`
 }
+
+// Asking is a request a conversation waits on the user for: the request's
+// id, its kind and its title, cut to MaxAskingTitle bytes, which are the
+// harness's text, untrusted; Subagent is set when one of the harness's
+// agents asks rather than its own turn.
+type Asking struct {
+	Request  string              `json:"request"`
+	Kind     harness.RequestKind `json:"kind,omitempty"`
+	Title    string              `json:"title,omitempty"`
+	Subagent bool                `json:"subagent,omitempty"`
+}
+
+// MaxAskingTitle bounds the title an Asking keeps, in bytes.
+const MaxAskingTitle = 200
 
 // LastTurn is the outcome of a turn as the record keeps it. Ref is the ref
 // of the message that started it and Also the refs that share it (claude
@@ -170,17 +191,30 @@ const MaxLastRefs = 16
 // went on past the cut, in this segment or in a later one the rewind
 // dropped. Such a session is never resumed; a harness that comes back
 // starts from the conversation's own items instead.
+//
+// Restarted marks a segment the host began by starting the harness of the
+// segment before it again, after that harness exited unexpectedly or was
+// ended because it did not stop after an interrupt (host/recover.go): the
+// same harness, resuming the same session when it could, else a new one
+// with the conversation's items carried. A view draws no divider for it.
+//
+// Carried is what the switch of harness that began the segment carried to
+// its session (harness.Carried), which the divider of the segment says;
+// nil for a segment no switch began (the first, a restart, a rewind's), and
+// in a record written before it was kept.
 type Segment struct {
-	Harness        harness.Name `json:"harness"`
-	HarnessSession string       `json:"harness_session,omitempty"`
-	Model          string       `json:"model,omitempty"`
-	Took           string       `json:"took,omitempty"`
-	FromTurn       int          `json:"from_turn"`
-	ToTurn         *int         `json:"to_turn,omitempty"`
-	ContextMax     int64        `json:"context_max,omitempty"`
-	Adopted        bool         `json:"adopted,omitempty"`
-	Fork           *SegmentFork `json:"fork,omitempty"`
-	Stale          bool         `json:"stale,omitempty"`
+	Harness        harness.Name     `json:"harness"`
+	HarnessSession string           `json:"harness_session,omitempty"`
+	Model          string           `json:"model,omitempty"`
+	Took           string           `json:"took,omitempty"`
+	FromTurn       int              `json:"from_turn"`
+	ToTurn         *int             `json:"to_turn,omitempty"`
+	ContextMax     int64            `json:"context_max,omitempty"`
+	Adopted        bool             `json:"adopted,omitempty"`
+	Fork           *SegmentFork     `json:"fork,omitempty"`
+	Stale          bool             `json:"stale,omitempty"`
+	Restarted      bool             `json:"restarted,omitempty"`
+	Carried        *harness.Carried `json:"carried,omitempty"`
 }
 
 // SegmentFork is where the session of a segment was forked from: Session,

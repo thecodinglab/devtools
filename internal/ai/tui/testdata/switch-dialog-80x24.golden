@@ -2,7 +2,7 @@ size 80x24 cursor 0,0 hidden
 |
  › Write a parser for the config format.|
  │|
- ▸ ● writing|
+ ▸ ● writing · 0s|
  │|
  ● Reading the format first.|
 |
@@ -29,7 +29,7 @@ styles
 2 1 1 p8
 3 1 1 p8
 3 3 2 p4
-3 5 7 p8
+3 5 12 p8
 4 1 1 p8
 10 10 60 p3
 11 10 1 p3

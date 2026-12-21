@@ -750,3 +750,22 @@ func TestTheNumbersOfARetryComeFromCodexsReconnectingMessage(t *testing.T) {
 		}
 	}
 }
+
+func TestWithdrawOfARefTakesThatMessageAloneAndLeavesTheOthersHeld(t *testing.T) {
+	s, _ := startWire(t, testDriver(), harness.Options{})
+	s.start("one", turnOne)
+	s.w.frame(turnStarted(turnOne))
+	ctx := context.Background()
+	two, _ := s.Send(ctx, harness.Input{Text: "two"})
+	three, _ := s.Send(ctx, harness.Input{Text: "three"})
+	s.w.quiet(50*time.Millisecond, "two messages are queued during a turn")
+
+	held, err := s.Withdraw(two)
+	if err != nil || len(held) != 1 || held[0].Ref != two || held[0].Input.Text != "two" {
+		t.Fatalf("Withdraw(two) = %+v, %v", held, err)
+	}
+	held, err = s.Withdraw()
+	if err != nil || len(held) != 1 || held[0].Ref != three {
+		t.Fatalf("the messages left held = %+v, %v", held, err)
+	}
+}

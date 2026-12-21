@@ -3,7 +3,7 @@ size 160x48 cursor 0,0 hidden
 |
  › Find every caller of lex in internal/ and list them with their files.|
  │|
- ▸ ● Grep internal/|
+ ▸ ● Grep internal/ · 0s|
  │|
  ● I'll search the package for calls of lex first.|
 |
@@ -58,7 +58,7 @@ styles
 3 1 1 p8
 4 1 1 p8
 4 3 2 p4
-4 5 14 p8
+4 5 19 p8
 5 1 1 p8
 6 1 1 p4
 6 40 3 p4

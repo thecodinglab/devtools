@@ -8,9 +8,10 @@
 {"seq":8,"kind":"resolved","resolved":{"id":"0"}}
 {"seq":9,"kind":"status","status":{"state":"working","text":"active"}}
 {"seq":10,"kind":"usage","usage":{"in":13753,"out":65,"context_used":13818,"context_max":258400}}
-{"seq":11,"kind":"item","item":{"id":"msg_0005","turn":"00000000-0000-4000-8000-000000000002","type":"agent","state":"running","phase":"final"}}
-{"seq":12,"kind":"delta","delta":{"item":"msg_0005","field":"text","text":"spaces"}}
-{"seq":13,"kind":"item","item":{"id":"msg_0005","turn":"00000000-0000-4000-8000-000000000002","type":"agent","state":"done","text":"spaces","phase":"final"}}
-{"seq":14,"kind":"usage","usage":{"in":27595,"cached_in":13568,"out":70,"context_used":13847,"context_max":258400}}
-{"seq":15,"kind":"status","status":{"state":"idle","text":"idle"}}
-{"seq":16,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000002","ref":"00000000-0000-4000-8000-000000000002","phase":"ended","status":"ok","duration":4578000000}}
+{"seq":11,"kind":"limit","limit":{"used_percent":8,"window":604800000000000,"resets_at":"2026-01-01T00:00:00Z","name":"codex"}}
+{"seq":12,"kind":"item","item":{"id":"msg_0005","turn":"00000000-0000-4000-8000-000000000002","type":"agent","state":"running","phase":"final"}}
+{"seq":13,"kind":"delta","delta":{"item":"msg_0005","field":"text","text":"spaces"}}
+{"seq":14,"kind":"item","item":{"id":"msg_0005","turn":"00000000-0000-4000-8000-000000000002","type":"agent","state":"done","text":"spaces","phase":"final"}}
+{"seq":15,"kind":"usage","usage":{"in":27595,"cached_in":13568,"out":70,"context_used":13847,"context_max":258400}}
+{"seq":16,"kind":"status","status":{"state":"idle","text":"idle"}}
+{"seq":17,"kind":"turn","turn":{"id":"00000000-0000-4000-8000-000000000002","ref":"00000000-0000-4000-8000-000000000002","phase":"ended","status":"ok","duration":4578000000}}

@@ -2,6 +2,7 @@ package harness
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -28,6 +29,27 @@ type AgentTranscripts interface {
 	// allow, skipping what is no part of a transcript.
 	AgentTranscript(ctx context.Context, run AgentRun, sub string) (AgentDoc, error)
 }
+
+// AgentStopper is offered by a Session whose harness can stop one agent it
+// runs without ending the turn or the other agents: claude's stop_task
+// control request, which takes an agent's task id. A host stops one for a
+// view that asks (conv.AgentStopper); codex's app-server offers no such
+// request for its child threads, and its session does not offer it.
+//
+// StopAgent asks the harness to stop the agent of the running subagent
+// item with this id, the session's own id of the item, and returns once
+// the harness has taken the request. The agent's end comes as its item
+// does, interrupted, in the events, as for an agent that ends by itself;
+// StopAgent itself changes no item. An item that is no running agent of
+// the session, or whose agent the harness has not named yet, is an error
+// that wraps ErrNoAgent.
+type AgentStopper interface {
+	StopAgent(ctx context.Context, item string) error
+}
+
+// ErrNoAgent is wrapped by AgentStopper.StopAgent for an item that is no
+// running agent the session can stop.
+var ErrNoAgent = errors.New("no running agent to stop")
 
 // ErrNoTranscript is wrapped by AgentTranscripts.AgentTranscript for an
 // agent whose transcript cannot be found.

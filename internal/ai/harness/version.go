@@ -1,6 +1,7 @@
 package harness
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -94,7 +95,10 @@ func cmpInt(a, b int) int {
 	return 0
 }
 
-// VersionError is the error of a harness older than a driver accepts.
+// VersionError is the error of a harness older than a driver accepts. It
+// is ErrTooOld (errors.Is), so that a caller that only needs to know the
+// kind, or that got the error over the wire without its versions, words
+// it the same way.
 type VersionError struct {
 	Harness Name
 	Got     Version
@@ -104,6 +108,20 @@ type VersionError struct {
 func (e *VersionError) Error() string {
 	return fmt.Sprintf("harness: %s %s is older than %s, the oldest devtools ai supports", e.Harness, e.Got, e.Min)
 }
+
+// Is makes a VersionError ErrTooOld.
+func (e *VersionError) Is(target error) bool { return target == ErrTooOld }
+
+// ErrTooOld is the kind of a harness older than a driver accepts: every
+// *VersionError is it.
+var ErrTooOld = errors.New("harness: the harness is older than devtools ai supports")
+
+// ErrNotInstalled is the kind of the error of a Spawner that found no
+// program to start: internal/ai/proc wraps it, with exec.ErrNotFound, when
+// the harness's binary is on no directory of PATH, so that the callers
+// above the drivers, which may not import os/exec, tell a harness that is
+// not installed from one that failed to start.
+var ErrNotInstalled = errors.New("harness: the harness is not installed")
 
 // CheckVersion parses the version a harness reported and holds it against
 // the driver's bounds: below min it returns a *VersionError, so Probe

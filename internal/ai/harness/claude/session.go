@@ -115,6 +115,12 @@ type Session struct {
 	// line is queued for the writer, so a Send that fails before keeps it
 	// for the next message.
 	catchUp string
+	// limits is the last limit each rate_limit_event told, by its window
+	// (rateLimitType), and limit the worst of them as last emitted
+	// (onRateLimit); now is the clock that finds a window's reset passed.
+	limits map[string]harness.Limit
+	limit  *harness.Limit
+	now    func() time.Time
 
 	// setting holds one token, taken by a SetModel for the whole of its
 	// set_model and apply_flag_settings, so that two switches never
@@ -132,7 +138,10 @@ type Session struct {
 	stderrDone chan struct{}
 }
 
-var _ harness.Session = (*Session)(nil)
+var (
+	_ harness.Session = (*Session)(nil)
+	_ harness.Killer  = (*Session)(nil)
+)
 
 // eventQueue bounds the events the reader queues before it waits for the
 // consumer.
@@ -204,7 +213,7 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options, configDir string) 
 		done:        make(chan struct{}),
 		stderrDone:  make(chan struct{}),
 		info:        harness.SessionInfo{Harness: harness.Claude, ID: resumedID(o), Cwd: o.Cwd, Model: o.Model, Effort: o.Effort, Pid: p.Pid()},
-		catchUp:     harness.RenderCatchUp(o.CatchUp, o.From, o.CarryMax),
+		catchUp:     o.CatchUpText(),
 		injected:    map[string]bool{},
 		mcpTold:     map[string]string{},
 		agents:      map[string]harness.Item{},
@@ -213,6 +222,10 @@ func newSession(d *Driver, p harness.Pipe, o harness.Options, configDir string) 
 		resumes:     map[string]string{},
 		configDir:   configDir,
 		setting:     make(chan struct{}, 1),
+		now:         d.Now,
+	}
+	if s.now == nil {
+		s.now = time.Now
 	}
 	for _, m := range o.MCP {
 		s.injected[m.Name] = true
@@ -600,6 +613,13 @@ func (s *Session) kill() {
 	s.pipe.Kill()
 }
 
+// Kill ends claude at once on purpose (harness.Killer): its exit is no
+// crash, and the turn that ran ends as one the exit cut short.
+func (s *Session) Kill() error {
+	s.kill()
+	return nil
+}
+
 // control sends a control_request and waits for its answer: the body of a
 // success, or the error claude gave. apply, which may be nil, takes a
 // success into the session's state as the reader handles it.
@@ -834,20 +854,29 @@ func (s *Session) dropHeld() {
 	s.held = nil
 }
 
-// Withdraw takes back the held messages, which claude has not seen: the
-// result that ends the running turn finds none to write (advance), since
-// both take mu.
-func (s *Session) Withdraw() ([]harness.Held, error) {
+// Withdraw takes back the held messages, which claude has not seen, or
+// those of refs alone: the result that ends the running turn finds none
+// of them to write (advance), since both take mu.
+func (s *Session) Withdraw(refs ...harness.TurnRef) ([]harness.Held, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ended {
 		return nil, harness.ErrClosed
 	}
-	out := make([]harness.Held, 0, len(s.held))
+	var out []harness.Held
+	kept := s.held[:0]
 	for _, h := range s.held {
+		if len(refs) > 0 && !slices.Contains(refs, harness.TurnRef(h.ref)) {
+			kept = append(kept, h)
+			continue
+		}
 		out = append(out, harness.Held{Ref: harness.TurnRef(h.ref), Input: h.in, Command: h.command, Args: h.args})
 	}
-	s.held = nil
+	clear(s.held[len(kept):])
+	s.held = kept
+	if len(s.held) == 0 {
+		s.held = nil
+	}
 	return out, nil
 }
 
@@ -857,6 +886,19 @@ const (
 	denyApproval = "The user denied this tool call."
 	denyQuestion = "The user declined to answer."
 )
+
+// maxDenyReason bounds the reason a user gives with a decline, in bytes.
+const maxDenyReason = 1 << 10
+
+// denyMessage is the message of a deny: base, and the user's reason after
+// it when they gave one, on one line and cut to maxDenyReason.
+func denyMessage(base, reason string) string {
+	reason = strings.Join(strings.Fields(harness.CutUTF8(reason, maxDenyReason)), " ")
+	if reason == "" {
+		return base
+	}
+	return base + " Their reason: " + reason
+}
 
 // Answer answers one of claude's open requests and resolves it:
 //
@@ -898,7 +940,7 @@ func answerBody(req *openRequest, a harness.Answer) (any, error) {
 	switch req.kind {
 	case harness.RequestQuestion:
 		if len(a.Answers) == 0 {
-			return map[string]any{"behavior": "deny", "message": denyQuestion}, nil
+			return map[string]any{"behavior": "deny", "message": denyMessage(denyQuestion, a.Message)}, nil
 		}
 		updated, err := questionAnswer(req.input, req.questions, a)
 		if err != nil {
@@ -914,7 +956,7 @@ func answerBody(req *openRequest, a harness.Answer) (any, error) {
 			}
 			return map[string]any{"behavior": "allow", "updatedInput": input}, nil
 		case "deny":
-			return map[string]any{"behavior": "deny", "message": denyApproval}, nil
+			return map[string]any{"behavior": "deny", "message": denyMessage(denyApproval, a.Message)}, nil
 		}
 	case harness.RequestElicitation:
 		if slices.Contains(req.decisions, a.Decision) {

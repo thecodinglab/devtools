@@ -31,9 +31,9 @@ size 120x40 cursor 0,0 hidden
 │  /compact                         Compact the conversation's context                             │|
 │▌ /rewind                          Rewind to before a message                                     │|
 │  /fork                            Fork the conversation into a new one                           │|
+│  /title [title]                   Rename the conversation, or show its title                     │|
 │  /resume                          Resume another conversation                                    │|
 │  /copy-ref                        Copy a reference to this conversation                          │|
-│  /keys                            List every key                                                 │|
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯|
  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
  › /|
@@ -65,6 +65,7 @@ styles
 31 99 1 p8
 32 0 1 p8
 32 1 1 p4
+32 9 8 p8
 32 99 1 p8
 33 0 1 p8
 33 1 1 p4

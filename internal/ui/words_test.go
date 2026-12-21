@@ -582,6 +582,9 @@ var aiKinds = map[string][]string{
 	"continued-from": {"claude:00000000-0000-4000-8000-000000000001"}, "forked-from": {"devtools:0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
 	"tool-command": nil, "tool-add": nil, "tool-update": nil, "tool-delete": nil, "tool-move": nil,
 	"tool-search": nil, "tool-agent": nil, "more-files": {"3"}, "fold-steps": {"12"}, "fold-more": {"4"},
+	"fold-read": {"5"}, "fold-commands": {"2"}, "fold-tools": {"1"}, "fold-web": {"3"}, "fold-agents": {"2"}, "fold-failed": {"1"},
+	"fold-files": {"2"}, "fold-lines": {"52", "5"}, "card-agent": {"Explore find the callers"}, "card-subagent": nil, "card-waiting": {"2"},
+	"item-cut": nil, "item-loading": nil, "not-loaded": {"connection lost"},
 	"interrupted": nil, "declined": nil, "failed": nil, "exit": {"1"}, "more-lines": {"12"},
 	"question": nil, "question-of": {"1", "2"}, "other": nil, "other-hint": nil, "answer": nil, "answering": nil,
 	"approval": {"codex"}, "approval-agent": {"claude", "Vendor and patch GPUI"}, "approval-subagent": {"claude"}, "elicitation": {"github"},
@@ -595,7 +598,9 @@ var aiKinds = map[string][]string{
 	"busy-no-endpoint": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "goes-on": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
 	"no-record": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "no-harness": {"gemini"},
 	"not-started": {"claude", "executable file not found"},
-	"switched":    {"codex", "gpt-6-sol"}, "picker-title": nil, "picker-default": nil, "picker-last": nil, "picker-current": nil,
+	"switched":    {"codex", "gpt-6-sol"}, "switched-carried": {"codex", "gpt-6-sol", "12", "3", "2", "38000", "64000", "1"},
+	"model-set": {"gpt-6-sol", "high"}, "summarizing": {"12"}, "status-summarizing": nil, "summary-failed": {"no summary within 1m30s"}, "child-waits": {"Fix the lexer"}, "agent-waits": {"Explore find the callers"},
+	"picker-title": nil, "picker-default": nil, "picker-last": nil, "picker-current": nil,
 	"picker-listing": nil, "ask-title": {"codex"}, "ask-text": nil, "ask-wait": nil,
 	"ask-interrupt": nil, "switching": {"codex"}, "not-switched": {"timeout"},
 	"no-models": {"codex: not logged in"}, "same-harness": {"claude"}, "switching-already": nil, "harness-usage": nil,
@@ -611,6 +616,10 @@ var aiKinds = map[string][]string{
 	"no-cleanup": nil, "bad-days": {"36500"}, "not-cleaned": {"permission denied"}, "cleaned": {"4", "30"}, "would-clean": {"1", "1"},
 	"cleanup-busy": {"2"}, "archive-title": nil, "pick-archived": nil, "pick-unarchived": nil,
 	"pick-archive-remote": nil, "no-archive": nil,
+	"pick-delete-confirm": {"Fix the build"}, "pick-deleted": nil, "pick-delete-remote": nil, "pick-delete-foreign": nil,
+	"pick-delete-live": nil, "no-delete": nil, "not-deleted": {"permission denied"},
+	"preview-none": nil, "preview-loading": nil, "preview-failed": {"no such file"}, "preview-empty": nil,
+	"preview-you": nil, "preview-agent": nil,
 	"no-mode": {"full"}, "bad-from-turn": nil, "bad-max-bytes": {"262144"},
 	"not-read": {"codex:x", "thread not found"}, "read-you": nil, "read-no-turns": nil,
 	"read-more": {"claude:x", "3", "transcript", "50", "json"}, "read-turn-cut": {"262144"}, "read-turn-cut-max": {"262144"}, "read-cut": nil,
@@ -618,6 +627,8 @@ var aiKinds = map[string][]string{
 	"resume-title": nil, "resume-placeholder": nil, "searching": nil,
 	"scope": {"worktree"}, "remote-pick": {"macmini", "0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "remote-pick-on": {"macmini"}, "remote-pick-run": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"}, "more-notices": {"3"}, "badge": {"codex"}, "found": {"12"}, "found-more": {"1000"}, "found-next": {"50"}, "loading-more": nil,
 	"resume-usage": nil, "no-search": nil,
+	"palette-title": nil, "palette-title-args": nil, "title-is": {"Fix the parser"}, "title-none": nil, "titled": nil,
+	"title-unsupported": nil, "not-titled": {"the conversation has ended"},
 	"children-title": nil, "children-more": {"3"},
 	"children-failed": {"permission denied"}, "not-attached": {"connection refused"}, "no-attach": nil,
 	"not-attachable": {"0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b"},
@@ -643,7 +654,17 @@ var aiKinds = map[string][]string{
 	"effort-needed": {"gpt-6-luna", "ultra", "low, medium"},
 	"not-set":       {"claude: unknown model"}, "not-compacted": {"timeout"}, "not-offered": {"codex", "/compact"},
 	"compact-busy": {"codex"}, "status-compacting": nil, "queue-queued": nil, "queue-steered": nil, "queue-more": {"4"},
-	"retrying":   {"claude", "2", "10", "overloaded"},
+	"queue-edit": nil, "queue-dropped-one": nil, "queue-gone": nil, "queue-steered-kept": nil, "queue-empty": nil,
+	"not-unqueued": {"the conversation has ended"}, "unqueue-unsupported": nil,
+	"agent-stop-confirm": {"List the files"}, "agent-stopping": {"claude", "List the files"}, "agent-not-running": nil,
+	"agent-stop-unsupported": {"codex"}, "agent-stop-nested": nil, "not-stopped": {"claude: stop_task failed"},
+	"card-decline": nil, "card-decline-hint": nil, "card-decline-ask": nil, "card-no-decline": nil,
+	"card-gone-exited": {"claude"}, "card-gone-ended": nil, "card-gone": {"claude: no open request \"q-1\""},
+	"retrying":         {"claude", "2", "10", "overloaded"},
+	"turn-failed-hint": {"The API is overloaded; try again shortly."}, "hint-auth": {"codex"}, "hint-limit": {"14:30"},
+	"hint-overloaded": nil, "hint-context": nil, "hint-network": nil,
+	"limit-until": {"14:30"}, "limit-used": {"85"}, "limit-reset": {"claude"},
+	"not-installed": {"codex"}, "too-old": {"claude", "2.0.1", "2.1.336"},
 	"image-chip": {"screenshot.png"}, "image-limit": {"8"}, "image-too-large": {"20"},
 	"no-clipboard": nil, "clipboard-empty": nil, "clipboard-no-image": nil, "clipboard-failed": {"osascript: timed out"},
 }
@@ -684,6 +705,18 @@ func TestEveryAIKindHasWords(t *testing.T) {
 	}
 	if got := AI("switched", "codex", "gpt-6-sol") + ", " + AI("switched", "claude", ""); got != "Codex takes over with gpt-6-sol, Claude Code takes over" {
 		t.Errorf("the divider of a switch says %q", got)
+	}
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"codex", "gpt-6-sol", "12", "3", "2", "38000", "64000", ""}, "Codex takes over with gpt-6-sol · carried 12 turns (3 summarized, 2 dropped) · 38.0k of 64.0k tokens"},
+		{[]string{"claude", "", "1", "0", "5", "900", "32768", "1"}, "Claude Code takes over · carried 1 turn (5 dropped) · 900 of 32.8k tokens · the summary failed"},
+		{[]string{"codex", "", "4", "0", "0", "2000", "0", ""}, "Codex takes over · carried 4 turns"},
+	} {
+		if got := AI("switched-carried", c.args...); got != c.want {
+			t.Errorf("the divider of a switch that carried %v says %q, want %q", c.args, got, c.want)
+		}
 	}
 	for _, c := range []struct{ trigger, tokens, want string }{
 		{"manual", "52340", "Conversation compacted (manual, 52.3k tokens before)"},
@@ -784,6 +817,47 @@ func TestAIDurationsTokensAndCost(t *testing.T) {
 	for usd, want := range map[float64]string{0: "<$0.01", 0.0024: "<$0.01", 0.42: "$0.42", 12.345: "$12.35"} {
 		if got := AICost(usd); got != want {
 			t.Errorf("AICost(%v) = %q, want %q", usd, got, want)
+		}
+	}
+}
+
+// The words of a failed turn's kind, of the usage limit and of a harness
+// that cannot start say what to run, and say less, never something
+// false, where the harness did not tell the time or the versions.
+func TestTheAdviceOfFailuresAndLimitsNamesWhatToRun(t *testing.T) {
+	for _, c := range []struct{ got, want string }{
+		{AI("hint-auth", "claude"), "Claude Code is not logged in, or its login expired: run claude auth login, then try again."},
+		{AI("hint-auth", "codex"), "Codex is not logged in, or its login expired: run codex login, then try again."},
+		{AI("hint-limit", "14:30"), "The usage limit is reached; it resets at 14:30."},
+		{AI("hint-limit", ""), "The usage limit is reached; try again once it resets."},
+		{AI("turn-failed-hint", AI("hint-overloaded")), "The turn failed. The API is overloaded; try again shortly."},
+		{AI("limit-until", "Mon 09:00"), "limited until Mon 09:00"},
+		{AI("limit-until", ""), "limited"},
+		{AI("limit-used", "85"), "usage 85%"},
+		{AI("limit-used", ""), "usage high"},
+		{AI("not-installed", "codex"), "Codex is not installed: no codex was found on PATH. Install it, or put it on PATH, then try again."},
+		{AI("too-old", "claude", "2.0.1", "2.1.336"), "Claude Code 2.0.1 is older than 2.1.336, the oldest devtools ai supports: update it (claude update), then try again."},
+		{AI("too-old", "codex", "", ""), "Codex is older than devtools ai supports: update it, then try again."},
+	} {
+		if c.got != c.want {
+			t.Errorf("got %q, want %q", c.got, c.want)
+		}
+	}
+}
+
+func TestAIClockSaysTheDayOnlyWhenItIsNotToday(t *testing.T) {
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.Local)
+	for _, c := range []struct {
+		at   time.Time
+		want string
+	}{
+		{time.Time{}, ""},
+		{now.Add(4*time.Hour + 30*time.Minute), "14:30"},
+		{time.Date(2026, 12, 22, 9, 0, 0, 0, time.Local), "Tue 09:00"},
+		{time.Date(2027, 1, 2, 9, 0, 0, 0, time.Local), "Jan 2 09:00"},
+	} {
+		if got := AIClock(c.at, now); got != c.want {
+			t.Errorf("AIClock(%v) = %q, want %q", c.at, got, c.want)
 		}
 	}
 }

@@ -40,7 +40,10 @@ import (
 // summary and the list of changed files each take at most a quarter of
 // the room inside the fence, so at least half is left for the turns, of
 // which the oldest go first, and a line inside the fence says how many
-// were left out.
+// were left out. When the host says where the conversation's turns are
+// read whole (ReadBack), a second line names those turns by their numbers
+// and gives the arguments of the devtools tool conversation_read that
+// reads them, so that the new harness can look up what it was not handed.
 
 // DefaultCarryMax bounds a rendered preamble or catch-up when the options
 // set no bound: 128 KiB, about 32,000 tokens, an eighth of the smallest
@@ -94,7 +97,8 @@ const (
 // long (max <= 0 means DefaultCarryMax); "" when there is nothing to carry
 // or when not even the words around the fence fit.
 func RenderPreamble(items []Item, from Name, max int) string {
-	return renderCarry(kindPreamble, items, from, max)
+	s, _ := Carry{Items: items, From: from, Max: max}.Render()
+	return s
 }
 
 // RenderCatchUp renders items, the turns since this harness last held the
@@ -102,7 +106,129 @@ func RenderPreamble(items []Item, from Name, max int) string {
 // next message in the harness's own resumed session. It is fenced and
 // bounded like RenderPreamble.
 func RenderCatchUp(items []Item, from Name, max int) string {
-	return renderCarry(kindCatchUp, items, from, max)
+	s, _ := Carry{Items: items, From: from, Max: max, CatchUp: true}.Render()
+	return s
+}
+
+// Carry is one carried context to render: Items, held by From, as a
+// catch-up when CatchUp is set and as a preamble otherwise, in at most Max
+// bytes (<= 0 means DefaultCarryMax). ReadBack, when set, makes the marker
+// of the turns left out say where they are read whole.
+type Carry struct {
+	Items    []Item
+	From     Name
+	Max      int
+	CatchUp  bool
+	ReadBack *ReadBack
+}
+
+// CarryStats is what a rendering kept of the turns of its items: Kept
+// turns carried, the newest of them cut at its start when Cut is set (no
+// turn fitted whole), Left older turns left out for room, which its marker
+// counts, Summary whether a summary of earlier turns leads it, and Bytes
+// the length of the rendering. The host works them out before it hands
+// the same items to the driver (section 5), whose rendering keeps the
+// same.
+type CarryStats struct {
+	Kept, Left int
+	Cut        bool
+	Summary    bool
+	Bytes      int
+}
+
+// Carried is what a switch of harness carried to the session that took
+// over (section 5), for the divider a view draws at the switch: Turns
+// turns carried, whole but for the newest when not even it fitted;
+// Summarized older turns that a summary of the outgoing harness stands
+// for; Dropped older turns left out with nothing in their place, for room
+// or because the switch read only the newest part of the item log; Tokens
+// the size of the carried text and Budget its bound, both in tokens at
+// four bytes a token; and SummaryFailed, set when the switch asked for a
+// summary and got none, which is why the turns it was to stand for are
+// among Dropped. A switch back to a session that misses no turn carries
+// none, and has all of them zero.
+type Carried struct {
+	Turns         int  `json:"turns,omitempty"`
+	Summarized    int  `json:"summarized,omitempty"`
+	Dropped       int  `json:"dropped,omitempty"`
+	Tokens        int  `json:"tokens,omitempty"`
+	Budget        int  `json:"budget,omitempty"`
+	SummaryFailed bool `json:"summary_failed,omitempty"`
+}
+
+// Render renders c, and says what it kept.
+func (c Carry) Render() (string, CarryStats) {
+	k := kindPreamble
+	if c.CatchUp {
+		k = kindCatchUp
+	}
+	return renderCarry(k, c.Items, c.From, c.Max, c.ReadBack)
+}
+
+// ReadBack is where the turns a rendering leaves out can be read whole:
+// the devtools conversation Conversation, whose item log held Turns turns
+// when the carried context was made, numbered from 0 in the order of the
+// conversation as the devtools tool conversation_read numbers them (its
+// from_turn). The carried turns are the newest of those, so the turns
+// left out before them are numbered back from Turns. Only an id of
+// letters, digits, '-' and '_' is written, since the line that names it is
+// devtools' own words.
+type ReadBack struct {
+	Conversation string
+	Turns        int
+}
+
+// ReadTool is the devtools tool that a marker of turns left out points
+// to: internal/ai/tools.NameRead, which this package cannot import.
+const ReadTool = "conversation_read"
+
+// Hint is the line that says where the turns first to last (from 0, as
+// ReadBack numbers them) are read whole: the arguments of ReadTool for
+// them, as JSON. ReadTool takes no last turn: a read from first goes on
+// to the newest, which the rendering holds already past last, and the
+// line says so, so that a reader stops there. It is "" for a nil
+// ReadBack, an id that is not written, or a range that holds no turn of
+// the conversation; a range that begins before its first turn (turns of a
+// context the conversation was spawned with, which its log does not hold)
+// begins at 0.
+func (rb *ReadBack) Hint(first, last int) string {
+	if rb == nil || !plainID(rb.Conversation) || last < 0 || last >= rb.Turns {
+		return ""
+	}
+	first = max(first, 0)
+	if first > last {
+		return ""
+	}
+	which, them := fmt.Sprintf("They are turns %d to %d", first, last), "them"
+	if first == last {
+		which, them = fmt.Sprintf("It is turn %d", first), "it"
+	}
+	return fmt.Sprintf(`[%s of the devtools conversation %s; the devtools tool %s reads %s whole with {"ref":{"source":"devtools","id":"%s"},"mode":"transcript","from_turn":%d}, and goes on to the newest turn: past turn %d it returns what is here already]`,
+		which, rb.Conversation, ReadTool, them, rb.Conversation, first, last)
+}
+
+// leftHint is the Hint of the left turns left out just before the newest
+// kept turns, which end the conversation's log.
+func (rb *ReadBack) leftHint(kept, left int) string {
+	if rb == nil {
+		return ""
+	}
+	return rb.Hint(rb.Turns-kept-left, rb.Turns-kept-1)
+}
+
+// plainID reports whether id is a word of letters, digits, '-' and '_',
+// from 1 to 128 bytes long.
+func plainID(id string) bool {
+	if id == "" || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // assistantName is how the carried text names the harness that held the
@@ -174,13 +300,21 @@ func filesLabel(k carryKind) string {
 // fence all the texts would need, and the fence written is the one the
 // body kept needs, never longer, so a run of backticks in a turn left out
 // does not lengthen it.
-func renderCarry(k carryKind, items []Item, from Name, max int) string {
+func renderCarry(k carryKind, items []Item, from Name, max int, rb *ReadBack) (string, CarryStats) {
 	if max <= 0 {
 		max = DefaultCarryMax
 	}
 	summary, turns, changed := carrySections(items)
 	if summary == "" && len(turns) == 0 && len(changed.order) == 0 {
-		return ""
+		return "", CarryStats{}
+	}
+	// marker is the marker of left turns left out before kept, then the
+	// line that says where they are read, when rb says it.
+	marker := func(kept, left int) string {
+		if h := rb.leftHint(kept, left); h != "" {
+			return leftOut(left) + "\n" + h
+		}
+		return leftOut(left)
 	}
 	wrap := func(fence string) (string, string) {
 		return header(k, from) + fence + fenceInfo + "\n", fence + "\n" + footer(k)
@@ -188,7 +322,7 @@ func renderCarry(k carryKind, items []Item, from Name, max int) string {
 	head, foot := wrap(Fence(append([]string{summary, changed.render(filesLabel(k), max)}, turns...)...))
 	room := max - len(head) - len(foot)
 	if room <= len(cutBody) {
-		return ""
+		return "", CarryStats{}
 	}
 	share := room / 4
 	if len(summary) > share {
@@ -212,7 +346,7 @@ func renderCarry(k carryKind, items []Item, from Name, max int) string {
 			parts++
 		}
 		if left > 0 {
-			n += len(leftOut(left))
+			n += len(marker(kept, left))
 			parts++
 		}
 		if parts == 0 {
@@ -232,18 +366,20 @@ func renderCarry(k carryKind, items []Item, from Name, max int) string {
 	}
 	keep := turns[len(turns)-kept:]
 	left := len(turns) - kept
+	cut := false
 	if kept == 0 && len(turns) > 0 {
 		// Not even the newest turn fits whole: keep its end, cut at its
 		// start, when enough room is left for it to say something.
 		if free := room - size(1, left-1, 0); free >= minCutTurn+len(cutMark) {
 			keep = []string{cutMark + cutFront(turns[len(turns)-1], free-len(cutMark))}
 			left--
+			cut = true
 		}
 	}
 
 	parts := append([]string(nil), fixed...)
 	if left > 0 {
-		parts = append(parts, leftOut(left))
+		parts = append(parts, marker(len(keep), left))
 	}
 	parts = append(parts, keep...)
 	if files != "" {
@@ -256,7 +392,8 @@ func renderCarry(k carryKind, items []Item, from Name, max int) string {
 	// The body is a part of the texts the room was reckoned with, so the
 	// fence it needs is at most as long as the one reckoned with.
 	head, foot = wrap(Fence(body))
-	return head + body + foot
+	out := head + body + foot
+	return out, CarryStats{Kept: len(keep), Left: left, Cut: cut, Summary: summary != "", Bytes: len(out)}
 }
 
 // leftOut is the marker of n turns left out.
@@ -713,8 +850,17 @@ func (o Options) StartInstructions() string {
 	if s := strings.TrimSpace(o.Instructions); s != "" {
 		parts = append(parts, s)
 	}
-	if s := RenderPreamble(o.Preamble, o.From, o.CarryMax); s != "" {
+	if s, _ := (Carry{Items: o.Preamble, From: o.From, Max: o.CarryMax, ReadBack: o.ReadBack}).Render(); s != "" {
 		parts = append(parts, s)
 	}
 	return strings.Join(parts, "\n\n")
+}
+
+// CatchUpText returns the block of the first message after a resume:
+// o.CatchUp rendered as RenderCatchUp renders it, its marker of the turns
+// left out pointing at o.ReadBack; "" when there is nothing to catch up
+// on.
+func (o Options) CatchUpText() string {
+	s, _ := Carry{Items: o.CatchUp, From: o.From, Max: o.CarryMax, CatchUp: true, ReadBack: o.ReadBack}.Render()
+	return s
 }

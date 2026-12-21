@@ -141,7 +141,8 @@ func Start(ctx context.Context, argv, env []string, dir string) (*Process, error
 // lookPath finds a program named without a slash in the PATH of env (the
 // last PATH entry of env wins, as exec does), or in the host's PATH when env
 // is nil: the first that this process may execute. A name with a slash is
-// returned as it is.
+// returned as it is. A program found nowhere is notFound: exec.ErrNotFound
+// and harness.ErrNotInstalled.
 func lookPath(file string, env []string) (string, error) {
 	if strings.Contains(file, "/") {
 		return file, nil
@@ -164,7 +165,19 @@ func lookPath(file string, env []string) (string, error) {
 			return p, nil
 		}
 	}
-	return "", fmt.Errorf("proc: %s: %w", file, exec.ErrNotFound)
+	return "", fmt.Errorf("proc: %s: %w", file, notFound{})
+}
+
+// notFound is the error of a program found on no directory of PATH. It
+// says what exec.ErrNotFound says, and is both it and
+// harness.ErrNotInstalled, which the callers above the drivers test for
+// without importing os/exec.
+type notFound struct{}
+
+func (notFound) Error() string { return exec.ErrNotFound.Error() }
+
+func (notFound) Is(target error) bool {
+	return target == exec.ErrNotFound || target == harness.ErrNotInstalled
 }
 
 // executable reports whether path is a regular file this process may

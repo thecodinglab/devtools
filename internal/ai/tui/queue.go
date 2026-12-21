@@ -1,8 +1,12 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"strings"
+
+	tea "charm.land/bubbletea/v2"
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
@@ -43,6 +47,19 @@ import (
 // named after it was sent is not listed once its send returns. A switch
 // of harness and the end of the conversation clear the list; at most
 // maxSteered are kept.
+//
+// alt+e pulls the message queued last back into the composer to be edited
+// and sent again, and alt+x drops it; pressed again, each takes the one
+// queued before it. The message is taken back from the harness
+// (conv.Unqueuer: the host withdraws it from the driver, as a switch of
+// harness takes the queue), so it never runs as well. The composer gets
+// it as a draft that could not be sent gets it back (putBack): into an
+// empty composer, or in front of what was typed since, its images as
+// chips. A message whose turn started meanwhile is no longer queued and
+// stays as it is, which a notice says. A steered message is the harness's
+// already, within the running turn, and cannot be taken back: with only
+// steered messages listed the keys say so and take nothing. A conversation
+// whose host is older than this says that it cannot.
 
 // The bounds of the queue's list.
 const (
@@ -203,4 +220,80 @@ func (m *Model) queueElement() *widget.Element {
 func oneLineText(s string) string {
 	s = strings.Join(strings.Fields(harness.CutUTF8(s, queueTextMax)), " ")
 	return foreignText(s, queueTextMax)
+}
+
+// unqueue takes the message queued last back from the harness, one no
+// call is taking back already: into the composer when edit is set, else
+// dropped (alt+e and alt+x).
+func (m *Model) unqueue(edit bool) tea.Cmd {
+	ref := harness.TurnRef("")
+	for i := len(m.st.Queue) - 1; i >= 0; i-- {
+		if r := m.st.Queue[i].Ref; !m.unqueuing[r] {
+			ref = r
+			break
+		}
+	}
+	if ref == "" {
+		switch {
+		case len(m.unqueuing) > 0:
+		case len(m.steered) > 0:
+			m.toast(ui.AI("queue-steered-kept"), toastNotice)
+		default:
+			m.toast(ui.AI("queue-empty"), toastNotice)
+		}
+		return nil
+	}
+	uq, ok := m.conv.(conv.Unqueuer)
+	if !ok {
+		m.toast(ui.AI("not-unqueued", ui.AI("unqueue-unsupported")), toastError)
+		return nil
+	}
+	if m.unqueuing == nil {
+		m.unqueuing = map[harness.TurnRef]bool{}
+	}
+	m.unqueuing[ref] = true
+	return m.call(opUnqueue, func(ctx context.Context) doneMsg {
+		in, err := uq.Unqueue(ctx, ref)
+		if err != nil {
+			return doneMsg{op: opUnqueue, ref: ref, edit: edit, err: err}
+		}
+		return doneMsg{op: opUnqueue, ref: ref, edit: edit, in: &in}
+	})
+}
+
+// unqueued takes the outcome of an unqueue: the message taken back goes
+// into the composer or is dropped, each with a notice; one that was no
+// longer queued is said to have gone to the harness.
+func (m *Model) unqueued(msg doneMsg) {
+	delete(m.unqueuing, msg.ref)
+	switch {
+	case errors.Is(msg.err, conv.ErrNotQueued):
+		m.toast(ui.AI("queue-gone"), toastNotice)
+	case errors.Is(msg.err, errors.ErrUnsupported):
+		m.toast(ui.AI("not-unqueued", ui.AI("unqueue-unsupported")), toastError)
+	case msg.err != nil:
+		m.toast(ui.AI("not-unqueued", msg.err.Error()), toastError)
+	case msg.in == nil:
+	case msg.edit:
+		m.putBack(m.draftOf(*msg.in))
+		m.toast(ui.AI("queue-edit"), toastNotice)
+	default:
+		m.toast(ui.AI("queue-dropped-one"), toastNotice)
+	}
+}
+
+// draftOf is the message in as a draft of the composer: a chip for each of
+// its images, then its text. The runes of the chips are taken after those
+// the composer has used, so that the draft joins what the composer holds
+// without the chips of the two meeting (joinDrafts).
+func (m *Model) draftOf(in harness.Input) draftSnap {
+	c := composer{multi: true, want: -1, nextChip: m.comp.nextChip}
+	for _, im := range in.Images {
+		if im.Path != "" && c.InsertChip(im.Path, m.chipLabel(im.Path)) {
+			c.Insert(" ")
+		}
+	}
+	c.Insert(in.Text)
+	m.comp.nextChip = c.nextChip
+	return c.snap()
 }

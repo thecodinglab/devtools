@@ -442,6 +442,19 @@ func TestLiveConversationsAreMarkedLiveAndLiveOnlyFiltersTheRest(t *testing.T) {
 	}
 }
 
+func TestAConversationWhoseOnlyTextIsItsDraftIsListed(t *testing.T) {
+	w := newWorkspace(t)
+	empty := w.record(w.plain, "")
+	drafted := w.record(w.plain, "")
+	if err := w.state.WriteDraft(drafted, store.Draft{Parts: []store.DraftPart{{Text: "the first message, not sent yet"}}}); err != nil {
+		t.Fatal(err)
+	}
+	res := list(t, w.index(), Query{Cwd: w.plain})
+	if got := refs(res.Items); !slices.Equal(got, []string{"devtools:" + drafted}) {
+		t.Fatalf("the listing = %v, want only %s, not the empty %s", got, drafted, empty)
+	}
+}
+
 func TestTheCursorPagesWithoutRepeatsOrGaps(t *testing.T) {
 	w := newWorkspace(t)
 	for i := range 7 {

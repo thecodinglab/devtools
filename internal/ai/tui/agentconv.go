@@ -24,9 +24,9 @@ import (
 // the snapshot anew; a read that changed nothing tells nothing.
 //
 // It is read-only: every call that would act (Send, Answer, Interrupt,
-// Switch, SetModel, Compact, Command, Complete) returns
-// errors.ErrUnsupported, and the view offers none of them. It is an
-// io.Closer of its own, held in the top view's connSet like the
+// Switch, Rewind, Fork, SetTitle, SetModel, Compact, Command, Complete)
+// returns errors.ErrUnsupported, and the view offers none of them. It is
+// an io.Closer of its own, held in the top view's connSet like the
 // conversation of an attached child, so that leaving the view closes it,
 // and only it: the conversation it reads from is the parent view's, which
 // goes on. Its reads stop when it is closed, once the agent has ended,
@@ -386,6 +386,8 @@ func (a *agentConv) Interrupt(context.Context, bool) error { return errors.ErrUn
 func (a *agentConv) Switch(context.Context, conv.SwitchTo) error { return errors.ErrUnsupported }
 
 func (a *agentConv) Rewind(context.Context, conv.RewindTo) error { return errors.ErrUnsupported }
+
+func (a *agentConv) SetTitle(context.Context, string) error { return errors.ErrUnsupported }
 
 func (a *agentConv) Fork(context.Context, conv.ForkAt) (string, error) {
 	return "", errors.ErrUnsupported

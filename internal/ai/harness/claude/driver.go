@@ -312,7 +312,7 @@ func probeInitialize(p harness.Pipe, id string) (initResponse, error) {
 //     (Env): without it claude 2.1.336 offers no checklist tool to a
 //     current model.
 //
-//   - o.CatchUp, rendered by harness.RenderCatchUp, goes before the text of
+//   - o.CatchUp, rendered by Options.CatchUpText, goes before the text of
 //     the first message the session writes that is not a slash command.
 //
 //   - o.Effort goes on the command line as --effort (Argv). An effort

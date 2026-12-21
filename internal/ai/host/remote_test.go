@@ -343,3 +343,116 @@ func TestASwitchKeepsWhatARemoteViewHoldsWholeAndBringsItTheNewSession(t *testin
 		t.Fatalf("after the switch the view is on %s with the segments %+v", snap.Harness, snap.Segments)
 	}
 }
+
+// TestTitleRenamesTheConversationForEveryViewAndItsRecord: a /title from a
+// remote view takes the first line of its text, reaches the record and
+// every view (an event of kind title), and a first message sent after it
+// gives no title of its own; a title of nothing is refused across the
+// wire as conv.ErrNoTitle.
+func TestTitleRenamesTheConversationForEveryViewAndItsRecord(t *testing.T) {
+	f := newFakes()
+	o := options(t, f)
+	h := start(t, o)
+	c := h.Conversation()
+	local := c.Subscribe()
+	defer local.Close()
+	r := dialRemote(t, h)
+	remote := r.Subscribe()
+	defer remote.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := r.SetTitle(ctx, "  \n Fix the parser \x1b[31m\nand more"); err != nil {
+		t.Fatal(err)
+	}
+	const want = "Fix the parser  [31m"
+	isTitle := func(ev conv.Event) bool { return ev.Kind == conv.KindTitle && ev.Title == want }
+	next(t, local, "the title in process", isTitle)
+	next(t, remote, "the title over the wire", isTitle)
+	if got := r.Snapshot().Title; got != want {
+		t.Fatalf("the remote snapshot's title is %q, want %q", got, want)
+	}
+	rec, err := o.Dir.ReadRecord(h.ID())
+	if err != nil || rec.Title != want {
+		t.Fatalf("the record's title is %q (%v), want %q", rec.Title, err, want)
+	}
+
+	if _, err := c.Send(ctx, harness.Input{Text: "a first message"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Snapshot().Title; got != want {
+		t.Fatalf("a first message after /title made the title %q", got)
+	}
+	if err := r.SetTitle(ctx, " \x01\t\n "); !errors.Is(err, conv.ErrNoTitle) {
+		t.Fatalf("an empty title over the wire = %v, want conv.ErrNoTitle", err)
+	}
+	if err := c.SetTitle(ctx, ""); !errors.Is(err, conv.ErrNoTitle) {
+		t.Fatalf("an empty title in process = %v, want conv.ErrNoTitle", err)
+	}
+}
+
+func TestAHarnessThatCannotStartIsToldByItsKindLocallyAndThroughARemoteConversation(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	r := dialRemote(t, h)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Too old: the local conversation's error carries the versions and
+	// names the harness; the remote one's tells the kind.
+	f.codex.StartErr = &harness.VersionError{Harness: harness.Codex, Got: harness.Version{Minor: 100}, Min: harness.Version{Minor: 174}}
+	err := h.Conversation().Switch(ctx, conv.SwitchTo{Harness: harness.Codex})
+	var se *StartError
+	var ve *harness.VersionError
+	if !errors.As(err, &se) || se.Harness != harness.Codex || !errors.As(err, &ve) || !errors.Is(err, harness.ErrTooOld) {
+		t.Fatalf("a switch to a codex too old = %v", err)
+	}
+	if err := r.Switch(ctx, conv.SwitchTo{Harness: harness.Codex}); !errors.Is(err, harness.ErrTooOld) {
+		t.Fatalf("a remote switch to a codex too old = %v", err)
+	}
+	// Not installed.
+	f.codex.StartErr = fmt.Errorf("proc: codex: %w", harness.ErrNotInstalled)
+	if err := r.Switch(ctx, conv.SwitchTo{Harness: harness.Codex}); !errors.Is(err, harness.ErrNotInstalled) {
+		t.Fatalf("a remote switch to a codex not installed = %v", err)
+	}
+	if s := r.Snapshot(); s.Harness != harness.Claude {
+		t.Fatalf("after the failed switches the conversation runs on %s", s.Harness)
+	}
+}
+
+func TestAStartOfAHarnessThatIsNotInstalledNamesIt(t *testing.T) {
+	f := newFakes()
+	f.codex.StartErr = fmt.Errorf("proc: codex: %w", harness.ErrNotInstalled)
+	o := options(t, f)
+	o.Harness = harness.Codex
+	h, err := Start(context.Background(), o)
+	if err == nil {
+		stop(t, h)
+		t.Fatal("the conversation started without its harness")
+	}
+	var se *StartError
+	if !errors.As(err, &se) || se.Harness != harness.Codex || !errors.Is(err, harness.ErrNotInstalled) {
+		t.Fatalf("the start of a codex not installed = %v", err)
+	}
+	if got, want := err.Error(), "host: starting codex: proc: codex: "+harness.ErrNotInstalled.Error(); got != want {
+		t.Fatalf("the error says %q, want %q", got, want)
+	}
+}
+
+func TestTheUsageLimitReachesARemoteViewAsEventAndSnapshot(t *testing.T) {
+	f := newFakes()
+	h := start(t, options(t, f))
+	r := dialRemote(t, h)
+	sub := r.Subscribe()
+	defer sub.Close()
+	resets := time.Date(2027, 1, 1, 15, 0, 0, 0, time.UTC)
+	f.claude.Started()[0].Push(harness.Event{Limit: &harness.Limit{UsedPercent: 100, Reached: true, ResetsAt: resets, Name: "five_hour"}})
+	next(t, sub, "the limit", func(ev conv.Event) bool { return ev.Kind == conv.KindHarness && ev.Harness.Limit != nil })
+	want := harness.Limit{UsedPercent: 100, Reached: true, ResetsAt: resets, Name: "five_hour"}
+	if s := r.Snapshot(); s.Limit == nil || *s.Limit != want {
+		t.Fatalf("the remote snapshot holds the limit %+v", s.Limit)
+	}
+	if s := dialRemote(t, h).Snapshot(); s.Limit == nil || *s.Limit != want {
+		t.Fatalf("a view that attaches later gets the limit %+v", s.Limit)
+	}
+}

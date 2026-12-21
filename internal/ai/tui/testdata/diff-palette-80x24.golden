@@ -2,7 +2,7 @@ size 80x24 cursor 0,0 hidden
 |
  › Let Parse take options.|
  │|
- ✓ Edit   internal/config/parse.go ▾|
+ ✓ Edit   internal/config/parse.go ▾                                      +7 −4|
      ── @@ -8,7 +8,11 @@ import ( ────────────────────────────────────────────│|
       8  8   // Parse reads a config from src.                                │|
       9    - func Parse(src string) (*Config, error) {                        │|
@@ -30,6 +30,7 @@ styles
 3 1 1 p4
 3 3 4 bold
 3 35 1 p8
+3 74 5 p8
 4 5 73 p8
 4 78 1 bold p4
 5 5 6 p8

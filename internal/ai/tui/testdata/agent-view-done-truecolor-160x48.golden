@@ -3,7 +3,7 @@ size 160x48 cursor 0,0 hidden
 |
  › Add the three new tokens to the table in internal/lex/tokens.go.|
  │|
- ▸ 1 step  tokens.go|
+ ▸ tokens.go +3 −0|
  │|
  ● The table now has ARROW, PIPE and SPREAD, each with its test.|
 |
@@ -57,7 +57,7 @@ styles
 2 2 158 on #3a4150
 3 1 1 p8
 4 1 1 p8
-4 3 17 p8
+4 3 15 p8
 5 1 1 p8
 6 1 1 p4
 6 21 5 bold

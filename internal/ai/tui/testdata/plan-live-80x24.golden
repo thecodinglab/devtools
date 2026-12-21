@@ -2,7 +2,7 @@ size 80x24 cursor 0,0 hidden
 |
  › The parser fails on tabs. Fix it.|
  │|
- ▾ ● Run go test ./internal/config|
+ ▾ ● Run go test ./internal/config · 0s|
  │|
  ● Plan|
  │ ✓ Read the lexer|
@@ -29,7 +29,7 @@ styles
 2 1 1 p8
 3 1 1 p8
 3 3 2 p4
-3 5 29 p8
+3 5 34 p8
 4 1 1 p8
 5 1 1 p4
 5 3 4 bold

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -739,6 +740,26 @@ func exitingTranscript(t *testing.T, path, marker string) string {
 	return ""
 }
 
+// startsOnce is the real driver of a harness that starts once and never
+// again: the host's restart of it after its exit fails (recover.go), and
+// the host stops. starts counts the starts of every driver made for a
+// host, which makes one per start.
+type startsOnce struct {
+	harness.Driver
+	starts *atomic.Int32
+}
+
+func (d startsOnce) Start(ctx context.Context, sp harness.Spawner, o harness.Options) (harness.Session, error) {
+	if d.starts.Add(1) > 1 {
+		return nil, errors.New("startsOnce: not again")
+	}
+	return d.Driver.Start(ctx, sp, o)
+}
+
+// TestATurnTheHarnessExitedDuringIsRecordedAsEnded runs the real drivers
+// against a fake that exits in the middle of a turn, and a harness that
+// then cannot be started again: the host stops, and its record says that
+// the turn ended with the harness.
 func TestATurnTheHarnessExitedDuringIsRecordedAsEnded(t *testing.T) {
 	for _, c := range []struct {
 		name   harness.Name
@@ -755,6 +776,10 @@ func TestATurnTheHarnessExitedDuringIsRecordedAsEnded(t *testing.T) {
 			if c.opts != nil {
 				c.opts(&opts)
 			}
+			var starts atomic.Int32
+			opts.Drivers = map[harness.Name]func([]string) harness.Driver{c.name: func(env []string) harness.Driver {
+				return startsOnce{Driver: (&Host{}).driver(c.name, env), starts: &starts}
+			}}
 			h := start(t, opts)
 			ref, err := h.Conversation().Send(context.Background(), harness.Input{Text: firstMessage(t, tr)})
 			if err != nil {

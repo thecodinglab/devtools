@@ -35,9 +35,14 @@ const (
 	keyCard          = "card"
 	keyButton        = "/b/"
 	keyField         = "card/field"
+	keyReason        = "card/reason"
 	keyHeader        = "/h"
 	keyDiff          = "/diff/" // after the item's id: the panel of a file's diff, then its index and the index of its part
 	keyOutput        = "/out"   // after the item's id: the panel of its output
+	keyMore          = "/more/" // after the item's id: a line of its card that says what the card leaves out, then which; a click shows the card whole
+	keyMoreCut       = "cut"    // after keyMore: the line of a card whose item the connection cut
+	keyMoreCmd       = "cmd"    // after keyMore: the line under a command that says how many of its lines are left out
+	keyMoreDiff      = "diff/"  // after keyMore: the line under the diff of a file, then its index and the index of its part
 	keyOmitted       = "omitted"
 	keyToasts        = "toasts"
 	keyToastRow      = "toasts/" // and the toast's index
@@ -247,6 +252,8 @@ func (m *Model) cursorCell() *tea.Cursor {
 		return nil
 	case m.card != nil && m.card.onField():
 		key, ed = keyField, &m.card.other
+	case m.card != nil && m.card.declining && m.card.gone == "" && m.card.takesReason():
+		key, ed = keyReason, &m.card.reason
 	case m.card != nil || m.ended || m.ro != nil:
 		return nil
 	case m.vim.normal:

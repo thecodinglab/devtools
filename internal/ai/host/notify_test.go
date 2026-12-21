@@ -669,3 +669,89 @@ func TestTheNoteGivesTheArgumentsThatReadTheNotedTurn(t *testing.T) {
 		t.Fatalf("the arguments of conversation_read are %+v (%v)", read, err)
 	}
 }
+
+func TestAnIdleParentGetsOneNoteWhenItsChildWaitsOnTheUser(t *testing.T) {
+	pf := newFakes()
+	po := options(t, pf)
+	parent := start(t, po)
+	pfake := pf.claude.Started()[0]
+	live := func(id string) (string, bool) { return parent.Socket(), id == parent.ID() }
+	child, cfake := spawnedChild(t, po, parent.ID(), true, live, t.Logf)
+	cfake.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: "turn-1", Phase: harness.TurnStarted}})
+	title := "May I remove the ```old``` parser?"
+	cfake.Push(harness.Event{Request: &harness.Request{ID: "q1", Kind: harness.RequestApproval, Title: title, Subagent: true}})
+	waitFor(t, "the note reaching the parent's harness", func() bool { return len(sends(pfake)) > 0 })
+	rec, err := po.Dir.ReadRecord(child.ID())
+	if err != nil || rec.StatusLast != string(conv.Blocked) || rec.Asking == nil || rec.Asking.Request != "q1" || rec.Asking.Title != title || !rec.Asking.Subagent {
+		t.Fatalf("the child's record says %+v (%v)", rec.Asking, err)
+	}
+	note := sends(pfake)[0]
+	before, inside, after := fenced(t, note)
+	if !strings.HasPrefix(note, conv.NoteMark) || !strings.Contains(before, child.ID()) || !strings.Contains(before, `"fix the parser"`) ||
+		!strings.Contains(before, "approval") || !strings.Contains(before, "one of its agents") || !strings.Contains(before, "untrusted") {
+		t.Fatalf("the note does not name the child, its title and what it waits for:\n%s", note)
+	}
+	if inside != title || !strings.Contains(after, "conversation_status") {
+		t.Fatalf("the request's title is not inside the fence alone, or the note does not say where to look:\n%s", note)
+	}
+
+	// The same request is noted once, asked again or not; a request the
+	// child's record does not keep is refused.
+	if r := notifyHost(t, parent.Socket(), child.ID(), "", map[string]string{"asking": "q1"}); r.Queued || r.Reason != wire.NotifyNoted {
+		t.Fatalf("the request asked again answers %+v", r)
+	}
+	if r := notifyHost(t, parent.Socket(), child.ID(), "", map[string]string{"asking": "q2"}); r.Queued || r.Reason != wire.NotifyNoRequest {
+		t.Fatalf("a request the child does not wait for answers %+v", r)
+	}
+	time.Sleep(200 * time.Millisecond) // a second note would come now
+	if texts := sends(pfake); len(texts) != 1 {
+		t.Fatalf("the parent's harness got %d messages: %q", len(texts), texts)
+	}
+
+	// Resolved, the request leaves, and the record says so.
+	cfake.Push(harness.Event{Resolved: &harness.Resolved{ID: "q1"}})
+	waitFor(t, "the child's record to forget the request", func() bool {
+		rec, err := po.Dir.ReadRecord(child.ID())
+		return err == nil && rec.Asking == nil
+	})
+}
+
+func TestABusyParentGetsTheNoteOfItsChildsRequestOnceItIsIdle(t *testing.T) {
+	wasMin, wasMax := noteRetryMin, noteRetryMax
+	noteRetryMin, noteRetryMax = 50*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { noteRetryMin, noteRetryMax = wasMin, wasMax })
+	pf := newFakes()
+	po := options(t, pf)
+	parent := start(t, po)
+	pfake := pf.claude.Started()[0]
+	ref, err := parent.Conversation().Send(context.Background(), harness.Input{Text: "go on with your own work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfake.Push(harness.Event{Turn: &harness.Turn{ID: "p1", Ref: ref, Phase: harness.TurnStarted}})
+	turnBecomes(t, parent, ref, wire.TurnWorking)
+
+	log := &logLines{t: t}
+	live := func(id string) (string, bool) { return parent.Socket(), id == parent.ID() }
+	child, cfake := spawnedChild(t, po, parent.ID(), true, live, log.add)
+	cfake.Push(harness.Event{Turn: &harness.Turn{ID: "t1", Ref: "turn-1", Phase: harness.TurnStarted}})
+	cfake.Push(harness.Event{Request: &harness.Request{ID: "q1", Kind: harness.RequestQuestion, Title: "Which parser?"}})
+	waitFor(t, "the child logging that the busy parent did not queue the note of its request", func() bool {
+		return log.has(parent.ID(), child.ID(), `"q1"`, wire.NotifyBusy)
+	})
+	time.Sleep(300 * time.Millisecond) // the note is sent again meanwhile, and refused again
+	if texts := sends(pfake); len(texts) != 1 {
+		t.Fatalf("the busy parent's harness got %q", texts)
+	}
+
+	// Idle, the parent queues the note the child sends again, once.
+	pfake.Push(harness.Event{Turn: &harness.Turn{ID: "p1", Ref: ref, Phase: harness.TurnEnded, Status: harness.TurnOK}})
+	waitFor(t, "the note reaching the idle parent's harness", func() bool { return len(sends(pfake)) == 2 })
+	if note := sends(pfake)[1]; !strings.HasPrefix(note, conv.NoteMark) || !strings.Contains(note, child.ID()) || !strings.Contains(note, "Which parser?") {
+		t.Fatalf("the parent got %q", note)
+	}
+	time.Sleep(500 * time.Millisecond) // a second note would come now
+	if texts := sends(pfake); len(texts) != 2 {
+		t.Fatalf("the parent's harness got %d messages: %q", len(texts), texts)
+	}
+}

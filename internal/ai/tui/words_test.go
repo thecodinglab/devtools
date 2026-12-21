@@ -25,11 +25,14 @@ import (
 // the fold line of a turn on its rail, the tool of codex that spawns an
 // agent and the member of a claude Agent call's input that holds its
 // prompt, the devtools tool that spawns a conversation, its server and the
-// forms of its input and of an id, and the code of the notice the drivers send when
-// their harness exited unexpectedly.
-var wordVars = map[string]bool{"bindings": true, "localeVars": true, "utf8Codesets": true, "argKeys": true, "envDebug": true, "cmdHarness": true, "cmdResume": true, "cmdCopyRef": true, "cmdModel": true, "cmdCompact": true, "cmdRewind": true, "cmdFork": true, "cmdKeys": true, "cmdQuit": true, "vimMotions": true, "vimArrows": true, "lineNames": true, "vimChangeWord": true, "diffSyntax": true, "commandLang": true, "imageExts": true, "textType": true,
+// forms of its input and of an id, the code of the notice the drivers send
+// when their harness exited unexpectedly, the tools of claude that the
+// fold line of a turn counts as reads or as web searches, and the
+// decisions of an approval that a decline answers with, which are the
+// harnesses' spellings.
+var wordVars = map[string]bool{"bindings": true, "localeVars": true, "utf8Codesets": true, "argKeys": true, "envDebug": true, "cmdHarness": true, "cmdResume": true, "cmdCopyRef": true, "cmdModel": true, "cmdCompact": true, "cmdRewind": true, "cmdFork": true, "cmdTitle": true, "cmdKeys": true, "cmdQuit": true, "vimMotions": true, "vimArrows": true, "lineNames": true, "vimChangeWord": true, "diffSyntax": true, "commandLang": true, "imageExts": true, "textType": true,
 	"errImageUnreadable": true, "itemPhase": true, "toolSpawnAgent": true, "promptArg": true, "errImageTooLarge": true, "errImageWebP": true, "toolImageView": true, "imageMagic": true,
-	"noticeExited": true, "itemFold": true, "spawnServer": true, "spawnTool": true, "spawnMembers": true, "childID": true}
+	"noticeExited": true, "itemFold": true, "spawnServer": true, "spawnTool": true, "spawnMembers": true, "childID": true, "readTools": true, "webTools": true, "declineDecisions": true}
 
 // TestEveryWordOfTheTuiComesFromUi reads the package's source: a string
 // literal with a letter in it may stand only where it is no word on

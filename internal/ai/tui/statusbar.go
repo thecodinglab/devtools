@@ -3,6 +3,7 @@ package tui
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
@@ -16,15 +17,20 @@ import (
 // the conversation (working, needs you, idle; working too while an agent
 // runs, barStatus, which the agents over the composer list,
 // agentstrip.go), "compacting" while a compaction was asked for or runs,
-// the harness, the model and its effort, which follow a switch of
-// harness at once (sessionLook) and a /model once the session reports
-// it; on the right the context meter, the tokens, the cost where the
-// harness reports one (Claude Code), the messages queued (listed above the
-// composer, queue.go), and the worktree or directory. When the line is too narrow for all of them the least
-// important part goes first (the place, the word of insert mode, the effort,
-// the tokens, the cost, the model, the gauge, the harness, compacting), so
-// any other mode, the status and the count of queued messages stay as long
-// as anything does; what still does not fit is cut with the ellipsis.
+// "summarizing for the switch" while a switch asks for a summary,
+// a stall the host warns of ("no output for 5m", "retrying for 15m";
+// recover.go), the usage limit while it is reached ("limited until 14:30") or high
+// ("usage 85%"; limit.go), the harness, the model and its effort, which
+// follow a switch of harness at once (sessionLook) and a /model once the
+// session reports it; on the right the context meter, the tokens, the
+// cost where the harness reports one (Claude Code), the messages queued
+// (listed above the composer, queue.go), and the worktree or directory.
+// When the line is too narrow for all of them the least important part
+// goes first (the place, the word of insert mode, the effort, the tokens
+// and a high usage, the cost, the model, the gauge, the harness,
+// compacting), so any other mode, the status, a stall, a usage limit
+// reached and the count of queued messages stay as long as anything does;
+// what still does not fit is cut with the ellipsis.
 
 // gaugeCells is the width of the context gauge.
 const gaugeCells = 8
@@ -44,9 +50,13 @@ type barPart struct {
 // statusBar builds the status bar of s at width w, which says status
 // (Model.barStatus: working too while an agent runs); mode is the word of
 // the mode of the keys, in bold strong but for insert; place names the
-// worktree or the directory, compacting says that a compaction was asked
-// for or runs (compactState), which the bar says after the status.
-func statusBar(s *conv.State, status conv.Status, place, mode string, w int, compacting bool, st *styles) *widget.Element {
+// worktree or the directory, busy is what the conversation is busy with
+// besides its status (Model.busyWord: a compaction asked for or running,
+// compactState, or the summary a switch asks for), which the bar says
+// after the status, and
+// so does the usage limit while it is reached or high (limitPart), its
+// reset in local time by now.
+func statusBar(s *conv.State, status conv.Status, place, mode string, w int, busy string, now time.Time, st *styles) *widget.Element {
 	var parts []barPart
 	add := func(right bool, keep int, spans ...widget.Span) {
 		if len(spans) == 0 || spans[0].Text == "" {
@@ -64,8 +74,14 @@ func statusBar(s *conv.State, status conv.Status, place, mode string, w int, com
 	add(false, keep, widget.Span{Text: mode, Style: ms})
 	glyph, word, style := statusLook(status, st)
 	add(false, 9, widget.Span{Text: glyph + " " + word, Style: style})
-	if compacting {
-		add(false, 8, widget.Span{Text: ui.AI("status-compacting"), Style: st.accent})
+	if busy != "" {
+		add(false, 8, widget.Span{Text: busy, Style: st.accent})
+	}
+	if spans, keep := stallPart(s.Stall, st); len(spans) > 0 {
+		add(false, keep, spans...)
+	}
+	if spans, keep := limitPart(s.Limit, now, st); len(spans) > 0 {
+		add(false, keep, spans...)
 	}
 	h, model, effort := sessionLook(s)
 	add(false, 7, widget.Span{Text: ui.AI("harness", string(h)), Style: st.strong})

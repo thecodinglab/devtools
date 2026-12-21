@@ -6,6 +6,10 @@ import (
 	"strings"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
+
+	"devtools/internal/ai/conv"
+	"devtools/internal/ai/harness"
 	"devtools/internal/screen"
 	"devtools/internal/ui"
 	"devtools/internal/widget"
@@ -22,7 +26,14 @@ import (
 //     too, and a new one replaces the one before instead of stacking, so
 //     a harness that retries ten times shows one toast that counts;
 //   - an error (a call that failed, a turn that failed) stays until it is
-//     clicked, as a notice the user has to have seen.
+//     clicked, as a notice the user has to have seen;
+//   - a wait (a child or one of the conversation's agents started to wait
+//     on the user: childWaitToasts, agentWaitToasts) leaves after
+//     ui.NoticeLife as a notice does, marked with the glyph of the status
+//     that needs you. It goes to the view on screen, a child or an agent's
+//     view shown in place included (toastShown), so that a question asked
+//     off screen is seen; an agent's request is told only then, since the
+//     card of the view shows it otherwise.
 //
 // A click on any toast dismisses it. When more than maxToasts would show,
 // the oldest one that leaves by itself goes first, and only when every
@@ -39,6 +50,7 @@ const (
 	toastNotice toastKind = iota
 	toastRetry
 	toastError
+	toastWaits
 )
 
 // toast is one notice in the top right corner. until is when it leaves by
@@ -90,6 +102,19 @@ func (m *Model) dismissToast(i int) {
 	}
 }
 
+// dropToast takes away the toasts of text, "" none: those of a warning
+// that no longer holds.
+func (m *Model) dropToast(text string) {
+	if text == "" {
+		return
+	}
+	n := len(m.toasts)
+	m.toasts = slices.DeleteFunc(m.toasts, func(t toast) bool { return t.text == text })
+	if len(m.toasts) != n {
+		m.dirty = true
+	}
+}
+
 // toastOf returns the index of the toast a key of the hit map names.
 func toastOf(key string) (int, bool) {
 	rest, ok := strings.CutPrefix(key, keyToastRow)
@@ -109,6 +134,8 @@ func toastLook(k toastKind, st *styles) (glyph string, mark, text screen.Style) 
 		return st.theme.Glyph(ui.GlyphEllipsis), st.warning, st.warning
 	case toastError:
 		return st.theme.Glyph(ui.GlyphFailed), st.err, st.err
+	case toastWaits:
+		return st.theme.Glyph(ui.GlyphBlocked), st.warning, st.ink
 	}
 	return st.theme.Glyph(ui.GlyphRight), st.accent, st.ink
 }
@@ -152,4 +179,60 @@ func (m *Model) toastElement() *widget.Element {
 	col.Pad = widget.PadXY(1, 0)
 	col.W = widget.Fixed(min(width+4, max(m.w/2, 24), m.w))
 	return col
+}
+
+// toastShown shows text as a toast of kind k in the view on screen: this
+// one, or the child or agent's view shown in place below it, at any depth,
+// whose frame is the one drawn (frame). It returns the command that keeps
+// the time of the toast running in a view below, whose messages come back
+// to it through each view above (wrapChild); this view's own tick is
+// started after every update.
+func (m *Model) toastShown(text string, k toastKind) tea.Cmd {
+	cv := m.child
+	if cv == nil {
+		m.toast(text, k)
+		return nil
+	}
+	return m.wrapChild(cv.gen, tea.Batch(cv.m.toastShown(text, k), cv.m.ensureTick()))
+}
+
+// childWaitToasts tells, in the view on screen, of every child listed
+// that started to wait on the user since the poll before, whose children
+// was holds: a question asked in a child's conversation is seen wherever
+// the user is. A child shown in place, whose own card shows its question,
+// is not told of.
+func (m *Model) childWaitToasts(was []Child) tea.Cmd {
+	var cmds []tea.Cmd
+	for _, c := range m.children {
+		if c.Status != conv.Blocked || m.child != nil && m.child.id == c.ID {
+			continue
+		}
+		if slices.ContainsFunc(was, func(o Child) bool { return o.ID == c.ID && o.Status == conv.Blocked }) {
+			continue
+		}
+		cmds = append(cmds, m.toastShown(ui.AI("child-waits", oneLine(c.Title)), toastWaits))
+	}
+	return tea.Batch(cmds...)
+}
+
+// agentWaitToasts tells, in the view on screen, of every request of one of
+// the conversation's agents that came since before, the requests the state
+// held then, while a child or an agent's view is shown in place of this
+// one: otherwise this view's card shows the request, and names its agent.
+func (m *Model) agentWaitToasts(before []harness.Request) tea.Cmd {
+	if m.child == nil {
+		return nil
+	}
+	var cmds []tea.Cmd
+	for _, r := range m.st.Requests {
+		if !r.Subagent || slices.ContainsFunc(before, func(o harness.Request) bool { return o.ID == r.ID }) {
+			continue
+		}
+		title := ""
+		if it, ok := m.st.Find(r.Agent); ok && r.Agent != "" && it.Type == harness.ItemSubagent {
+			title = agentTitle(it)
+		}
+		cmds = append(cmds, m.toastShown(ui.AI("agent-waits", title), toastWaits))
+	}
+	return tea.Batch(cmds...)
 }

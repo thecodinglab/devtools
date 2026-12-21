@@ -363,6 +363,13 @@ func (m *Model) listedChildren(msg childrenMsg) tea.Cmd {
 	if len(kids) > maxChildren {
 		kids = kids[:maxChildren]
 	}
+	// A child that starts to wait on the user is a toast wherever the
+	// user is (childWaitToasts); the first list is no change.
+	was := m.children
+	if !m.childrenSeen {
+		was = kids
+	}
+	m.childrenSeen = true
 	if !sameChildren(kids, m.children) {
 		m.children = append([]Child(nil), kids...)
 		m.tr.setChildren(m.children)
@@ -371,7 +378,7 @@ func (m *Model) listedChildren(msg childrenMsg) tea.Cmd {
 	m.side.sel = m.sideIndex(m.side.selID, 0)
 	m.syncSidebar()
 	m.syncStrip()
-	return m.pollChildren(childrenEvery)
+	return tea.Batch(m.pollChildren(childrenEvery), m.childWaitToasts(was))
 }
 
 // sameChildren reports whether two lists show the same.
@@ -438,7 +445,8 @@ func (m *Model) mainWidth() int { return m.areaWidth() }
 
 // sidebarKey handles a key while the sidebar has the keys: j and k, up
 // and down (tab and shift+tab too) choose, gg and G the first and the
-// last row, enter and l open the child chosen, esc and h give the keys
+// last row, enter and l open the child chosen, x pressed twice on an
+// agent's row stops its agent (agentstop.go), esc and h give the keys
 // back, and ctrl+t hides the sidebar and gives them back; both cancel an
 // attach still pending. ctrl+c and ctrl+d are the view's, and handled
 // reports false for them; every other key does nothing.
@@ -462,6 +470,13 @@ func (m *Model) sidebarKey(act action, msg tea.KeyPressMsg) (cmd tea.Cmd, handle
 			act = actInterrupt
 		case "l":
 			act = actSend
+		case "x":
+			// An agent's row: x pressed twice stops its agent
+			// (agentstop.go); a child's row is no agent.
+			if m.side.sel >= 0 && m.side.sel < len(m.agents) {
+				return m.stopAgentKey(m.agents[m.side.sel].ID), true
+			}
+			return nil, true
 		default:
 			act = pickAct(act, msg)
 		}
@@ -593,16 +608,17 @@ func (m *Model) attached(msg attachedMsg) tea.Cmd {
 // a nested
 // Model of it, of the parent's size, look and clock, with the harness
 // picker of the parent, no /resume, and the sidebar of its own children
-// (the parent's Children for id, and its Attach). Its polls and attaches
-// run in the parent's background group and its connections are held in
-// the parent's set, which the top view's end waits for and closes. A view
+// (the parent's Children for id, and its Attach); its draft is kept as
+// the parent's is (Options.Drafts). Its polls and attaches run in the
+// parent's background group and its connections are held in the
+// parent's set, which the top view's end waits for and closes. A view
 // paced by hand (the tests, which hand it its events and its lists)
 // paces its child by hand too.
 func (m *Model) showChild(msg attachedMsg) tea.Cmd {
 	id, c := msg.id, msg.conv
 	o := Options{Conv: c, Env: m.o.Env, Context: m.ctx, Now: m.now, Harnesses: m.o.Harnesses, Place: msg.place, PlaceOf: m.o.PlaceOf,
 		Children: m.o.Children, Attach: m.o.Attach, Clipboard: m.o.Clipboard, SaveImage: m.o.SaveImage,
-		InPane: m.o.InPane, PaneGraphics: m.o.PaneGraphics, imgs: m.imgs}
+		Drafts: m.o.Drafts, InPane: m.o.InPane, PaneGraphics: m.o.PaneGraphics, imgs: m.imgs}
 	cm := New(o, m.look, m.theme)
 	cm.nested = true
 	cm.id = id
@@ -648,7 +664,7 @@ func (m *Model) leaveChild() {
 func (m *Model) toChild(msg tea.Msg) tea.Cmd {
 	cv := m.child
 	cmd := cv.m.update(msg)
-	return m.wrapChild(cv.gen, tea.Batch(cmd, cv.m.ensureTick()))
+	return m.wrapChild(cv.gen, tea.Batch(cmd, cv.m.ensureTick(), cv.m.afterUpdate()))
 }
 
 // childMessage takes a message of a child's command: dropped when that
@@ -721,6 +737,15 @@ func (m *Model) childKey(msg tea.KeyPressMsg) tea.Cmd {
 		if c.ro != nil && act == actNone && typed(msg) == "h" {
 			act = actInterrupt
 		}
+		if c.ro != nil && act == actNone && typed(msg) == "x" && c.child == nil {
+			// x stops the agent of the view (agentstop.go): one the
+			// conversation itself started, whose item this view holds.
+			if m.ro != nil {
+				m.toast(ui.AI("agent-stop-nested"), toastNotice)
+				return nil
+			}
+			return m.stopAgentKey(c.ro.from)
+		}
 		switch act {
 		case actInterrupt:
 			m.backFromChild()
@@ -753,7 +778,8 @@ func (m *Model) childKey(msg tea.KeyPressMsg) tea.Cmd {
 // own shown, or keys of a command typed so far; and in a view with a
 // composer, the line cursor of the transcript, or the composer in insert
 // mode while it has the keys, whose esc goes to normal mode, or the field of
-// an answer of one's own on a card, whose esc goes to its choices. In an
+// an answer of one's own on a card, or its line of a decline, whose esc goes
+// to its choices, or a card whose request is gone, whose esc puts it away. In an
 // agent's view the line cursor is where the keys always are, and holds
 // esc only while it extends a selection.
 func (m *Model) holdsEsc() bool {
@@ -764,7 +790,8 @@ func (m *Model) holdsEsc() bool {
 	if m.ro != nil {
 		return m.lines.extend
 	}
-	return m.lines.on || !m.vim.normal && m.card == nil && !m.ended || m.card != nil && m.card.onField() && !m.ended
+	return m.lines.on || !m.vim.normal && m.card == nil && !m.ended ||
+		m.card != nil && (m.card.gone != "" || !m.ended && (m.card.onField() || m.card.declining))
 }
 
 // sidebarElement builds the sidebar w wide and h high: a row of two lines

@@ -6,7 +6,7 @@ size 80x24 cursor 0,0 hidden
 |
  › /compact|
  │|
- ▸ ● thinking|
+ ▸ ● thinking · 0s|
 |
  ── Compacting the conversation… ──────────────────────────────────────────────|
 |
@@ -33,7 +33,7 @@ styles
 6 1 1 p8
 7 1 1 p8
 7 3 2 p4
-7 5 8 p8
+7 5 13 p8
 9 1 2 p8
 9 33 46 p8
 20 1 78 p8

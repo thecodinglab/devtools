@@ -39,9 +39,10 @@ import (
 // stands (running, how many tools, how long; how it ended). The view
 // opens in the transcript's normal mode, the line cursor on its first
 // row (on the first agent of a workflow's overview), so that j, k and
-// enter work at once. Nothing typed or pasted there reaches anything: the agent takes
-// no message, and the view stops nothing (the conversation has no call
-// for one agent). Its header is a breadcrumb of the views above it, the
+// enter work at once. Nothing typed or pasted there reaches anything: the
+// agent takes no message. x pressed twice stops the agent of a view the
+// conversation itself opened (agentstop.go), where its harness can stop
+// one agent; ctrl+c stops nothing there. Its header is a breadcrumb of the views above it, the
 // top's first, then the agent's title; while a view above it waits for an
 // answer it says so in the warning colour, since that view's card is not
 // on screen. esc and h go back one level, unless the view has something

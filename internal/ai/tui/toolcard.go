@@ -18,14 +18,20 @@ import (
 // harness, a web search, a subagent and a piece of reasoning. A card is a
 // one-line header, an open or closed mark, the state (a spinner while it
 // runs, a tick when done, a cross when it failed or was declined, the idle
-// mark when a turn's end interrupted it), the tool, its argument and how
-// long it ran, and below it, once opened with a click or the line cursor,
-// its body: the command highlighted as Bash and its output with its
-// colours in a capped panel (output.go), the diff of every file in a
-// capped panel (diff.go), the arguments and the result, at most bodyLines
-// lines of each of those. A failed card shows its error under the header
-// even when closed. Every card but an agent's is a step of its turn,
-// folded away once the turn has ended (fold.go).
+// mark when a turn's end interrupted it), the tool, its argument, the
+// lines the diffs of a file change add and remove, and how long it ran,
+// and below it, once opened with a click or the line cursor, its body:
+// the command highlighted as Bash and its output with its colours in a
+// capped panel (output.go), the diff of every file in a capped panel
+// (diff.go), the arguments and the result, at most bodyLines lines of
+// each of those, a muted line saying how many more there are. e on the
+// card, or a click on such a line, shows the body whole: the panels as
+// high as what they hold, and every line (transcript.showWhole). A failed
+// card shows its error under the header even when closed, and one whose
+// item the connection to a remote host cut to fit (conv.State.Cut) says
+// so under it; e or a click on that line reads the item whole
+// (Model.loadWhole) once it no longer runs. Every card but an agent's is
+// a step of its turn, folded away once the turn has ended (fold.go).
 
 // toolColumn is the cells of the tool's column in a card's header, its
 // gap after it included: the tools of six letters and less (Run, Edit,
@@ -67,6 +73,17 @@ func (t *transcript) cardElement(e *entry) *widget.Element {
 			body.Pad = widget.Insets{Left: 2}
 			rest = append(rest, body)
 		}
+	}
+	if e.cut || e.loading {
+		// The connection cut the item to fit: the card says so, open or
+		// closed, and a click on the line reads the item whole.
+		text := ui.AI("item-cut")
+		if e.loading {
+			text = ui.AI("item-loading")
+		}
+		l := t.cardLine(st.theme.Glyph(ui.GlyphEllipsis)+" "+text, st.muted)
+		l.Key = it.ID + keyMore + keyMoreCut
+		rest = append(rest, l)
 	}
 	if l := t.agentLast(e); l != nil {
 		rest = append([]*widget.Element{l}, rest...)
@@ -166,12 +183,16 @@ func (t *transcript) stateGlyph(s harness.ItemState) (string, screen.Style) {
 	return st.theme.Glyph(ui.GlyphIdle), st.warning
 }
 
-// cardTail is what the header says after the argument: the word of an
-// interrupted, declined or failed item, the exit code of a failed command,
-// and the duration, or the time a running item has run so far.
+// cardTail is what the header says after the argument: the lines the
+// diffs of a file change add and remove, the word of an interrupted,
+// declined or failed item, the exit code of a failed command, and the
+// duration, or the time a running item has run so far.
 func (t *transcript) cardTail(e *entry) string {
 	it := e.item
 	var parts []string
+	if add, del, ok := t.fileLines(it); ok {
+		parts = append(parts, ui.AI("fold-lines", strconv.Itoa(add), strconv.Itoa(del)))
+	}
 	switch it.State {
 	case harness.ItemInterrupted:
 		parts = append(parts, ui.AI("interrupted"))
@@ -200,6 +221,27 @@ func (t *transcript) cardTail(e *entry) string {
 		parts = append(parts, ui.AIDuration(d.Round(100*time.Millisecond)))
 	}
 	return strings.Join(parts, " ")
+}
+
+// fileLines is the lines the diffs of a file_change item add and remove,
+// all its files together, as its turn's fold line counts them (diffStat);
+// ok is false for any other item and for one without a diff.
+func (t *transcript) fileLines(it harness.Item) (add, del int, ok bool) {
+	if it.Type != harness.ItemFileChange {
+		return 0, 0, false
+	}
+	s, cached := t.diffStats[it.ID]
+	if !cached || len(s.files) != len(it.Files) || !filesEqual(s.files, it.Files) {
+		s = diffStat{lines: make([][2]int, len(it.Files))}
+		for k, f := range it.Files {
+			s.lines[k][0], s.lines[k][1] = diffLines(f.Diff)
+		}
+	}
+	for k, f := range it.Files {
+		add, del = add+s.lines[k][0], del+s.lines[k][1]
+		ok = ok || f.Diff != ""
+	}
+	return add, del, ok
 }
 
 // cardTitle is the tool and the argument of an item's header.
@@ -289,20 +331,25 @@ func (t *transcript) cardLine(s string, style screen.Style) *widget.Element {
 	return l
 }
 
-// cardBody is the body of an open card; nil when the item has nothing more
-// to show.
+// cardBody is the body of an open card, its parts capped unless the card
+// is shown whole (entry.whole); nil when the item has nothing more to
+// show.
 func (t *transcript) cardBody(e *entry) *widget.Element {
 	st := t.st
 	it := e.item
 	var parts []*widget.Element
+	limit := bodyLines
+	if e.whole {
+		limit = -1
+	}
 	add := func(text string, style screen.Style) {
 		if strings.TrimSpace(text) == "" {
 			return
 		}
-		shown, more := codeLines(text, bodyLines)
+		shown, more := codeLines(text, limit)
 		parts = append(parts, widget.Text(widget.Span{Text: shown, Style: style}))
 		if more > 0 {
-			parts = append(parts, moreLines(more, st))
+			parts = append(parts, cardMore(it.ID, itoa(len(parts)), more, st))
 		}
 	}
 	output := func() {
@@ -312,7 +359,7 @@ func (t *transcript) cardBody(e *entry) *widget.Element {
 	}
 	switch it.Type {
 	case harness.ItemCommand:
-		parts = append(parts, t.commandElement(it.Command)...)
+		parts = append(parts, t.commandElement(e)...)
 		output()
 	case harness.ItemFileChange:
 		parts = append(parts, t.diffElements(e)...)

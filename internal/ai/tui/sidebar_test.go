@@ -810,11 +810,15 @@ func TestAChildThatEndsWithAQuestionPendingTakesNoAnswer(t *testing.T) {
 		t.Fatalf("the question has no button:\n%s", screenText(m.child.m))
 	}
 
-	// The child's connection closes with the question still pending.
+	// The child's connection closes with the question still pending: its
+	// card stays, grayed, saying that it can no longer be answered.
 	kid.End()
 	feedChild(m)
-	if m.child == nil || m.child.m.card != nil {
-		t.Fatalf("the ended child: shown %v, its question card kept %v", m.child != nil, m.child != nil && m.child.m.card != nil)
+	if m.child == nil || m.child.m.card == nil || m.child.m.card.gone == "" {
+		t.Fatalf("the ended child: shown %v, its question card not kept gone", m.child != nil)
+	}
+	if !strings.Contains(screenText(m.child.m), ui.AI("card-gone-ended")) {
+		t.Fatalf("the ended child's card does not say why:\n%s", screenText(m.child.m))
 	}
 	if strings.Contains(screenText(m.child.m), "Lively") {
 		t.Fatalf("the ended child still shows the question's options:\n%s", screenText(m.child.m))
@@ -1128,5 +1132,59 @@ func TestEscInAChildClosesItsModelPickerBeforeLeavingIt(t *testing.T) {
 	press(t, m, keyEsc)
 	if m.child != nil {
 		t.Fatal("esc with nothing open in the child did not leave it")
+	}
+}
+
+// hasToast reports whether m shows a toast of kind k with text.
+func hasToast(m *Model, k toastKind, text string) bool {
+	return slices.ContainsFunc(m.toasts, func(o toast) bool { return o.kind == k && o.text == text })
+}
+
+func TestAChildOrAnAgentThatStartsToWaitIsAToastWhereverTheUserIs(t *testing.T) {
+	r := newAttachRig(t)
+	m := r.m
+	// The first list, a child waiting in it, tells of no change.
+	if len(m.toasts) != 0 {
+		t.Fatalf("the first list made toasts: %+v", m.toasts)
+	}
+	kids := slices.Clone(someChildren)
+	kids[0].Status = conv.Blocked
+	listChildren(m, kids)
+	want := ui.AI("child-waits", someChildren[0].Title)
+	if !hasToast(m, toastWaits, want) || len(m.toasts) != 1 {
+		t.Fatalf("the child that started to wait is not one toast: %+v", m.toasts)
+	}
+	listChildren(m, kids) // still waiting: no second toast
+	if len(m.toasts) != 1 {
+		t.Fatalf("a child still waiting made another toast: %+v", m.toasts)
+	}
+
+	// With the second child shown in place, the parent's toasts go to
+	// the view on screen: the first child waits again, and an agent of
+	// the parent asks.
+	m.toasts = nil
+	child := showSecondChild(t, r)
+	kids[0].Status = conv.Working
+	listChildren(m, kids)
+	kids[0].Status = conv.Blocked
+	listChildren(m, kids)
+	r.parent.PushHarness(harness.Event{Item: &harness.Item{ID: "ag1", Type: harness.ItemSubagent, State: harness.ItemRunning, Agent: "Explore", Text: "find the callers"}})
+	r.parent.PushHarness(harness.Event{Request: &harness.Request{ID: "q1", Kind: harness.RequestQuestion, Subagent: true, Agent: "ag1",
+		Questions: []harness.Question{{ID: "x", Text: "Which package?"}}}})
+	feed(m)
+	if !hasToast(child, toastWaits, want) || !hasToast(child, toastWaits, ui.AI("agent-waits", "Explore: find the callers")) {
+		t.Fatalf("the child shown has the toasts %+v", child.toasts)
+	}
+	if len(m.toasts) != 0 {
+		t.Fatalf("the parent hidden under the child has the toasts %+v", m.toasts)
+	}
+	// The child shown, waiting itself, is not told of: its card shows it.
+	child.toasts = nil
+	kids[1].Status = conv.Working
+	listChildren(m, kids)
+	kids[1].Status = conv.Blocked
+	listChildren(m, kids)
+	if len(child.toasts) != 0 {
+		t.Fatalf("the child shown is told that it waits: %+v", child.toasts)
 	}
 }

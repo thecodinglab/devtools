@@ -11,6 +11,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
 	"devtools/internal/ai/index"
 	"devtools/internal/screen"
@@ -203,6 +204,12 @@ type convPicker struct {
 	archive  ArchiveFunc        // ctrl+x; nil when nothing can be archived
 	archived bool               // the picker shows the archive, not the history
 	moved    map[index.Ref]bool // where ctrl+x put each result it archived or took out: in the archive (true) or not
+	remove   RemoveFunc         // alt+x twice (pickpreview.go); nil when nothing can be deleted
+	removing index.Ref          // the result the first alt+x asked to delete; zero when none
+	preview  PreviewFunc        // reads the preview pane (pickpreview.go); nil for none
+	pv       pickPreview        // the preview of the highlighted result
+	w        int                // the width the picker was drawn last, for follow
+	reads    uint64             // the reads of a preview started, which number them
 	scopes   []index.ScopeKind
 	scope    int // the index of the current scope in scopes
 	query    composer
@@ -257,8 +264,16 @@ func (p *convPicker) current() index.ScopeKind { return p.scopes[p.scope] }
 // current query and scope yet.
 func (p *convPicker) searching() bool { return p.shown != p.gen }
 
-// close cancels the search, or the page, that runs; the picker is done.
+// close cancels the search, or the page, that runs, and the read of the
+// preview; the picker is done.
 func (p *convPicker) close() {
+	p.halt()
+	p.stopPreview()
+	p.pv = pickPreview{}
+}
+
+// halt cancels the search, or the page, that runs.
+func (p *convPicker) halt() {
 	if p.cancel != nil {
 		p.cancel()
 		p.cancel = nil
@@ -271,7 +286,7 @@ func (p *convPicker) close() {
 func (p *convPicker) bump() {
 	p.gen++
 	p.said = nil
-	p.close()
+	p.halt()
 }
 
 // start searches at once for the current query and scope: the first
@@ -354,7 +369,7 @@ func (p *convPicker) results(msg pickResultsMsg) bool {
 	if msg.gen != p.gen {
 		return false
 	}
-	p.close()
+	p.halt()
 	if msg.more {
 		if msg.err != nil {
 			p.err = msg.err
@@ -506,8 +521,26 @@ func (p *convPicker) move(d int) {
 }
 
 // key handles a key: it returns the command the key starts and what it
-// did to the picker. page is how many results a page key moves.
+// did to the picker. page is how many results a page key moves. alt+x
+// asks to delete the highlighted result, or deletes it (askRemove); any
+// other key takes that question back. After the key, the preview follows
+// the highlight (follow).
 func (p *convPicker) key(act action, msg tea.KeyPressMsg, page int) (tea.Cmd, pickOutcome) {
+	if act == actDropQueued {
+		return p.askRemove(), pickNone
+	}
+	if p.removing != (index.Ref{}) {
+		p.removing, p.said = index.Ref{}, nil
+	}
+	cmd, out := p.keyed(act, msg, page)
+	if out != pickNone {
+		return cmd, out
+	}
+	return tea.Batch(cmd, p.follow()), out
+}
+
+// keyed is key but for the delete and the preview.
+func (p *convPicker) keyed(act action, msg tea.KeyPressMsg, page int) (tea.Cmd, pickOutcome) {
 	switch act {
 	case actInterrupt, actQuit:
 		return nil, pickCanceled
@@ -609,8 +642,16 @@ func (p *convPicker) element(w, h int, st *styles) *widget.Element {
 
 	col.Children = append(col.Children, p.queryLine(inner, st))
 
+	p.w = w
+	rowsW, paneW := inner, 0
+	if p.previewShown(w) {
+		// The preview takes two fifths of the line, the results the rest.
+		paneW = inner * 2 / 5
+		rowsW = inner - paneW
+	}
 	rows := widget.Col()
 	rows.H = widget.Fill(1)
+	rows.W = widget.Fixed(rowsW)
 	items := p.res.Items
 	foot := p.footer(inner, h)
 	fit := max(h-2-1-len(foot), 1)
@@ -622,9 +663,15 @@ func (p *convPicker) element(w, h int, st *styles) *widget.Element {
 		p.top = 0
 	}
 	for k, r := range items {
-		rows.Children = append(rows.Children, line(p.rowElement(first+k, r, inner, st)))
+		rows.Children = append(rows.Children, line(p.rowElement(first+k, r, rowsW, st)))
 	}
-	col.Children = append(col.Children, rows)
+	if paneW > 0 {
+		body := widget.RowOf(rows, p.previewElement(paneW, fit, st))
+		body.H = widget.Fill(1)
+		col.Children = append(col.Children, body)
+	} else {
+		col.Children = append(col.Children, rows)
+	}
 	for _, f := range foot {
 		col.Children = append(col.Children, line(widget.Label(f.text, f.style(st))))
 	}
@@ -682,9 +729,9 @@ func (p *convPicker) rowElement(i int, r index.Result, w int, st *styles) *widge
 	}
 	lead := widget.Label(bar, st.accent)
 	lead.W = widget.Fixed(2)
-	mark := " "
+	mark, markStyle := " ", st.accent
 	if r.Live {
-		mark = st.theme.Glyph(ui.GlyphWorking)
+		mark, markStyle = liveMark(r, st)
 	}
 	badges := widget.RowOf()
 	badges.Gap = 1
@@ -702,7 +749,7 @@ func (p *convPicker) rowElement(i int, r index.Result, w int, st *styles) *widge
 	}
 	t := widget.Label(text, title)
 	t.W = widget.Fill(1)
-	kids := []*widget.Element{lead, gutter(mark, st.accent), badges}
+	kids := []*widget.Element{lead, gutter(mark, markStyle), badges}
 	if r.Remote {
 		// The machine of a conversation of another machine, before its
 		// title, at every width: it cannot be resumed here.
@@ -727,6 +774,17 @@ func (p *convPicker) rowElement(i int, r index.Result, w int, st *styles) *widge
 	st.selectRow(row, on)
 	row.Key = keyResumeRow + strconv.Itoa(i)
 	return row
+}
+
+// liveMark is the mark of a result whose host runs: the glyph of its
+// status, working in accent, blocked in warning, idle in comment, as the
+// status bar draws it; working for a host that has not said yet.
+func liveMark(r index.Result, st *styles) (string, screen.Style) {
+	if r.Status == "" {
+		return st.theme.Glyph(ui.GlyphWorking), st.accent
+	}
+	glyph, _, style := statusLook(conv.Status(r.Status), st)
+	return glyph, style
 }
 
 // place is where a result ran: its worktree, else its directory with the
@@ -957,7 +1015,7 @@ func newPickModel(ctx context.Context, o PickOptions, look ui.ThemeOptions, t ui
 	m.p = widget.NewPainter(t)
 	m.searches = &searchGroup{}
 	m.picker = newConvPicker(m.ctx, o.Search, m.searches, o.Scopes, o.Default, o.Home, o.Now)
-	m.picker.archive = o.Archive
+	m.picker.archive, m.picker.preview, m.picker.remove = o.Archive, o.Preview, o.Remove
 	return m
 }
 
@@ -984,6 +1042,8 @@ func (m *pickModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.w, m.h, m.dirty = msg.Width, msg.Height, true
+		m.picker.w = m.w
+		return m, m.picker.follow()
 	case tea.ColorProfileMsg:
 		m.look.Colors = profileColors(msg.Profile)
 		m.retheme()
@@ -1004,6 +1064,18 @@ func (m *pickModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case pickResultsMsg:
 		if msg.p == m.picker && m.picker.results(msg) {
 			m.dirty = true
+			m.picker.w = m.w
+			return m, m.picker.follow()
+		}
+	case pickPreviewMsg:
+		if msg.p == m.picker && m.picker.previewDone(msg) {
+			m.dirty = true
+		}
+	case pickRemovedMsg:
+		if msg.p == m.picker {
+			m.picker.removedDone(msg)
+			m.dirty = true
+			return m, m.picker.follow()
 		}
 	case pickArchivedMsg:
 		if msg.p == m.picker {
