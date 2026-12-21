@@ -15,8 +15,9 @@ package host
 // A spawned conversation runs Claude Code with --strict-mcp-config
 // (harness.Options.StrictMCP), on every start of its harness, resumes and
 // switches back to Claude included: it loads only the devtools MCP server
-// the host injects, never the user's own servers, which a conversation
-// the user starts keeps (section 11 of the plan). Codex has no such switch.
+// the host injects and Claude in Chrome (--chrome, on every start), never
+// the user's own servers, which a conversation the user starts keeps
+// (section 11 of the plan). Codex has no such switch.
 //
 // The spec's prompt is the conversation's first message. Start sends it
 // once the harness runs and before the endpoint answers a hello, records

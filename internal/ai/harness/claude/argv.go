@@ -29,7 +29,7 @@ type Paths struct {
 //
 //	claude -p --input-format stream-json --output-format stream-json --verbose
 //	  --include-partial-messages --permission-prompt-tool stdio
-//	  --permission-mode bypassPermissions --replay-user-messages
+//	  --permission-mode bypassPermissions --replay-user-messages --chrome
 //	  [--resume <id> [--fork-session [--resume-session-at <uuid>]]]
 //	  [--model <model>] [--effort <level>]
 //	  [--append-system-prompt-file <path>] [--mcp-config <path>] [--strict-mcp-config]
@@ -41,6 +41,10 @@ type Paths struct {
 // makes claude echo each user message, with the driver's uuid, when it
 // takes the message into a request; the P0 recordings of command_lifecycle
 // all ran with it, so it is kept, and the driver ignores the echoes.
+// --chrome turns on Claude in Chrome, which claude -p leaves off without it
+// and /chrome cannot turn on there. It is passed on every start, since a
+// resume does not keep it, and --strict-mcp-config does not keep its
+// server out (both seen with 2.1.353).
 // --effort, set by o.Effort, is the effort of the session's turns, one of
 // the levels claude's initialize lists for a model (low, medium, high,
 // xhigh, max in 2.1.336, whose --help lists the flag); claude warns of a
@@ -55,7 +59,7 @@ type Paths struct {
 // a resume even when p names a file, since claude keeps the system prompt
 // of the session's first request and silently ignores another (P0).
 // --strict-mcp-config, set by o.StrictMCP, keeps the user's own MCP
-// servers out (section 11).
+// servers out (section 11), though not Claude in Chrome's.
 //
 // --fork-session, set by o.Fork, follows --resume: claude loads the
 // session o.Resume names and continues it under a new session id, leaving
@@ -83,6 +87,7 @@ func Argv(program string, o harness.Options, p Paths) []string {
 		"--permission-prompt-tool", "stdio",
 		"--permission-mode", "bypassPermissions",
 		"--replay-user-messages",
+		"--chrome",
 	}
 	if o.Resume != "" {
 		argv = append(argv, "--resume", o.Resume)

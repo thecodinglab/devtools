@@ -1189,5 +1189,5 @@ These move to later phases:
 
 - A headless host with nothing to do and no viewer ends after 30 minutes.
 - The carried context gets at most 25 % of the new model's context window. Older turns beyond that are summarized by the outgoing harness.
-- Spawned Claude conversations run with `--strict-mcp-config`, so only the `devtools` server loads; the user's own MCP servers doubled a claude process's memory in P0. A conversation the user starts keeps the user's MCP servers.
+- Spawned Claude conversations run with `--strict-mcp-config`, so only the `devtools` server and Claude in Chrome (`--chrome`, passed on every start) load; the user's own MCP servers doubled a claude process's memory in P0. A conversation the user starts keeps the user's MCP servers.
 - Codex threads send `features.default_mode_request_user_input`, so Codex can ask questions outside plan mode. The feature is under development in Codex 0.174.0, so this is provisional; without it, Codex asks only in plan mode.

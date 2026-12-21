@@ -27,6 +27,7 @@ func TestTheArgvPassesBypassPermissionsExplicitly(t *testing.T) {
 		"--permission-prompt-tool", "stdio",
 		"--permission-mode", "bypassPermissions",
 		"--replay-user-messages",
+		"--chrome",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("argv\n got %q\nwant %q", got, want)
