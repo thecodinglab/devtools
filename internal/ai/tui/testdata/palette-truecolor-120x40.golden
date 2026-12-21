@@ -32,8 +32,8 @@ size 120x40 cursor 0,0 hidden
 │▌ /rewind                          Rewind to before a message                                     │|
 │  /fork                            Fork the conversation into a new one                           │|
 │  /resume                          Resume another conversation                                    │|
+│  /copy-ref                        Copy a reference to this conversation                          │|
 │  /keys                            List every key                                                 │|
-│  /q                               Quit, or go back from a view in place                          │|
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯|
 |
  › /|
@@ -77,11 +77,11 @@ styles
 32 99 1 p8
 33 0 1 p8
 33 1 1 p4
-33 36 14 #a6a8b0
+33 36 37 #a6a8b0
 33 99 1 p8
 34 0 1 p8
 34 1 1 p4
-34 36 37 #a6a8b0
+34 36 14 #a6a8b0
 34 99 1 p8
 35 0 100 p8
 37 1 1 p4 on #30323a

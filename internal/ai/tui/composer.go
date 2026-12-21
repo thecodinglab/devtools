@@ -10,6 +10,7 @@ import (
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
+	"devtools/internal/ai/index"
 	"devtools/internal/screen"
 	"devtools/internal/ui"
 	"devtools/internal/widget"
@@ -43,6 +44,10 @@ var cmdHarness = "/harness"
 // palette) when alone; with arguments it is refused with a notice.
 var cmdResume = "/resume"
 
+// cmdCopyRef copies the reference of the conversation, to paste into a
+// message to another one (Model.copyRef).
+var cmdCopyRef = "/copy-ref"
+
 // cmdModel sets the model and the effort through the conversation: alone
 // it opens the model picker, with a model and optionally an effort it
 // sets them at once (modelpicker.go). cmdCompact compacts the harness's
@@ -69,6 +74,7 @@ func viewCommands() []viewCommand {
 		{name: cmdRewind, desc: ui.AI("palette-rewind")},
 		{name: cmdFork, desc: ui.AI("palette-fork")},
 		{name: cmdResume, desc: ui.AI("palette-resume")},
+		{name: cmdCopyRef, desc: ui.AI("palette-copy-ref")},
 		{name: cmdKeys, desc: ui.AI("palette-keys")},
 		{name: cmdQuit, desc: ui.AI("palette-quit")},
 	}
@@ -88,6 +94,13 @@ func (m *Model) runText(text string, d harness.Delivery) tea.Cmd {
 			return nil
 		}
 		return m.openResume()
+	}
+	if args, ok := slashCommand(cmdCopyRef, text); ok {
+		if len(args) > 0 {
+			m.toast(ui.AI("copy-ref-usage"), toastNotice)
+			return nil
+		}
+		return m.copyRef()
 	}
 	if args, ok := slashCommand(cmdRewind, text); ok {
 		if len(args) > 0 {
@@ -126,6 +139,17 @@ func (m *Model) runText(text string, d harness.Delivery) tea.Cmd {
 	}
 	m.scroll.ScrollToBottom()
 	return m.sendText(text, nil, d)
+}
+
+// copyRef is /copy-ref: it puts the reference of the conversation shown,
+// "devtools:<id>", on the clipboard. Pasted into a message to another
+// conversation of this machine it tells that one's agent which
+// conversation is meant: the instructions of the devtools tools say how to
+// read it (conversation_read). devtools ai read takes it too.
+func (m *Model) copyRef() tea.Cmd {
+	ref := index.Ref{Source: index.SourceDevtools, ID: m.st.ID}.String()
+	m.toast(ui.AI("ref-copied", ref), toastNotice)
+	return m.setClipboard(ref)
 }
 
 // compact asks the harness to compact its context, through the

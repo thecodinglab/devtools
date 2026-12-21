@@ -34,7 +34,7 @@ var readSpec = Spec{
 		"properties": {
 			"ref": {
 				"type": "object",
-				"description": "The conversation, as conversations_search gives it.",
+				"description": "The conversation, as conversations_search gives it, or from a reference devtools:<id> the user wrote.",
 				"properties": {
 					"source": {"type": "string", "enum": ["devtools"]},
 					"id": {"type": "string", "minLength": 1, "maxLength": 256}

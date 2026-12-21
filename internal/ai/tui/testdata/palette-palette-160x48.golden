@@ -40,8 +40,8 @@ size 160x48 cursor 0,0 hidden
 │▌ /rewind                          Rewind to before a message                                     │|
 │  /fork                            Fork the conversation into a new one                           │|
 │  /resume                          Resume another conversation                                    │|
+│  /copy-ref                        Copy a reference to this conversation                          │|
 │  /keys                            List every key                                                 │|
-│  /q                               Quit, or go back from a view in place                          │|
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯|
  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────|
  › /|

@@ -632,6 +632,7 @@ var aiKinds = map[string][]string{
 	"search-count-more": {"3", "17"}, "search-none": nil,
 	"palette-harness": nil, "palette-model": nil, "palette-compact": nil, "palette-resume": nil,
 	"palette-harness-args": nil, "palette-model-args": nil, "palette-none": nil,
+	"palette-copy-ref": nil, "ref-copied": {"devtools:0123456789abcdef"}, "copy-ref-usage": nil,
 	"palette-keys": nil, "keys-title": nil, "keys-usage": nil,
 	"keys-group": {"normal"}, "mode": {"insert"}, "palette-quit": nil,
 	"keys-modes": nil, "keys-insert": nil, "keys-normal": nil, "keys-transcript": nil, "keys-folds": nil, "keys-questions": nil, "keys-pickers": nil, "keys-commands": nil,

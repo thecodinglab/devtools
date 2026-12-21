@@ -847,6 +847,9 @@ func Message(kind string, args ...string) string {
 //	search-none    none: the search found nothing
 //	palette-harness, palette-model, palette-compact, palette-rewind, palette-fork, palette-resume   the palette: what the view's own commands do
 //	palette-harness-args, palette-model-args            the palette: the arguments those commands take
+//	palette-copy-ref none: the palette: what /copy-ref does
+//	ref-copied     the conversation's reference: the notice of /copy-ref
+//	copy-ref-usage none: the notice of a /copy-ref with arguments
 //	palette-keys, palette-quit   none: the palette: what /keys and /q do
 //	palette-none   none: the palette: no command matches
 //	keys-title     none: the title of the list of every key (? and f1, /keys)
@@ -1232,6 +1235,10 @@ func AI(kind string, args ...string) string {
 		return "needs you"
 	case "copied":
 		return "Copied " + plural(arg(0), "line", "lines")
+	case "ref-copied":
+		return "Copied " + arg(0) + ". Paste it into a message to another conversation."
+	case "copy-ref-usage":
+		return "Use /copy-ref alone to copy a reference to this conversation."
 	case "copy-cut":
 		return "The selection is over 1 MiB: only its first 1 MiB was copied."
 	case "nothing-selected":
@@ -1394,6 +1401,8 @@ func AI(kind string, args ...string) string {
 		return "Fork the conversation into a new one"
 	case "palette-resume":
 		return "Resume another conversation"
+	case "palette-copy-ref":
+		return "Copy a reference to this conversation"
 	case "palette-keys":
 		return "List every key"
 	case "palette-quit":

@@ -13,6 +13,7 @@ import (
 	"devtools/internal/ai/aitest"
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
+	"devtools/internal/ai/index"
 	"devtools/internal/proto"
 	"devtools/internal/ui"
 	"devtools/internal/widget"
@@ -628,5 +629,41 @@ func TestTheLineCursorScrollsTheCappedPanelsOfOutputAndDiffs(t *testing.T) {
 				t.Fatalf("k and j showed the first line %v, the last %v:\n%s", first, last, screenText(m))
 			}
 		})
+	}
+}
+
+func TestSlashCopyRefCopiesTheReferenceOfTheConversationShown(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	m := newModel(t, c, 80, 24, nil)
+	typeText(t, m, "/copy-ref")
+	_, cmd := m.Update(keyEnter)
+	got, ok := clipboardOf(t, cmd)
+	ref, err := index.ParseRef(got)
+	if !ok || err != nil || ref != (index.Ref{Source: index.SourceDevtools, ID: fakeState(harness.Claude).ID}) {
+		t.Fatalf("/copy-ref copied %q (%v): %v", got, ok, err)
+	}
+	if !toastSays(m, ui.AI("ref-copied", got)) || !m.comp.Empty() {
+		t.Fatalf("/copy-ref left %q in the composer, notices %+v", m.comp.Text(), m.toasts)
+	}
+
+	// With arguments it copies nothing, and none of it goes to the harness.
+	typeText(t, m, "/copy-ref now")
+	_, cmd = m.Update(keyEnter)
+	if s, ok := clipboardOf(t, cmd); ok || !toastSays(m, ui.AI("copy-ref-usage")) {
+		t.Fatalf("/copy-ref with arguments copied %q, notices %+v", s, m.toasts)
+	}
+	if sent := sentTexts(c); len(sent) != 0 {
+		t.Fatalf("/copy-ref was sent to the harness: %q", sent)
+	}
+}
+
+func TestSlashCopyRefInAChildShownInPlaceCopiesTheChildsReference(t *testing.T) {
+	r := newAttachRig(t)
+	showSecondChild(t, r)
+	typeText(t, r.m, "/copy-ref")
+	_, cmd := r.m.Update(keyEnter)
+	want := index.Ref{Source: index.SourceDevtools, ID: r.m.child.id}.String()
+	if got, ok := clipboardThrough(t, r.m, cmd); !ok || got != want {
+		t.Fatalf("/copy-ref in the child copied %q (%v), want %q", got, ok, want)
 	}
 }

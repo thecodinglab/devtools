@@ -68,7 +68,7 @@
         "properties": {
           "ref": {
             "type": "object",
-            "description": "The conversation, as conversations_search gives it.",
+            "description": "The conversation, as conversations_search gives it, or from a reference devtools:<id> the user wrote.",
             "properties": {
               "source": {
                 "type": "string",

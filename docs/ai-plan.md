@@ -707,6 +707,7 @@ Two directives: `ai-harness`, and `ai-spawn <depth> <per-conversation> <per-mach
 The tools come from the stdio MCP server, under the name `devtools`.
 - Inputs are strict: unknown fields and ambiguous combinations are refused.
 - A conversation is addressed by a typed reference `ref = {source: devtools|claude|codex, id}`.
+- `/copy-ref` in the view copies the text form of a conversation's ref, `devtools:<id>`, for the user to paste into a message to another conversation; the server's instructions tell the model to read it with `conversation_read`.
 - Every result names its machine.
 
 **Read-only (P2)**
@@ -854,7 +855,7 @@ In real windows (P1, by hand, 5,000 items at 200 deltas per second) the view kee
 | Children sidebar | Live children with harness, status and title (section 2). It can be toggled and is hidden on narrow screens. |
 | Harness-switch divider | Names the harness and model taking over. |
 | Pickers | Harness and model; conversations, with the scope bar of section 5. |
-| Command palette | The `/` menu: harness commands plus `/harness`, `/model`, `/compact`, `/rewind`, `/fork`, `/resume`, `/keys`, `/q`. |
+| Command palette | The `/` menu: harness commands plus `/harness`, `/model`, `/compact`, `/rewind`, `/fork`, `/resume`, `/copy-ref`, `/keys`, `/q`. |
 | Toasts | Notices, retries and errors. |
 
 Every word is in `ui/words.go`, and colours come from the `ui.Theme` roles. Every glyph has an ASCII fallback.
