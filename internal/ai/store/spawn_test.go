@@ -18,7 +18,7 @@ func testSpec(t *testing.T) *SpawnSpec {
 	t.Helper()
 	return &SpawnSpec{
 		ID: NewID(), Parent: NewID(), Depth: 1, Harness: harness.Codex, Model: "gpt-6-sol",
-		Prompt: "look at the parser", Title: "parser", Cwd: t.TempDir(), Placement: PlacementTab,
+		Prompt: "look at the parser", Title: "parser", Cwd: t.TempDir(),
 		Created: time.Now().UTC().Truncate(time.Second),
 	}
 }
@@ -109,7 +109,6 @@ func TestAnOversizedOrCorruptSpawnSpecIsRefused(t *testing.T) {
 		"a relative directory":  invalid(func(s *SpawnSpec) { s.Cwd = "dev/x" }),
 		"an unclean directory":  invalid(func(s *SpawnSpec) { s.Cwd = "/tmp/../etc" }),
 		"no directory":          invalid(func(s *SpawnSpec) { s.Cwd = "" }),
-		"an unknown placement":  invalid(func(s *SpawnSpec) { s.Placement = "window" }),
 		"no time":               invalid(func(s *SpawnSpec) { s.Created = time.Time{} }),
 		"a title with escapes":  invalid(func(s *SpawnSpec) { s.Title = "a\x1b]0;b\x07" }),
 		"a note to no parent":   invalid(func(s *SpawnSpec) { s.Parent, s.NotifyParent = "", true }),
@@ -247,33 +246,6 @@ func TestSpawnTimesAre0600UnderA0700DirectoryAndBounded(t *testing.T) {
 	}
 	if _, err := d.SpawnTimes("../x"); !errors.Is(err, ErrInvalidID) {
 		t.Errorf("SpawnTimes of a bad id = %v, want ErrInvalidID", err)
-	}
-}
-
-func TestASpecWithTheWorktreePlacementPassesCheck(t *testing.T) {
-	// A spawn into a worktree places its conversation in the session of
-	// that worktree: every placement passes Check, as does none, and is
-	// written and taken as it was.
-	d := testDir(t)
-	for _, p := range []string{PlacementTab, PlacementSplit, PlacementWorktree, ""} {
-		s := testSpec(t)
-		s.Placement = p
-		if err := s.Check(); err != nil {
-			t.Fatalf("the placement %q: Check = %v", p, err)
-		}
-		if err := d.WriteSpawnSpec(s); err != nil {
-			t.Fatalf("the placement %q: WriteSpawnSpec = %v", p, err)
-		}
-		got, err := d.TakeSpawnSpec(s.ID)
-		if err != nil || got.Placement != p {
-			t.Fatalf("the placement %q was taken as %+v, %v", p, got, err)
-		}
-	}
-	// A placement no launcher knows is not.
-	s := testSpec(t)
-	s.Placement = "worktrees"
-	if err := s.Check(); !errors.Is(err, ErrInvalidSpawnSpec) {
-		t.Fatalf("the placement %q: Check = %v, want ErrInvalidSpawnSpec", s.Placement, err)
 	}
 }
 

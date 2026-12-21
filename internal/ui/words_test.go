@@ -57,7 +57,7 @@ const machine = "macmini"
 
 var (
 	backends     = []string{"devtools", "tmux", "herdr"}
-	capabilities = []string{"machines", "agent-status", "window", "pane-focus", "layout", "detached-open", "ai-launch"}
+	capabilities = []string{"machines", "agent-status", "window", "pane-focus", "layout", "detached-open"}
 	reasons      = []string{"auth", "login", "host-key", "unreachable", "no-devtools", "no-server", "incompatible", "protocol", "lost"}
 )
 
@@ -303,9 +303,9 @@ func TestEveryKindHasWords(t *testing.T) {
 		}
 	}
 
-	// unsupported with each of the seven capabilities and each backend;
+	// unsupported with each of the six capabilities and each backend;
 	// the names are written out (internal/ui imports no devtools package)
-	// and TestCapsTableHasSevenCapabilities pins the same seven in
+	// and TestCapsTableHasSixCapabilities pins the same six in
 	// internal/mux.
 	for _, b := range backends {
 		for _, c := range capabilities {

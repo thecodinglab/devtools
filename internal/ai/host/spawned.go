@@ -3,12 +3,10 @@ package host
 // A conversation another conversation spawned (section 2 of
 // docs/ai-plan.md, "Records and locks" and "Launchers"). The spawning side
 // writes a spawn spec, <state>/ai/spawn/<id>.json, under the quota lock
-// (spawn.Reserve), and then has a launcher start a host for the id: the
-// server's pane runs `devtools ai resume <id>`, the headless launcher
-// `devtools ai host <id>`. Both start the host as a resume of id, and the
-// id has no record yet. Start then takes the spec (spawn.Claim, under the
-// same quota lock, which removes it) and starts a new conversation with
-// that id instead: its record says Origin spawn, with the spec's Parent
+// (spawn.Reserve), and then starts a headless host for the id, `devtools ai
+// host <id>` (spawn.Headless): a resume of id, which has no record yet.
+// Start then takes the spec (spawn.Claim, under the same quota lock, which
+// removes it) and starts a new conversation with that id instead: its record says Origin spawn, with the spec's Parent
 // and Depth, its harness, model, effort, title and directory. Its record
 // and run file are written before the quota lock is let go, so the place
 // of the per-machine quota passes from the spec to the live host without a

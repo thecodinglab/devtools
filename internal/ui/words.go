@@ -636,7 +636,6 @@ var unsupportedPhrases = map[string]string{
 	"pane-focus":    "move the pane focus for devtools",
 	"layout":        "list sessions and panes as JSON",
 	"detached-open": "open a session without showing it",
-	"ai-launch":     "open a spawned conversation in a pane",
 }
 
 // Message is what a command prints on the normal screen, without colour,

@@ -1,0 +1,105 @@
+size 120x30 cursor 0,0 hidden
+                                                                                          │ Spawned|
+ › Split the release into parts and hand them out.                                        │|
+ │                                                                                        │  ● Port the lexer to the n…|
+ ● I spawned three conversations for the parts.                                           │    working  Claude Code|
+ ● Agent  Codex: Write the release notes ▸                                         › open │  ◆ Write the release notes|
+ ◆ Agent  Codex: Write the release notes ▸                              needs you  › open │    needs you  Codex|
+ ✓ Agent  Codex: Write the release notes ▸                                         › open │  ○ Check the benchmarks|
+                                                                                          │    idle  Claude Code|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+                                                                                          │|
+  ◆ Write the release notes  needs you  Codex                                             │|
+  ● Port the lexer to the new tokens  Claude Code                                         │|
+ ──────────────────────────────────────────────────────────────────────────────────────── │|
+ › Write a message                                                                        │|
+                                                                                          │|
+ ● working  Claude Code  claude-opus-5-5        ━━────── 21% context  12.3k tokens  $0.42 │|
+styles
+0 90 1 p8
+0 92 7 bold
+1 1 1 p4
+1 3 47 bold
+1 90 1 p8
+2 1 1 p8
+2 90 1 p8
+2 92 2 p4
+3 1 1 p4
+3 90 1 p8
+3 95 7 p4
+3 102 13 p8
+4 1 1 p4
+4 3 5 bold
+4 41 1 p8
+4 83 6 p4
+4 90 1 p8
+4 92 1 p4
+4 93 1 p3
+5 1 1 p3
+5 3 5 bold
+5 41 1 p8
+5 72 9 p3
+5 83 6 p4
+5 90 1 p8
+5 95 9 p3
+5 104 7 p8
+6 1 1 p4
+6 3 5 bold
+6 41 1 p8
+6 83 6 p4
+6 90 1 p8
+6 92 1 p4
+6 93 1 p8
+7 90 1 p8
+7 95 17 p8
+8 90 1 p8
+9 90 1 p8
+10 90 1 p8
+11 90 1 p8
+12 90 1 p8
+13 90 1 p8
+14 90 1 p8
+15 90 1 p8
+16 90 1 p8
+17 90 1 p8
+18 90 1 p8
+19 90 1 p8
+20 90 1 p8
+21 90 1 p8
+22 90 1 p8
+23 90 1 p8
+24 2 1 p3
+24 27 11 p3
+24 38 7 p8
+24 90 1 p8
+25 2 1 p4
+25 36 13 p8
+25 90 1 p8
+26 1 88 p8
+26 90 1 p8
+27 1 1 p4
+27 3 15 p8
+27 90 1 p8
+28 90 1 p8
+29 1 9 p4
+29 10 2 p8
+29 12 11 bold
+29 23 2 p8
+29 48 2 p4
+29 50 6 p8
+29 68 16 p8
+29 90 1 p8

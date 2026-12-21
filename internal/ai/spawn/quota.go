@@ -298,6 +298,19 @@ func Admit(d store.Dir, l Limits, id, parent string, publish func() error) error
 	return publish()
 }
 
+// Room reports whether a stopped conversation that parent spawned could take
+// a place of the quota now, with the error Admit would refuse it with. It
+// takes none: it lets a caller about to start the conversation's host say
+// why that would fail, and the host asks Admit itself.
+func Room(d store.Dir, l Limits, parent string) error {
+	lock, err := lockQuota(d)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return admit(d, l, parent, time.Now())
+}
+
 // lockQuota takes the exclusive flock of <state>/ai/quota.lock
 // (platform.Lock), trying again every quotaPoll for up to QuotaWait, and
 // returns the open file that holds it; closing the file, or the end of

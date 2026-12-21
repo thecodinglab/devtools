@@ -34,8 +34,6 @@ type fakeServer struct {
 	garbage  bool            // answer the hello with bytes that are no message
 	hangup   map[string]bool // close the connection instead of answering these types
 	caps     []string        // welcome.caps
-	aiState  string          // welcome.ai_state
-	launched string          // the pane ai.launch answers with
 	hold     chan struct{}   // when set, the welcome waits until it is closed
 	hellos   []proto.Hello
 	requests []string // "type {body}" of every request, in order
@@ -91,7 +89,7 @@ func (f *fakeServer) handle(conn net.Conn) {
 	msg.Decode(&hello)
 	f.mu.Lock()
 	f.hellos = append(f.hellos, hello)
-	silent, garbage, refuse, caps, aiState, hold := f.silent, f.garbage, f.refuse, f.caps, f.aiState, f.hold
+	silent, garbage, refuse, caps, hold := f.silent, f.garbage, f.refuse, f.caps, f.hold
 	f.mu.Unlock()
 	if hold != nil {
 		<-hold
@@ -112,7 +110,7 @@ func (f *fakeServer) handle(conn net.Conn) {
 		proto.WriteMsg(conn, proto.Encode(proto.Refuse{Code: refuse, Text: hello.Pane + " is not the pane of this process"}))
 		return
 	}
-	proto.WriteMsg(conn, proto.Encode(proto.Welcome{Gen: proto.Gen, Version: "fake", Caps: caps, Boot: "b1", Host: "fakehost", Pid: 1, Client: "c1", AIState: aiState}))
+	proto.WriteMsg(conn, proto.Encode(proto.Welcome{Gen: proto.Gen, Version: "fake", Caps: caps, Boot: "b1", Host: "fakehost", Pid: 1, Client: "c1"}))
 	for {
 		msg, err := proto.ReadMsg(conn)
 		if err != nil {
@@ -156,12 +154,6 @@ func (f *fakeServer) answer(msg proto.Msg) proto.Msg {
 		var pf proto.PaneFocus
 		msg.Decode(&pf)
 		return proto.OKReply(msg.ID, proto.PaneFocusResult{Moved: f.moved, Pane: pf.Pane})
-	case proto.TypeAILaunch:
-		pane := f.launched
-		if pane == "" {
-			pane = "p9"
-		}
-		return proto.OKReply(msg.ID, proto.AILaunchResult{Session: "s1", Tab: "t9", Pane: pane})
 	}
 	return proto.ErrReply(msg.ID, proto.CodeUnsupported, "unsupported: "+msg.T)
 }

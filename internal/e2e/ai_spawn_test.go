@@ -4,7 +4,8 @@ package e2e
 // (section 10 of docs/ai-plan.md, P3 Accept; section 2, "What works
 // where"), in each of the three settings of that table: inside a devtools
 // pane, outside devtools with a server on the machine, and with no
-// server. In each the parent is the fake Claude of
+// server. In each the child runs as a headless host, a subagent of the
+// parent that opens no pane, and the parent is the fake Claude of
 // claude-spawn-parent.ndjson, which calls conversation_spawn and then
 // conversation_wait through the devtools MCP server its host injected (the
 // mcp directive of internal/ai/aitest), and the child the fake Codex of
@@ -13,8 +14,8 @@ package e2e
 // final message itself: a wait that returned anything else fails the fake
 // and ends it before it writes its own answer, so the parent's answer on
 // screen and an empty fake log together say that the wait returned the
-// child's turn's final message. Each test then checks where the child
-// runs, that the parent's sidebar lists it, and that the child's record
+// child's turn's final message. Each test then checks that the child runs
+// in no pane, that the parent's sidebar lists it, and that the child's record
 // names the parent, depth 1 and origin spawn.
 //
 // The tests on Linux need a VM and are not run here.
@@ -52,16 +53,12 @@ const (
 
 // spawnFakes makes m's claude the parent's fake and its codex the
 // child's, both with cwd as the directory the conversations run in, and
-// returns the path of their shared log. The child's host runs as the
-// devtools at child: the link m.Bin(devtools) the parent was started by
-// when the parent starts it headless, the file of the server's running
-// image when the server launches it in a pane (it never runs the link,
-// which a profile switch may point at another build). It also registers
+// returns the path of their shared log. It also registers
 // reapHeadlessHosts, before anything is spawned.
-func spawnFakes(t *testing.T, m *Machine, cwd, child string) string {
+func spawnFakes(t *testing.T, m *Machine, cwd string) string {
 	t.Helper()
 	aiFake(t, m, harness.Claude, "claude-spawn-parent.ndjson", cwd)
-	aiFakeRunBy(t, m, harness.Codex, "codex-spawn-child.ndjson", cwd, child)
+	aiChildFake(t, m, harness.Codex, "codex-spawn-child.ndjson", cwd)
 	reapHeadlessHosts(t, m)
 	return m.fakeDir("ai-fakes.log")
 }
@@ -79,8 +76,7 @@ const hostReapWait = 10 * time.Second
 // opened and after the machine is made, the cleanup runs after the parent
 // is stopped, so that nothing spawns another host meanwhile, and before the
 // machine's server is stopped. A test that ends its hosts itself leaves
-// none: a host left by a test that has not failed otherwise fails it, since
-// it is a child that went headless where a pane was due.
+// none: a host left by a test that has not failed otherwise fails it.
 func reapHeadlessHosts(t *testing.T, m *Machine) {
 	t.Helper()
 	t.Cleanup(func() {
@@ -404,10 +400,21 @@ func aiAgents(t *testing.T, m *Machine) []proto.Agent {
 	return out
 }
 
-func TestAiSpawnsAChildOnTheOtherHarnessInADevtoolsPaneAndWaitsForItsAnswer(t *testing.T) {
+// endSpawned checks that the child runs as a headless host, and ends it
+// with its harness, since it has no override of its idle time.
+func endSpawned(t *testing.T, m *Machine, child aiRecordJSON) {
+	t.Helper()
+	host := hostOf(t, child.ID)
+	if host == 0 {
+		t.Fatalf("no process runs devtools ai host %s", child.ID)
+	}
+	endChild(t, host, runFile(t, m, host).HarnessPid)
+}
+
+func TestAiSpawnsAChildOnTheOtherHarnessFromADevtoolsPaneWithoutOpeningAnother(t *testing.T) {
 	m := newMachine(t, "desktop")
 	dir := project(t, m, "alpha")
-	log := spawnFakes(t, m, realDir(t, dir), realDir(t, m.Bin(devtools)))
+	log := spawnFakes(t, m, realDir(t, dir))
 	m.Start()
 	x := openSession(t, m, plain(m, 120, 36), "alpha")
 	x.Type("devtools ai '" + spawnPrompt + "'\r")
@@ -417,42 +424,37 @@ func TestAiSpawnsAChildOnTheOtherHarnessInADevtoolsPaneAndWaitsForItsAnswer(t *t
 	checkChildRecord(t, parent, child)
 	waitSidebarChild(t, x)
 
-	// The child opened as a new tab of the worktree's session, and the
-	// server sees its pane as an agent of the kind ai, idle once its
-	// turn has ended, beside the parent's pane in the first tab.
+	// The call's card in the parent's transcript is the child's, which it
+	// opens in place.
+	title := ui.AI("agent-title", ui.AI("harness", string(harness.Codex)), spawnTitle)
+	waitUntil(t, x, 15*time.Second, "the card of the spawned conversation", func(rows []string) bool {
+		return slices.ContainsFunc(rows, func(r string) bool {
+			return strings.Contains(r, title) && strings.Contains(r, ui.AI("agent-open"))
+		})
+	})
+
+	// The child opened no tab, pane or session: the parent's is the only
+	// one, and the server's only agent of the kind ai once it has seen it.
 	var agents []proto.Agent
-	eventually(t, 15*time.Second, "the server sees both conversations as agents of the kind ai", func() bool {
+	eventually(t, 15*time.Second, "the server sees the parent as an agent of the kind ai", func() bool {
 		agents = aiAgents(t, m)
-		return len(agents) == 2
+		return len(agents) > 0
 	})
 	s := snapshot(t, m)
 	ss, ok := sessionOf(s, "alpha")
-	if !ok || len(ss.Tabs) != 2 {
-		t.Fatalf("the session of alpha has the tabs %v, want the parent's and the child's", ss.Tabs)
+	if !ok || len(s.Sessions) != 1 || len(ss.Tabs) != 1 || len(s.Panes) != 1 {
+		t.Fatalf("the server has the sessions %+v and the panes %+v, want the parent's alone", s.Sessions, s.Panes)
 	}
-	for _, a := range agents {
-		if a.Session != ss.ID {
-			t.Fatalf("the agent %+v is not in the session of alpha %s", a, ss.ID)
-		}
+	if len(agents) != 1 || agents[0].Tab != ss.Tabs[0] {
+		t.Fatalf("the agents of the kind ai are %+v, want the parent's alone", agents)
 	}
-	if agents[0].Tab == agents[1].Tab || !slices.Contains(ss.Tabs, agents[0].Tab) || !slices.Contains(ss.Tabs, agents[1].Tab) {
-		t.Fatalf("the agents %+v are not one in each tab of %v", agents, ss.Tabs)
-	}
-	eventually(t, 15*time.Second, "the child's agent is idle", func() bool {
-		for _, a := range aiAgents(t, m) {
-			if a.Tab == ss.Tabs[1] {
-				return a.Status == proto.StatusIdle || a.Status == proto.StatusDone
-			}
-		}
-		return false
-	})
+	endSpawned(t, m, child)
 	noFakeFailure(t, log)
 }
 
-func TestAiSpawnsAChildOutsideDevtoolsWithAServerIntoADetachedSession(t *testing.T) {
+func TestAiSpawnsAChildOutsideDevtoolsWithAServerThatOpensNothingForIt(t *testing.T) {
 	m := newMachine(t, "desktop")
-	home := realDir(t, m.Home)
-	log := spawnFakes(t, m, home, realDir(t, m.Bin(devtools)))
+	log := spawnFakes(t, m, realDir(t, m.Home))
 	m.Start()
 	x := Attach(t, m, plain(m, 120, 36), "ai", spawnPrompt)
 
@@ -460,28 +462,10 @@ func TestAiSpawnsAChildOutsideDevtoolsWithAServerIntoADetachedSession(t *testing
 	parent, child := spawnedPair(t, m)
 	checkChildRecord(t, parent, child)
 	waitSidebarChild(t, x)
-
-	// The one-shot ai.launch opened a session of its own for the
-	// directory, which no window shows, and the child's pane in it is the
-	// server's only agent: the parent runs outside devtools.
-	var agents []proto.Agent
-	eventually(t, 15*time.Second, "the server sees the child as an agent of the kind ai", func() bool {
-		agents = aiAgents(t, m)
-		return len(agents) == 1
-	})
-	s := snapshot(t, m)
-	var sess proto.Session
-	for _, ss := range s.Sessions {
-		if ss.ID == agents[0].Session {
-			sess = ss
-		}
+	if s := snapshot(t, m); len(s.Sessions) != 0 || len(s.Panes) != 0 {
+		t.Fatalf("the server has the sessions %+v and the panes %+v, want none", s.Sessions, s.Panes)
 	}
-	if sess.ID == "" || len(sess.Tabs) != 1 || sess.Shown != 0 {
-		t.Fatalf("the child's session %+v, want one tab that no window has shown", sess)
-	}
-	if d := realDir(t, sess.Dir); d != home {
-		t.Fatalf("the child's session is of %s, want the parent's directory %s", d, home)
-	}
+	endSpawned(t, m, child)
 
 	x.Key("ctrl+d")
 	if code, out := x.Exit(); code != 0 {
@@ -509,7 +493,7 @@ func hostOf(t *testing.T, id string) int {
 func TestAiSpawnsAChildWithoutAServerAsAHeadlessHost(t *testing.T) {
 	m := newMachine(t, "desktop")
 	home := realDir(t, m.Home)
-	log := spawnFakes(t, m, home, m.Bin(devtools))
+	log := spawnFakes(t, m, home)
 	x := Attach(t, m, plain(m, 120, 36), "ai", spawnPrompt)
 
 	waitParentAnswered(t, x, log)
@@ -593,7 +577,7 @@ func TestAiAnswersAHeadlessChildsQuestionFromTheParentsSidebar(t *testing.T) {
 	m := newMachine(t, "desktop")
 	home := realDir(t, m.Home)
 	aiFake(t, m, harness.Claude, "claude-spawn-parent.ndjson", home)
-	aiFakeRunBy(t, m, harness.Codex, "codex-spawn-child-asks.ndjson", home, m.Bin(devtools))
+	aiChildFake(t, m, harness.Codex, "codex-spawn-child-asks.ndjson", home)
 	reapHeadlessHosts(t, m)
 	log := m.fakeDir("ai-fakes.log")
 	x := Attach(t, m, plain(m, 120, 36), "ai", spawnPrompt)

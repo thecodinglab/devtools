@@ -9,9 +9,8 @@ import (
 )
 
 // TestCapsOfIsTheTableOfTheSpec pins the static table backend.CapsOf to the
-// capability table of 5.3.10: devtools all seven, ai-launch included (P3-6
-// of docs/ai-plan.md), tmux detached-open and ai-launch (P6a-1), herdr
-// agent-status, an unknown backend nothing; herdr has no ai-launch. The
+// capability table of 5.3.10: devtools all six, tmux detached-open, herdr
+// agent-status, an unknown backend nothing. The
 // rows are typed out as plain strings, not computed from mux.All or from
 // Caps() of an implementation, so a wrong row in CapsOf fails here even
 // though every Caps() returns CapsOf(Name()) and the refusal tests take
@@ -21,13 +20,13 @@ func TestCapsOfIsTheTableOfTheSpec(t *testing.T) {
 		backend mux.Backend
 		want    []string
 	}{
-		{"devtools", []string{"machines", "agent-status", "window", "pane-focus", "layout", "detached-open", "ai-launch"}},
-		{"tmux", []string{"detached-open", "ai-launch"}},
+		{"devtools", []string{"machines", "agent-status", "window", "pane-focus", "layout", "detached-open"}},
+		{"tmux", []string{"detached-open"}},
 		{"herdr", []string{"agent-status"}},
 		{"screen", nil},
 		{"", nil},
 	}
-	everyName := []string{"machines", "agent-status", "window", "pane-focus", "layout", "detached-open", "ai-launch"}
+	everyName := []string{"machines", "agent-status", "window", "pane-focus", "layout", "detached-open"}
 	for _, r := range rows {
 		t.Run("backend="+string(r.backend), func(t *testing.T) {
 			caps := backend.CapsOf(r.backend)

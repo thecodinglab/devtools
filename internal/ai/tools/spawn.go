@@ -17,6 +17,7 @@ import (
 	"devtools/internal/ai/index"
 	"devtools/internal/ai/spawn"
 	"devtools/internal/ai/store"
+	"devtools/internal/ai/wire"
 	"devtools/internal/devgit"
 )
 
@@ -29,13 +30,14 @@ import (
 // The order is that of section 2, "Launchers", and section 9, "Limits":
 // the input is checked, then the caller's depth (the child's is one more),
 // the caller's live children and its spawn rate, each refused before
-// anything is asked or written; then spawn.StartWithin chooses a launcher
-// (each one's Ready, the headless one last, before anything is written),
-// reserves a place of the machine's quota under its lock by writing the
-// spec, launches, and waits up to ReadyWait for the child's hello. A
-// launch or a hello that fails removes the spec, and the error names the
-// launcher; when the child took its spec before the spawn gave up, it may
-// run, and the error says so and gives its ref (spawn.UncertainError).
+// anything is asked or written; then spawn.Start reserves a place of the
+// machine's quota under its lock by writing the spec, starts the child's
+// headless host, and waits up to ReadyWait for the child's hello. The
+// child is a subagent of the caller: it opens no pane or window, and the
+// caller's view lists it and shows it in place. A launch or a hello that
+// fails removes the spec; when the child took its spec before the spawn
+// gave up, it may run, and the error says so and gives its ref
+// (spawn.UncertainError).
 // The rate counts every spawn that passed the depth and the
 // children, launched or not, so that a model that retries a failing spawn
 // in a loop is held to it as well.
@@ -48,10 +50,8 @@ import (
 // With worktree {project, branch, from?} (section 7, "Wider tools") the
 // child runs in a worktree of a project instead of the caller's directory.
 // The input is checked first with the rest, before any git runs: the
-// project is a name, the branch and from no option, and placement split
-// is refused with it, as a split beside the caller's pane would sit in
-// another worktree's session. Once the depth, the children and the rate
-// have passed, and before any spec is written, the project is found among
+// project is a name, the branch and from no option. Once the depth, the
+// children and the rate have passed, and before any spec is written, the project is found among
 // the index's roots (devgit.ProjectRoot); only a bare-layout project has
 // worktrees, so a plain repository is refused. The worktree is
 // <project>/<devgit.WorktreeName(branch)>: one already there, a worktree
@@ -65,10 +65,8 @@ import (
 // a new one at from, which it requires. git's messages, which the
 // repository's hooks and files can fill, are fenced as untrusted
 // (repoError). The spec then runs in it, written in the held place
-// (spawn.StartHeld), with the placement worktree: a launcher opens it in a
-// tab of that worktree's session, even from a pane of another. A spawn
-// that fails after the worktree was made leaves it, as it may be wanted
-// for the task again, and its error names its path. The call has
+// (spawn.StartHeld). A spawn that fails after the worktree was made leaves
+// it, as it may be wanted for the task again, and its error names its path. The call has
 // worktreeAddTimeout for the checkout besides callTimeout.
 //
 // With continue_from, the ref of a devtools conversation (section 7,
@@ -111,11 +109,12 @@ var spawnSpec = Spec{
 		"work in parallel, or get a second opinion from the other harness. It returns as soon as the new " +
 		"conversation runs: its ref and the turn its prompt started, which conversation_status and " +
 		"conversation_wait take to follow it and read its final answer. The new conversation runs with " +
-		"every permission, as this one does. It opens as a tab (or a split) of devtools when a devtools " +
-		"server runs on the machine, and headless otherwise. With worktree it runs instead in a git worktree " +
+		"every permission, as this one does. It runs in the background as a subagent of this conversation: it " +
+		"opens no pane or window, and the user sees it among this conversation's agents and can open it " +
+		"there. With worktree it runs instead in a git worktree " +
 		"of a project of the workspace (a branch checked out beside the others, as worktrees_list lists " +
 		"them): the worktree of that branch when there is one, else a new one made for it, from the start " +
-		"point from for a new branch; it then opens in that worktree's devtools session. Limits, by default: " +
+		"point from for a new branch. Limits, by default: " +
 		"a chain of spawns at most 4 deep, 16 live spawned conversations per conversation, 10 spawns a " +
 		"minute, and a per-machine limit. With continue_from (a ref from conversations_search) " +
 		"the new conversation continues that one: its newest turns are carried into the new conversation as " +
@@ -137,7 +136,6 @@ var spawnSpec = Spec{
 			"prompt": {"type": "string", "minLength": 1, "maxLength": 524288, "description": "The first message: the task, with everything the new agent needs to know. Required, except with preset review, where it is the focus of the review."},
 			"model": {"type": "string", "minLength": 1, "maxLength": 256, "description": "The model; leave it out for the harness's default (harnesses_list lists the models)."},
 			"effort": {"type": "string", "minLength": 1, "maxLength": 256, "description": "The reasoning effort; leave it out for the model's default."},
-			"placement": {"type": "string", "enum": ["tab", "split"], "description": "Inside devtools: a new tab (the default) or a split beside the caller's pane. Ignored when headless. A split cannot go with worktree."},
 			"title": {"type": "string", "minLength": 1, "maxLength": 200, "description": "A short title of the new conversation; leave it out to take it from the prompt."},
 			"worktree": {
 				"type": "object",
@@ -214,12 +212,11 @@ const (
 // spawnInput is the input of conversation_spawn; a nil field was not
 // given.
 type spawnInput struct {
-	Harness   *string `json:"harness"`
-	Prompt    *string `json:"prompt"`
-	Model     *string `json:"model"`
-	Effort    *string `json:"effort"`
-	Placement *string `json:"placement"`
-	Title     *string `json:"title"`
+	Harness *string `json:"harness"`
+	Prompt  *string `json:"prompt"`
+	Model   *string `json:"model"`
+	Effort  *string `json:"effort"`
+	Title   *string `json:"title"`
 	// Worktree is the object {project, branch, from?}, decoded as strictly
 	// as the input (spawnInput.target); nil when not given.
 	Worktree json.RawMessage `json:"worktree"`
@@ -268,17 +265,14 @@ type spawnTarget struct {
 	project, branch, from string
 }
 
-// spawnOutput is the result of conversation_spawn. Pane is the pane the
-// launcher opened, "" for a headless conversation; Launcher names the
-// launcher.
+// spawnOutput is the result of conversation_spawn. A view finds the child
+// of a spawn's card by its ref (internal/ai/tui, spawned.go).
 type spawnOutput struct {
-	Ref      refJSON `json:"ref"`
-	Turn     string  `json:"turn"`
-	Pane     string  `json:"pane"`
-	Launcher string  `json:"launcher"`
-	Harness  string  `json:"harness"`
-	Depth    int     `json:"depth"`
-	Machine  string  `json:"machine"`
+	Ref     refJSON `json:"ref"`
+	Turn    string  `json:"turn"`
+	Harness string  `json:"harness"`
+	Depth   int     `json:"depth"`
+	Machine string  `json:"machine"`
 	// Worktree is the worktree the conversation runs in when the spawn
 	// named one, nil otherwise.
 	Worktree *spawnWorktreeJSON `json:"worktree,omitempty"`
@@ -368,14 +362,6 @@ func (in spawnInput) spec(c Caller, now time.Time) (*store.SpawnSpec, error) {
 	if s.Title, err = word("title", in.Title, maxSpawnTitle); err != nil {
 		return nil, err
 	}
-	if in.Placement != nil {
-		switch p := *in.Placement; p {
-		case store.PlacementTab, store.PlacementSplit:
-			s.Placement = p
-		default:
-			return nil, badf("no placement %q: use tab or split", p)
-		}
-	}
 	return s, nil
 }
 
@@ -387,8 +373,7 @@ func (in spawnInput) spec(c Caller, now time.Time) (*store.SpawnSpec, error) {
 // git could take for an option; the branch does not begin with refs/ or
 // origin/, which devgit.WorktreeName drops, so the worktree's name would
 // not be the branch's; and the worktree's name is a plain name of a
-// directory. A worktree with placement split is refused: the split would
-// sit beside the caller's pane, in another worktree's session.
+// directory.
 func (in spawnInput) target() (*spawnTarget, error) {
 	if in.Worktree == nil {
 		return nil, nil
@@ -399,9 +384,6 @@ func (in spawnInput) target() (*spawnTarget, error) {
 	var wi worktreeInput
 	if err := decodeStrict(in.Worktree, &wi); err != nil {
 		return nil, fmt.Errorf("worktree: %w", err)
-	}
-	if in.Placement != nil && *in.Placement == store.PlacementSplit {
-		return nil, badf("placement split cannot go with worktree: a split sits beside the caller's pane, in another worktree's session; leave placement out")
 	}
 	text := func(name string, v *string) (string, error) {
 		switch {
@@ -507,10 +489,10 @@ func (t *Tools) spawn(ctx context.Context, c Caller, in spawnInput) (Result, err
 	// branch, no checkout and no object of a review's snapshot; the place
 	// is held while git works, and the readiness clock starts only once
 	// the spec is final (spawn.StartHeld).
-	holdPlace := func(cwd, placement string) error {
+	holdPlace := func(cwd string) error {
 		placeholder := &store.SpawnSpec{
 			ID: s.ID, Parent: s.Parent, Depth: s.Depth, Harness: s.Harness,
-			Cwd: cwd, Placement: placement, Created: s.Created,
+			Cwd: cwd, Created: s.Created,
 		}
 		h, err := spawn.HoldPlace(d, l, placeholder)
 		if err != nil {
@@ -531,19 +513,19 @@ func (t *Tools) spawn(ctx context.Context, c Caller, in spawnInput) (Result, err
 		}
 		wt = found
 		if wt.Created {
-			if err := holdPlace(wt.Path, store.PlacementWorktree); err != nil {
+			if err := holdPlace(wt.Path); err != nil {
 				return Result{}, err
 			}
 			if err := makeWorktree(ctx, root, *target, wt); err != nil {
 				return Result{}, err
 			}
 		}
-		s.Cwd, s.Placement = wt.Path, store.PlacementWorktree
+		s.Cwd = wt.Path
 	}
 	var review *reviewJSON
 	if rv != nil {
 		if hold == nil {
-			if err := holdPlace(s.Cwd, s.Placement); err != nil {
+			if err := holdPlace(s.Cwd); err != nil {
 				return Result{}, err
 			}
 		}
@@ -557,15 +539,11 @@ func (t *Tools) spawn(ctx context.Context, c Caller, in spawnInput) (Result, err
 	if err := fitCarry(s); err != nil {
 		return Result{}, err
 	}
-	var launchers []spawn.Launcher
-	if t.Launchers != nil {
-		launchers = t.Launchers()
-	}
-	var started spawn.Started
+	var welcome wire.Welcome
 	if hold != nil {
-		started, err = spawn.StartHeld(ctx, d, l, s, hold, launchers, t.headless(), t.ReadyWait)
+		welcome, err = spawn.StartHeld(ctx, d, l, s, hold, t.headless(), t.ReadyWait)
 	} else {
-		started, err = spawn.StartWithin(ctx, d, l, s, launchers, t.headless(), t.ReadyWait)
+		welcome, err = spawn.Start(ctx, d, l, s, t.headless(), t.ReadyWait)
 	}
 	if err != nil && wt != nil && wt.Created {
 		// The worktree stays: it may hold the task's next try, and only
@@ -587,8 +565,7 @@ func (t *Tools) spawn(ctx context.Context, c Caller, in spawnInput) (Result, err
 	}
 	out := spawnOutput{
 		Ref:  refJSON{Source: sourceDevtools, ID: s.ID},
-		Turn: string(started.Welcome.SpawnTurn), Pane: started.Pane, Launcher: started.Launcher,
-		Harness: string(s.Harness), Depth: s.Depth, Machine: t.machine(), Worktree: wt,
+		Turn: string(welcome.SpawnTurn), Harness: string(s.Harness), Depth: s.Depth, Machine: t.machine(), Worktree: wt,
 	}
 	if review != nil {
 		out.Preset, out.Review = presetReview, review
@@ -606,9 +583,9 @@ func (t *Tools) spawn(ctx context.Context, c Caller, in spawnInput) (Result, err
 	if err != nil {
 		return Result{}, err
 	}
-	about := fmt.Sprintf("Spawned the conversation %s on %s (%s) on the machine %s; it is working on the prompt now. "+
+	about := fmt.Sprintf("Spawned the conversation %s on %s on the machine %s, a subagent of this one; it is working on the prompt now. "+
 		"Follow it with conversation_status or conversation_wait and this ref; the turn is the one its prompt started.",
-		s.ID, s.Harness, where(started), out.Machine)
+		s.ID, s.Harness, out.Machine)
 	if wt != nil {
 		made := "the existing worktree"
 		if wt.Created {
@@ -961,15 +938,6 @@ func fitCarry(s *store.SpawnSpec) error {
 	return nil
 }
 
-// where words where a spawned conversation runs, for the text of the
-// result.
-func where(s spawn.Started) string {
-	if s.Pane == "" {
-		return s.Launcher
-	}
-	return s.Launcher + ", pane " + s.Pane
-}
-
 // limits are the Tools' Limits, or this machine's defaults when they are
 // the zero value, read once.
 func (t *Tools) limits() spawn.Limits {
@@ -992,8 +960,8 @@ func (t *Tools) dir() store.Dir {
 	return t.Index.Dir
 }
 
-// headless is the launcher of last resort: Headless, or the headless
-// launcher of this executable with Env, on the state directory.
+// headless starts the hosts of the spawned conversations: Headless, or the
+// headless launcher of this executable with Env, on the state directory.
 func (t *Tools) headless() spawn.Launcher {
 	if t.Headless != nil {
 		return t.Headless

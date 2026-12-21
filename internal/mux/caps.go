@@ -15,22 +15,12 @@ const (
 	CapPaneFocus Capability = "pane-focus"
 	CapLayout    Capability = "layout"
 	CapDetached  Capability = "detached-open"
-	// CapAILaunch opens a conversation of devtools ai in a pane of its own
-	// (Multiplexer.Launch; section 6 of docs/ai-plan.md, "mux"). devtools
-	// has it, for a server that announces the wire capability of the same
-	// name (proto.CapAILaunch), and tmux has it since P6a-1, as a window
-	// of its own through detached-open, for a tmux of 3.2 or later. A
-	// backend's set says what it can do with a current server or program;
-	// Launch and CanLaunch ask the one that answers. herdr does not have
-	// it. Without it a spawned conversation runs headless, so spawning
-	// never depends on a multiplexer.
-	CapAILaunch Capability = "ai-launch"
 )
 
 // all is the order of All; the index of a capability is its bit in Caps.
-var all = [...]Capability{CapMachines, CapAgents, CapWindow, CapPaneFocus, CapLayout, CapDetached, CapAILaunch}
+var all = [...]Capability{CapMachines, CapAgents, CapWindow, CapPaneFocus, CapLayout, CapDetached}
 
-// All returns the seven capabilities in the order above.
+// All returns the six capabilities in the order above.
 func All() []Capability {
 	out := make([]Capability, len(all))
 	copy(out, all[:])
@@ -41,7 +31,7 @@ func All() []Capability {
 type Caps struct{ bits uint16 }
 
 // bit is the bit of x in Caps, or 0 for a name that is not one of the
-// seven. Seven bits fit the uint16 of Caps with room for nine more.
+// six. Six bits fit the uint16 of Caps with room for ten more.
 func bit(x Capability) uint16 {
 	for i, c := range all {
 		if c == x {
@@ -52,7 +42,7 @@ func bit(x Capability) uint16 {
 }
 
 // CapsOf returns the set of the given capabilities. A name that is not one
-// of the seven adds nothing.
+// of the six adds nothing.
 func CapsOf(c ...Capability) Caps {
 	var s Caps
 	for _, x := range c {

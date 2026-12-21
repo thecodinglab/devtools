@@ -21,8 +21,9 @@ import (
 
 // The children sidebar (section 2 of docs/ai-plan.md, "The children
 // sidebar"): a parent's view lists the live conversations it spawned, each
-// with its harness, its status and its title, however it was launched (a
-// pane of devtools or headless). The list comes from Options.Children,
+// with its harness, its status and its title. Those that work or wait on a
+// question are listed over the composer too, among the running agents, and
+// the card of the call that spawned one opens it (spawned.go). The list comes from Options.Children,
 // which the view polls on a goroutine every childrenEvery while it runs,
 // each poll bounded by childrenWait; the sidebar shows while the last
 // poll listed at least one child and the screen is at least
@@ -124,9 +125,6 @@ type Child struct {
 	// Title is the child's title, "" before it has one. It is foreign
 	// text, drawn without its control characters.
 	Title string
-	// Pane is the pane of devtools the child runs in, "" when it runs
-	// headless or the pane is not known.
-	Pane string
 }
 
 // ChildrenFunc lists the live children of the conversation parent: the
@@ -135,7 +133,8 @@ type Child struct {
 type ChildrenFunc func(ctx context.Context, parent string) ([]Child, error)
 
 // AttachFunc opens the conversation of the child with this id, for the
-// view to show in place; ctx bounds the opening, not the conversation. A
+// view to show in place, whether a host runs it or its host has ended;
+// ctx bounds the opening, not the conversation. A
 // conversation it returns that is an io.Closer is closed when the view
 // goes back to the parent or ends.
 type AttachFunc func(ctx context.Context, id string) (conv.Conversation, error)
@@ -154,6 +153,11 @@ type attachedMsg struct {
 	conv conv.Conversation
 	err  error
 	swap bool // an agent's view that replaces the one shown (agentview.go)
+	// card is the item of the transcript a child was opened from, "" when
+	// it was opened from a list.
+	card string
+	// place is where a child works, as Options.PlaceOf names it.
+	place string
 }
 
 // childMsg is a message of the nested Model of the child shown, gen the
@@ -190,18 +194,19 @@ type childView struct {
 // focusBack is where the keys were when a child or an agent's view was
 // opened, for going back to it: the sidebar, or its overlay, with the row
 // of id chosen; the running agents over the composer (strip), with the
-// agent of the item card chosen; the line cursor of the transcript, which stays where it
+// row of the id run chosen; the line cursor of the transcript, which stays where it
 // was while the child is shown; or neither (a click on a card), and then
 // the line cursor goes onto the card of the item card.
 type focusBack struct {
 	side, overlay, strip, lines bool
-	sel, card                   string
+	sel, run, card              string
 }
 
-// focusNow is where the keys are as a child of the item or the
-// conversation id is opened from them.
-func (m *Model) focusNow(id string) focusBack {
-	return focusBack{side: m.side.focused, overlay: m.side.overlay, strip: m.strip.focused, lines: m.lines.on, sel: m.side.selID, card: id}
+// focusNow is where the keys are as the agent or the child of the item
+// card is opened from them; card is "" for a child opened from a list.
+func (m *Model) focusNow(card string) focusBack {
+	return focusBack{side: m.side.focused, overlay: m.side.overlay, strip: m.strip.focused, lines: m.lines.on,
+		sel: m.side.selID, run: m.strip.selID, card: card}
 }
 
 // backFromChild goes back from the child shown to this view (leaveChild),
@@ -230,7 +235,7 @@ func (m *Model) backFromChild() {
 	case b.strip && m.stripShown():
 		// The running agents, the agent's row chosen while it still
 		// runs, else the row it had.
-		m.strip.focused, m.strip.selID = true, b.card
+		m.strip.focused, m.strip.selID = true, b.run
 		m.syncStrip()
 	case b.lines && m.lines.on:
 		if m.rowIndex(m.lines.key) < 0 {
@@ -360,10 +365,12 @@ func (m *Model) listedChildren(msg childrenMsg) tea.Cmd {
 	}
 	if !sameChildren(kids, m.children) {
 		m.children = append([]Child(nil), kids...)
+		m.tr.setChildren(m.children)
 		m.dirty = true
 	}
 	m.side.sel = m.sideIndex(m.side.selID, 0)
 	m.syncSidebar()
+	m.syncStrip()
 	return m.pollChildren(childrenEvery)
 }
 
@@ -493,18 +500,26 @@ func (m *Model) sidebarKey(act action, msg tea.KeyPressMsg) (cmd tea.Cmd, handle
 	return nil, true
 }
 
-// openChild attaches to the child of row i, through Options.Attach on a
-// goroutine of the view's background group, bounded by attachWait. Its
-// answer comes back as an attachedMsg. It is the one attach pending: one
-// pending before it is cancelled, and cancelAttach cancels it, which
-// makes its answer stale.
+// openChild opens the child of row i of the sidebar (attachChild).
 func (m *Model) openChild(i int) tea.Cmd {
-	f := m.o.Attach
 	if i < 0 || i >= len(m.children) || m.child != nil {
 		return nil
 	}
 	m.side.sel = len(m.agents) + i
 	m.syncSidebar()
+	return m.attachChild(m.children[i].ID, "")
+}
+
+// attachChild attaches to the child id, through Options.Attach on a
+// goroutine of the view's background group, bounded by attachWait; card is
+// the item it is opened from, "" from a list. Its answer comes back as an
+// attachedMsg. It is the one attach pending: one pending before it is
+// cancelled, and cancelAttach cancels it, which makes its answer stale.
+func (m *Model) attachChild(id, card string) tea.Cmd {
+	f := m.o.Attach
+	if m.child != nil {
+		return nil
+	}
 	m.dirty = true
 	if f == nil {
 		m.toast(ui.AI("not-attached", ui.AI("no-attach")), toastNotice)
@@ -514,7 +529,7 @@ func (m *Model) openChild(i int) tea.Cmd {
 	m.attachSeq++
 	actx, cancel := context.WithTimeout(m.ctx, attachWait)
 	m.attachCancel = cancel
-	seq, id, bg, conns := m.attachSeq, m.children[i].ID, m.bg, m.conns
+	seq, bg, conns, placeOf := m.attachSeq, m.bg, m.conns, m.o.PlaceOf
 	return func() tea.Msg {
 		defer cancel()
 		if !bg.enter() {
@@ -532,7 +547,11 @@ func (m *Model) openChild(i int) tea.Cmd {
 			closeConv(c)
 			return nil
 		}
-		return attachedMsg{seq: seq, id: id, conv: c}
+		msg := attachedMsg{seq: seq, id: id, conv: c, card: card}
+		if placeOf != nil {
+			msg.place = placeOf(c.Snapshot().Session.Cwd)
+		}
+		return msg
 	}
 }
 
@@ -567,10 +586,11 @@ func (m *Model) attached(msg attachedMsg) tea.Cmd {
 	if a, ok := msg.conv.(*agentConv); ok {
 		return m.showAgent(msg.id, a)
 	}
-	return m.showChild(msg.id, msg.conv)
+	return m.showChild(msg)
 }
 
-// showChild shows the conversation c of the child id in place: a nested
+// showChild shows the conversation of the child an attach opened, in place:
+// a nested
 // Model of it, of the parent's size, look and clock, with the harness
 // picker of the parent, no /resume, and the sidebar of its own children
 // (the parent's Children for id, and its Attach). Its polls and attaches
@@ -578,8 +598,9 @@ func (m *Model) attached(msg attachedMsg) tea.Cmd {
 // the parent's set, which the top view's end waits for and closes. A view
 // paced by hand (the tests, which hand it its events and its lists)
 // paces its child by hand too.
-func (m *Model) showChild(id string, c conv.Conversation) tea.Cmd {
-	o := Options{Conv: c, Env: m.o.Env, Context: m.ctx, Now: m.now, Harnesses: m.o.Harnesses, Place: m.o.Place,
+func (m *Model) showChild(msg attachedMsg) tea.Cmd {
+	id, c := msg.id, msg.conv
+	o := Options{Conv: c, Env: m.o.Env, Context: m.ctx, Now: m.now, Harnesses: m.o.Harnesses, Place: msg.place, PlaceOf: m.o.PlaceOf,
 		Children: m.o.Children, Attach: m.o.Attach, Clipboard: m.o.Clipboard, SaveImage: m.o.SaveImage,
 		InPane: m.o.InPane, PaneGraphics: m.o.PaneGraphics, imgs: m.imgs}
 	cm := New(o, m.look, m.theme)
@@ -597,8 +618,8 @@ func (m *Model) showChild(id string, c conv.Conversation) tea.Cmd {
 	}
 	cm.w, cm.h = m.w, m.h
 	m.childGen++
-	m.child = &childView{gen: m.childGen, id: id, conv: c, m: cm, back: m.focusNow("")}
-	m.side.focused, m.side.overlay = false, false
+	m.child = &childView{gen: m.childGen, id: id, conv: c, m: cm, back: m.focusNow(msg.card)}
+	m.side.focused, m.side.overlay, m.strip.focused = false, false, false
 	m.dirty = true
 	return m.wrapChild(m.childGen, tea.Batch(cm.waitEvents(), cm.ensureTick(), poll))
 }

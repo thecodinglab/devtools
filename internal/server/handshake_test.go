@@ -148,7 +148,7 @@ func TestWelcomeCarriesBootHostPidAndClientCount(t *testing.T) {
 }
 
 func TestTheWelcomeAnnouncesAiIndexOnlyWithAKnownImageAndStateDirectory(t *testing.T) {
-	ts := launchServer(t)
+	ts := imageServer(t)
 	for _, c := range []*prototest.Client{ts.interactive(), ts.oneshot(), prototest.Dial(t, ts.socket, bridgeHello())} {
 		if n := countOf(c.Welcome().Caps, proto.CapAIIndex); n != 1 {
 			t.Fatalf("welcome.caps %v has %s %d times, want once", c.Welcome().Caps, proto.CapAIIndex, n)

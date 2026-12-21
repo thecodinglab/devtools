@@ -122,18 +122,16 @@ func (s *tmuxServer) Must(args ...string) string {
 // InstallTmux places the program tmux in m's bin directory, first on every
 // PATH of the machine: the test binary under the name tmux, the fake of
 // fakemux_test.go, in the mode that tmuxProxy describes, which runs the
-// real tmux against this server, as the test's own commands do. With
-// version not empty it is an old tmux instead: tmux -V prints "tmux
-// <version>", and every other command still reaches the server. Each run
+// real tmux against this server, as the test's own commands do. Each run
 // appends its argument list to the log of the fake tmux, m.TmuxLog. The
 // fake tmux in its own mode, m.InstallTmux, is not placed on the same
 // machine.
-func (s *tmuxServer) InstallTmux(version string) {
+func (s *tmuxServer) InstallTmux() {
 	s.t.Helper()
 	if _, err := os.Lstat(s.m.Bin(fakeTmuxName)); err == nil {
 		s.t.Fatalf("e2e: %s is in the bin directory already", s.m.Bin(fakeTmuxName))
 	}
-	b, err := json.Marshal(tmuxProxy{Real: s.real, Args: s.args(), Env: []string{"TMUX_TMPDIR=" + s.tmpdir}, Version: version})
+	b, err := json.Marshal(tmuxProxy{Real: s.real, Args: s.args(), Env: []string{"TMUX_TMPDIR=" + s.tmpdir}})
 	if err != nil {
 		s.t.Fatal(err)
 	}

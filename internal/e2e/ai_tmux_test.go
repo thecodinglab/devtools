@@ -1,22 +1,14 @@
 package e2e
 
-// A conversation of devtools ai inside tmux spawning another (P6a-2 of
-// docs/ai-plan.md; section 2, "Launchers", item 2): the parent runs in a
-// pane of a private real tmux server (tmux.go), started detached, with no
-// client and no window of the desktop, and the test reads and types into
-// its pane through tmux. The fakes and scenarios are those of
-// ai_spawn_test.go: the parent's fake Claude calls conversation_spawn for
-// a child on Codex and conversation_wait for its turn, and writes its
-// answer only once the wait returned the child's final message. Here the
-// spawn's expect also holds the spawn's result to the launcher that opened
-// the child and its pane, so a parent's answer on screen with an empty
-// fake log says that result too.
-//
-// Inside tmux 3.8 the child opens as a new window of the parent's session,
-// running `<devtools> ai resume <id>`, and the window, not the headless
-// launcher, is its host's terminal: closing it leaves the host running
-// headless, and devtools ai resume attaches to it. A tmux older than 3.2
-// cannot launch, and the spawn goes headless before it writes anything.
+// A conversation of devtools ai inside tmux spawning another (section 2 of
+// docs/ai-plan.md, "Launchers"): the parent runs in a pane of a private
+// real tmux server (tmux.go), started detached, with no client and no
+// window of the desktop, and the test reads and types into its pane
+// through tmux. The fakes and scenarios are those of ai_spawn_test.go: the
+// parent's fake Claude calls conversation_spawn for a child on Codex and
+// conversation_wait for its turn, and writes its answer only once the wait
+// returned the child's final message. The child runs headless, a subagent
+// of the parent, as it does outside tmux: no window or pane opens for it.
 
 import (
 	"context"
@@ -41,18 +33,10 @@ import (
 	"devtools/internal/ui"
 )
 
-// spawnExpect is the expect of the spawn's directive in
-// claude-spawn-parent.ndjson, which startTmuxParent extends with the launcher
-// and the pane the spawn must report.
-const spawnExpect = `"expect":{"ref":{"source":"devtools"},"harness":"codex","depth":1}`
-
-// The session of the parent's pane and its size, and the pane the child's
-// window gets: the parent's pane is the first of its server, %0, and tmux
-// numbers the panes of a server in the order they open.
+// The session of the parent's pane and its size.
 const (
-	parentSession        = "parent"
-	tmuxCols, tmuxRows   = 120, 36
-	tmuxChildFirstPaneID = "%1"
+	parentSession      = "parent"
+	tmuxCols, tmuxRows = 120, 36
 )
 
 // tmuxParent is a parent conversation running in a pane of a private tmux
@@ -65,35 +49,21 @@ type tmuxParent struct {
 	pane string // the parent's pane
 }
 
-// startTmuxParent makes a machine whose tmux is the private server's,
-// reporting version when it is not empty, and starts `devtools ai
-// <spawnPrompt>` in the one pane of that server's session parentSession,
-// with the fake Claude of claude-spawn-parent.ndjson and the fake Codex of
-// codex-spawn-child.ndjson. With launched the spawn must report the
-// launcher tmux and the pane tmuxChildFirstPaneID, and the child's host
-// runs as the file of the running image, which the tmux backend starts;
-// without, the launcher headless and no pane, and the child runs as the
-// link of the bin directory the parent was started as. Its cleanups end
+// startTmuxParent makes a machine whose tmux is the private server's and
+// starts `devtools ai <spawnPrompt>` in the one pane of that server's
+// session parentSession, with the fakes of spawnFakes. Its cleanups end
 // the parent first, then every other host of the machine and every program
 // of a pane, before the tmux server is killed, whose hangup would
 // otherwise leave them running headless (reapTmuxHosts).
-func startTmuxParent(t *testing.T, version string, launched bool) tmuxParent {
+func startTmuxParent(t *testing.T) tmuxParent {
 	t.Helper()
 	m := newMachine(t, "desktop")
 	tm := newTmuxServer(t, m)
 	home := realDir(t, m.Home)
-	child, launcher, pane := m.Bin(devtools), "headless", ""
-	if launched {
-		child, launcher, pane = realDir(t, m.Bin(devtools)), "tmux", tmuxChildFirstPaneID
-	}
-	scenario := aiFake(t, m, harness.Claude, "claude-spawn-parent.ndjson", home)
-	writeScenario(t, scenario, "claude-spawn-parent.ndjson", home, m.Bin(devtools), spawnExpect,
-		strings.TrimSuffix(spawnExpect, "}")+fmt.Sprintf(`,"launcher":%q,"pane":%q}`, launcher, pane))
-	aiFakeRunBy(t, m, harness.Codex, "codex-spawn-child.ndjson", home, child)
-	reapHeadlessHosts(t, m)
+	log := spawnFakes(t, m, home)
 	reapTmuxHosts(t, m, tm)
-	tm.InstallTmux(version)
-	p := tmuxParent{m: m, tm: tm, home: home, log: m.fakeDir("ai-fakes.log")}
+	tm.InstallTmux()
+	p := tmuxParent{m: m, tm: tm, home: home, log: log}
 	p.pane = tm.Start(parentSession, home, tmuxCols, tmuxRows, m.Bin(devtools), "ai", spawnPrompt)
 	return p
 }
@@ -129,71 +99,10 @@ func (p tmuxParent) quit(t *testing.T) {
 	}
 }
 
-// tmuxPane is one pane of the server as list-panes describes it.
-type tmuxPane struct {
-	ID           string
-	Pid          int
-	Window       string
-	WindowActive bool
-}
-
-// panes returns the panes of the session parentSession.
-func (p tmuxParent) panes(t *testing.T) []tmuxPane {
+// panes returns the ids of the panes of every session of the server.
+func (p tmuxParent) panes(t *testing.T) []string {
 	t.Helper()
-	out := p.tm.Must("list-panes", "-s", "-t", "="+parentSession, "-F", "#{pane_id} #{pane_pid} #{window_id} #{window_active}")
-	var panes []tmuxPane
-	for _, l := range strings.Split(out, "\n") {
-		f := strings.Fields(l)
-		if len(f) != 4 {
-			t.Fatalf("list-panes printed %q", l)
-		}
-		pid, err := strconv.Atoi(f[1])
-		if err != nil {
-			t.Fatalf("list-panes printed %q", l)
-		}
-		panes = append(panes, tmuxPane{ID: f[0], Pid: pid, Window: f[2], WindowActive: f[3] == "1"})
-	}
-	return panes
-}
-
-// childPane waits for the session to have the parent's pane and the child's,
-// each the one pane of a window of its own, the parent's window still the
-// active one, and returns the child's.
-func (p tmuxParent) childPane(t *testing.T) tmuxPane {
-	t.Helper()
-	var panes []tmuxPane
-	eventually(t, 15*time.Second, "the session has the parent's window and the child's", func() bool {
-		panes = p.panes(t)
-		return len(panes) == 2
-	})
-	parent, child := panes[0], panes[1]
-	if child.ID == p.pane {
-		parent, child = child, parent
-	}
-	if parent.ID != p.pane || child.ID != tmuxChildFirstPaneID || parent.Window == child.Window {
-		t.Fatalf("the panes of the session %s are %+v, want the parent's %s and the child's %s in windows of their own",
-			parentSession, panes, p.pane, tmuxChildFirstPaneID)
-	}
-	if !parent.WindowActive || child.WindowActive {
-		t.Fatalf("the panes %+v: the child's window took the focus from the parent's", panes)
-	}
-	return child
-}
-
-// argsOf returns the argument list of the process pid, nil when there is
-// none.
-func argsOf(t *testing.T, pid int) []string {
-	t.Helper()
-	procs, err := platform.Procs()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, p := range procs {
-		if p.Pid == pid {
-			return p.Args
-		}
-	}
-	return nil
+	return strings.Fields(p.tm.Must("list-panes", "-a", "-F", "#{pane_id}"))
 }
 
 // ownedProc names one process: a pid and its start time
@@ -246,9 +155,9 @@ type tmuxHost struct {
 }
 
 // reapTmuxHosts registers the end of the hosts of m that still run when
-// the test ends: devtools ai in a pane of tm, devtools ai resume in a
-// launched window, or a host that went headless when its window closed,
-// none of which reapHeadlessHosts finds by its argv. Registered after tm
+// the test ends: devtools ai in a pane of tm, or a host that went headless
+// when its window closed, neither of which reapHeadlessHosts finds by its
+// argv. Registered after tm
 // is made, it runs before tm is killed, whose hangup would leave the hosts
 // in its panes running headless. A test that has not failed otherwise
 // fails when it left one: it ends its hosts itself.
@@ -271,8 +180,7 @@ func reapTmuxHosts(t *testing.T, m *Machine, tm *tmuxServer) {
 // program of the pane tm.Start opened, the conversation that spawns, ends
 // first, within wait, so that no window opens after the panes are listed.
 // Then every program of a live pane of tm gets SIGTERM, whether or not it
-// has written its run file yet (a child still taking its spawn's spec has
-// not), and every process that a run file of m names with its own start
+// has written its run file yet, and every process that a run file of m names with its own start
 // time, a host whose window closed already. What still runs after wait,
 // the hosts and the harnesses that their run files name with a start time,
 // read again then for a host that wrote its file late, gets SIGKILL. A run
@@ -380,51 +288,6 @@ func endChild(t *testing.T, host, harnessPid int) {
 	})
 }
 
-// spawnedIntoTmux runs the parent to its answer and checks the child that
-// it spawned into a new window of its session: the records, the window
-// running `<devtools> ai resume <id>` of the file of the running image, the child's answer in that window and its row in the parent's
-// sidebar, and no headless host. It returns the child's record, its pane,
-// whose program is its host, and its run file.
-func spawnedIntoTmux(t *testing.T, p tmuxParent) (aiRecordJSON, tmuxPane, aiRun) {
-	t.Helper()
-	exe := realDir(t, p.m.Bin(devtools))
-	p.waitAnswered(t)
-	parent, child := spawnedPair(t, p.m)
-	checkChildRecord(t, parent, child)
-	pane := p.childPane(t)
-	if args := argsOf(t, pane.Pid); !slices.Equal(args, []string{exe, "ai", "resume", child.ID}) {
-		t.Fatalf("the child's tmux pane runs %q, want %q", args, []string{exe, "ai", "resume", child.ID})
-	}
-	rf := runFile(t, p.m, pane.Pid)
-	if rf.ID != child.ID {
-		t.Fatalf("the run file of the child's host %d names %s, want %s", pane.Pid, rf.ID, child.ID)
-	}
-	p.tm.WaitPane(pane.ID, 15*time.Second, "the child's answer in its window", func(rows []string) bool {
-		all := strings.Join(rows, "\n")
-		return strings.Contains(all, spawnAnswer) && strings.Contains(all, viewStatus(proto.StatusIdle))
-	})
-	p.waitSidebarChild(t)
-	if h := hostOf(t, child.ID); h != 0 {
-		t.Fatalf("the child also runs as the headless host %d", h)
-	}
-	return child, pane, rf
-}
-
-func TestAiInsideTmuxSpawnsAChildIntoANewTmuxWindowAndWaitsForItsAnswer(t *testing.T) {
-	p := startTmuxParent(t, "", true)
-	_, pane, rf := spawnedIntoTmux(t, p)
-	if _, err := os.Stat(p.m.Socket()); err == nil {
-		t.Fatal("a devtools server runs: the spawn started one")
-	}
-
-	// The test ends the child, whose host has no override of its idle
-	// time; its window closes with it. Then the parent quits.
-	endChild(t, pane.Pid, rf.HarnessPid)
-	eventually(t, 10*time.Second, "the child's window has closed", func() bool { return len(p.panes(t)) == 1 })
-	p.quit(t)
-	noFakeFailure(t, p.log)
-}
-
 // aiListed is what the test reads of `devtools ai list --json`.
 type aiListed struct {
 	Conversations []struct {
@@ -434,28 +297,35 @@ type aiListed struct {
 	} `json:"conversations"`
 }
 
-func TestAClosedTmuxWindowLeavesItsChildHeadlessAndResumeAttaches(t *testing.T) {
-	p := startTmuxParent(t, "", true)
-	child, pane, rf := spawnedIntoTmux(t, p)
+func TestAiInsideTmuxSpawnsItsChildHeadlessAndOpensNoWindow(t *testing.T) {
+	p := startTmuxParent(t)
+	p.waitAnswered(t)
+	parent, child := spawnedPair(t, p.m)
+	checkChildRecord(t, parent, child)
+	p.waitSidebarChild(t)
 
-	// Closing the child's window hangs up its host, which runs in no
-	// devtools pane and so goes on headless, logging, with its harness:
-	// the run file stays and names the same harness.
-	p.tm.Must("kill-window", "-t", pane.ID)
-	eventually(t, 10*time.Second, "the child's window has closed", func() bool { return len(p.panes(t)) == 1 })
-	childLog := filepath.Join(p.m.StateDir, "ai", "log", child.ID+".log")
-	eventually(t, 10*time.Second, "the log of the child's headless host", func() bool {
-		_, err := os.Stat(childLog)
-		return err == nil
-	})
-	if gone(pane.Pid) || gone(rf.HarnessPid) {
-		t.Fatal("closing the child's window ended its host or its harness")
+	// The child runs as devtools ai host <id>, and the parent's pane is the
+	// only one of the tmux server.
+	host := hostOf(t, child.ID)
+	if host == 0 {
+		t.Fatalf("no process runs devtools ai host %s", child.ID)
 	}
-	if got := runFile(t, p.m, pane.Pid); got.ID != child.ID || got.HarnessPid != rf.HarnessPid {
-		t.Fatalf("after the window closed the run file says %+v, before %+v", got, rf)
+	rf := runFile(t, p.m, host)
+	if panes := p.panes(t); !slices.Equal(panes, []string{p.pane}) {
+		t.Fatalf("the tmux server has the panes %q, want only the parent's %s", panes, p.pane)
+	}
+	for _, c := range p.m.TmuxLog() {
+		for _, opening := range []string{"new-window", "split-window", "new-session"} {
+			if slices.Contains(c, opening) {
+				t.Fatalf("the spawn ran tmux with %q", c)
+			}
+		}
+	}
+	if _, err := os.Stat(p.m.Socket()); err == nil {
+		t.Fatal("a devtools server runs: the spawn started one")
 	}
 
-	// devtools ai list --live lists it as live.
+	// devtools ai list --live lists the child, though no terminal shows it.
 	r := p.m.RunWith(RunOptions{Dir: p.home}, "ai", "list", "--live", "--json", "--scope", "all")
 	var doc aiListed
 	if err := json.Unmarshal([]byte(r.Stdout), &doc); r.Exit != 0 || err != nil {
@@ -471,65 +341,6 @@ func TestAClosedTmuxWindowLeavesItsChildHeadlessAndResumeAttaches(t *testing.T) 
 		t.Fatalf("devtools ai list --live --json does not list the child %s as live:\n%s", child.ID, r.Stdout)
 	}
 
-	// devtools ai resume attaches to the headless host: it shows the
-	// child's finished turn, and no second host or harness starts.
-	y := Attach(t, p.m, plain(p.m, 100, 30), "ai", "resume", child.ID)
-	waitUntil(t, y, 15*time.Second, "the child's finished turn", func(rows []string) bool {
-		all := strings.Join(rows, "\n")
-		return strings.Contains(all, spawnAnswer) && strings.Contains(all, viewStatus(proto.StatusIdle))
-	})
-	if got := runFile(t, p.m, pane.Pid); got.HarnessPid != rf.HarnessPid {
-		t.Fatalf("the child's harness is %d now, was %d", got.HarnessPid, rf.HarnessPid)
-	}
-	if pids := hostPids(t, p.m); len(pids) != 2 || !slices.Contains(pids, pane.Pid) || !slices.Contains(pids, p.tm.PanePid(p.pane)) {
-		t.Fatalf("the hosts with a run file are %v, want the parent's and the child's %d", pids, pane.Pid)
-	}
-	y.Key("ctrl+d")
-	if code, out := y.Exit(); code != 0 || !strings.Contains(lines(out), ui.AI("goes-on", child.ID)) {
-		t.Fatalf("devtools ai resume exited %d:\n%s", code, out)
-	}
-	if gone(pane.Pid) || gone(rf.HarnessPid) {
-		t.Fatal("leaving the attached view ended the child's host or its harness")
-	}
-
-	endChild(t, pane.Pid, rf.HarnessPid)
-	p.quit(t)
-	noFakeFailure(t, p.log)
-}
-
-func TestAiInsideAnOldTmuxSpawnsItsChildHeadless(t *testing.T) {
-	p := startTmuxParent(t, "2.9", false)
-	p.waitAnswered(t)
-	parent, child := spawnedPair(t, p.m)
-	checkChildRecord(t, parent, child)
-	p.waitSidebarChild(t)
-
-	// The child runs headless: devtools ai host <id>, the leader of a
-	// session of its own, and the parent's window is the session's only
-	// one.
-	host := hostOf(t, child.ID)
-	if host == 0 {
-		t.Fatalf("no process runs devtools ai host %s", child.ID)
-	}
-	rf := runFile(t, p.m, host)
-	if panes := p.panes(t); len(panes) != 1 || panes[0].ID != p.pane {
-		t.Fatalf("the session %s has the panes %+v, want only the parent's %s", parentSession, panes, p.pane)
-	}
-
-	// The spawn asked the old tmux its version, refused it, and ran no
-	// tmux command that opens a window, a pane or a session.
-	calls := p.m.TmuxLog()
-	if !slices.ContainsFunc(calls, func(c []string) bool { return slices.Equal(c, []string{"-V"}) }) {
-		t.Fatalf("the spawn did not ask tmux its version; tmux ran with %q", calls)
-	}
-	for _, c := range calls {
-		for _, opening := range []string{"new-window", "split-window", "new-session"} {
-			if slices.Contains(c, opening) {
-				t.Fatalf("an old tmux ran %q", c)
-			}
-		}
-	}
-
 	endChild(t, host, rf.HarnessPid)
 	p.quit(t)
 	noFakeFailure(t, p.log)
@@ -539,7 +350,7 @@ func TestAiInsideAnOldTmuxSpawnsItsChildHeadless(t *testing.T) {
 // tests of endTmuxHosts. It ignores SIGHUP, as a host whose window closes
 // goes on headless, so that only a signal of the reaper ends it, and it
 // ends on SIGTERM, before which it runs its arguments as a command, if
-// any, within tmuxLimit: a parent that opens a child's window as it ends.
+// any, within tmuxLimit: a program that opens a window as it ends.
 // It runs for at most two minutes, so that one the test fails to end goes
 // by itself.
 const paneHost = "e2e-pane-host"

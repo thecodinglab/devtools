@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -25,10 +27,10 @@ import (
 // with the query as the JSON of the checked proto.AISearch in
 // DEVTOOLS_AI_SEARCH and the state directory of devtools ai in
 // DEVTOOLS_AI_STATE, and relays the one proto.AISearchResult it prints.
-// Only the running image is run (aiExecutable), never Options.Program, for
-// the reason ai.launch gives: the profile's link may point at a build
-// without the command, or at nothing, by now. The server announces ai-index
-// on the condition it announces ai-launch on (canLaunch).
+// Only the running image is run (aiExecutable), never Options.Program:
+// the profile's link may point at a build without the command, or at
+// nothing, by now. The server announces ai-index when it knows that image
+// and its state directory of devtools ai (canSearchAI).
 //
 // The request is decoded and checked on the loop, so that a query out of
 // its bounds is invalid before anything runs. The program runs off the
@@ -279,4 +281,53 @@ func checkAISearchResult(r proto.AISearchResult, limit int) error {
 		}
 	}
 	return nil
+}
+
+// selfExecutable is the file of the running image as the kernel names it,
+// for a server that was not told Options.Self; the tests replace it.
+var selfExecutable = func() (string, error) {
+	if p := platform.RunningExecutable(); p != "" {
+		return p, nil
+	}
+	return os.Executable()
+}
+
+// aiExecutable is the devtools a search runs: the file of the running
+// image (Options.Self, else selfExecutable), whose build is the one that
+// answers ai.search and so certainly has `ai search-answer`. Never
+// Options.Program, the profile's link: a profile switched or rolled back
+// while the server runs may point it at a build without the command, or
+// at nothing. It is "" when the running image is not known, is not an
+// absolute path, or is no longer the file the server runs (a store path
+// collected, a local build replaced in place), and the server then does
+// not search.
+func (c *core) aiExecutable() string {
+	if self := c.s.o.Self; self.Path != "" {
+		if !filepath.IsAbs(self.Path) || !runnable(self.Path) {
+			return ""
+		}
+		if self.Ino != 0 {
+			if id, err := platform.FileIdentity(self.Path); err != nil || !id.Same(self) {
+				return ""
+			}
+		}
+		return self.Path
+	}
+	if p, err := selfExecutable(); err == nil && filepath.IsAbs(p) && runnable(p) {
+		return p
+	}
+	return ""
+}
+
+// runnable reports whether path is a regular file with an execute bit.
+func runnable(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0
+}
+
+// canSearchAI reports whether the server announces ai-index: it knows the
+// running image (aiExecutable) and the state directory of devtools ai its
+// panes run with.
+func (c *core) canSearchAI() bool {
+	return stateOf(c).aiState != "" && c.aiExecutable() != ""
 }

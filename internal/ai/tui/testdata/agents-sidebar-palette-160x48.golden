@@ -39,10 +39,10 @@ size 160x48 cursor 0,0 hidden
                                                                                                                         │|
                                                                                                                         │|
                                                                                                                         │|
-                                                                                                                        │|
   ● release-notes                                                                                               3m 10s  │|
   ● Explore: watch the benchmarks  Bash go test -bench . ./internal/lex                                            40s  │|
   ● Explore: find the callers of lex  Grep "lex(" internal/                                                     1m 12s  │|
+  ● Port the lexer to the new tokens  Claude Code                                                                       │|
  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │|
  › Queue a message for after this turn                                                                                  │|
                                                                                                                         │|
@@ -152,17 +152,19 @@ styles
 37 120 1 p4
 38 120 1 p4
 39 120 1 p4
+40 2 1 p4
+40 112 6 p8
 40 120 1 p4
 41 2 1 p4
-41 112 6 p8
+41 33 38 p8
+41 115 3 p8
 41 120 1 p4
 42 2 1 p4
-42 33 38 p8
-42 115 3 p8
+42 36 23 p8
+42 112 6 p8
 42 120 1 p4
 43 2 1 p4
-43 36 23 p8
-43 112 6 p8
+43 36 13 p8
 43 120 1 p4
 44 1 118 p8
 44 120 1 p4

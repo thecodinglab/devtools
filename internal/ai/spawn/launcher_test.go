@@ -7,8 +7,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -22,50 +22,10 @@ import (
 	"devtools/internal/testkit"
 )
 
-// fakeLauncher is a launcher that records what it was asked and what the
-// state directory held at that moment. ready is what Ready returns; launch,
-// when set, is what Launch does.
-type fakeLauncher struct {
-	name   string
-	d      store.Dir
-	ready  error
-	launch func(dir, id string, where Placement) (string, error)
+// launchFunc is a launcher that does what the function does.
+type launchFunc func(dir, id string) error
 
-	mu         sync.Mutex
-	readies    int
-	specsReady []int // the specs in the spawn directory at each Ready
-	launches   []string
-}
-
-func (f *fakeLauncher) Name() string { return f.name }
-
-func (f *fakeLauncher) Ready(ctx context.Context, d store.Dir) error {
-	if d != f.d {
-		return fmt.Errorf("Ready for the state directory %q, not the spawner's %q", d.Root(), f.d.Root())
-	}
-	specs, err := f.d.SpawnSpecs()
-	if err != nil {
-		return err
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.readies++
-	f.specsReady = append(f.specsReady, len(specs))
-	return f.ready
-}
-
-func (f *fakeLauncher) Launch(ctx context.Context, d store.Dir, dir, id string, where Placement) (string, error) {
-	if d != f.d {
-		return "", fmt.Errorf("Launch for the state directory %q, not the spawner's %q", d.Root(), f.d.Root())
-	}
-	f.mu.Lock()
-	f.launches = append(f.launches, fmt.Sprintf("%s %s %s", dir, id, where))
-	f.mu.Unlock()
-	if f.launch == nil {
-		return "", nil
-	}
-	return f.launch(dir, id, where)
-}
+func (f launchFunc) Launch(_ context.Context, dir, id string) error { return f(dir, id) }
 
 // fakeHost plays the host a launcher starts for the conversation id: it
 // takes the spec as a host does (Claim), writes its run file as the
@@ -129,42 +89,25 @@ func shortDir(t *testing.T) store.Dir {
 	return d
 }
 
-func TestAnOlderServerFallsBackToHeadlessBeforeAnythingIsWritten(t *testing.T) {
+func TestASpawnStartsItsHostInTheSpecsDirectoryAndReturnsItsWelcome(t *testing.T) {
 	d := shortDir(t)
 	spec := newSpec(store.NewID(), t.TempDir())
-	spec.Placement = store.PlacementSplit
-	// The devtools server of the machine is older than ai.launch: the
-	// multiplexer launcher is not ready.
-	older := &fakeLauncher{name: "devtools", d: d, ready: fmt.Errorf("%w: devtools does not support ai-launch", ErrUnsupported)}
-	older.launch = func(dir, id string, where Placement) (string, error) {
-		t.Error("the launcher that was not ready was asked to launch")
-		return "", nil
-	}
-	headless := &fakeLauncher{name: "headless", d: d}
+	var launches []string
 	var took *store.SpawnSpec
-	headless.launch = func(dir, id string, where Placement) (string, error) {
+	welcome, err := Start(t.Context(), d, DefaultLimits(8*GiB), spec, launchFunc(func(dir, id string) error {
+		launches = append(launches, dir+" "+id)
 		s, err := fakeHost(t, d, id, "turn-1")
 		took = s
-		return "", err
-	}
-
-	started, err := Start(t.Context(), d, DefaultLimits(8*GiB), spec, []Launcher{older}, headless)
+		return err
+	}), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if started.Launcher != "headless" || started.Pane != "" || started.Welcome.Conversation != spec.ID || started.Welcome.SpawnTurn != "turn-1" {
-		t.Fatalf("Start = %+v", started)
+	if welcome.Conversation != spec.ID || welcome.SpawnTurn != "turn-1" {
+		t.Fatalf("Start = %+v", welcome)
 	}
-	// Both were asked before the spec was written; only headless launched,
-	// in the spec's directory, and found the spec there.
-	if older.readies != 1 || len(older.specsReady) != 1 || older.specsReady[0] != 0 {
-		t.Fatalf("the older server's launcher was asked %d times, seeing %v specs", older.readies, older.specsReady)
-	}
-	if headless.readies != 1 || headless.specsReady[0] != 0 {
-		t.Fatalf("the headless launcher was asked %d times, seeing %v specs", headless.readies, headless.specsReady)
-	}
-	if want := []string{spec.Cwd + " " + spec.ID + " split"}; strings.Join(headless.launches, "|") != strings.Join(want, "|") {
-		t.Fatalf("the headless launcher launched %q, want %q", headless.launches, want)
+	if want := []string{spec.Cwd + " " + spec.ID}; !slices.Equal(launches, want) {
+		t.Fatalf("the launcher launched %q, want %q", launches, want)
 	}
 	if took == nil || took.Prompt != spec.Prompt || took.Parent != spec.Parent {
 		t.Fatalf("the host took the spec %+v", took)
@@ -174,60 +117,20 @@ func TestAnOlderServerFallsBackToHeadlessBeforeAnythingIsWritten(t *testing.T) {
 	}
 }
 
-func TestChooseTakesTheFirstReadyLauncherAndHeadlessLast(t *testing.T) {
-	d := testDir(t)
-	no := &fakeLauncher{name: "tmux", d: d, ready: ErrUnsupported}
-	yes := &fakeLauncher{name: "devtools", d: d}
-	headless := &fakeLauncher{name: "headless", d: d}
-	if got, err := Choose(t.Context(), d, []Launcher{no, yes}, headless); err != nil || got != yes {
-		t.Fatalf("Choose = %v, %v; want devtools", got, err)
-	}
-	if headless.readies != 0 {
-		t.Fatal("the headless launcher was asked although devtools was ready")
-	}
-	if got, err := Choose(t.Context(), d, nil, headless); err != nil || got != headless {
-		t.Fatalf("Choose without launchers = %v, %v; want headless", got, err)
-	}
-	broken := &fakeLauncher{name: "headless", d: d, ready: errors.New("no executable")}
-	_, err := Choose(t.Context(), d, []Launcher{no}, broken)
-	if err == nil || !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "no executable") {
-		t.Fatalf("Choose with nothing ready = %v, want both reasons", err)
-	}
-}
-
 func TestALaunchThatFailsGivesThePlaceBack(t *testing.T) {
 	d := shortDir(t)
 	spec := newSpec(store.NewID(), t.TempDir())
-	failing := &fakeLauncher{name: "devtools", d: d, launch: func(dir, id string, where Placement) (string, error) {
+	_, err := Start(t.Context(), d, DefaultLimits(8*GiB), spec, launchFunc(func(dir, id string) error {
 		if _, err := d.ReadSpawnSpec(id); err != nil {
 			t.Errorf("the spec was not there when the launch began: %v", err)
 		}
-		return "", errors.New("the server went away")
-	}}
-	headless := &fakeLauncher{name: "headless", d: d}
-	if _, err := Start(t.Context(), d, DefaultLimits(8*GiB), spec, []Launcher{failing}, headless); err == nil || !strings.Contains(err.Error(), "went away") {
+		return errors.New("no such program")
+	}), 0)
+	if err == nil || !strings.Contains(err.Error(), "no such program") || errors.Is(err, ErrUncertain) {
 		t.Fatalf("Start = %v, want the launch's error", err)
-	}
-	if len(headless.launches) != 0 {
-		t.Fatal("a launch that failed for another reason than ErrUnsupported fell back to headless")
 	}
 	if _, err := d.ReadSpawnSpec(spec.ID); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the spec of a failed launch is still there: %v", err)
-	}
-
-	// A launcher found unable only when it launches (a server replaced in
-	// between) falls back to headless with the same spec.
-	spec = newSpec(store.NewID(), t.TempDir())
-	late := &fakeLauncher{name: "devtools", d: d, launch: func(dir, id string, where Placement) (string, error) {
-		return "", ErrUnsupported
-	}}
-	headless.launch = func(dir, id string, where Placement) (string, error) {
-		_, err := fakeHost(t, d, id, "turn-1")
-		return "", err
-	}
-	started, err := Start(t.Context(), d, DefaultLimits(8*GiB), spec, []Launcher{late}, headless)
-	if err != nil || started.Launcher != "headless" {
-		t.Fatalf("Start = %+v, %v; want headless", started, err)
 	}
 }
 
@@ -238,11 +141,11 @@ func TestASpawnWhoseHostTookTheSpecButDidNotAnswerIsUncertainAndNamesTheChild(t 
 	// No host takes the spec: the spawn failed, and the spec is taken back,
 	// so that no host can take it later.
 	spec := newSpec(store.NewID(), t.TempDir())
-	nobody := &fakeLauncher{name: "headless", d: d}
+	nobody := launchFunc(func(dir, id string) error { return nil })
 	begin := time.Now()
-	_, err := StartWithin(t.Context(), d, DefaultLimits(8*GiB), spec, nil, nobody, ready)
+	_, err := Start(t.Context(), d, DefaultLimits(8*GiB), spec, nobody, ready)
 	if !errors.Is(err, ErrNotReady) || errors.Is(err, ErrUncertain) {
-		t.Fatalf("StartWithin with no host = %v, want ErrNotReady and not ErrUncertain", err)
+		t.Fatalf("Start with no host = %v, want ErrNotReady and not ErrUncertain", err)
 	}
 	if spec.ReadyBy.Before(begin.Add(ready)) || spec.ReadyBy.After(time.Now()) {
 		t.Fatalf("the spec's ReadyBy is %v, want %v after the start, %v", spec.ReadyBy, ready, begin)
@@ -258,20 +161,20 @@ func TestASpawnWhoseHostTookTheSpecButDidNotAnswerIsUncertainAndNamesTheChild(t 
 	// the task again.
 	spec = newSpec(store.NewID(), t.TempDir())
 	var took *store.SpawnSpec
-	slow := &fakeLauncher{name: "headless", d: d, launch: func(dir, id string, where Placement) (string, error) {
+	slow := launchFunc(func(dir, id string) error {
 		_, err := Claim(d, id, func(s *store.SpawnSpec) error {
 			took = s
 			return d.WriteRecord(&store.Record{ID: id, Origin: store.OriginSpawn, Parent: s.Parent, Depth: s.Depth, Created: time.Now(), Updated: time.Now()})
 		})
-		return "", err
-	}}
-	_, err = StartWithin(t.Context(), d, DefaultLimits(8*GiB), spec, nil, slow, ready)
+		return err
+	})
+	_, err = Start(t.Context(), d, DefaultLimits(8*GiB), spec, slow, ready)
 	var u *UncertainError
 	if !errors.As(err, &u) || !errors.Is(err, ErrUncertain) || !errors.Is(err, ErrNotReady) {
-		t.Fatalf("StartWithin with a host that took the spec = %v, want *UncertainError of ErrNotReady", err)
+		t.Fatalf("Start with a host that took the spec = %v, want *UncertainError of ErrNotReady", err)
 	}
-	if u.ID != spec.ID || u.Launcher != "headless" || !strings.Contains(err.Error(), spec.ID) {
-		t.Fatalf("the uncertain spawn names %q by %q: %v", u.ID, u.Launcher, err)
+	if u.ID != spec.ID || !strings.Contains(err.Error(), spec.ID) {
+		t.Fatalf("the uncertain spawn names %q: %v", u.ID, err)
 	}
 	if took == nil || !took.ReadyBy.Equal(spec.ReadyBy) {
 		t.Fatalf("the host took the spec %+v, want the ReadyBy %v", took, spec.ReadyBy)
@@ -356,16 +259,9 @@ func TestTheHeadlessLauncherStartsAiHostInASessionOfItsOwnWithItsOutputOnTheLog(
 		// reaches the child.
 		Env: testkit.CleanEnv(t.TempDir(), append(env, proto.EnvPane+"=p1", store.EnvState+"=/elsewhere")...),
 	}
-	if h.Name() != "headless" {
-		t.Fatalf("the headless launcher is named %q", h.Name())
-	}
-	if err := h.Ready(t.Context(), d); err != nil {
-		t.Fatalf("Ready = %v", err)
-	}
 	cwd := t.TempDir()
-	pane, err := h.Launch(t.Context(), d, cwd, id, PlacementSplit)
-	if err != nil || pane != "" {
-		t.Fatalf("Launch = %q, %v", pane, err)
+	if err := h.Launch(t.Context(), cwd, id); err != nil {
+		t.Fatalf("Launch = %v", err)
 	}
 	logPath := d.LogPath(id)
 	var log string
@@ -391,11 +287,22 @@ func TestTheHeadlessLauncherStartsAiHostInASessionOfItsOwnWithItsOutputOnTheLog(
 	}
 
 	// An id that is not one starts nothing.
-	if _, err := h.Launch(t.Context(), d, cwd, "../escape", PlacementTab); !errors.Is(err, store.ErrInvalidID) {
+	if err := h.Launch(t.Context(), cwd, "../escape"); !errors.Is(err, store.ErrInvalidID) {
 		t.Fatalf("Launch of a bad id = %v", err)
 	}
-	// A relative executable is not ready.
-	if err := (Headless{Dir: d, Exe: "devtools"}).Ready(t.Context(), d); err == nil {
-		t.Fatal("a headless launcher with a relative executable is ready")
+	// A relative executable, which would be looked up from the
+	// conversation's directory, starts nothing either.
+	if err := (Headless{Dir: d, Exe: "devtools"}).Launch(t.Context(), cwd, id); err == nil {
+		t.Fatal("a headless launcher with a relative executable started")
+	}
+}
+
+func TestTheHeadlessLauncherRunsTheRunningImageAndNotTheLinkItWasStartedBy(t *testing.T) {
+	running := platform.RunningExecutable()
+	if running == "" {
+		t.Skip("the running image cannot be told here")
+	}
+	if exe, err := (Headless{}).exe(); err != nil || exe != running {
+		t.Fatalf("a headless host runs %q (%v), want the running image %q", exe, err, running)
 	}
 }

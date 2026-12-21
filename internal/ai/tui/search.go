@@ -869,6 +869,13 @@ func itemTexts(it harness.Item) []string {
 		out = append(out, it.Query)
 	case harness.ItemSubagent:
 		out = append(out, it.Text, it.Result)
+	case harness.ItemMCP:
+		if spawnedID(it) != "" {
+			_, _, prompt := spawnCall(it)
+			out = append(out, prompt)
+			break
+		}
+		out = append(out, it.Input, ansi.Strip(it.Result), ansi.Strip(it.Output))
 	default:
 		out = append(out, it.Input, ansi.Strip(it.Result), ansi.Strip(it.Output))
 	}

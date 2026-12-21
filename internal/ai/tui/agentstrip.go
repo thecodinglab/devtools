@@ -9,6 +9,7 @@ import (
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
+	"devtools/internal/screen"
 	"devtools/internal/ui"
 	"devtools/internal/widget"
 )
@@ -18,9 +19,12 @@ import (
 // the turn that started them has ended, they are listed above the
 // composer, one line each: the mark of a running agent, its title, what
 // it does now, and how long it has run; at most maxStripRows rows, the
-// last of them a count of the rest when more run. An agent leaves the
-// list when it ends; the agents' list of the sidebar (ctrl+t) keeps those
-// that ended. The list is the main view's: an agent's view has its own bar
+// last of them a count of the rest when more run. The conversations this
+// one spawned are listed with them while they work or wait on a question
+// (spawned.go): those that wait first, since they need the user, those
+// that work last, each with its harness. An agent leaves the list when it
+// ends, a spawned conversation once it is idle; the agents' list of the
+// sidebar (ctrl+t) keeps them. The list is the main view's: an agent's view has its own bar
 // and no composer, and a conversation that has ended shows none.
 //
 // ctrl+g gives the list the keys: j and k (up and down, tab and shift+tab)
@@ -31,15 +35,16 @@ import (
 // its agent at once. An agent whose view cannot be opened (one no harness
 // reads) is scrolled to instead, its card in the transcript.
 //
-// While an agent runs the conversation works, whatever the harness says
-// of its own turn: the status bar says working (barStatus).
+// While an agent runs or a spawned conversation works the conversation
+// works, whatever the harness says of its own turn: the status bar says
+// working (barStatus).
 
 // maxStripRows bounds the rows of the list, the count of the rest among
 // them.
 const maxStripRows = 4
 
 // agentStrip is the state of the list: whether it has the keys, and the
-// agent chosen, by index among those that run and by id, so that an agent
+// agent chosen, by index among the rows and by id, so that an agent
 // starting or ending keeps the choice on its row.
 type agentStrip struct {
 	focused bool
@@ -57,26 +62,62 @@ func (m *Model) runningAgents() []harness.Item {
 	return m.agents[:n]
 }
 
+// stripAgent is one row of the list: an agent of the conversation, by its
+// item, or a conversation it spawned.
+type stripAgent struct {
+	id    string // the item's, or the child's conversation id
+	item  harness.Item
+	child *Child // nil for an agent of the harness
+}
+
+// stripAgents are the rows of the list: the children that wait on a
+// question, the running agents, and the children that work.
+func (m *Model) stripAgents() []stripAgent {
+	var out []stripAgent
+	kids := func(blocked bool) {
+		for _, c := range m.childActive(blocked) {
+			out = append(out, stripAgent{id: c.ID, child: &c})
+		}
+	}
+	kids(true)
+	for _, it := range m.runningAgents() {
+		out = append(out, stripAgent{id: it.ID, item: it})
+	}
+	kids(false)
+	return out
+}
+
+// ran is how long the agent of a row has run.
+func (m *Model) ran(a stripAgent) time.Duration {
+	if a.child == nil {
+		return m.elapsed(a.item)
+	}
+	if since := m.tr.kids[a.id].since; !since.IsZero() {
+		return m.now().Sub(since)
+	}
+	return 0
+}
+
 // barStatus is the status the status bar says: working while an agent of
-// the conversation runs and the conversation is idle otherwise, its own
-// status else.
+// the conversation runs, or one it spawned works, and the conversation is
+// idle otherwise, its own status else.
 func (m *Model) barStatus() conv.Status {
-	if m.st.Status == conv.Idle && !m.ended && len(m.runningAgents()) > 0 {
+	if m.st.Status == conv.Idle && !m.ended && (len(m.runningAgents()) > 0 || len(m.childActive(false)) > 0) {
 		return conv.Working
 	}
 	return m.st.Status
 }
 
 // stripShown reports whether the frame has the list: in the main view of
-// a conversation that goes on, while an agent runs.
+// a conversation that goes on, while it has a row.
 func (m *Model) stripShown() bool {
-	return m.ro == nil && !m.ended && len(m.runningAgents()) > 0
+	return m.ro == nil && !m.ended && len(m.stripAgents()) > 0
 }
 
 // syncStrip keeps the list's choice on the agent chosen, by id, else
 // within the rows, and takes the keys from a list that is not shown.
 func (m *Model) syncStrip() {
-	run := m.runningAgents()
+	run := m.stripAgents()
 	if !m.stripShown() || m.child != nil {
 		if m.strip.focused {
 			m.strip.focused, m.dirty = false, true
@@ -84,8 +125,8 @@ func (m *Model) syncStrip() {
 		return
 	}
 	sel := min(max(m.strip.sel, 0), len(run)-1)
-	for i, it := range run {
-		if it.ID == m.strip.selID {
+	for i, a := range run {
+		if a.id == m.strip.selID {
 			sel = i
 			break
 		}
@@ -93,7 +134,7 @@ func (m *Model) syncStrip() {
 	if sel != m.strip.sel {
 		m.dirty = true
 	}
-	m.strip.sel, m.strip.selID = sel, run[sel].ID
+	m.strip.sel, m.strip.selID = sel, run[sel].id
 }
 
 // focusStrip gives the keys to the list, the newest agent chosen unless
@@ -114,7 +155,7 @@ func (m *Model) focusStrip() {
 // ctrl+c and ctrl+d are the view's, and handled reports false for them;
 // every other key does nothing.
 func (m *Model) stripKey(act action, msg tea.KeyPressMsg) (cmd tea.Cmd, handled bool) {
-	run := m.runningAgents()
+	run := m.stripAgents()
 	if act == actNone {
 		keys := m.vim.keys + typed(msg)
 		m.vim.keys = ""
@@ -151,24 +192,27 @@ func (m *Model) stripKey(act action, msg tea.KeyPressMsg) (cmd tea.Cmd, handled 
 		return nil, true
 	}
 	if m.strip.sel >= 0 && m.strip.sel < len(run) {
-		m.strip.selID = run[m.strip.sel].ID
+		m.strip.selID = run[m.strip.sel].id
 	}
 	m.syncStrip()
 	m.dirty = true
 	return nil, true
 }
 
-// openStripAgent opens the view of running agent i; an agent the view
-// cannot open is scrolled to instead, its card in the transcript, and the
-// list gives the keys back.
+// openStripAgent opens the view of the agent of row i, or the spawned
+// conversation; an agent the view cannot open is scrolled to instead, its
+// card in the transcript, and the list gives the keys back.
 func (m *Model) openStripAgent(i int) tea.Cmd {
-	run := m.runningAgents()
+	run := m.stripAgents()
 	if i < 0 || i >= len(run) || m.child != nil {
 		return nil
 	}
-	id := run[i].ID
+	id := run[i].id
 	m.strip.sel, m.strip.selID = i, id
 	m.dirty = true
+	if run[i].child != nil {
+		return m.attachChild(id, "")
+	}
 	if m.openable(id) {
 		return m.openAgent(id, false)
 	}
@@ -195,8 +239,8 @@ func (m *Model) stripWindow(n int) (first, shown int) {
 // run: it changes when a time their rows show does.
 func (m *Model) runningSecs() int64 {
 	var n int64
-	for _, it := range m.runningAgents() {
-		n += int64(m.elapsed(it) / time.Second)
+	for _, a := range m.stripAgents() {
+		n += int64(m.ran(a) / time.Second)
 	}
 	return n
 }
@@ -208,7 +252,7 @@ func (m *Model) stripElement() *widget.Element {
 	}
 	m.stripSecs = m.runningSecs()
 	st := m.styles
-	run := m.runningAgents()
+	run := m.stripAgents()
 	first, shown := m.stripWindow(len(run))
 	col := widget.Col()
 	for i := first; i < first+shown; i++ {
@@ -223,12 +267,32 @@ func (m *Model) stripElement() *widget.Element {
 	return col
 }
 
-// stripRow is the row of running agent i: its mark, its title, what it
-// does now, and on the right how long it has run; the chosen one on the
-// raised ground, its title strong.
-func (m *Model) stripRow(i int, it harness.Item, on bool) *widget.Element {
+// stripRow is the row of agent i: its mark, its title, what it does now (a
+// spawned conversation's harness, after what it needs the user for), and
+// on the right how long it has run; the chosen one on the raised ground,
+// its title strong.
+func (m *Model) stripRow(i int, a stripAgent, on bool) *widget.Element {
 	st := m.styles
-	glyph, style, _ := agentLook(it.State, st)
+	var glyph, name string
+	var style screen.Style
+	var what []widget.Span
+	if c := a.child; c != nil {
+		var word string
+		glyph, word, style = statusLook(c.Status, st)
+		if name = c.Title; strings.TrimSpace(name) == "" {
+			name = ui.AI("untitled")
+		}
+		if c.Status == conv.Blocked {
+			what = append(what, widget.Span{Text: "  " + word, Style: style})
+		}
+		what = append(what, widget.Span{Text: "  " + ui.AI("harness", string(c.Harness)), Style: st.comment})
+	} else {
+		glyph, style, _ = agentLook(a.item.State, st)
+		name = agentTitle(a.item)
+		if last := oneLineText(firstLine(a.item.Run.Last)); last != "" {
+			what = append(what, widget.Span{Text: "  " + last, Style: st.comment})
+		}
+	}
 	if on {
 		glyph = st.theme.Glyph(ui.GlyphSelected)
 	}
@@ -236,13 +300,10 @@ func (m *Model) stripRow(i int, it harness.Item, on bool) *widget.Element {
 	if on {
 		title = st.strong
 	}
-	spans := []widget.Span{{Text: ui.Truncate(oneLineText(agentTitle(it)), activityMax), Style: title}}
-	if what := oneLineText(firstLine(it.Run.Last)); what != "" {
-		spans = append(spans, widget.Span{Text: "  " + what, Style: st.comment})
-	}
+	spans := append([]widget.Span{{Text: ui.Truncate(oneLineText(name), activityMax), Style: title}}, what...)
 	text := &widget.Element{Spans: spans, Truncate: true, W: widget.Fill(1)}
 	kids := []*widget.Element{gutter(glyph, style), text}
-	if d := m.elapsed(it).Truncate(time.Second); d > 0 {
+	if d := m.ran(a).Truncate(time.Second); d > 0 {
 		e := widget.Label(ui.AIElapsed(d), st.comment)
 		e.Pad = widget.Insets{Left: 2}
 		kids = append(kids, e)

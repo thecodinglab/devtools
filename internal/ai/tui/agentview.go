@@ -111,11 +111,15 @@ func readable(it harness.Item, below bool) bool {
 	return it.Type == harness.ItemSubagent && it.Run.ID != "" && (!below || it.Run.Kind == harness.AgentTask)
 }
 
-// openable reports whether the item id opens the view of its agent.
+// openable reports whether the item id opens the view of its agent, or the
+// conversation it spawned.
 func (m *Model) openable(id string) bool {
 	it, ok := m.st.Find(id)
 	if !ok {
 		return false
+	}
+	if spawnedID(it) != "" {
+		return m.o.Attach != nil
 	}
 	_, _, _, ok = m.agentTarget(it)
 	return ok
@@ -125,11 +129,15 @@ func (m *Model) openable(id string) bool {
 // runs on a goroutine of the background group, bounded by attachWait, and
 // its answer comes back as an attachedMsg, the one attach pending. swap
 // replaces the agent's view shown (a sibling); otherwise nothing opens
-// while a child is shown.
+// while a child is shown. The item of a spawn opens the conversation it
+// spawned instead (attachChild).
 func (m *Model) openAgent(id string, swap bool) tea.Cmd {
 	it, ok := m.st.Find(id)
 	if !ok || m.child != nil && !swap || m.child == nil && swap {
 		return nil
+	}
+	if child := spawnedID(it); child != "" {
+		return m.attachChild(child, id)
 	}
 	r, item, sub, ok := m.agentTarget(it)
 	if !ok {

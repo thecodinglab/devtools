@@ -252,40 +252,6 @@ func TestEveryRequestOfTheTable(t *testing.T) {
 		{name: "pane.close of the last pane", req: func(f *fixture) proto.Typed { return proto.PaneClose{Pane: f.p} }, check: noSession},
 		{name: "pane.close of no pane", req: func(f *fixture) proto.Typed { return proto.PaneClose{Pane: "p99"} }, code: proto.CodeNoPane, check: unchanged},
 
-		{name: "ai.launch as a split", req: func(f *fixture) proto.Typed {
-			return proto.AILaunch{Dir: f.dir, ID: aiConv, Placement: proto.PlacementSplit, Pane: f.p}
-		}, fromPane: true,
-			check: func(t *testing.T, f *fixture, r proto.Reply, st proto.State) {
-				var res proto.AILaunchResult
-				r.Msg.Decode(&res)
-				tab := st.Tabs[f.t]
-				if res.Session != f.s || res.Tab != f.t || !reflect.DeepEqual(tab.Panes, []string{f.p, res.Pane}) || tab.Focused != f.p || st.Panes[res.Pane].State != proto.PaneRunning {
-					t.Fatalf("result %+v, tab %+v, pane %+v", res, tab, st.Panes[res.Pane])
-				}
-			}},
-		{name: "ai.launch as a tab", req: func(f *fixture) proto.Typed {
-			return proto.AILaunch{Dir: f.other, ID: aiConv, Placement: proto.PlacementTab, Pane: f.p}
-		}, fromPane: true,
-			check: func(t *testing.T, f *fixture, r proto.Reply, st proto.State) {
-				var res proto.AILaunchResult
-				r.Msg.Decode(&res)
-				if res.Session != f.s || st.Tabs[res.Tab].Index != 2 || st.Sessions[f.s].Current != f.t || len(st.Sessions) != 1 {
-					t.Fatalf("result %+v, state %+v", res, st)
-				}
-			}},
-		{name: "ai.launch of an invalid id", req: func(f *fixture) proto.Typed {
-			return proto.AILaunch{Dir: f.dir, ID: "not-a-conversation", Placement: proto.PlacementTab, Pane: f.p}
-		}, code: proto.CodeInvalid, check: unchanged},
-		{name: "ai.launch in another placement", req: func(f *fixture) proto.Typed {
-			return proto.AILaunch{Dir: f.dir, ID: aiConv, Placement: "window", Pane: f.p}
-		}, code: proto.CodeInvalid, check: unchanged},
-		{name: "ai.launch from no pane", req: func(f *fixture) proto.Typed {
-			return proto.AILaunch{Dir: f.dir, ID: aiConv, Placement: proto.PlacementSplit, Pane: "p99"}
-		}, code: proto.CodeNoPane, check: unchanged},
-		{name: "ai.launch of a missing directory", req: func(f *fixture) proto.Typed {
-			return proto.AILaunch{Dir: f.dir + "/missing", ID: aiConv, Placement: proto.PlacementTab}
-		}, code: proto.CodeNoDir, check: unchanged},
-
 		{name: "ai.search", req: func(f *fixture) proto.Typed { return proto.AISearch{Text: "quokka"} },
 			check: func(t *testing.T, f *fixture, r proto.Reply, st proto.State) {
 				// The test binary is the image; as devtools ai it answers an

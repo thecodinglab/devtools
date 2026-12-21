@@ -72,7 +72,6 @@ import (
 	"devtools/internal/backend"
 	"devtools/internal/config"
 	"devtools/internal/devgit"
-	"devtools/internal/mux"
 	"devtools/internal/platform"
 	"devtools/internal/proto"
 	"devtools/internal/ui"
@@ -460,6 +459,7 @@ func (a *app) runAIRemote(id, socket, draft string) (next *aiNext, attached bool
 		Env:       os.Environ(),
 		Tokens:    aiConfigTokens(),
 		Place:     a.aiPlace(cwd),
+		PlaceOf:   a.aiPlace,
 		Draft:     draft,
 		Harnesses: aiHarnesses(nil, cwd),
 	}
@@ -496,7 +496,6 @@ func (a *app) runAIOnce(o host.Options, prompt, draft string) (*aiNext, error) {
 	o.Log = logs.add
 	o.InPane = host.InPane()
 	o.Register = aiRegister(o.InPane)
-	o.Launchers = a.aiLaunchers()
 	// Each turn begun from idle starts from a snapshot of the worktree,
 	// the base of the diff of what the turn changed.
 	o.Snapshot = devgit.SnapshotTop
@@ -558,6 +557,7 @@ func (a *app) runAIOnce(o host.Options, prompt, draft string) (*aiNext, error) {
 		Env:       os.Environ(),
 		Tokens:    aiConfigTokens(),
 		Place:     a.aiPlace(cwd),
+		PlaceOf:   a.aiPlace,
 		Prompt:    prompt,
 		Draft:     draft,
 		Harnesses: aiHarnesses(o.Env, cwd),
@@ -682,7 +682,7 @@ var aiPaneGraphicsWait = time.Second
 // aiPaneGraphics reports whether the devtools server of env (the pane's,
 // by its DEVTOOLS_SOCKET) passes the images of its panes on to its
 // windows: its welcome lists proto.CapGraphics. It is one one-shot hello
-// (backend.ServerCaps, as CanLaunch says it for ai-launch), bounded by
+// (backend.ServerCaps), bounded by
 // aiPaneGraphicsWait; a server that does not answer within it, refuses,
 // is not there or is older than the capability leaves it false, and the
 // view then draws its images in half blocks as before. An older server
@@ -720,18 +720,27 @@ func aiChildren(d store.Dir) tui.ChildrenFunc {
 	}
 }
 
-// aiAttach opens the conversation of a child for the sidebar: a remote
-// conversation over the endpoint of its live host (store.Dir.Live,
-// wire.DialConversation), bounded by ctx and by aiAttachTimeout. A child
-// whose host has gone, or has no endpoint, cannot be opened.
+// aiAttach opens the conversation of a child for the view of its parent: a
+// remote conversation over the endpoint of its live host (store.Dir.Live,
+// wire.DialConversation), bounded by ctx and by aiAttachTimeout. The host
+// of a child ends after a time with nothing to do, but the child is a
+// subagent the parent's transcript goes on naming: a child whose host has
+// ended gets a headless one again, as its spawn gave it (spawn.Headless),
+// which resumes the conversation and ends by itself as the first did. One
+// whose host runs without an endpoint cannot be opened.
 func aiAttach(d store.Dir) tui.AttachFunc {
 	return func(ctx context.Context, id string) (aiconv.Conversation, error) {
-		socket, ok := d.Live(id)
-		if !ok {
-			return nil, errors.New(ui.AI("not-attachable", id))
-		}
 		ctx, cancel := context.WithTimeout(ctx, aiAttachTimeout)
 		defer cancel()
+		socket, ok := d.Live(id)
+		if !ok {
+			if err := aiHostAgain(ctx, d, id); err != nil {
+				return nil, err
+			}
+			if socket, ok = d.Live(id); !ok {
+				return nil, errors.New(ui.AI("not-attachable", id))
+			}
+		}
 		r, err := wire.DialConversation(ctx, socket)
 		if err != nil {
 			return nil, err
@@ -740,11 +749,41 @@ func aiAttach(d store.Dir) tui.AttachFunc {
 	}
 }
 
+// aiHostAgain starts a headless host of the conversation id, which has a
+// record and no host, in its directory, and waits for its endpoint until
+// ctx is done. A host that runs already and names its endpoint is about to
+// listen on it (another view opened the child in this moment), and is
+// waited for instead. A spawned conversation takes a place of the limits
+// again: what refuses it is asked first (spawn.Room), since the host, a
+// process of its own, says it only in its log.
+func aiHostAgain(ctx context.Context, d store.Dir, id string) error {
+	if r, runs := d.LiveRun(id); runs {
+		if r.Socket == "" {
+			return errors.New(ui.AI("not-attachable", id))
+		}
+		_, err := spawn.WaitReady(ctx, d, id, aiAttachTimeout)
+		return err
+	}
+	r, err := d.ReadRecord(id)
+	if err != nil {
+		return errors.New(ui.AI("no-record", id))
+	}
+	if r.Origin == store.OriginSpawn {
+		if err := spawn.Room(d, aiLimits(), r.Parent); err != nil {
+			return err
+		}
+	}
+	if err := (spawn.Headless{Dir: d}).Launch(ctx, r.Cwd, id); err != nil {
+		return err
+	}
+	_, err = spawn.WaitReady(ctx, d, id, aiAttachTimeout)
+	return err
+}
+
 // aiTools gives the host of o the devtools tools of its harness, run in
 // the host over the index of the config's workspace roots, so that a
 // search's default scope is the conversation's worktree; without an index
-// the host makes its own. A spawn tries o.Launchers before the headless
-// launcher, under the limits of the config's ai-spawn line, which o.Limits
+// the host makes its own. A spawn runs under the limits of the config's ai-spawn line, which o.Limits
 // holds too. The function it returns is deferred by the caller until the
 // host has ended: it cancels and joins a harnesses_list probe still
 // running, so that no harness it started outlives the command.
@@ -754,10 +793,8 @@ func (a *app) aiTools(o *host.Options) (closeTools func()) {
 	if err != nil {
 		return func() {}
 	}
-	launchers := o.Launchers
 	ts := &tools.Tools{
 		Index: ix, Env: o.Env, Dir: o.Dir, Limits: o.Limits,
-		Launchers: func() []spawn.Launcher { return launchers },
 		// conversations_search with machines: no login, as nobody may be
 		// at the terminal to answer ssh while the model calls it.
 		Peers: aiPeers(false),
@@ -917,27 +954,6 @@ func (l *aiLog) lines() []string {
 	return append([]string(nil), l.l...)
 }
 
-// aiMuxLauncher is a multiplexer as a launcher of spawned conversations
-// (spawn.Launcher; section 6 of docs/ai-plan.md, "mux" and "CLI"): the
-// adapter of mux.Multiplexer.Launch, here because internal/ai may not
-// import mux or backend (import rule 14). It opens its backend late, as
-// cmd.work does: when a conversation spawns, with the environment and
-// config of that moment, never when devtools ai starts, so that devtools
-// ai itself needs no multiplexer. A backend without ai-launch (herdr), a
-// devtools server that is not running, does not announce it or whose
-// panes keep their conversations in another state directory than the
-// spawner's, a tmux older than 3.2, and a multiplexer that cannot be
-// selected at all are not ready, and the spawn goes on to the next
-// launcher (aiLaunchers) before anything is written; *mux.ErrUnsupported
-// becomes spawn.ErrUnsupported.
-type aiMuxLauncher struct {
-	open  func() (mux.Multiplexer, error)
-	label string // the Name before Ready has found a backend ready
-
-	mu sync.Mutex
-	m  mux.Multiplexer // the backend Ready found ready, which Launch uses
-}
-
 // aiRegister is the socket of the devtools server a host registers its
 // conversation with (host.Options.Register): the server of this machine,
 // for a host outside a devtools pane, unless DEVTOOLS_AI_REGISTER is 0.
@@ -953,134 +969,4 @@ func aiRegister(inPane bool) string {
 		return ""
 	}
 	return path
-}
-
-// aiLaunchers are the launchers of this command's spawned conversations
-// before the headless one, in the order of mux.AILaunchOrder (section 2
-// of docs/ai-plan.md, "Launchers"), which spawn.Choose tries them in:
-//
-//  1. the backend asked first wherever the spawner runs, the devtools
-//     server of the machine: from a devtools pane it opens a tab of that
-//     pane's session or a split beside it, from anywhere else (a tmux or
-//     herdr pane included) a tab of a session of the directory;
-//  2. the multiplexer the command would select now (selectMultiplexer),
-//     when that is another one: tmux inside tmux, or with tmux as the
-//     backend, opens a window of its own (P6a-1), and herdr has no
-//     ai-launch.
-//
-// So a devtools server too old for ai-launch, one of another state
-// directory, or none running leaves the spawn to tmux, and either one not
-// ready to the headless launcher. The selection of ordinary commands is
-// not changed by any of it.
-func (a *app) aiLaunchers() []spawn.Launcher {
-	return []spawn.Launcher{a.aiFirstLauncher(), a.aiSelectedLauncher()}
-}
-
-// aiFirstLauncher is the first of aiLaunchers, its backend opened without
-// selecting it (openBackendNow).
-func (a *app) aiFirstLauncher() *aiMuxLauncher {
-	first := mux.AILaunchOrder("")[0]
-	return &aiMuxLauncher{label: string(first), open: func() (mux.Multiplexer, error) {
-		return a.openBackendNow(first)
-	}}
-}
-
-// aiSelectedLauncher is the second of aiLaunchers: the backend that
-// selectMultiplexer chooses now, unless mux.AILaunchOrder has it first,
-// which the first launcher has asked already; then it is not ready, as
-// spawn.ErrUnsupported, and asks nothing more.
-func (a *app) aiSelectedLauncher() *aiMuxLauncher {
-	return &aiMuxLauncher{label: "multiplexer", open: func() (mux.Multiplexer, error) {
-		m, _, err := a.selectMultiplexer()
-		if err != nil {
-			return nil, err
-		}
-		if order := mux.AILaunchOrder(m.Name()); len(order) < 2 {
-			return nil, fmt.Errorf("%w: %s is the launcher before this one", spawn.ErrUnsupported, m.Name())
-		}
-		return m, nil
-	}}
-}
-
-var _ spawn.Launcher = (*aiMuxLauncher)(nil)
-
-// Name is the backend's name once Ready has found it ready (devtools or
-// tmux), else the launcher's label.
-func (l *aiMuxLauncher) Name() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.m != nil {
-		return string(l.m.Name())
-	}
-	return l.label
-}
-
-// Ready opens the backend, and is nil when it has ai-launch
-// and its server announces it now for the state directory d (CanLaunch, a
-// hello and nothing more).
-func (l *aiMuxLauncher) Ready(ctx context.Context, d store.Dir) error {
-	m, err := l.open()
-	if err != nil {
-		return err
-	}
-	if err := mux.Need(m, mux.CapAILaunch); err != nil {
-		return aiLaunchError(err)
-	}
-	if err := m.CanLaunch(ctx, d.Root()); err != nil {
-		return aiLaunchError(err)
-	}
-	l.mu.Lock()
-	l.m = m
-	l.mu.Unlock()
-	return nil
-}
-
-// Launch opens the conversation's pane through the backend Ready found
-// ready, or one opened now when Ready was not asked, placed where says
-// (aiMuxPlacement).
-func (l *aiMuxLauncher) Launch(ctx context.Context, d store.Dir, dir, id string, where spawn.Placement) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	l.mu.Lock()
-	m := l.m
-	l.mu.Unlock()
-	if m == nil {
-		var err error
-		if m, err = l.open(); err != nil {
-			return "", err
-		}
-	}
-	p, err := aiMuxPlacement(where)
-	if err != nil {
-		return "", err
-	}
-	pane, err := m.Launch(ctx, dir, id, p, d.Root())
-	return pane, aiLaunchError(err)
-}
-
-// aiMuxPlacement is the placement of mux for a placement of a spawn, here
-// since internal/ai may not import mux (import rule 14): a tab, a split,
-// or a tab in the session of the conversation's worktree. A placement it
-// does not know is an error, and nothing is launched for it.
-func aiMuxPlacement(where spawn.Placement) (mux.Placement, error) {
-	switch where {
-	case spawn.PlacementTab:
-		return mux.PlacementTab, nil
-	case spawn.PlacementSplit:
-		return mux.PlacementSplit, nil
-	case spawn.PlacementWorktree:
-		return mux.PlacementWorktree, nil
-	}
-	return "", fmt.Errorf("spawn: no placement %q", where)
-}
-
-// aiLaunchError is err with *mux.ErrUnsupported turned into
-// spawn.ErrUnsupported, keeping its text.
-func aiLaunchError(err error) error {
-	var u *mux.ErrUnsupported
-	if errors.As(err, &u) {
-		return fmt.Errorf("%w: %v", spawn.ErrUnsupported, u)
-	}
-	return err
 }

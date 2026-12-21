@@ -387,6 +387,7 @@ func New(o Options, look ui.ThemeOptions, t ui.Theme) *Model {
 		m.st = m.conv.Snapshot()
 		_, m.tr.agents = m.conv.(conv.AgentReader)
 	}
+	m.tr.attach = o.Attach != nil
 	m.id = m.st.ID
 	m.ended = m.st.Status == conv.Ended
 	m.tr.sync(&m.st)

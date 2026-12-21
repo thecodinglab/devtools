@@ -1,0 +1,58 @@
+size 80x24 cursor 0,0 hidden
+|
+ › Split the release into parts and hand them out.|
+ │|
+ ● I spawned three conversations for the parts.|
+ ● Agent  Codex: Write the release notes ▸                               › open|
+ ◆ Agent  Codex: Write the release notes ▸                    needs you  › open|
+ ✓ Agent  Codex: Write the release notes ▸                               › open|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+|
+  ◆ Write the release notes  needs you  Codex|
+  ● Port the lexer to the new tokens  Claude Code|
+ ──────────────────────────────────────────────────────────────────────────────|
+ › Write a message|
+|
+ ● working  Claude Code  claude-opus-5-5            ━━────── 21% context  $0.42|
+styles
+1 1 1 p4
+1 3 47 bold
+2 1 1 p8
+3 1 1 p4
+4 1 1 p4
+4 3 5 bold
+4 41 1 p8
+4 73 6 p4
+5 1 1 p3
+5 3 5 bold
+5 41 1 p8
+5 62 9 p3
+5 73 6 p4
+6 1 1 p4
+6 3 5 bold
+6 41 1 p8
+6 73 6 p4
+18 2 1 p3
+18 27 11 p3
+18 38 7 p8
+19 2 1 p4
+19 36 13 p8
+20 1 78 p8
+21 1 1 p4
+21 3 15 p8
+23 1 9 p4
+23 10 2 p8
+23 12 11 bold
+23 23 2 p8
+23 52 2 p4
+23 54 6 p8
+23 72 2 p8

@@ -330,25 +330,16 @@ func endHost(r store.Run) bool {
 	return false
 }
 
-// fakeLauncher is a launcher that opens nothing: ready is what Ready
-// returns, and every Launch succeeds without starting a host. It counts
-// the calls of both.
+// fakeLauncher is a launcher that starts no host: every Launch returns err
+// and is counted.
 type fakeLauncher struct {
-	ready    error
-	readies  atomic.Int32
+	err      error
 	launches atomic.Int32
 }
 
-func (*fakeLauncher) Name() string { return "fake-launcher" }
-
-func (f *fakeLauncher) Ready(context.Context, store.Dir) error {
-	f.readies.Add(1)
-	return f.ready
-}
-
-func (f *fakeLauncher) Launch(context.Context, store.Dir, string, string, spawn.Placement) (string, error) {
+func (f *fakeLauncher) Launch(context.Context, string, string) error {
 	f.launches.Add(1)
-	return "", nil
+	return f.err
 }
 
 // specs are the ids of the spawn specs in the state directory.
@@ -393,11 +384,11 @@ func TestTheSpawnStatusAndWaitInputsRefuseUnknownFieldsNullsAndAmbiguousCombinat
 		{tools.NameWait, `{"refs":[` + ref + `],"timeout_s":5}`},
 		{tools.NameWait, `{"refs":[` + ref + `],"until":"done"}`},
 		{tools.NameWait, `{"refs":[` + ref + `],"until":"done","timeout_s":"5"}`},
-		// An unknown harness or placement, and texts that cannot be a model,
+		// An unknown harness, a placement, which a spawn without a pane
+		// has none of, and texts that cannot be a model,
 		// an effort or a title.
 		{tools.NameSpawn, `{"harness":"gemini","prompt":"x"}`},
-		{tools.NameSpawn, `{"harness":"codex","prompt":"x","placement":"window"}`},
-		{tools.NameSpawn, `{"harness":"codex","prompt":"x","placement":""}`},
+		{tools.NameSpawn, `{"harness":"codex","prompt":"x","placement":"tab"}`},
 		{tools.NameSpawn, `{"harness":"codex","prompt":"x","model":""}`},
 		{tools.NameSpawn, `{"harness":"codex","prompt":"x","effort":"high\nlow"}`},
 		{tools.NameSpawn, `{"harness":"codex","prompt":"x","title":"` + strings.Repeat("t", 201) + `"}`},
@@ -438,7 +429,7 @@ func TestTheSpawnStatusAndWaitInputsRefuseUnknownFieldsNullsAndAmbiguousCombinat
 		}
 	}
 	// Nothing was asked, written or launched for any of them.
-	if n := launcher.readies.Load() + launcher.launches.Load(); n != 0 {
+	if n := launcher.launches.Load(); n != 0 {
 		t.Errorf("the refused spawns asked the launcher %d times", n)
 	}
 	if specs := w.specs(); len(specs) != 0 {
@@ -460,9 +451,14 @@ func TestASpawnReturnsTheRefAndTheTurnTheChildStarted(t *testing.T) {
 	}
 	ref, _ := v["ref"].(map[string]any)
 	id, _ := ref["id"].(string)
-	if ref["source"] != "devtools" || !store.Valid(id) || v["pane"] != "" || v["launcher"] != "headless" ||
+	if ref["source"] != "devtools" || !store.Valid(id) ||
 		v["machine"] != "box-1" || v["harness"] != "codex" || v["depth"] != float64(2) {
 		t.Fatalf("the spawn returned %v", v)
+	}
+	for _, gone := range []string{"pane", "launcher"} {
+		if _, ok := v[gone]; ok {
+			t.Errorf("the spawn returned a %s: %v", gone, v)
+		}
 	}
 	if !strings.Contains(res.Text, id) || !strings.Contains(res.Text, "box-1") {
 		t.Errorf("the spawn's text does not name the conversation and the machine:\n%s", res.Text)
@@ -503,11 +499,11 @@ func TestASpawnBeyondTheDepthLimitIsRefused(t *testing.T) {
 	if !errors.Is(err, spawn.ErrDepth) || !strings.Contains(err.Error(), "depth 4, at most 3") {
 		t.Fatalf("a spawn at depth 4 of at most 3 = %v, want ErrDepth", err)
 	}
-	if n := launcher.readies.Load(); n != 0 || len(w.specs()) != 0 {
+	if n := launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
 		t.Fatalf("the refused spawn asked the launcher %d times and wrote the specs %v", n, w.specs())
 	}
 	// One less deep is not refused for its depth: it goes on to the
-	// launcher, which here opens nothing.
+	// launcher, which here starts nothing.
 	w.tools.ReadyWait = 100 * time.Millisecond
 	deep.Depth = 2
 	if _, _, err := w.runCtx(context.Background(), deep, tools.NameSpawn, `{"harness":"claude","prompt":"reply 0 x"}`); errors.Is(err, spawn.ErrDepth) || launcher.launches.Load() != 1 {
@@ -577,7 +573,7 @@ func TestTheEleventhSpawnInAMinuteIsRefused(t *testing.T) {
 	// The launcher refuses every spawn at once, after the limits: a
 	// spawn that fails counts against the rate as one that succeeds, so
 	// that a caller retrying a failing spawn is held to it too.
-	launcher := &fakeLauncher{ready: errors.New("no room")}
+	launcher := &fakeLauncher{err: errors.New("no room")}
 	w.tools.Headless = launcher
 	at := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
 	w.clock.Store(&at)
@@ -592,7 +588,7 @@ func TestTheEleventhSpawnInAMinuteIsRefused(t *testing.T) {
 	if !errors.Is(err, spawn.ErrRate) || !strings.Contains(err.Error(), "10 a minute; the next in 15s") {
 		t.Fatalf("the eleventh spawn in a minute = %v, want ErrRate", err)
 	}
-	if n := launcher.readies.Load(); n != 10 {
+	if n := launcher.launches.Load(); n != 10 {
 		t.Fatalf("the launcher was asked %d times, want 10: the eleventh spawn must not reach it", n)
 	}
 	// A new host of the same conversation, with Tools of its own, is held
@@ -622,14 +618,11 @@ func TestTheEleventhSpawnInAMinuteIsRefused(t *testing.T) {
 // still starting when the spawner gives up.
 type claimingLauncher struct{ d store.Dir }
 
-func (*claimingLauncher) Name() string                           { return "claiming-launcher" }
-func (*claimingLauncher) Ready(context.Context, store.Dir) error { return nil }
-
-func (l *claimingLauncher) Launch(_ context.Context, _ store.Dir, _, id string, _ spawn.Placement) (string, error) {
+func (l *claimingLauncher) Launch(_ context.Context, _, id string) error {
 	_, err := spawn.Claim(l.d, id, func(s *store.SpawnSpec) error {
 		return l.d.WriteRecord(&store.Record{ID: id, Origin: store.OriginSpawn, Parent: s.Parent, Depth: s.Depth, Created: time.Now(), Updated: time.Now()})
 	})
-	return "", err
+	return err
 }
 
 func TestAChildThatTookItsSpecButDidNotAnswerIsReportedAsUncertainWithItsRef(t *testing.T) {
@@ -653,8 +646,8 @@ func TestAChildWhoseReadinessTimesOutIsReportedAndItsSpecRemoved(t *testing.T) {
 	w.tools.ReadyWait = 300 * time.Millisecond
 	began := time.Now()
 	_, _, err := w.run(tools.NameSpawn, `{"harness":"codex","prompt":"hold"}`)
-	if !errors.Is(err, spawn.ErrNotReady) || !strings.Contains(err.Error(), "fake-launcher") {
-		t.Fatalf("a spawn whose child never answers = %v, want ErrNotReady naming the launcher", err)
+	if !errors.Is(err, spawn.ErrNotReady) {
+		t.Fatalf("a spawn whose child never answers = %v, want ErrNotReady", err)
 	}
 	if took := time.Since(began); took < 300*time.Millisecond || took > 5*time.Second {
 		t.Errorf("the spawn gave up after %v, want the ready wait of 300ms", took)
@@ -723,34 +716,27 @@ func (ws workspace) branches(t *testing.T) string {
 	return gitIn(t, ws.proj, "--git-dir", ws.bare, "branch", "--list", "--format=%(refname:short)")
 }
 
-// recordingLauncher launches through inner and records the directory
-// and the placement of every launch.
+// recordingLauncher launches through inner and records the directory of
+// every launch.
 type recordingLauncher struct {
 	inner spawn.Launcher
 
-	mu     sync.Mutex
-	dirs   []string
-	places []spawn.Placement
+	mu   sync.Mutex
+	dirs []string
 }
 
-func (*recordingLauncher) Name() string { return "recording-launcher" }
-
-func (l *recordingLauncher) Ready(ctx context.Context, d store.Dir) error {
-	return l.inner.Ready(ctx, d)
-}
-
-func (l *recordingLauncher) Launch(ctx context.Context, d store.Dir, dir, id string, where spawn.Placement) (string, error) {
+func (l *recordingLauncher) Launch(ctx context.Context, dir, id string) error {
 	l.mu.Lock()
-	l.dirs, l.places = append(l.dirs, dir), append(l.places, where)
+	l.dirs = append(l.dirs, dir)
 	l.mu.Unlock()
-	return l.inner.Launch(ctx, d, dir, id, where)
+	return l.inner.Launch(ctx, dir, id)
 }
 
-// launched are the directories and the placements of the launches.
-func (l *recordingLauncher) launched() ([]string, []spawn.Placement) {
+// launched are the directories of the launches.
+func (l *recordingLauncher) launched() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return slices.Clone(l.dirs), slices.Clone(l.places)
+	return slices.Clone(l.dirs)
 }
 
 // exists reports whether something is at path.
@@ -769,9 +755,8 @@ func TestASpawnIntoANewWorktreeCreatesItAndRunsTheChildThere(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(ws.proj, "review-parser")
-	dirs, places := rec.launched()
-	if !slices.Equal(dirs, []string{dir}) || !slices.Equal(places, []spawn.Placement{spawn.PlacementWorktree}) {
-		t.Fatalf("the launcher was asked for %v placed %v, want %s placed in its worktree's session", dirs, places, dir)
+	if dirs := rec.launched(); !slices.Equal(dirs, []string{dir}) {
+		t.Fatalf("the launcher was asked for %v, want %s", dirs, dir)
 	}
 	if got := gitIn(t, dir, "branch", "--show-current"); got != "review/parser" {
 		t.Fatalf("the new worktree is on %q, want review/parser", got)
@@ -816,7 +801,7 @@ func TestASpawnIntoAnExistingWorktreeOfThatBranchReusesItAndFromIsThenRefused(t 
 	if wt["path"] != ws.main || wt["worktree"] != "main" || wt["created"] != false {
 		t.Fatalf("the spawn into main's worktree returned %v, want it reused", v["worktree"])
 	}
-	if dirs, _ := rec.launched(); !slices.Equal(dirs, []string{ws.main}) {
+	if dirs := rec.launched(); !slices.Equal(dirs, []string{ws.main}) {
 		t.Fatalf("the launcher was asked for %v, want %s", dirs, ws.main)
 	}
 	// With from it is ambiguous: the worktree is there, at its own
@@ -843,7 +828,7 @@ func TestASpawnIntoAnExistingWorktreeOfThatBranchReusesItAndFromIsThenRefused(t 
 	if got := ws.branches(t); before != "main" || got != "elsewhere\nmain" {
 		t.Errorf("the branches were %q and are %q, want main and elsewhere", before, got)
 	}
-	if dirs, _ := rec.launched(); len(dirs) != 1 {
+	if dirs := rec.launched(); len(dirs) != 1 {
 		t.Fatalf("the refused spawns were launched: %v", dirs)
 	}
 	if specs := w.specs(); len(specs) != 0 {
@@ -854,7 +839,7 @@ func TestASpawnIntoAnExistingWorktreeOfThatBranchReusesItAndFromIsThenRefused(t 
 func TestASpawnRefusedByItsLimitsCreatesNoWorktree(t *testing.T) {
 	w := newSpawnWorld(t)
 	ws := w.workspace()
-	launcher := &fakeLauncher{ready: errors.New("no room")}
+	launcher := &fakeLauncher{err: errors.New("no room")}
 	w.tools.Headless = launcher
 	before := ws.branches(t)
 	const args = `{"harness":"codex","prompt":"hold","worktree":{"project":"proj","branch":"limited","from":"main"}}`
@@ -886,7 +871,7 @@ func TestASpawnRefusedByItsLimitsCreatesNoWorktree(t *testing.T) {
 	if exists(dir) || ws.branches(t) != before {
 		t.Fatalf("the spawn refused for its rate made the worktree (branches %q)", ws.branches(t))
 	}
-	if n := launcher.readies.Load(); n != 10 {
+	if n := launcher.launches.Load(); n != 10 {
 		t.Fatalf("the launcher was asked %d times, want 10", n)
 	}
 }
@@ -919,7 +904,7 @@ func TestACopyOfAMovedWorktreesGitFileIsNotReused(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not where git has the worktree") {
 		t.Fatalf("a spawn into the copy = %v, want it refused as not the registered worktree", err)
 	}
-	if n := launcher.readies.Load() + launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
+	if n := launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
 		t.Fatalf("the refused spawn asked the launcher %d times and wrote the specs %v", n, w.specs())
 	}
 }
@@ -994,7 +979,7 @@ func TestFromIsRefusedForAnExistingBranchAndRequiredForANewOne(t *testing.T) {
 	if got := ws.branches(t); got != before {
 		t.Errorf("the branches were %q and are %q", before, got)
 	}
-	if n := launcher.readies.Load() + launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
+	if n := launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
 		t.Fatalf("the refused spawns asked the launcher %d times and wrote the specs %v", n, w.specs())
 	}
 }
@@ -1026,7 +1011,7 @@ func TestGitsMessagesInTheErrorOfAFailedCheckoutAreFenced(t *testing.T) {
 	if exists(filepath.Join(ws.proj, "hooked")) || ws.branches(t) != before {
 		t.Fatalf("the failed checkout is left (branches %q)", ws.branches(t))
 	}
-	if n := launcher.readies.Load() + launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
+	if n := launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
 		t.Fatalf("the failed spawn asked the launcher %d times and wrote the specs %v", n, w.specs())
 	}
 }
@@ -1038,10 +1023,7 @@ type deadlineLauncher struct {
 	left []time.Duration
 }
 
-func (*deadlineLauncher) Name() string                           { return "deadline-launcher" }
-func (*deadlineLauncher) Ready(context.Context, store.Dir) error { return nil }
-
-func (l *deadlineLauncher) Launch(ctx context.Context, _ store.Dir, _, _ string, _ spawn.Placement) (string, error) {
+func (l *deadlineLauncher) Launch(ctx context.Context, _, _ string) error {
 	left := time.Duration(-1)
 	if dl, ok := ctx.Deadline(); ok {
 		left = time.Until(dl)
@@ -1049,7 +1031,7 @@ func (l *deadlineLauncher) Launch(ctx context.Context, _ store.Dir, _, _ string,
 	l.mu.Lock()
 	l.left = append(l.left, left)
 	l.mu.Unlock()
-	return "", errors.New("recorded the deadline")
+	return errors.New("recorded the deadline")
 }
 
 func TestASpawnIntoANewWorktreeHasTheCheckoutsTimeBesidesTheCallsOwn(t *testing.T) {
@@ -1092,24 +1074,6 @@ func TestASpawnThatFailsAfterMakingItsWorktreeLeavesItAndNamesIt(t *testing.T) {
 	}
 }
 
-func TestASplitIntoAnotherWorktreeIsRefused(t *testing.T) {
-	w := newSpawnWorld(t)
-	ws := w.workspace()
-	launcher := &fakeLauncher{}
-	w.tools.Headless = launcher
-	before := ws.branches(t)
-	_, _, err := w.run(tools.NameSpawn, `{"harness":"codex","prompt":"hold","placement":"split","worktree":{"project":"proj","branch":"split","from":"main"}}`)
-	if !errors.Is(err, tools.ErrBadArguments) || !strings.Contains(err.Error(), "split") {
-		t.Fatalf("a split into another worktree = %v, want ErrBadArguments", err)
-	}
-	if exists(filepath.Join(ws.proj, "split")) || ws.branches(t) != before {
-		t.Fatal("the refused split made the worktree")
-	}
-	if n := launcher.readies.Load() + launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
-		t.Fatalf("the refused split asked the launcher %d times and wrote the specs %v", n, w.specs())
-	}
-}
-
 func TestAPlainRepositoryHasNoWorktreesToSpawnInto(t *testing.T) {
 	w := newSpawnWorld(t)
 	ws := w.workspace()
@@ -1126,7 +1090,7 @@ func TestAPlainRepositoryHasNoWorktreesToSpawnInto(t *testing.T) {
 	if _, _, err := w.run(tools.NameSpawn, `{"harness":"codex","prompt":"hold","worktree":{"project":"nowhere","branch":"feature"}}`); !errors.Is(err, tools.ErrBadArguments) {
 		t.Fatalf("a spawn into a project no root holds = %v, want ErrBadArguments", err)
 	}
-	if n := launcher.readies.Load() + launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
+	if n := launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
 		t.Fatalf("the refused spawns asked the launcher %d times and wrote the specs %v", n, w.specs())
 	}
 }
@@ -1163,7 +1127,7 @@ func TestAnOptionLikeStartPointIsRefused(t *testing.T) {
 	if got := entries(); !slices.Equal(got, dirs) || ws.branches(t) != before {
 		t.Fatalf("the refused spawns changed the project: %v, branches %q", got, ws.branches(t))
 	}
-	if n := launcher.readies.Load() + launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
+	if n := launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
 		t.Fatalf("the refused spawns asked the launcher %d times and wrote the specs %v", n, w.specs())
 	}
 }
@@ -1172,28 +1136,25 @@ func TestAnOptionLikeStartPointIsRefused(t *testing.T) {
 // the spec it was given, keeps it and the size of its file, and fails, so
 // that the spawn removes the spec again.
 type capturingLauncher struct {
+	d     store.Dir
 	mu    sync.Mutex
 	specs []*store.SpawnSpec
 	sizes []int64
 }
 
-func (*capturingLauncher) Name() string { return "capturing-launcher" }
-
-func (*capturingLauncher) Ready(context.Context, store.Dir) error { return nil }
-
-func (l *capturingLauncher) Launch(_ context.Context, d store.Dir, _, id string, _ spawn.Placement) (string, error) {
-	s, err := d.ReadSpawnSpec(id)
+func (l *capturingLauncher) Launch(_ context.Context, _, id string) error {
+	s, err := l.d.ReadSpawnSpec(id)
 	if err != nil {
-		return "", err
+		return err
 	}
-	fi, err := os.Stat(d.SpawnSpecPath(id))
+	fi, err := os.Stat(l.d.SpawnSpecPath(id))
 	if err != nil {
-		return "", err
+		return err
 	}
 	l.mu.Lock()
 	l.specs, l.sizes = append(l.specs, s), append(l.sizes, fi.Size())
 	l.mu.Unlock()
-	return "", errors.New("captured")
+	return errors.New("captured")
 }
 
 // last returns the spec of the last launch and the size of its file.
@@ -1216,7 +1177,7 @@ func (l *capturingLauncher) launches() int {
 
 // capture makes the world's launcher a capturingLauncher and returns it.
 func (w *spawnWorld) capture() *capturingLauncher {
-	l := &capturingLauncher{}
+	l := &capturingLauncher{d: w.dir}
 	w.tools.Headless = l
 	return l
 }
@@ -1484,7 +1445,7 @@ func TestNotifyIsRefusedForAnExternalCaller(t *testing.T) {
 	if !errors.Is(err, tools.ErrBadArguments) || !strings.Contains(err.Error(), "notify") {
 		t.Fatalf("an external caller's spawn with notify = %v, want ErrBadArguments naming notify", err)
 	}
-	if n := launcher.readies.Load() + launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
+	if n := launcher.launches.Load(); n != 0 || len(w.specs()) != 0 {
 		t.Fatalf("the refused spawn asked the launcher %d times and wrote the specs %v", n, w.specs())
 	}
 	// notify false is no request, and null none at all.

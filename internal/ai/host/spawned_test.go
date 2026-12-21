@@ -27,7 +27,7 @@ func spawnSpec(t *testing.T, o *Options, name harness.Name, prompt string) *stor
 	s := &store.SpawnSpec{
 		ID: store.NewID(), Parent: store.NewID(), Depth: 2, Harness: name,
 		Model: "spawned-model", Effort: "high", Prompt: prompt, Title: "fix the parser",
-		Cwd: t.TempDir(), Placement: store.PlacementTab, Created: time.Now().UTC(),
+		Cwd: t.TempDir(), Created: time.Now().UTC(),
 	}
 	if err := o.Dir.WriteSpawnSpec(s); err != nil {
 		t.Fatal(err)

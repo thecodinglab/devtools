@@ -10,17 +10,18 @@ import (
 
 	"devtools/internal/ai/proc"
 	"devtools/internal/ai/store"
+	"devtools/internal/platform"
 	"devtools/internal/proto"
 )
 
-// Headless is the launcher of last resort (section 2 of the plan, "Host
-// and views", case 2): it starts `<devtools> ai host <id>` detached, in a
-// session of its own, with its standard input on /dev/null and its output
-// on the conversation's log, <state>/ai/log/<id>.log, 0600. The host runs
-// with no view until it has had nothing to do for its idle time; a view
-// attaches over its endpoint (devtools ai resume <id>), and the spawner's
-// sidebar shows it. It needs nothing of a multiplexer, so a spawn always
-// has a launcher.
+// Headless is the launcher of spawned conversations (section 2 of the
+// plan, "Host and views", case 2): it starts `<devtools> ai host <id>`
+// detached, in a session of its own, with its standard input on /dev/null
+// and its output on the conversation's log, <state>/ai/log/<id>.log, 0600.
+// The host runs with no view until it has had nothing to do for its idle
+// time; the spawner's view shows it, and any other attaches over its
+// endpoint (devtools ai resume <id>). It needs nothing of a multiplexer
+// and opens no pane.
 //
 // The child's environment is Env (nil is this process's) with
 // DEVTOOLS_AI_STATE set to Dir, so that it finds the spec, the quota and
@@ -30,8 +31,10 @@ import (
 type Headless struct {
 	// Dir is the state directory the child shares with the spawner.
 	Dir store.Dir
-	// Exe is the devtools executable the child runs; "" is this process's
-	// own (os.Executable). It must be an absolute path.
+	// Exe is the devtools executable the child runs; "" is the file of this
+	// process's running image (platform.RunningExecutable), never the link
+	// it may have been started by, which a switch of the profile points at
+	// another build. It must be an absolute path.
 	Exe string
 	// Env is the environment the child starts from; nil is this process's.
 	Env []string
@@ -39,46 +42,38 @@ type Headless struct {
 
 var _ Launcher = Headless{}
 
-// Name is "headless".
-func (Headless) Name() string { return "headless" }
-
-// Ready is nil when the executable is known and the state directory set;
-// the headless launcher needs nothing else. It runs its child on its own
-// Dir, which the spawner gives it, whatever d says.
-func (h Headless) Ready(ctx context.Context, d store.Dir) error {
+// Launch starts the headless host of the conversation id in dir:
+// proc.StartDetached, which returns once the process exists.
+func (h Headless) Launch(ctx context.Context, dir, id string) error {
 	if h.Dir.Root() == "" {
 		return errors.New("spawn: no state directory for a headless host")
 	}
-	_, err := h.exe()
-	return err
-}
-
-// Launch starts the headless host of the conversation id in dir and
-// returns no pane: proc.StartDetached, which returns once the process
-// exists. where does not matter without a pane.
-func (h Headless) Launch(ctx context.Context, d store.Dir, dir, id string, where Placement) (string, error) {
 	if !store.Valid(id) {
-		return "", fmt.Errorf("%w: %q", store.ErrInvalidID, id)
+		return fmt.Errorf("%w: %q", store.ErrInvalidID, id)
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return err
 	}
 	exe, err := h.exe()
 	if err != nil {
-		return "", err
+		return err
 	}
 	if err := h.Dir.MakeLogs(); err != nil {
-		return "", err
+		return err
 	}
 	_, err = proc.StartDetached([]string{exe, "ai", "host", id}, h.env(), dir, h.Dir.LogPath(id))
-	return "", err
+	return err
 }
 
-// exe is the executable of the child: Exe, else os.Executable; it must be
+// exe is the executable of the child: Exe, else the running image, else
+// os.Executable where the system does not tell it; it must be
 // an absolute path, since a name would be looked up on a PATH the child's
 // environment may not share.
 func (h Headless) exe() (string, error) {
 	exe := h.Exe
+	if exe == "" {
+		exe = platform.RunningExecutable()
+	}
 	if exe == "" {
 		var err error
 		if exe, err = os.Executable(); err != nil {

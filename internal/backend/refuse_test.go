@@ -11,7 +11,6 @@ import (
 	"devtools/internal/client/guard"
 	"devtools/internal/hub"
 	"devtools/internal/mux"
-	"devtools/internal/proto"
 	"devtools/internal/session"
 )
 
@@ -120,16 +119,6 @@ var gated = []struct {
 		}
 		return err
 	}},
-	{"CanLaunch", mux.CapAILaunch, func(m mux.Multiplexer, ctx testingContext) error {
-		return m.CanLaunch(ctx.t.Context(), "/state/ai")
-	}},
-	{"Launch", mux.CapAILaunch, func(m mux.Multiplexer, ctx testingContext) error {
-		pane, err := m.Launch(ctx.t.Context(), "/work/proj/feat", "0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b", mux.PlacementTab, "/state/ai")
-		if pane != "" {
-			ctx.t.Errorf("a refused Launch returned the pane %q", pane)
-		}
-		return err
-	}},
 }
 
 type testingContext struct{ t *testing.T }
@@ -163,16 +152,14 @@ func TestBackendsRefuseWhatTheyLack(t *testing.T) {
 			}
 		}
 	}
-	// tmux lacks all of them but CanLaunch and Launch (P6a-1), herdr
-	// Snapshot, FocusPane, CanLaunch and Launch: eight per context.
-	if refused != 3*8 {
-		t.Errorf("%d refusals were tested, want 24", refused)
+	// tmux lacks all four of them, herdr Snapshot and FocusPane: six per
+	// context.
+	if refused != 3*6 {
+		t.Errorf("%d refusals were tested, want 18", refused)
 	}
 
 	// The devtools rows (P2-08b): devtools has every capability, so no
-	// gated method is refused, inside a pane or outside one, by a server
-	// that announces ai-launch for the caller's state directory (one that
-	// does not is refused by Launch itself: devtools_test.go).
+	// gated method is refused, inside a pane or outside one.
 	for _, c := range []mux.Context{inDevtools, inTerminal} {
 		calls := map[string]func(d mux.Multiplexer) error{
 			"Agents": func(d mux.Multiplexer) error { _, err := d.Agents(t.Context()); return err },
@@ -181,16 +168,11 @@ func TestBackendsRefuseWhatTheyLack(t *testing.T) {
 			},
 			"Snapshot":  func(d mux.Multiplexer) error { _, err := d.Snapshot(t.Context()); return err },
 			"FocusPane": func(d mux.Multiplexer) error { _, err := d.FocusPane("left"); return err },
-			"CanLaunch": func(d mux.Multiplexer) error { return d.CanLaunch(t.Context(), "/state/ai") },
-			"Launch": func(d mux.Multiplexer) error {
-				_, err := d.Launch(t.Context(), "/work/proj/feat", "0b1e5a8c-3f1d-4c2e-9a7b-1c2d3e4f5a6b", mux.PlacementTab, "/state/ai")
-				return err
-			},
 		}
 		for _, g := range gated {
 			t.Run(whereName(c.Where)+"/devtools/"+g.name, func(t *testing.T) {
 				f := newFakeServer(t, paneSnapshot)
-				f.set(func(f *fakeServer) { f.moved, f.caps, f.aiState = true, []string{proto.CapAILaunch}, "/state/ai" })
+				f.set(func(f *fakeServer) { f.moved = true })
 				d := openDevtools(t, f, c, "p1", Deps{})
 				if !d.Caps().Has(g.need) {
 					t.Fatalf("devtools lacks %s", g.need)

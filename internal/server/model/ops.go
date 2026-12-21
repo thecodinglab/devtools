@@ -331,13 +331,6 @@ func (s *State) closeTab(b *batch, t *proto.Tab) {
 // directory. A tab with MaxPanes panes, or a split whose panes would be
 // below the minimum at the session's size, is a limit.
 func (s *State) Split(pane, direction, cwd string) (id string, r Result, err *Error) {
-	return s.split(pane, direction, cwd, nil)
-}
-
-// split is Split; with launch the new pane is not dormant but started at
-// once with it as its program (LaunchPane), and the tab's focus stays
-// where it was.
-func (s *State) split(pane, direction, cwd string, launch *persist.Resume) (id string, r Result, err *Error) {
 	if direction != proto.SplitRight && direction != proto.SplitDown {
 		return "", Result{}, errf(proto.CodeInvalid, "direction %q is not right or down", direction)
 	}
@@ -377,76 +370,12 @@ func (s *State) split(pane, direction, cwd string, launch *persist.Resume) (id s
 	}
 	setLayout(t, tree)
 	unzoom(t)
-	if launch == nil {
-		t.Focused = id
-	} else {
-		s.launch(b, x, s.panes[id], *launch)
-	}
+	t.Focused = id
 	b.touch(t.ID)
 	if x.Current == t.ID {
 		s.reconcile(b, x)
 	}
 	return id, b.result(), nil
-}
-
-// Launch says where LaunchPane puts its pane and what the pane runs.
-type Launch struct {
-	Session   string         // a new tab at the end of this session
-	Split     string         // else, when set, a split of this pane in Direction
-	Direction string         // of Split: proto.SplitRight or proto.SplitDown
-	Dir       string         // the canonical directory the pane starts in; with neither Session nor Split also the directory whose session gets the tab
-	Resume    persist.Resume // the conversation the pane runs
-}
-
-// LaunchPane adds a pane that starts at once, whether or not anything
-// displays its session, and runs the conversation of l.Resume as its
-// program: the Spawn effect has Launch set and Resume, and the record stays
-// the pane's, handed to that start, so state.json holds it and a restart
-// resumes it in the pane (through its shell, as any record). It is never a
-// dormant pane waiting for a display.
-//
-// The pane goes into a new tab at the end of l.Session; or, with l.Split,
-// next to that pane as Split puts it (with the same limits); or, with
-// neither, into a new tab of the session of l.Dir, and when l.Dir has no
-// session, into a new session of l.Dir whose only pane it is (shown by
-// nothing, as OpenSession's). Nothing else changes for the windows: the new
-// tab does not become current and a split does not take the focus, unless
-// the pane is the first of a new session. The pane starts in l.Dir, or in
-// the session directory when that is gone (spawn).
-func (s *State) LaunchPane(l Launch) (session, tab, pane string, r Result, err *Error) {
-	if l.Split != "" {
-		pane, r, err = s.split(l.Split, l.Direction, l.Dir, &l.Resume)
-		if err != nil {
-			return "", "", "", Result{}, err
-		}
-		p := s.panes[pane]
-		return p.Session, p.Tab, pane, r, nil
-	}
-	b := s.batch()
-	var x *sess
-	if l.Session != "" {
-		var ok bool
-		if x, ok = s.sessions[l.Session]; !ok {
-			return "", "", "", Result{}, errf(proto.CodeNoSession, "session %s does not exist", l.Session)
-		}
-		tab, pane = s.addTab(b, x, l.Dir)
-	} else if sid, ok := s.byDir[l.Dir]; ok {
-		x = s.sessions[sid]
-		tab, pane = s.addTab(b, x, l.Dir)
-	} else {
-		x, tab, pane = s.newSession(b, l.Dir, "")
-	}
-	s.launch(b, x, s.panes[pane], l.Resume)
-	return x.ID, tab, pane, b.result(), nil
-}
-
-// launch starts p of x at once at its place in its tab with the
-// conversation r as its program.
-func (s *State) launch(b *batch, x *sess, p *pane, r persist.Resume) {
-	p.resume, p.handed, p.launched = &r, false, true
-	e := s.start(b, x, p, s.rectOf(x, p))
-	e.Launch = true
-	b.effect(e)
 }
 
 // setLayout sets a tab's tree, and its panes and split from it.

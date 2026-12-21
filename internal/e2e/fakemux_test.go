@@ -412,13 +412,11 @@ const maxTmuxProxy = 64 << 10
 
 // tmuxProxy is what tmuxProxyFile holds: the fake, after logging its
 // arguments, runs Real with Args, then its own arguments, in its own
-// environment with Env added, answering only tmux -V itself when Version
-// is not empty.
+// environment with Env added.
 type tmuxProxy struct {
-	Real    string   `json:"real"`    // the real tmux, an absolute path
-	Args    []string `json:"args"`    // its words before the command
-	Env     []string `json:"env"`     // added to the environment
-	Version string   `json:"version"` // what tmux -V answers after "tmux ", "" for the real answer
+	Real string   `json:"real"` // the real tmux, an absolute path
+	Args []string `json:"args"` // its words before the command
+	Env  []string `json:"env"`  // added to the environment
 }
 
 // readTmuxProxy reads tmuxProxyFile at path, to at most maxTmuxProxy
@@ -442,15 +440,10 @@ func readTmuxProxy(path string) (px tmuxProxy, ok bool, err error) {
 	return px, true, nil
 }
 
-// runTmuxProxy is the fake tmux as the proxy px: it answers tmux -V with
-// px.Version, when that is set, and otherwise becomes the real tmux, so
+// runTmuxProxy is the fake tmux as the proxy px: it becomes the real tmux, so
 // that a program of the machine waits for and reads the real tmux as it
 // would without the fake.
 func runTmuxProxy(px tmuxProxy, args []string) int {
-	if px.Version != "" && len(args) == 1 && args[0] == "-V" {
-		fmt.Println("tmux " + px.Version)
-		return 0
-	}
 	argv := append(append([]string{px.Real}, px.Args...), args...)
 	err := syscall.Exec(px.Real, argv, append(os.Environ(), px.Env...))
 	fmt.Fprintf(os.Stderr, "e2e fake tmux: run %s: %v\n", px.Real, err)

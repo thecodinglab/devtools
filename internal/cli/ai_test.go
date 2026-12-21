@@ -24,6 +24,7 @@ import (
 	"devtools/internal/ai/host"
 	"devtools/internal/ai/index"
 	"devtools/internal/ai/proc"
+	"devtools/internal/ai/spawn"
 	"devtools/internal/ai/store"
 	"devtools/internal/ai/tools"
 	"devtools/internal/ai/tui"
@@ -2133,7 +2134,7 @@ func TestAiMcpWithoutACredentialCanSpawnAChildWithNoParent(t *testing.T) {
 			return err != nil || start != r.HostStart
 		})
 	})
-	if ref["source"] != "devtools" || sc["launcher"] != "headless" || sc["pane"] != "" || sc["depth"] != float64(1) || sc["turn"] == "" || sc["machine"] == "" {
+	if ref["source"] != "devtools" || sc["depth"] != float64(1) || sc["turn"] == "" || sc["machine"] == "" {
 		t.Fatalf("the spawn returned %v", sc)
 	}
 	// The child records no parent: the caller is no conversation.
@@ -2226,6 +2227,11 @@ func TestTheViewOfAConversationListsItsLiveChildrenAndAttachesToThem(t *testing.
 	if c, err := view.Attach(ctx, child); err == nil || c != nil || !strings.Contains(err.Error(), ui.AI("not-attachable", child)) {
 		t.Fatalf("Attach of a child without an endpoint = %v, %v", c, err)
 	}
+	// Nor does it start a second host of a conversation without a record.
+	unknown := store.NewID()
+	if c, err := view.Attach(ctx, unknown); err == nil || c != nil || !strings.Contains(err.Error(), ui.AI("no-record", unknown)) {
+		t.Fatalf("Attach of a conversation without a record = %v, %v", c, err)
+	}
 	// The host goes on after its view's attach closed.
 	select {
 	case <-h.Done():
@@ -2238,6 +2244,97 @@ func TestTheViewOfAConversationListsItsLiveChildrenAndAttachesToThem(t *testing.
 	stop()
 	if _, err := aiChildren(w.state)(done, h.ID()); err == nil {
 		t.Fatal("a canceled poll listed the children")
+	}
+}
+
+func TestOpeningAChildWhoseHostHasEndedStartsAHeadlessHostOfIt(t *testing.T) {
+	w := newAIWorld(t)
+	aitest.Link(t, w.bin)
+	fakeLog := filepath.Join(w.base, "fake.log")
+	t.Cleanup(func() {
+		if got := aitest.FakeLog(t, fakeLog); got != "" {
+			t.Errorf("fake-claude failed:\n%s", got)
+		}
+	})
+	_, helper := testkit.HelperCommand(aiAsDevtools)
+	for _, kv := range helper {
+		name, value, _ := strings.Cut(kv, "=")
+		t.Setenv(name, value)
+	}
+	t.Setenv(aitest.TranscriptVar(harness.Claude), aiFakeClaudeIdle(t, w.base))
+	t.Setenv(aitest.LogVar, fakeLog)
+	t.Setenv("DEVTOOLS_INHIBIT_SLEEP", "0")
+	child := w.record(w.main, "a child", store.Segment{Harness: harness.Claude, HarnessSession: store.NewID()})
+	if _, live := w.state.LiveRun(child); live {
+		t.Fatal("the child has a host already")
+	}
+
+	c, err := aiAttach(w.state)(t.Context(), child)
+	t.Cleanup(func() {
+		r, ok := w.state.LiveRun(child)
+		if !ok {
+			return
+		}
+		syscall.Kill(r.Pid, syscall.SIGTERM)
+		testkit.Eventually(t, 10*time.Second, "the end of the child's host", func() bool {
+			start, err := platform.StartTime(r.Pid)
+			return err != nil || start != r.HostStart
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, ok := c.(*wire.Remote)
+	if !ok || remote.Snapshot().ID != child {
+		t.Fatalf("Attach opened %T", c)
+	}
+	first, _ := w.state.LiveRun(child)
+	remote.Close()
+
+	// The host is the child's from then on: opening it again attaches to
+	// the same one.
+	c, err = aiAttach(w.state)(t.Context(), child)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.(*wire.Remote).Close()
+	if again, ok := w.state.LiveRun(child); !ok || again.Pid != first.Pid {
+		t.Fatalf("the child's host is %d after a second attach, was %d", again.Pid, first.Pid)
+	}
+}
+
+func TestOpeningAnEndedChildBeyondTheLimitsSaysWhyAtOnce(t *testing.T) {
+	w := newAIWorld(t)
+	// A parent with one live child, the most its limit allows, and one
+	// whose host has ended.
+	config := filepath.Join(w.base, "config")
+	aiWrite(t, config, "ai-spawn 4 1 32\n")
+	t.Setenv("DEVTOOLS_CONFIG", config)
+	up := os.Getppid()
+	upStart, err := platform.StartTime(up)
+	if err != nil {
+		t.Skipf("no start time of the parent process: %v", err)
+	}
+	parent, live, ended := store.NewID(), store.NewID(), store.NewID()
+	now := time.Now()
+	for _, id := range []string{live, ended} {
+		if err := w.state.WriteRecord(&store.Record{ID: id, Parent: parent, Depth: 1, Origin: store.OriginSpawn, Cwd: w.main,
+			Created: now, Updated: now, Segments: []store.Segment{{Harness: harness.Claude}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.state.WriteRunFile(up, store.RunFile{ID: live, Key: store.Key(live), Gen: 1, HostStart: upStart}); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	if c, err := aiAttach(w.state)(t.Context(), ended); c != nil || !errors.Is(err, spawn.ErrChildren) {
+		t.Fatalf("Attach beyond the limit = %v, %v; want ErrChildren", c, err)
+	}
+	if took := time.Since(began); took > aiAttachTimeout/2 {
+		t.Fatalf("the refusal took %v", took)
+	}
+	if _, runs := w.state.LiveRun(ended); runs {
+		t.Fatal("a host was started beyond the limit")
 	}
 }
 
@@ -2728,7 +2825,7 @@ func TestTheCliSetsPaneGraphicsFromTheWelcomeCaps(t *testing.T) {
 		want bool
 	}{
 		{"a pane of a server that passes images on", "p1", []string{proto.CapStateGet, proto.CapGraphics}, true},
-		{"a pane of a server older than graphics", "p1", []string{proto.CapStateGet, proto.CapAILaunch}, false},
+		{"a pane of a server older than graphics", "p1", []string{proto.CapStateGet, proto.CapCatalog}, false},
 		{"a pane of a server that lists no caps", "p1", nil, false},
 		{"outside a pane", "", []string{proto.CapGraphics}, false},
 	} {

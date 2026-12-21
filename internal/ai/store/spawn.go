@@ -30,12 +30,9 @@ import (
 // user started, and an external caller, have depth 0). Model and Effort
 // are "" for the harness's defaults, Title "" for none. Prompt is the first
 // message, sent once the harness runs. Cwd is the absolute directory the
-// new conversation works in. Placement says where a launcher opens it
-// (PlacementTab, PlacementSplit, PlacementWorktree, or "" for the
-// launcher's default).
-// Created is when the spec was made. ReadyBy, when set, is the moment the
+// new conversation works in. Created is when the spec was made. ReadyBy, when set, is the moment the
 // spawner stops waiting for the new conversation's hello
-// (spawn.StartWithin): a host that has not sent the prompt by then sends
+// (spawn.Start): a host that has not sent the prompt by then sends
 // nothing and stops, since its spawner has reported the spawn failed and
 // may spawn the task again. The zero ReadyBy sets no such bound.
 //
@@ -47,21 +44,20 @@ import (
 // new one is forked from inside its harness (harness.Options.Resume with
 // Fork), so that the new session continues it under an id of its own.
 type SpawnSpec struct {
-	ID        string       `json:"id"`
-	Parent    string       `json:"parent"`
-	Depth     int          `json:"depth"`
-	Harness   harness.Name `json:"harness"`
-	Model     string       `json:"model,omitempty"`
-	Effort    string       `json:"effort,omitempty"`
-	Prompt    string       `json:"prompt"`
-	Title     string       `json:"title,omitempty"`
-	Cwd       string       `json:"cwd"`
-	Placement string       `json:"placement,omitempty"`
-	Created   time.Time    `json:"created"`
-	ReadyBy   time.Time    `json:"ready_by,omitzero"`
-	Carry     *SpawnCarry  `json:"carry,omitempty"`
-	Fork      *SpawnFork   `json:"fork,omitempty"`
-	Review    *SpawnReview `json:"review,omitempty"`
+	ID      string       `json:"id"`
+	Parent  string       `json:"parent"`
+	Depth   int          `json:"depth"`
+	Harness harness.Name `json:"harness"`
+	Model   string       `json:"model,omitempty"`
+	Effort  string       `json:"effort,omitempty"`
+	Prompt  string       `json:"prompt"`
+	Title   string       `json:"title,omitempty"`
+	Cwd     string       `json:"cwd"`
+	Created time.Time    `json:"created"`
+	ReadyBy time.Time    `json:"ready_by,omitzero"`
+	Carry   *SpawnCarry  `json:"carry,omitempty"`
+	Fork    *SpawnFork   `json:"fork,omitempty"`
+	Review  *SpawnReview `json:"review,omitempty"`
 	// NotifyParent makes the new conversation note the end of each of its
 	// turns to Parent (Record.NotifyParent); it needs a Parent.
 	NotifyParent bool `json:"notify_parent,omitempty"`
@@ -159,17 +155,6 @@ type SpawnFork struct {
 	Session string       `json:"session"`
 }
 
-// The placements of a spawn spec: a new tab in the session of the caller's
-// worktree, a split beside the caller's pane, or a new tab in the session
-// of the spec's Cwd, a worktree other than the caller's (the spawn into a
-// worktree), which a launcher opens even when the caller runs in a pane of
-// another session. "" leaves it to the launcher.
-const (
-	PlacementTab      = "tab"
-	PlacementSplit    = "split"
-	PlacementWorktree = "worktree"
-)
-
 // The bounds of a spawn spec. MaxSpawnSpec bounds the file, prompt
 // included: a prompt is a model's message to another model, and a megabyte
 // is some 250,000 tokens, more than a context window holds. MaxSpawnDepth
@@ -196,8 +181,7 @@ var ErrInvalidSpawnSpec = errors.New("store: not a valid spawn spec")
 // Check reports whether s is a spec a host may start from: ID is a Valid
 // id, and Parent is "" (an external caller) or another Valid id; Depth is
 // from 1 to MaxSpawnDepth; Harness is one of harness.Names; Cwd is an
-// absolute, clean path; Placement is one of the placements or "";
-// Created is set; Model and Effort are at most 256 bytes and Title at most
+// absolute, clean path; Created is set; Model and Effort are at most 256 bytes and Title at most
 // 4096, none of the three with a control character. At most one of Carry
 // and Fork is set; Carry names a source SourceRef.check takes, a From that
 // is "" or a harness, and items of a type the carried context knows; Fork
@@ -220,8 +204,6 @@ func (s *SpawnSpec) Check() error {
 		return bad(fmt.Sprintf("the harness %q", s.Harness))
 	case s.Cwd == "" || !filepath.IsAbs(s.Cwd) || filepath.Clean(s.Cwd) != s.Cwd:
 		return bad(fmt.Sprintf("the directory %q", s.Cwd))
-	case s.Placement != "" && s.Placement != PlacementTab && s.Placement != PlacementSplit && s.Placement != PlacementWorktree:
-		return bad(fmt.Sprintf("the placement %q", s.Placement))
 	case s.Created.IsZero():
 		return bad("no time of creation")
 	case !shortText(s.Model, maxSpawnWord) || !shortText(s.Effort, maxSpawnWord):

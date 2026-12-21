@@ -56,11 +56,10 @@
 // directories to a bounded number of names.
 //
 // The package also starts spawned conversations (launcher.go): Start
-// chooses a launcher before anything is written (Choose: the multiplexer's
-// pane, which the CLI adapts from mux, then always the headless launcher
-// of headless.go, which runs `devtools ai host <id>` detached through
-// internal/ai/proc), reserves the place and writes the spec, launches, and
-// waits up to ReadyWait for the child's hello on its endpoint (ready.go),
+// reserves the place and writes the spec, starts the host headless
+// (headless.go, which runs `devtools ai host <id>` detached through
+// internal/ai/proc, in no pane of any multiplexer), and waits up to
+// ReadyWait for the child's hello on its endpoint (ready.go),
 // whose welcome names the turn of the spec's prompt. The spec carries the
 // end of that wait (ReadyBy), past which a child sends no prompt, and a
 // spawn that gives up takes its spec back (Withdraw), or, when the child

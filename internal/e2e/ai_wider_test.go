@@ -29,11 +29,7 @@ package e2e
 // turn, and the refusal of conversation_send and conversation_interrupt
 // for a conversation that another parent spawned.
 //
-// Inside a devtools pane and outside one with a server, a spawn into a
-// worktree opens the child as a tab of that worktree's session; that
-// placement is covered by the launcher test of internal/ai/tools
-// (TestASpawnIntoANewWorktreeCreatesItAndRunsTheChildThere) and is not run
-// here. The tests on Linux need a VM and are not run here either.
+// The tests on Linux need a VM and are not run here.
 
 import (
 	"encoding/json"
@@ -174,7 +170,7 @@ func TestAParentSendsToItsChildInANewWorktreeWaitsForThatTurnAndIsNotified(t *te
 	// the root of the config, which is HOME's, its links not resolved.
 	worktree := filepath.Join(bareProject(t, m, widerProject), widerBranch)
 	aiFake(t, m, harness.Claude, "claude-wider-parent.ndjson", home)
-	aiFakeRunBy(t, m, harness.Codex, "codex-wider-child.ndjson", worktree, m.Bin(devtools))
+	aiChildFake(t, m, harness.Codex, "codex-wider-child.ndjson", worktree)
 	reapHeadlessHosts(t, m)
 	log := m.fakeDir("ai-fakes.log")
 	x := Attach(t, m, plain(m, 120, 36), "ai", widerPrompt)
@@ -273,7 +269,7 @@ func TestAParentInterruptsItsChildAndCannotReachAnotherParentsChild(t *testing.T
 	m := newMachine(t, "desktop")
 	home := realDir(t, m.Home)
 	claudeScenario := aiFake(t, m, harness.Claude, "claude-spawn-parent.ndjson", home)
-	codexScenario := aiFakeRunBy(t, m, harness.Codex, "codex-spawn-child.ndjson", home, m.Bin(devtools))
+	codexScenario := aiChildFake(t, m, harness.Codex, "codex-spawn-child.ndjson", home)
 	reapHeadlessHosts(t, m)
 	log := m.fakeDir("ai-fakes.log")
 
@@ -292,7 +288,7 @@ func TestAParentInterruptsItsChildAndCannotReachAnotherParentsChild(t *testing.T
 	// scenario holds the interrupted turn to the wait's result and both
 	// calls to the other child to a refusal.
 	writeScenario(t, claudeScenario, "claude-wider-interrupt.ndjson", home, m.Bin(devtools), otherChildPlaceholder, otherChild.ID)
-	writeScenario(t, codexScenario, "codex-wider-long.ndjson", home, m.Bin(devtools))
+	writeScenario(t, codexScenario, "codex-wider-long.ndjson", home, realDir(t, m.Bin(devtools)))
 	x := Attach(t, m, plain(m, 120, 36), "ai", interruptPrompt)
 	waitUntil(t, x, 60*time.Second, "the parent's answer", func(rows []string) bool {
 		noFakeFailure(t, log)

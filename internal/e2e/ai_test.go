@@ -75,10 +75,17 @@ func aiFake(t *testing.T, m *Machine, name harness.Name, scenario, cwd string) s
 	return aiFakeRunBy(t, m, name, scenario, cwd, m.Bin(devtools))
 }
 
+// aiChildFake is aiFake for the harness of a spawned conversation: its host
+// runs as the file of its parent's running image (spawn.Headless), not as
+// the link m.Bin(devtools) a command starts, and injects that file as the
+// command of the devtools MCP server.
+func aiChildFake(t *testing.T, m *Machine, name harness.Name, scenario, cwd string) string {
+	t.Helper()
+	return aiFakeRunBy(t, m, name, scenario, cwd, realDir(t, m.Bin(devtools)))
+}
+
 // aiFakeRunBy is aiFake for a harness whose host runs as the devtools at
-// exe, which it injects as the command of the devtools MCP server: the
-// running image of the server for a conversation the server launched in a
-// pane, which is not the link m.Bin(devtools) a command starts.
+// exe.
 func aiFakeRunBy(t *testing.T, m *Machine, name harness.Name, scenario, cwd, exe string) string {
 	t.Helper()
 	path := m.fakeDir("ai-" + scenario)

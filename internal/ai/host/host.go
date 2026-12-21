@@ -148,12 +148,6 @@ type Options struct {
 	// every harness session, run as `<MCPCommand> ai mcp`; "" is this
 	// process's executable (os.Executable). Tests name the test binary.
 	MCPCommand string
-	// Launchers are where a conversation this one spawns may open, in
-	// order: the multiplexer's pane (the CLI adapts mux.Launch into a
-	// spawn.Launcher), before the headless launcher, which the spawn tool
-	// adds last itself (spawn.Choose), so that spawning never depends on
-	// a multiplexer. nil is none but headless.
-	Launchers []spawn.Launcher
 	// Limits are the limits on the conversations this one spawns (the
 	// config's ai-spawn line in the CLI); the zero value is the machine's
 	// defaults. They are the default tools' (defaultTools); a ToolRunner
@@ -162,7 +156,7 @@ type Options struct {
 	// Tools runs the devtools tools that the MCP server of the harness
 	// calls over the endpoint (ai.tool), for this conversation at its
 	// depth; nil is an index of Dir and the user's home without workspace
-	// roots, with Launchers and Limits (defaultTools).
+	// roots, with Limits (defaultTools).
 	Tools ToolRunner
 	// Drivers makes the driver of a harness for an environment; nil, or a
 	// harness missing from it, is the real driver.
@@ -330,15 +324,13 @@ type Host struct {
 	// A spawned conversation (spawned.go). spec is the spawn spec Start
 	// took, nil for every other start; strictMCP is set for a conversation
 	// whose record says it was spawned, on every harness start, resumes and
-	// switches included; launchers are Options.Launchers. carried is the
-	// carried context a spawn with continue_from started with: the spec's,
+	// switches included. carried is the carried context a spawn with continue_from started with: the spec's,
 	// or on a later start the one the store kept (store.ReadCarried); nil
 	// for any other conversation. All of them are fixed by Start before any
 	// harness starts.
 	spec      *store.SpawnSpec
 	carried   *store.SpawnCarry
 	strictMCP bool
-	launchers []spawn.Launcher
 	depth     int // the record's depth: a tool call's Caller.Depth
 
 	cmds      chan func()
@@ -662,7 +654,6 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	}
 	h.env = append(slices.Clone(env), h.dir.Env())
 	h.cwd = h.rec.Cwd
-	h.launchers = slices.Clone(o.Launchers)
 	h.mcpCmd = h.mcpCommand()
 	h.tools = o.Tools
 	if h.tools == nil {

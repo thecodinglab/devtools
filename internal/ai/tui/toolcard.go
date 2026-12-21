@@ -91,7 +91,7 @@ func (t *transcript) cardHeader(e *entry) *widget.Element {
 	if e.expanded {
 		open = ui.GlyphDown
 	}
-	glyph, gstyle := t.stateGlyph(it.State)
+	glyph, gstyle, animates := t.cardLook(it)
 	mark := disclosureMark(st.theme.Glyph(open), st)
 	var children []*widget.Element
 	if t.overview && it.Type == harness.ItemSubagent {
@@ -124,7 +124,14 @@ func (t *transcript) cardHeader(e *entry) *widget.Element {
 		el.MinW = ui.Width(extra) + 2
 		children = append(children, el)
 	}
-	if tail := t.cardTail(e); tail != "" {
+	if spawnedID(it) != "" {
+		if tail, style := t.childTail(it); tail != "" {
+			end := widget.Label(tail, style)
+			end.Pad = widget.Insets{Left: 2}
+			end.MinW = ui.Width(tail) + 2
+			children = append(children, end)
+		}
+	} else if tail := t.cardTail(e); tail != "" {
 		style := st.comment
 		if it.State == harness.ItemFailed || it.State == harness.ItemDeclined || it.State == harness.ItemInterrupted {
 			_, style = t.stateGlyph(it.State)
@@ -139,7 +146,7 @@ func (t *transcript) cardHeader(e *entry) *widget.Element {
 	}
 	row := widget.RowOf(children...)
 	row.Key = it.ID + keyHeader
-	row.Animating = it.State == harness.ItemRunning
+	row.Animating = animates
 	return row
 }
 
@@ -235,6 +242,10 @@ func cardTitle(it harness.Item) (tool, arg string) {
 	case harness.ItemReasoning:
 		return ui.AI("thinking"), firstLine(it.Text)
 	case harness.ItemMCP:
+		if isSpawn(it) {
+			name, title, _ := spawnCall(it)
+			return ui.AI("tool-agent"), ui.AI("agent-title", name, title)
+		}
 		tool = it.Tool
 		if it.Server != "" {
 			tool = it.Server + "." + it.Tool
@@ -314,6 +325,17 @@ func (t *transcript) cardBody(e *entry) *widget.Element {
 		// arguments of the call (a workflow's script) are not shown.
 		add(agentPrompt(it), st.muted)
 		add(ansi.Strip(it.Result), st.ink)
+	case harness.ItemMCP:
+		if spawnedID(it) != "" {
+			// The prompt of the child; its ref, which the call answers
+			// with, is the model's.
+			_, _, prompt := spawnCall(it)
+			add(prompt, st.muted)
+			break
+		}
+		add(prettyJSON(it.Input), st.muted)
+		add(ansi.Strip(it.Result), st.ink)
+		output()
 	default:
 		add(prettyJSON(it.Input), st.muted)
 		add(ansi.Strip(it.Result), st.ink)
@@ -421,9 +443,9 @@ func agentPrompt(it harness.Item) string {
 // canOpen reports whether the card of it opens the view of its agent: a
 // subagent's card whose agent a harness reads (readable), in a view whose
 // conversation reads agents (or an agent's view, which reads the agents
-// below it).
+// below it), or the card of a spawn whose child the view can attach to.
 func (t *transcript) canOpen(it harness.Item) bool {
-	return t.agents && readable(it, t.below)
+	return t.agents && readable(it, t.below) || t.attach && spawnedID(it) != ""
 }
 
 // agentLast is the line under the header of a running subagent's card

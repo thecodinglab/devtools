@@ -990,9 +990,7 @@ func (a *app) multiplexer() (mux.Multiplexer, mux.Context, error) {
 
 // selectMultiplexer is multiplexer without its memory: it detects, selects
 // and opens the backend anew on every call, reading the config and the
-// environment as they are now. A host of devtools ai asks it when a
-// conversation spawns another, which may be hours after the command
-// started (aiLaunchers), and from a goroutine of its own.
+// environment as they are now.
 func (a *app) selectMultiplexer() (mux.Multiplexer, mux.Context, error) {
 	cfg, err := loadConfig()
 	if err != nil {
@@ -1009,20 +1007,6 @@ func (a *app) selectMultiplexer() (mux.Multiplexer, mux.Context, error) {
 		return nil, c, err
 	}
 	return m, c, nil
-}
-
-// openBackendNow opens the backend b in the context of this moment, as
-// selectMultiplexer opens the one it selects, but without selecting: for
-// the launchers of a spawned conversation, which ask the backends in the
-// order of mux.AILaunchOrder (aiLaunchers). Opening asks no server.
-func (a *app) openBackendNow(b mux.Backend) (mux.Multiplexer, error) {
-	cfg, err := loadConfig()
-	if err != nil {
-		return nil, err
-	}
-	env := os.Environ()
-	c := mux.Detect(backend.Facts(env, terminalIn, terminalOut))
-	return openBackend(b, c, a.backendDeps(&cfg, env))
 }
 
 // backendDeps are the dependencies of a backend this command opens, with

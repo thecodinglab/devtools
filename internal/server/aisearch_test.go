@@ -582,3 +582,61 @@ func TestTheEnvironmentOfAnAiSearchHasNoPaneNoCredentialAndTheServersStateDirect
 		t.Fatalf("the environment of the search is %q, want %q", got, want)
 	}
 }
+
+// fakeImage writes an executable file under dir that stands for the
+// running image of a server (a fake pane never runs it) and returns its
+// identity, as boot takes Options.Self.
+func fakeImage(t *testing.T, dir string) platform.Identity {
+	t.Helper()
+	exe := filepath.Join(mkdir(t, filepath.Join(dir, "store", "x-devtools", "bin")), "devtools")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	id, err := platform.FileIdentity(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+// imageServer is a server that knows its running image and was started
+// through a profile's link that points nowhere by now.
+func imageServer(t *testing.T) *testServer {
+	t.Helper()
+	tmp := testkit.ShortTempDir(t)
+	self := fakeImage(t, tmp)
+	return newTestServer(t, func(o *Options) {
+		o.Self = self
+		o.Program = filepath.Join(tmp, "profile", "bin", "devtools")
+	})
+}
+
+func TestAServerWhoseRunningImageIsGoneOrReplacedAnswersNoAiSearch(t *testing.T) {
+	// The profile's link still points at another build, which may lack the
+	// command: only the running image is ever run.
+	tmp := testkit.ShortTempDir(t)
+	self := fakeImage(t, filepath.Join(tmp, "running"))
+	other := fakeImage(t, filepath.Join(tmp, "installed"))
+	ts := newTestServer(t, func(o *Options) { o.Self, o.Program = self, other.Path })
+	if caps := ts.oneshot().Welcome().Caps; !slices.Contains(caps, proto.CapAIIndex) {
+		t.Fatalf("welcome.caps %v lacks ai-index", caps)
+	}
+	refused := func(what string) {
+		t.Helper()
+		c := ts.oneshot()
+		if slices.Contains(c.Welcome().Caps, proto.CapAIIndex) {
+			t.Fatalf("a server whose image was %s announces %v", what, c.Welcome().Caps)
+		}
+		if r := c.Request(proto.AISearch{Text: "q"}); r.OK || r.Code != proto.CodeUnsupported {
+			t.Fatalf("ai.search with the image %s answered %s %s (%s), want unsupported", what, r.Msg.T, r.Code, r.Text)
+		}
+	}
+	if err := os.Remove(self.Path); err != nil {
+		t.Fatal(err)
+	}
+	refused("removed")
+	if err := os.WriteFile(self.Path, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	refused("replaced")
+}

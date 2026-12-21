@@ -41,12 +41,12 @@ size 160x48 cursor 0,0 hidden
                                                                                                                         │|
                                                                                                                         │|
                                                                                                                         │|
-                                                                                                                        │|
-                                                                                                                        │|
+  ◆ Write the release notes  needs you  Codex                                                                           │|
+  ● Port the lexer to the new tokens  Claude Code                                                                       │|
  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── │|
  › Write a message                                                                                                      │|
                                                                                                                         │|
- insert  ○ idle  Claude Code  claude-opus-5-5  high effort                    ━━────── 21% context  12.3k tokens  $0.42 │|
+ insert  ● working  Claude Code  claude-opus-5-5  high effort                 ━━────── 21% context  12.3k tokens  $0.42 │|
 styles
 0 120 1 p4
 0 122 7 bold
@@ -106,7 +106,12 @@ styles
 39 120 1 p4
 40 120 1 p4
 41 120 1 p4
+42 2 1 p3
+42 27 11 p3
+42 38 7 p8
 42 120 1 p4
+43 2 1 p4
+43 36 13 p8
 43 120 1 p4
 44 1 118 p8
 44 120 1 p4
@@ -114,10 +119,12 @@ styles
 45 3 15 p8
 45 120 1 p4
 46 120 1 p4
-47 7 10 p8
-47 17 11 bold
-47 28 2 p8
-47 45 13 p8
+47 7 2 p8
+47 9 9 p4
+47 18 2 p8
+47 20 11 bold
+47 31 2 p8
+47 48 13 p8
 47 78 2 p4
 47 80 6 p8
 47 98 16 p8

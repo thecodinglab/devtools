@@ -191,7 +191,7 @@ func (t *transcript) classify(gi int, members []int, last bool) {
 		g.activity = ui.AI("activity-thinking")
 		for k := len(members) - 1; k >= 0; k-- {
 			it := t.items[members[k]]
-			if it.Type == harness.ItemSubagent && !t.step[it.ID] {
+			if (it.Type == harness.ItemSubagent || isSpawn(it)) && !t.step[it.ID] {
 				continue
 			}
 			if a, ok := itemActivity(it); ok {
@@ -204,7 +204,8 @@ func (t *transcript) classify(gi int, members []int, last bool) {
 
 // isResult reports whether item it, at index i of a turn that runs or has
 // ended, is shown while the turn's fold is closed: a message of the user,
-// a divider, the card of a subagent or a workflow, and the turn's result:
+// a divider, the card of a subagent, a workflow or a spawned conversation
+// (spawned.go), and the turn's result:
 // while it runs its newest message of the agent; once it ended its final
 // answer (the messages of PhaseFinal, when it has any: final), else its
 // last message (newest).
@@ -216,6 +217,8 @@ func (t *transcript) isResult(it harness.Item, i int, running, final bool, newes
 		// codex's other tools of its agents (wait, sendInput, closeAgent)
 		// are steps; the card that spawned the agent opens it.
 		return it.Run.Kind != harness.AgentThread || it.Tool == "" || it.Tool == toolSpawnAgent
+	case harness.ItemMCP:
+		return isSpawn(it)
 	case harness.ItemAgent:
 		if running || !final {
 			return i == newest

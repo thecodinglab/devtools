@@ -124,7 +124,7 @@ A conversation has one **host** and any number of **views**.
 1. The terminal of a conversation outside devtools closes. On SIGHUP the host keeps running, closes its view and logs to `<state>/ai/log/<id>.log`.
    - It moves fds 0, 1 and 2 to /dev/null and the log with `dup2`. It stays in its old session, which has lost its terminal, and needs no `setsid()` (verified).
    - After the hangup a write to the terminal returns `EIO` and a read returns EOF, at once. The view treats both as "the terminal is gone", never as fatal.
-2. A conversation is spawned where no launcher exists (see "Launchers"). It starts as `devtools ai host <id>`, in a session of its own (`setsid`), with its stdio on the log file.
+2. A conversation is spawned (see "Launchers"). It starts as `devtools ai host <id>`, in a session of its own (`setsid`), with its stdio on the log file.
 
 A headless host keeps running as long as any of these holds:
 - a turn is running
@@ -145,8 +145,8 @@ Nothing requires the devtools server. Where there is no server, a feature either
 | Chat, harness switching, search, read, all MCP tools | yes | yes | yes |
 | Survives its terminal closing | the pane stays | the host goes headless; `ai resume` re-attaches | the same |
 | Keep-awake while working | the server's lock (unchanged) | the host holds its own lock: `caffeinate -i` or `systemd-inhibit`, through `platform` | the same |
-| Spawned children open as | a tab in the worktree's session | a detached session of the server | under tmux, a tmux window (P6a); otherwise headless hosts |
-| Children visible in | the hub, the parent's sidebar | the hub, the parent's sidebar | the parent's sidebar, `ai list --live` |
+| Spawned children run as | headless hosts, subagents of their parent | the same | the same |
+| Children visible in | the parent's view (its cards, running agents and sidebar), the hub | the same | the parent's view, `ai list --live` |
 | Status in the hub | yes | yes: the host registers with the server (P6a) | no |
 | Resume after reboot or server restart | automatic | `ai resume <id>`, or the picker | the same |
 
@@ -160,7 +160,7 @@ The harness runs in a session of its own (`setsid`), so a hangup of the terminal
   4. It sends SIGKILL and reaps the harness. EPERM and ESRCH from `kill` mean "gone or going"; `Wait` decides.
 
   The whole sequence is bounded by the host itself, because the pane may not escalate:
-  - When the host is the pane leader (a child the server started with `ai.launch`), `Pane.Close` sends SIGTERM after 250 ms and SIGKILL after 500 ms (`internal/pane/pane.go:487`). Two waits of 200 ms fit; two of 300 ms were cut by the SIGKILL in P0 and orphaned the harness. A SIGTERM that arrives while the host is stopping means "keep stopping", not "start over".
+  - When the host is the pane leader (a pane whose command is the host itself), `Pane.Close` sends SIGTERM after 250 ms and SIGKILL after 500 ms (`internal/pane/pane.go:487`). Two waits of 200 ms fit; two of 300 ms were cut by the SIGKILL in P0 and orphaned the harness. A SIGTERM that arrives while the host is stopping means "keep stopping", not "start over".
   - When the host runs under a shell, which is the case when a user types `devtools ai` in a pane and in every resumed pane (`server/resume.go` runs `<shell> -i -c '<cmd> || true; exec <shell> -l'`), only SIGHUP reaches the host. `Pane.Close` returns once the shell is reaped, and the host may outlive it by its stop sequence.
 - **SIGHUP outside devtools:** the host goes headless (above).
 - **SIGTERM, or the user quitting:** the host ends the harness the same way and exits.
@@ -227,31 +227,24 @@ A socket path may have at most 103 bytes on macOS and 107 on Linux (verified on 
 - Keep-awake outside a pane uses `platform.InhibitSleep`. Its helper survives the terminal's hangup and is gone within about 2 ms of the host's death (verified).
 - The state directory is fixed once. The host passes it to the harness, the MCP child and headless children in `DEVTOOLS_AI_STATE`.
 
-### Launchers: where spawned conversations open
+### Launchers: how spawned conversations start
 
-The spawn tool tries the launchers in order. Each launcher is capability-checked before anything is written.
+A spawned conversation is a **subagent** of the one that spawned it. It opens no pane, tab or window anywhere: the spawn tool starts `devtools ai host <id>` of the parent's running image, detached (`internal/ai/spawn/headless.go`), and the parent's view shows the child as it shows the harness's own agents (below).
 
-1. **devtools server on the machine.** The tool sends `ai.launch{dir, id, placement}` (capability `ai-launch`).
-   - From a devtools pane the child gets a new tab in the session of the caller's worktree, or `placement: split`.
-   - From outside devtools the request arrives as a one-shot connection, and the child gets a detached session for the caller's directory.
-   - A spawn into a worktree (P5) sends no pane and `placement: tab`, even from a pane, so the child opens as a tab of the session of its worktree, which the server opens when there is none.
-   - The server validates the id and builds the argv itself. It starts the pane at once, never via the dormant path or the fallback to the configured shell (`server/model/ops.go:14-20`, `server/resume.go:119-135`).
-   - It answers once the pane is allocated.
-2. **tmux** (P6a). Inside tmux, or with tmux as the backend, the child opens in a new tmux window running `<devtools> ai resume <id>` of the spawner's running image, with no shell.
-   - Inside tmux a tab is a new window of the caller's session and a split a `split-window` beside the caller's pane; a spawn into another worktree, or from outside tmux, gets a new window of the tmux session of its directory, made detached when there is none. Every command passes `-d`, so no focus moves.
-   - The window gets `DEVTOOLS_AI_STATE`, the spawner's `PATH` and an empty `DEVTOOLS_PANE`, nothing else. A tmux older than 3.2 (`new-session -e`) cannot launch, and the spawn goes headless.
-   - The child runs outside devtools: closing its window makes it go headless, and it registers with the server when one runs (section 6, "Status").
-3. **Otherwise, headless.** `devtools ai host <id>`, detached.
+**Changed on 2026-12-21, by the user's decision.** Until then the tool asked launchers in turn: the devtools server (`ai.launch`, capability `ai-launch`), which opened the child in a tab or a split, then tmux, which opened it in a window, and headless only last. The request, the capability, mux's `Launch` and the `placement` input are gone. A devtools older than the change that still finds a server without `ai-launch` spawns headless too.
 
-With every launcher, the spawn tool waits up to 10 s for the child's `ai.hello` on its endpoint. Only then does it report the spawn.
+The spawn tool waits up to 10 s for the child's `ai.hello` on its endpoint. Only then does it report the spawn.
 - The 10 s count from just before the spec is written, and the spec carries their end as `ready_by`. A child host that has not sent the prompt by then sends nothing and stops, so a spawn reported failed does not run on.
 - A spawn that gives up takes the spec back under the quota lock. When the child had taken it already, the child may have sent the prompt in the last moment: the error is uncertain and gives the child's ref, so the caller looks before it spawns again.
-- A spawn cancelled before `ai.launch` is sent sends none: `Launch` takes the spawn's context up to the request.
+- A spawn cancelled before the child's host is started starts none.
 
-### The children sidebar
+### Children in the parent's view
 
-A parent's TUI lists its live children in a sidebar, with each child's harness, status and title, however each child was launched.
-- Selecting a child opens a remote view of it in place. That is how a child's question gets answered when the child has no pane.
+A parent's TUI shows a child as a subagent (`internal/ai/tui/spawned.go`):
+- The card of the `conversation_spawn` call is an agent's card, with the child's state while it works or waits on a question. `enter` or a click on `open` opens the child in place.
+- A child that works or waits on a question is a row among the running agents over the composer (`ctrl+g`).
+- The sidebar lists every live child, with its harness, status and title.
+- Opening a child opens a remote view of it in place. That is how a child's question gets answered. A child whose host has ended gets a headless host again first.
 - `esc` goes back to the parent once the child's view has nothing open and its composer is out of insert mode. The parent's keys are where they were before: the sidebar or overlay with the same row chosen, or the line cursor on the same card, so a further `esc` never reaches the composer by surprise.
 
 ### Results back to the parent
@@ -653,8 +646,7 @@ The host resumes the last segment's harness session.
 
 ### Server
 
-- The `ai.launch` request, with `proto.CapAILaunch` and a wire example.
-- A way in `model` to create a pane that starts at once with a resume record. A detached session is opened for one-shot callers.
+Nothing: a spawned conversation needs no pane (section 2, "Launchers").
 
 ### Unchanged
 
@@ -662,16 +654,12 @@ The hub, `agents --json` and the server's keep-awake follow from the tracker. Ou
 
 ### mux
 
-- Capability `CapAILaunch = "ai-launch"`: devtools, and tmux 3.2 or later since P6a.
-- tmux's `Launch` opens a window with `new-window`, `split-window` or `new-session`, all with `-d` (section 2, "Launchers"); herdr has none.
-- `Launch(ctx, dir, id string, where Placement, state string) (pane string, err error)` is passed into the host as `ai.Launcher`.
-- When no backend can launch, the host uses its own headless launcher (section 2). Spawning therefore never depends on a multiplexer.
+Nothing: spawning never depends on a multiplexer (section 2, "Launchers").
 
 ### CLI
 
 The commands live in `internal/cli/ai.go`.
 - `devtools ai` itself needs no multiplexer and is listed in `noMultiplexer` (`cli/features_test.go:445`).
-- Spawning checks `Launch` late, as `cmd.work` does, and falls back to headless.
 
 ```sh
 devtools ai [--harness claude|codex] [--model m] [prompt]
@@ -681,7 +669,7 @@ devtools ai read <id> [--json]
 devtools ai send <id> <text>
 devtools ai harnesses [--check]
 devtools ai mcp            # stdio MCP server; started by the harness
-devtools ai host <id>      # headless host; started by a spawn or a launcher, hidden
+devtools ai host <id>      # headless host; started by a spawn, hidden
 ```
 
 ### Config
@@ -711,7 +699,7 @@ Two directives: `ai-harness`, and `ai-spawn <depth> <per-conversation> <per-mach
 ### README
 
 - Add a section "AI conversations" and a `### ai` section.
-- Add the `ai-launch` row and the config lines.
+- Add the config lines.
 - State plainly that both harnesses run with every permission (section 9).
 
 ## 7. Tools for the model
@@ -735,7 +723,7 @@ The default `scope` is the caller's worktree, or its directory outside a project
 
 | Tool | Input | Output |
 | --- | --- | --- |
-| `conversation_spawn` | `{harness: claude\|codex, prompt, model?, effort?, placement?: tab\|split, title?}`. It runs in the caller's worktree. | `{ref, turn, pane, launcher, harness, depth, machine}` |
+| `conversation_spawn` | `{harness: claude\|codex, prompt, model?, effort?, title?}`. It runs in the caller's worktree, in the background, as a subagent. | `{ref, turn, harness, depth, machine}` |
 | `conversation_status` | `{ref, turn?}`. It never blocks. | `{ref, status: working\|needs_you\|idle\|ended\|unknown\|unavailable, turn, turn_status?: ok\|interrupted\|failed, error?, final_message? (bounded), final_truncated?, usage?, pending_question?, live, note?}` |
 | `conversation_wait` | `{refs[1..16], turn? (one ref only), until: done\|any\|needs_you, timeout_s ≤ 600}` | `{until, timed_out, conversations}`, the status of each ref. A ref still running at timeout reports `working`; one whose host runs but cannot be asked reports `unavailable`, which never counts as done. |
 
@@ -747,7 +735,7 @@ A ref of these tools, and of `conversation_send` and `conversation_interrupt`, i
 | --- | --- | --- |
 | `conversation_send` | `{ref, text, delivery: queue\|steer}`. Only to descendants. `now` is not offered: interrupt, then send. An ordinary message: it does not answer a `pending_question`. A send or interrupt whose answer is lost (timeout, closed connection) is reported as of unknown outcome, never as not done. | `{ref, turn, delivery, machine}` |
 | `conversation_interrupt` | `{ref}`. Only to descendants. Messages queued for the target are kept. | `{ok, ref, machine}` |
-| `conversation_spawn` (extended) | Adds `worktree?: {project, branch, from?}`, made with `devgit.AddWorktreeContext` under the project's root, or reused when that worktree is on that branch; `continue_from?: {source: devtools\|claude\|codex, id}` (carried context, section 5); `fork?: bool` (with `continue_from`); `preset?: review` with `review_base?: main\|upstream\|uncommitted` (main by default; `prompt` becomes optional, the focus); and `notify?: bool`. A split with `worktree`, `fork` without `continue_from` or with `preset`, `review_base` without `preset`, and `notify` from an external caller are refused. | Adds `worktree?: {project, worktree, path, branch, created}`, `continued_from?`, `forked?` or `carried?`, `preset?` with `review?: {base, branch?, base_commit, files, insertions, deletions, truncated}`, and `notify?` |
+| `conversation_spawn` (extended) | Adds `worktree?: {project, branch, from?}`, made with `devgit.AddWorktreeContext` under the project's root, or reused when that worktree is on that branch; `continue_from?: {source: devtools\|claude\|codex, id}` (carried context, section 5); `fork?: bool` (with `continue_from`); `preset?: review` with `review_base?: main\|upstream\|uncommitted` (main by default; `prompt` becomes optional, the focus); and `notify?: bool`. `fork` without `continue_from` or with `preset`, `review_base` without `preset`, and `notify` from an external caller are refused. | Adds `worktree?: {project, worktree, path, branch, created}`, `continued_from?`, `forked?` or `carried?`, `preset?` with `review?: {base, branch?, base_commit, files, insertions, deletions, truncated}`, and `notify?` |
 | `worktree_diff` | `{project, worktree?, base: main\|upstream\|uncommitted\|last_turn, max_bytes? ≤ 262144}` | `{project, worktree, path, base, base_ref, last_turn?: {conversation, turn, started}, stat, diff, files, insertions, deletions, truncated, untrusted}` |
 | `worktrees_list` | `{project?}` | `{project?, worktrees: [{project, worktree, path, branch, detached?, changed, ahead, behind, upstream?, error?}], truncated, notices?, untrusted}` |
 
@@ -1093,13 +1081,12 @@ Each result becomes a golden or a "provisional" comment.
 **Scope**
 - Headless mode: `ai host`, going headless on SIGHUP, the idle exit, and the host's own keep-awake lock.
 - The remote `Conversation` over the endpoint, `ai resume` attaching, and the children sidebar.
-- `ai.launch` with `CapAILaunch` and its wire golden, mux `Launch`, and the headless launcher.
+- The headless launcher. (`ai.launch` with `CapAILaunch` and mux `Launch` were built here too and removed on 2026-12-21: section 2, "Launchers".)
 - Spawn specs, the quota and the limits.
 - `conversation_spawn`, `conversation_status` and `conversation_wait`, bound to their turn.
 
 **Accept**
 - An invalid id is refused.
-- An older server falls back to headless before anything is written.
 - e2e: a parent spawns a child on the other harness, waits, and gets that turn's answer. This runs in each of the three settings of the table in section 2.
 - e2e: a terminal is closed mid-turn, and `ai resume` attaches to the finished turn.
 - Limit tests.
@@ -1129,18 +1116,17 @@ Each result becomes a golden or a "provisional" comment.
 These move to later phases:
 - Live recordings of a fork (`--fork-session`, `thread/fork`) and a Codex steer (`turn/steer`): no live harness has run them yet. Their transcripts are written by hand from the schema and marked provisional. A Codex review (`review/start`) was recorded with 0.174.0 on 2026-12-11: its `turn/started` names an execution id with the review's turn as `rootTurnId`, `turn/interrupt` takes only that execution id, and Codex refuses to steer a review's turn.
 - A Claude fork across directories: Claude finds a session only under its project directory, so a fork runs where the session ran and is refused into a worktree.
-- The e2e of a spawn into a worktree inside a devtools pane and outside one with a server, which needs a real server pane: the placement is covered only by the backend test.
 - P3's e2e tests on Linux are still to run.
 
 ### P6a: across machines, tmux and the hub
 
 **Done on 2026-12-11, on Darwin, against the fakes.**
-- tmux `Launch` (`internal/backend/tmux.go`, `internal/tmux`): a spawned conversation opens in a tmux window of its own, or a split, without moving the focus (section 2, "Launchers").
+- tmux `Launch`, which opened a spawned conversation in a tmux window of its own. Removed on 2026-12-21 (section 2, "Launchers").
 - Search across machines, opt-in: `ai.search` on the wire with `CapAIIndex`, answered by each server with its own image (`internal/server/aisearch.go`); `internal/ai/peers` dials the machines of the config at once, each bounded to 20 s; `ai list`/`ai search --machines`, the picker's `machines` scope and `conversations_search` with `machines: true` (section 2, "Machines").
 - Hub status for conversations outside devtools: `ai.host` with `CapAIHosts` and the records `proto.AIHost` in the server's state (`internal/server/aihost.go`); the host's registration (`internal/ai/host/register.go`); `agents --json` and the agents scope of the hub list them (`internal/fleet/feed.go`), and picking one says how to attach (section 6, "Status").
 
 **Tested**
-- tmux: the backend against a fake tmux and a real one (`internal/backend/tmux_test.go`, `internal/tmux/real_test.go`), and e2e inside a private real tmux server (`internal/e2e/ai_tmux_test.go`): a parent spawns a child into a new window and waits for its answer, the window closed leaves the child headless and attachable, and a tmux that reports 2.9 spawns headless.
+- tmux: e2e inside a private real tmux server (`internal/e2e/ai_tmux_test.go`): a parent spawns a headless child, waits for its answer, and no window opens.
 - Search: the wire goldens and the merge (`internal/ai/index`), the server's answer (`internal/server/aisearch_test.go`), every reason a machine is skipped (`internal/ai/peers`), the CLI, picker and tool (`internal/cli`, `internal/ai/tui`, `internal/ai/tools`), and e2e two machines over the fake ssh, where `ai search --machines` finds a session only the other one has (`internal/e2e/ai_machines_test.go`).
 - Registration: the server's records, refusals, bounds and capability gate (`internal/server/aihost_test.go`); the host against a fake server, registering and reporting each status change, registering again after a restart, never dialling from a pane or without a socket, leaving an older server alone and ending with the host (`internal/ai/host/register_test.go`); the feed and the hub (`internal/fleet/feed_test.go`, `internal/hub/view_test.go`); and e2e, `devtools ai` outside devtools with a real server and the fake Claude, which `agents --json` lists working during its turn, idle after it, and no more within moments of its end (`internal/e2e/ai_test.go`).
 
@@ -1197,10 +1183,10 @@ These move to later phases:
 6. **Loopback HTTP is allowed** but is not used. Stdio covers everything.
 7. **A real UI, not a text stream.** devtools gets a layout and widget layer of its own (`internal/widget`), drawn on the existing cell canvas. bubbletea is kept only for input and for diffing frames (section 8).
 8. **Code is highlighted with tree-sitter** (section 8), in markdown code blocks, diffs and tool cards.
+9. **A spawned conversation is a subagent** (2026-12-21): it opens no pane and runs in the background of the conversation that spawned it (section 2, "Launchers").
 
 ### Proposed defaults, not yet confirmed
 
-- A spawned conversation opens as a new tab in the session of the caller's worktree. From outside devtools it opens as a detached session of the server, and without a server as a headless host.
 - A headless host with nothing to do and no viewer ends after 30 minutes.
 - The carried context gets at most 25 % of the new model's context window. Older turns beyond that are summarized by the outgoing harness.
 - Spawned Claude conversations run with `--strict-mcp-config`, so only the `devtools` server loads; the user's own MCP servers doubled a claude process's memory in P0. A conversation the user starts keeps the user's MCP servers.

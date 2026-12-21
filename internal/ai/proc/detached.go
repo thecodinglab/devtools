@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // StartDetached starts argv as a process that outlives its caller: the
@@ -16,7 +18,10 @@ import (
 // control does not touch; its standard input is /dev/null, and its
 // standard output and error go to the file at logPath, opened for
 // appending, created 0600 when it does not exist and narrowed to 0600 when
-// it does, as the host's own log is. The directory of logPath must exist.
+// it does, as the host's own log is. A log that exists may be anything put
+// there: it is opened without blocking on a fifo nor following a symlink,
+// and refused unless it is a regular file. The directory of logPath must
+// exist.
 //
 // Unlike a harness (Start), the process is not the caller's to end: it
 // gets no Pdeathsig on Linux, since it must outlive a parent host that
@@ -42,12 +47,20 @@ func StartDetached(argv, env []string, dir, logPath string) (int, error) {
 		return 0, fmt.Errorf("proc: %w", err)
 	}
 	defer null.Close()
-	log, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	log, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND|unix.O_NONBLOCK|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return 0, fmt.Errorf("proc: the log of a detached process: %w", err)
 	}
 	defer log.Close()
+	if fi, err := log.Stat(); err != nil {
+		return 0, fmt.Errorf("proc: the log of a detached process: %w", err)
+	} else if !fi.Mode().IsRegular() {
+		return 0, fmt.Errorf("proc: the log of a detached process: %s is not a regular file", logPath)
+	}
 	if err := log.Chmod(0o600); err != nil {
+		return 0, fmt.Errorf("proc: the log of a detached process: %w", err)
+	}
+	if err := unix.SetNonblock(int(log.Fd()), false); err != nil {
 		return 0, fmt.Errorf("proc: the log of a detached process: %w", err)
 	}
 	cmd := &exec.Cmd{

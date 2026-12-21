@@ -52,7 +52,6 @@ type fakeServer struct {
 	// The live upgrade: the welcome's caps and upgraded, the answer to
 	// server.upgrade, and the acknowledgements that came.
 	caps     []string
-	aiState  string // welcome.ai_state
 	upgraded *proto.Upgraded
 	upgrade  func(id uint64) proto.Msg
 	acks     []string
@@ -126,7 +125,7 @@ func (f *fakeServer) handle(conn net.Conn) {
 		return
 	}
 	f.mu.Lock()
-	w := proto.Welcome{Gen: proto.Gen, Version: "fake", Boot: "b1", Host: "fakehost", Pid: 1, Client: "c1", Caps: f.caps, Installed: f.installed, Upgraded: f.upgraded, AIState: f.aiState}
+	w := proto.Welcome{Gen: proto.Gen, Version: "fake", Boot: "b1", Host: "fakehost", Pid: 1, Client: "c1", Caps: f.caps, Installed: f.installed, Upgraded: f.upgraded}
 	if f.version != "" {
 		w.Version = f.version
 	}
@@ -196,8 +195,6 @@ func (f *fakeServer) answer(msg proto.Msg, hello proto.Hello) proto.Msg {
 		var pf proto.PaneFocus
 		msg.Decode(&pf)
 		return proto.OKReply(msg.ID, proto.PaneFocusResult{Moved: f.moved, Pane: pf.Pane})
-	case proto.TypeAILaunch:
-		return proto.OKReply(msg.ID, proto.AILaunchResult{Session: "s1", Tab: "t9", Pane: "p9"})
 	}
 	return proto.ErrReply(msg.ID, proto.CodeUnsupported, "unsupported: "+msg.T)
 }

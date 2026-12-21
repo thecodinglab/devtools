@@ -494,16 +494,15 @@ func TestASpawnFromTheHostRecordsItAsTheParentAndCountsDepth(t *testing.T) {
 		t.Fatalf("the spawn = %+v, %v", reply, err)
 	}
 	var out struct {
-		Ref      struct{ Source, ID string }
-		Turn     string
-		Launcher string
-		Depth    int
+		Ref   struct{ Source, ID string }
+		Turn  string
+		Depth int
 	}
 	if err := json.Unmarshal(reply.Result, &out); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { endSpawned(t, o.Dir, out.Ref.ID) })
-	if out.Ref.Source != "devtools" || out.Launcher != "headless" || out.Depth != parentSpec.Depth+1 || out.Turn == "" {
+	if out.Ref.Source != "devtools" || out.Depth != parentSpec.Depth+1 || out.Turn == "" {
 		t.Fatalf("the spawn returned %s", reply.Result)
 	}
 	rec, err := o.Dir.ReadRecord(out.Ref.ID)

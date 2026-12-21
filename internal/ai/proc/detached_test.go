@@ -65,3 +65,35 @@ func TestADetachedProcessNeedsAProgramAndALog(t *testing.T) {
 		})
 	}
 }
+
+func TestADetachedProcessIsNotStartedOnALogThatIsNoFile(t *testing.T) {
+	dir := t.TempDir()
+	fifo, link, target := filepath.Join(dir, "fifo.log"), filepath.Join(dir, "link.log"), filepath.Join(dir, "target")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, log := range []string{fifo, link} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := StartDetached([]string{"/bin/sh"}, cleanEnv(t), "", log)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatalf("a process was started on the log %s", log)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the start blocks on the log %s", log)
+		}
+	}
+	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Fatalf("the target of the link has mode %v (%v)", fi.Mode(), err)
+	}
+}

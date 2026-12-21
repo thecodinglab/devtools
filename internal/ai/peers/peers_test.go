@@ -123,7 +123,7 @@ func TestTheHelloOfASearchIsARemoteOneShotThatClaimsAiIndex(t *testing.T) {
 
 func TestAPeerWithoutAiIndexIsSkippedWithoutBeingAsked(t *testing.T) {
 	d := newDialer(t, map[string]peer{
-		"old": {caps: []string{proto.CapStateGet, proto.CapAILaunch}, answer: answering(t, "old", conv(idA, at, "x"))},
+		"old": {caps: []string{proto.CapStateGet, proto.CapCatalog}, answer: answering(t, "old", conv(idA, at, "x"))},
 	})
 	answers := Search(context.Background(), Options{Dialer: d, Machines: []string{"old"}}, proto.AISearch{})
 	a := byMachine(t, answers, "old")

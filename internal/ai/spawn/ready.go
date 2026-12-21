@@ -11,8 +11,8 @@ import (
 )
 
 // ReadyWait bounds how long a spawn waits for its child's hello (section 2
-// of the plan, "Launchers"): the launcher has started a process or a pane,
-// and the host in it takes its lock and spec, starts its harness, sends the
+// of the plan, "Launchers"): the launcher has started the host's process, and
+// the host takes its lock and spec, starts its harness, sends the
 // prompt and then answers on its endpoint. SpecTTL, the life of a spec no
 // host took, is well beyond it.
 const ReadyWait = 10 * time.Second

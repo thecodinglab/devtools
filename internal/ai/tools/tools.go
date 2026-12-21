@@ -140,7 +140,7 @@ type Result struct {
 // Tools runs the tools on one machine. Index is required; the zero value
 // of every other field has a default. Its methods are safe for concurrent
 // use. The CLI makes one for the host of each conversation (with the
-// host's launchers and the limits of the config) and one for `devtools ai
+// limits of the config) and one for `devtools ai
 // mcp` of an external caller.
 type Tools struct {
 	// Index finds and reads the conversations.
@@ -161,12 +161,8 @@ type Tools struct {
 	// Limits are the limits of a spawn; the zero value is this machine's
 	// defaults (spawn.Current without an ai-spawn line).
 	Limits spawn.Limits
-	// Launchers returns the launchers a spawn tries, in order, before the
-	// headless one: the multiplexer's pane, chosen when the spawn comes.
-	// nil is none.
-	Launchers func() []spawn.Launcher
-	// Headless is the launcher of last resort; nil is spawn.Headless of
-	// this executable on Dir with Env.
+	// Headless starts the hosts of the spawned conversations; nil is
+	// spawn.Headless of this executable on Dir with Env.
 	Headless spawn.Launcher
 	// ReadyWait bounds the wait for a spawned conversation's hello; zero
 	// is spawn.ReadyWait.

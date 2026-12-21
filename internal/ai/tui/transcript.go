@@ -173,6 +173,11 @@ type transcript struct {
 	// overview (agentconv.go): its agents are drawn by what the workflow
 	// called them, under the rows of their phases.
 	agents, below, overview bool
+	// attach says that the view can attach to a conversation this one
+	// spawned (Options.Attach), whose card opens it then; kids are its
+	// live children by id, as the last poll listed them (spawned.go).
+	attach bool
+	kids   map[string]childRun
 	// under are the items of a workflow's overview under the row of a
 	// phase, drawn indented below it.
 	under map[string]bool
@@ -395,7 +400,8 @@ func (t *transcript) restyle(st *styles) {
 }
 
 // tick moves the spinner on and bumps the entries that animate: the cards
-// of running items, whose spinner and elapsed time change, and the live
+// of running items and of spawned conversations at work, whose spinner and
+// elapsed time change, and the live
 // plans whose step in progress spins (planSpins). It reports whether any
 // did, or the fold line of a turn that runs spins: its version follows the
 // frame.
@@ -406,6 +412,9 @@ func (t *transcript) tick() bool {
 		animates := e.item.State == harness.ItemRunning && (isCard(e.item.Type) || e.item.Type == itemPhase)
 		if e.item.Type == harness.ItemPlan {
 			animates = t.planSpins(e.item)
+		}
+		if _, ok := t.spawnActive(e.item); ok {
+			animates = true
 		}
 		if animates {
 			t.bump(e)
@@ -429,13 +438,17 @@ func (t *transcript) planSpins(it harness.Item) bool {
 	return t.planLive(it) && slices.ContainsFunc(it.Steps, func(s harness.Step) bool { return s.Status == harness.StepInProgress })
 }
 
-// running reports whether an item is running, or a plan spins
-// (planSpins) after its item has ended while its turn goes on. The fold
+// running reports whether an item is running, a child it spawned works or
+// waits on a question (spawnActive), or a plan spins (planSpins) after its
+// item has ended while its turn goes on. The fold
 // line of a turn that runs asks for no ticks of its own: it spins with
 // those of the turn's time in the status bar, or of its running items.
 func (t *transcript) running() bool {
 	for _, it := range t.items {
 		if it.State == harness.ItemRunning || it.Type == harness.ItemPlan && t.planSpins(it) {
+			return true
+		}
+		if _, ok := t.spawnActive(it); ok {
 			return true
 		}
 	}

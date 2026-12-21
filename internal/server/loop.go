@@ -56,8 +56,7 @@ type core struct {
 
 	held bool // a live upgrade holds the model (upgrade.go)
 
-	launchPath launchPath // the caller's PATH while ai.launch starts its pane (ailaunch.go)
-	searches   aiSearches // the searches of ai.search that run (aisearch.go)
+	searches aiSearches // the searches of ai.search that run (aisearch.go)
 	// hosts are the conversations of devtools ai outside devtools, by id,
 	// at most proto.MaxAIHosts (aihost.go); never saved.
 	hosts map[string]*aiHost
@@ -269,10 +268,7 @@ func (c *core) spawn(e model.Effect) {
 	po.GraphicsViewers = c.expectGraphics(h, e.Session)
 	po.Env = withAIState(paneEnv(o.Env, c.helloEnvCopy(), e.Pane, c.s.socketPath()), stateOf(c).aiState)
 	po.Argv, po.Arg0 = c.shell()
-	switch {
-	case e.Launch:
-		c.startLaunched(&po, e)
-	case e.Resume != nil:
+	if e.Resume != nil {
 		c.startResumed(&po, e)
 	}
 	c.attach(h, o.NewPane(po), gen)

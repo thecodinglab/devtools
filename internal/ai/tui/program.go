@@ -59,6 +59,10 @@ type Options struct {
 	// Place names the worktree or the directory of the conversation, for
 	// the status bar.
 	Place string
+	// PlaceOf is Place for the directory of a child shown in place, which
+	// may run in another worktree; nil shows a child without a place. It
+	// may read files, and is called on a goroutine of the view.
+	PlaceOf func(cwd string) string
 	// Prompt is a first message, sent as the view starts; "" sends none.
 	Prompt string
 	// Draft is a first text of the composer, not sent: the message a fork
