@@ -26,11 +26,15 @@ const MaxGit = 8
 // DefaultRoot is the root scanned when the config names none (4.6).
 const DefaultRoot = "~/dev"
 
-// The seams of the tests: the project scan of one root and the git status
-// of one path.
+// MaxScan is the number of projects of one root scanned at once.
+const MaxScan = 16
+
+// The seams of the tests: the listing of one root's projects, the scan of
+// one project for its worktrees, and the git status of one path.
 var (
-	scan   = discovery.Scan
-	status = devgit.Status
+	listProjects = discovery.Projects
+	scanProject  = discovery.ProjectWorktrees
+	status       = devgit.Status
 )
 
 // held is the roots and bookmarks of the last load that succeeded; a watch
@@ -42,9 +46,12 @@ var held struct {
 	cfg config.Config
 }
 
-// Watch emits one catalog.item per root as it finishes, bookmarks,
-// catalog.git with at most 8 statuses in flight, catalog.error per unreadable
-// root or path, and always a final catalog.done. Roots and bookmarks come
+// Watch emits one catalog.item per project of each root, in the order of
+// the root's projects as soon as each is scanned, then bookmarks;
+// catalog.git with at most 8 statuses in flight, each started once its
+// row is out; catalog.error per unreadable root or path; and always a
+// final catalog.done. A project's rows are every worktree git records for
+// it, inside the project's directory or not (discovery.ProjectWorktrees). Roots and bookmarks come
 // from load only, which is called at the start of every watch; when load
 // fails the values of the previous call are used and catalog.error is sent.
 //
@@ -172,10 +179,19 @@ func (w *watch) roots(configured []string) []string {
 	return roots
 }
 
-// scanRoot scans one root and emits its rows, then starts the git status of
-// each repository and worktree among them.
+// scanned is the result of the scan of one project.
+type scanned struct {
+	targets []discovery.Target
+	err     error
+}
+
+// scanRoot lists the projects of one root and scans up to MaxScan of them
+// at once. It emits the rows of each project in the order of the listing,
+// as soon as the project and every one before it are scanned, so that
+// rows stream in without moving, and starts their git statuses. A project
+// that cannot be read is reported and the others are listed.
 func (w *watch) scanRoot(root string) {
-	targets, err := scan(root)
+	projects, err := listProjects(root)
 	if w.ctx.Err() != nil {
 		return
 	}
@@ -183,6 +199,49 @@ func (w *watch) scanRoot(root string) {
 		w.fail(root, err)
 		return
 	}
+	results := make([]chan scanned, len(projects))
+	for i := range results {
+		results[i] = make(chan scanned, 1)
+	}
+	go func() {
+		sem := make(chan struct{}, MaxScan)
+		for i, project := range projects {
+			select {
+			case sem <- struct{}{}:
+			case <-w.ctx.Done():
+				return
+			}
+			go func() {
+				defer func() { <-sem }()
+				targets, err := scanProject(root, project)
+				results[i] <- scanned{targets, err}
+			}()
+		}
+	}()
+	for i, project := range projects {
+		var r scanned
+		select {
+		case r = <-results[i]:
+		case <-w.ctx.Done():
+			return
+		}
+		if w.ctx.Err() != nil {
+			return
+		}
+		if r.err != nil {
+			w.fail(filepath.Join(root, project), r.err)
+			continue
+		}
+		if len(r.targets) > 0 && !w.emitTargets(root, r.targets) {
+			return
+		}
+	}
+}
+
+// emitTargets emits the rows of targets, found under root, that no root
+// reported before, and starts the git status of each. It reports whether
+// the watch goes on.
+func (w *watch) emitTargets(root string, targets []discovery.Target) bool {
 	items := make([]proto.CatalogEntry, 0, len(targets))
 	for _, t := range targets {
 		e := proto.CatalogEntry{
@@ -200,14 +259,18 @@ func (w *watch) scanRoot(root string) {
 		items = append(items, e)
 	}
 	w.mu.Lock()
-	// A path under two roots is reported once, by the root that finished
-	// first.
+	// A path under two roots, or a worktree two projects record, is
+	// reported once, by the one that came first.
 	kept := items[:0]
 	for _, e := range items {
 		if !w.seen[e.Path] {
 			w.seen[e.Path] = true
 			kept = append(kept, e)
 		}
+	}
+	if len(kept) == 0 {
+		w.mu.Unlock()
+		return w.ctx.Err() == nil
 	}
 	sent := w.sendLocked(proto.CatalogItem{Items: kept})
 	if sent {
@@ -217,11 +280,12 @@ func (w *watch) scanRoot(root string) {
 	}
 	w.mu.Unlock()
 	if !sent {
-		return
+		return false
 	}
 	for _, e := range kept {
 		go w.git(e.Path)
 	}
+	return true
 }
 
 // git runs the status of one path once a token is free and emits it.

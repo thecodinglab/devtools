@@ -9,6 +9,9 @@ package cli
 // a standalone pick), never a multiplexer call from here (N15).
 
 import (
+	"fmt"
+	"path/filepath"
+
 	"devtools/internal/devgit"
 	"devtools/internal/hub"
 	"devtools/internal/session"
@@ -45,6 +48,12 @@ func (hubActions) Create(req hub.CreateRequest) (hub.Item, error) {
 // fast-forwards, removes the worktree and its branch, and returns main's
 // worktree, which the hub then shows.
 func (hubActions) Merge(item hub.Item) (hub.Item, error) {
+	// devgit finds the worktree by name in the project's directory: a
+	// worktree git records elsewhere, which the hub lists too, is not the
+	// one it would merge and remove
+	if item.Root == "" || filepath.Join(item.Root, item.Project, devgit.WorktreeName(item.Worktree)) != filepath.Clean(item.Path) {
+		return hub.Item{}, fmt.Errorf("%s is not in %s; merge it with git", item.Path, filepath.Join(item.Root, item.Project))
+	}
 	result, err := devgit.MergeWorktreeToMain(item.Root, item.Project, item.Worktree, devgit.MergeOptions{})
 	if err != nil {
 		return hub.Item{}, err

@@ -240,12 +240,12 @@ func mkdir(t *testing.T, dir string) string {
 	return dir
 }
 
-// seam replaces the scan or the status of the package for one test.
-func seamScan(t *testing.T, f func(string) ([]discovery.Target, error)) {
+// seam replaces the listing of a root or the status of the package for one test.
+func seamProjects(t *testing.T, f func(string) ([]string, error)) {
 	t.Helper()
-	old := scan
-	scan = f
-	t.Cleanup(func() { scan = old })
+	old := listProjects
+	listProjects = f
+	t.Cleanup(func() { listProjects = old })
 }
 
 func seamStatus(t *testing.T, f func(string) (devgit.WorktreeStatus, error)) {
@@ -266,7 +266,7 @@ func wait(t *testing.T, ch <-chan struct{}, what string) {
 
 // --- acceptance tests ---
 
-func TestItemsOfARootArriveBeforeAnyGitStatus(t *testing.T) {
+func TestItemsOfAProjectArriveBeforeAnyOfItsGitStatuses(t *testing.T) {
 	one := mkdir(t, filepath.Join(testkit.ShortTempDir(t), "one"))
 	two := mkdir(t, filepath.Join(testkit.ShortTempDir(t), "two"))
 	makeProject(t, one, "widgets", "feature")
@@ -279,8 +279,15 @@ func TestItemsOfARootArriveBeforeAnyGitStatus(t *testing.T) {
 
 	msgs := run(t, fixed(config.Config{Roots: []string{one, two}}))
 
+	// project is the directory of the project a row of these roots is of.
+	project := func(path string) string {
+		if filepath.Base(filepath.Dir(path)) == "widgets" {
+			return filepath.Dir(path)
+		}
+		return path
+	}
 	itemAt := map[string]int{} // path -> index of the catalog.item naming it
-	rootItems := map[string][]proto.CatalogEntry{}
+	projectItems := map[string][]proto.CatalogEntry{}
 	for i, m := range msgs {
 		if m.T != proto.TypeCatalogItem {
 			continue
@@ -289,11 +296,7 @@ func TestItemsOfARootArriveBeforeAnyGitStatus(t *testing.T) {
 		for _, e := range es {
 			itemAt[e.Path] = i
 			if e.Kind != proto.CatalogBookmark {
-				root := filepath.Dir(e.Path)
-				if e.Kind == proto.CatalogWorktree {
-					root = filepath.Dir(root)
-				}
-				rootItems[root] = append(rootItems[root], e)
+				projectItems[project(e.Path)] = append(projectItems[project(e.Path)], e)
 			}
 		}
 	}
@@ -310,10 +313,10 @@ func TestItemsOfARootArriveBeforeAnyGitStatus(t *testing.T) {
 		if !ok || at > i {
 			t.Fatalf("catalog.git for %s at %d before its catalog.item (%v, %d)", g.Path, i, ok, at)
 		}
-		// Every row of the same root came in that one earlier message.
-		for _, e := range rootItems[filepath.Dir(g.Path)] {
-			if itemAt[e.Path] > i {
-				t.Fatalf("row %s arrived after the git status of %s", e.Path, g.Path)
+		// Every row of the same project came in that one earlier message.
+		for _, e := range projectItems[project(g.Path)] {
+			if itemAt[e.Path] != at {
+				t.Fatalf("row %s arrived apart from the other rows of its project", e.Path)
 			}
 		}
 		gits[g.Path] = g.Git
@@ -375,11 +378,11 @@ func TestASlowRootDoesNotDelayAnother(t *testing.T) {
 	makeRepo(t, filepath.Join(fast, "f"))
 
 	release := make(chan struct{})
-	seamScan(t, func(root string) ([]discovery.Target, error) {
+	seamProjects(t, func(root string) ([]string, error) {
 		if root == slow {
 			<-release // a filesystem that does not answer
 		}
-		return discovery.Scan(root)
+		return discovery.Projects(root)
 	})
 
 	sawFast := make(chan struct{})
@@ -583,12 +586,12 @@ func TestCancelStopsTheScanAndSendsNothingMore(t *testing.T) {
 		makeRepo(t, filepath.Join(fast, "f"))
 		release := make(chan struct{})
 		returned := make(chan struct{})
-		seamScan(t, func(root string) ([]discovery.Target, error) {
+		seamProjects(t, func(root string) ([]string, error) {
 			if root == slow {
 				<-release
 				defer close(returned)
 			}
-			return discovery.Scan(root)
+			return discovery.Projects(root)
 		})
 		gitDone := make(chan struct{}, 8)
 		seamStatus(t, func(path string) (devgit.WorktreeStatus, error) {
@@ -807,5 +810,114 @@ func TestAFailingLoadIsReportedAndKeepsTheValuesHeld(t *testing.T) {
 	second := paths(t, msgs)
 	if len(second) != len(first) || second[filepath.Join(root, "kept")] == "" || second[notes] == "" {
 		t.Fatalf("rows after a failing load %v, want the held ones %v", second, first)
+	}
+}
+
+func TestWorktreesOutsideTheirProjectAreListedUnderIt(t *testing.T) {
+	base := testkit.ShortTempDir(t)
+	root := mkdir(t, filepath.Join(base, "dev"))
+	makeProject(t, root, "widgets")
+	elsewhere := filepath.Join(base, "elsewhere", "spike")
+	gitCmd(t, filepath.Join(root, "widgets", ".bare"), "worktree", "add", "-q", "-b", "spike", elsewhere, "main")
+	makeRepo(t, filepath.Join(root, "systems"))
+	desktop := filepath.Join(base, "systems-wt", "desktop")
+	gitCmd(t, filepath.Join(root, "systems"), "worktree", "add", "-q", "-b", "desktop", desktop)
+
+	msgs := run(t, fixed(config.Config{Roots: []string{root}}))
+
+	got := map[string]proto.CatalogEntry{}
+	for _, m := range msgs {
+		if m.T == proto.TypeCatalogError {
+			t.Fatalf("unexpected catalog.error %+v", errorOf(t, m))
+		}
+		if m.T == proto.TypeCatalogItem {
+			for _, e := range items(t, m) {
+				got[e.Path] = e
+			}
+		}
+	}
+	want := []proto.CatalogEntry{
+		{Kind: proto.CatalogWorktree, Project: "widgets", Worktree: "main", Label: "widgets/main",
+			Path: filepath.Join(root, "widgets", "main"), Root: root, Session: "widgets-main"},
+		{Kind: proto.CatalogWorktree, Project: "widgets", Worktree: "spike", Label: "widgets/spike",
+			Path: elsewhere, Root: root, Session: "widgets-spike"},
+		{Kind: proto.CatalogWorktree, Project: "systems", Worktree: "main", Label: "systems/main",
+			Path: filepath.Join(root, "systems"), Root: root, Session: "systems-main"},
+		{Kind: proto.CatalogWorktree, Project: "systems", Worktree: "desktop", Label: "systems/desktop",
+			Path: desktop, Root: root, Session: "systems-desktop"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("rows %v, want %d", got, len(want))
+	}
+	for _, w := range want {
+		if got[w.Path] != w {
+			t.Errorf("row %+v, want %+v", got[w.Path], w)
+		}
+	}
+	gits := map[string]bool{}
+	for _, m := range msgs {
+		if m.T == proto.TypeCatalogGit {
+			gits[gitOf(t, m).Path] = true
+		}
+	}
+	if !gits[elsewhere] || !gits[desktop] {
+		t.Fatalf("no git status for a worktree outside its project: %v", gits)
+	}
+}
+
+func TestProjectsStreamInOrderAndASlowOneHoldsOnlyThoseAfterIt(t *testing.T) {
+	root := mkdir(t, filepath.Join(testkit.ShortTempDir(t), "root"))
+	for _, p := range []string{"a", "b", "c"} {
+		makeRepo(t, filepath.Join(root, p))
+	}
+	release := make(chan struct{})
+	old := scanProject
+	scanProject = func(root, project string) ([]discovery.Target, error) {
+		if project == "b" {
+			<-release
+		}
+		return old(root, project)
+	}
+	t.Cleanup(func() { scanProject = old })
+
+	sawA := make(chan struct{})
+	var once sync.Once
+	r := &recorder{}
+	r.on = func(m proto.Msg) {
+		if m.T == proto.TypeCatalogItem {
+			for _, e := range items(t, m) {
+				if e.Path == filepath.Join(root, "a") {
+					once.Do(func() { close(sawA) })
+				}
+			}
+		}
+	}
+	done := make(chan struct{})
+	go func() {
+		Watch(context.Background(), fixed(config.Config{Roots: []string{root}}), r.emit)
+		close(done)
+	}()
+	wait(t, sawA, "the rows of a while b is still scanning")
+	for _, m := range r.all() {
+		if m.T == proto.TypeCatalogItem {
+			for _, e := range items(t, m) {
+				if e.Path != filepath.Join(root, "a") {
+					t.Fatalf("row %s before b was scanned", e.Path)
+				}
+			}
+		}
+	}
+	close(release)
+	wait(t, done, "the watch to end")
+	var order []string
+	for _, m := range r.all() {
+		if m.T == proto.TypeCatalogItem {
+			for _, e := range items(t, m) {
+				order = append(order, filepath.Base(e.Path))
+			}
+		}
+	}
+	if strings.Join(order, ",") != "a,b,c" {
+		t.Fatalf("rows in the order %v, want a,b,c", order)
 	}
 }
