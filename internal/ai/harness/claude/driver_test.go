@@ -415,3 +415,27 @@ func firstClient(tr *aitest.Transcript) int {
 	}
 	return 0
 }
+
+func TestAClaudeAILoginWithoutAKeySourceCountsAsLoggedIn(t *testing.T) {
+	for _, c := range []struct {
+		account string
+		want    bool
+	}{
+		// the proxy's key, as P0 recorded it
+		{`{"tokenSource":"apiKeyHelper","apiKeySource":"apiKeyHelper","apiProvider":"firstParty"}`, true},
+		// a claude.ai login, as Claude Code 2.1.348 answers (values made up)
+		{`{"email":"user@example.com","organization":"Org","subscriptionType":"Claude Max","apiProvider":"firstParty"}`, true},
+		{`{"subscriptionType":"Claude Pro"}`, true},
+		{`{"tokenSource":"none","apiKeySource":"none","apiProvider":"firstParty"}`, false},
+		{`{"apiProvider":"firstParty"}`, false},
+		{`null`, false},
+	} {
+		var r initResponse
+		if err := json.Unmarshal([]byte(`{"account":`+c.account+`}`), &r); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.loggedIn(); got != c.want {
+			t.Errorf("loggedIn with the account %s = %v, want %v", c.account, got, c.want)
+		}
+	}
+}

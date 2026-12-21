@@ -543,10 +543,19 @@ type initResponse struct {
 		Value   string   `json:"value"`
 		Efforts []string `json:"supportedEffortLevels"`
 	} `json:"models"`
-	Account *struct {
-		TokenSource  string `json:"tokenSource"`
-		APIKeySource string `json:"apiKeySource"`
-	} `json:"account"`
+	Account *initAccount `json:"account"`
+}
+
+// initAccount is the account of the answer to initialize. An API key or a
+// token (apiKeyHelper, an environment variable) names its source; a
+// claude.ai login (Claude Code 2.1.348) names none, only the account's
+// email, organization and subscription, so those count as well. Only
+// whether they are set is read: the values never leave the driver.
+type initAccount struct {
+	TokenSource      string `json:"tokenSource"`
+	APIKeySource     string `json:"apiKeySource"`
+	Email            string `json:"email"`
+	SubscriptionType string `json:"subscriptionType"`
 }
 
 // parseInitialize reads the answer to initialize.
@@ -565,13 +574,15 @@ func parseInitialize(r controlResponse) (initResponse, error) {
 }
 
 // loggedIn reports whether claude has a credential: an account with a
-// token or API key source other than none.
+// token or API key source other than none, or the email or subscription
+// of a claude.ai login (initAccount).
 func (r initResponse) loggedIn() bool {
-	if r.Account == nil {
+	a := r.Account
+	if a == nil {
 		return false
 	}
 	has := func(s string) bool { return s != "" && s != "none" }
-	return has(r.Account.TokenSource) || has(r.Account.APIKeySource)
+	return has(a.TokenSource) || has(a.APIKeySource) || a.Email != "" || a.SubscriptionType != ""
 }
 
 func (r initResponse) models() []harness.Model {
