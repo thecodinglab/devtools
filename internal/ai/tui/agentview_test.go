@@ -722,7 +722,7 @@ func TestEscOnAPendingOpenClosesTheNarrowOverlayAndAnswersNothing(t *testing.T) 
 	m.side.focused = false
 	press(t, m, keySpace)
 	press(t, m, keyEnter)
-	if a := convCalls(r.c.Conversation, aitest.ConvAnswer); len(a) != 0 || m.card == nil || m.card.sent {
+	if a := convCalls(r.c.Conversation, aitest.ConvAnswer); len(a) != 0 || m.card == nil {
 		t.Fatalf("a key over the overlay answered the card under it: %+v", a)
 	}
 }

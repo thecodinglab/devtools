@@ -938,9 +938,11 @@ func TestAChildShownInPlaceListsAndOpensItsOwnChildren(t *testing.T) {
 		t.Fatalf("B and A got %d answers", n)
 	}
 
-	// esc goes back one level at a time: to B, whose sidebar has the keys
-	// on C's row again, then, once B's sidebar and composer let go of esc,
+	// The card answered is gone, so C's composer has the keys: a first esc
+	// takes it to normal mode. Then esc goes back one level at a time: to
+	// B, whose sidebar has the keys on C's row again, then, once B's sidebar and composer let go of esc,
 	// to A, whose sidebar has them on B's row.
+	press(t, m, keyEsc)
 	press(t, m, keyEsc)
 	if m.child == nil || m.child.id != b || bm.child != nil || grandchild.closed.Load() != 1 {
 		t.Fatalf("the first esc: B shown %v, C shown %v, C closed %d", m.child != nil, bm.child != nil, grandchild.closed.Load())

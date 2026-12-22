@@ -27,7 +27,8 @@ import (
 // running and no send on its way ctrl+s is enter.
 //
 // The queued messages and the steered ones are listed above the
-// composer, their text on one line and cut, at most maxQueueRows rows
+// composer from the key on (a message on its way to the queue is an echo,
+// optimistic.go), their text on one line and cut, at most maxQueueRows rows
 // with a count of the rest. A steered message is the view's to list: the
 // host does not queue it. It is listed as steered from the key until the
 // turn it went into covers it: the end of a turn whose Ref or Covers
@@ -83,6 +84,8 @@ type steeredMsg struct {
 type turnSeen struct {
 	ref   harness.TurnRef
 	epoch uint64
+	ended bool // the event ended the turn, or said that none comes
+	exit  bool // its harness exited in it
 }
 
 // noteTurn follows a turn's start or end for the steered messages: the
@@ -99,9 +102,21 @@ func (m *Model) noteTurn(t *harness.Turn) {
 		if r == "" {
 			continue
 		}
-		m.turnLog = append(m.turnLog, turnSeen{ref: r, epoch: m.turnEpoch})
+		m.turnLog = append(m.turnLog, turnSeen{ref: r, epoch: m.turnEpoch, ended: t.Phase == harness.TurnEnded, exit: t.Exited})
 		m.unsteer(r)
 	}
+	m.trimTurnLog()
+}
+
+// noteGone remembers that no turn comes of the message of ref, for a send
+// that has not returned yet.
+func (m *Model) noteGone(ref harness.TurnRef) {
+	m.turnEpoch++
+	m.turnLog = append(m.turnLog, turnSeen{ref: ref, epoch: m.turnEpoch, ended: true})
+	m.trimTurnLog()
+}
+
+func (m *Model) trimTurnLog() {
 	if n := len(m.turnLog); n > maxTurnLog {
 		m.turnLog = slices.Delete(m.turnLog, 0, n-maxTurnLog)
 	}
@@ -180,7 +195,7 @@ func (m *Model) queueElement() *widget.Element {
 	for _, s := range m.steered {
 		rows = append(rows, queueRow{steered: true, text: s.text})
 	}
-	for _, q := range m.st.Queue {
+	for _, q := range m.queueShown() {
 		rows = append(rows, queueRow{text: q.Text})
 	}
 	if len(rows) == 0 {
@@ -224,18 +239,30 @@ func oneLineText(s string) string {
 
 // unqueue takes the message queued last back from the harness, one no
 // call is taking back already: into the composer when edit is set, else
-// dropped (alt+e and alt+x).
+// dropped (alt+e and alt+x). It leaves the list at once, and comes back
+// into it should the call fail. One still on its way to the queue (an
+// echo) whose send has not started, behind a switch say, is never sent.
+// One whose send has is taken back under the ref it returns, which has
+// returned by the time this call is made (Model.call); a send that failed
+// has put the message back itself.
 func (m *Model) unqueue(edit bool) tea.Cmd {
+	var on *echo
+	for _, e := range slices.Backward(m.echoes) {
+		if e.queued && e.shown() {
+			on = e
+			break
+		}
+	}
 	ref := harness.TurnRef("")
-	for i := len(m.st.Queue) - 1; i >= 0; i-- {
-		if r := m.st.Queue[i].Ref; !m.unqueuing[r] {
+	for i := len(m.st.Queue) - 1; i >= 0 && on == nil; i-- {
+		if r := m.st.Queue[i].Ref; !m.hiddenRef(r) {
 			ref = r
 			break
 		}
 	}
-	if ref == "" {
+	if ref == "" && on == nil {
 		switch {
-		case len(m.unqueuing) > 0:
+		case len(m.unqueuing) > 0 || slices.ContainsFunc(m.echoes, func(e *echo) bool { return e.hidden }):
 		case len(m.steered) > 0:
 			m.toast(ui.AI("queue-steered-kept"), toastNotice)
 		default:
@@ -243,22 +270,61 @@ func (m *Model) unqueue(edit bool) tea.Cmd {
 		}
 		return nil
 	}
+	if on != nil && on.gate.CompareAndSwap(0, gateTaken) {
+		m.takeUnsent(on, edit)
+		return nil
+	}
 	uq, ok := m.conv.(conv.Unqueuer)
 	if !ok {
 		m.toast(ui.AI("not-unqueued", ui.AI("unqueue-unsupported")), toastError)
 		return nil
 	}
-	if m.unqueuing == nil {
-		m.unqueuing = map[harness.TurnRef]bool{}
+	var send uint64
+	if on != nil {
+		on.hidden, send = true, on.send
+	} else {
+		m.hideQueued(ref)
 	}
-	m.unqueuing[ref] = true
+	m.dirty = true
 	return m.call(opUnqueue, func(ctx context.Context) doneMsg {
-		in, err := uq.Unqueue(ctx, ref)
-		if err != nil {
-			return doneMsg{op: opUnqueue, ref: ref, edit: edit, err: err}
+		ref := ref
+		if on != nil {
+			ref = on.got
 		}
-		return doneMsg{op: opUnqueue, ref: ref, edit: edit, in: &in}
+		done := doneMsg{op: opUnqueue, ref: ref, send: send, edit: edit}
+		if ref == "" {
+			return done
+		}
+		in, err := uq.Unqueue(ctx, ref)
+		if done.err = err; err == nil {
+			done.in = &in
+		}
+		return done
 	})
+}
+
+// takeUnsent takes back the message of echo e, whose send has not started
+// and now never does: into the composer as it was when edit is set, else
+// dropped.
+func (m *Model) takeUnsent(e *echo, edit bool) {
+	un := m.unsent[e.send]
+	delete(m.unsent, e.send)
+	m.dropEchoes(func(o *echo) bool { return o == e })
+	m.syncEchoes()
+	if !edit {
+		m.toast(ui.AI("queue-dropped-one"), toastNotice)
+		return
+	}
+	if un != nil {
+		m.putBack(un.back)
+	} else {
+		in := harness.Input{Text: e.item.Text}
+		for _, p := range e.item.ImagePaths {
+			in.Images = append(in.Images, harness.Image{Path: p})
+		}
+		m.putBack(m.draftOf(in))
+	}
+	m.toast(ui.AI("queue-edit"), toastNotice)
 }
 
 // unqueued takes the outcome of an unqueue: the message taken back goes
@@ -266,6 +332,13 @@ func (m *Model) unqueue(edit bool) tea.Cmd {
 // longer queued is said to have gone to the harness.
 func (m *Model) unqueued(msg doneMsg) {
 	delete(m.unqueuing, msg.ref)
+	mine := func(e *echo) bool { return msg.send != 0 && e.send == msg.send }
+	if msg.in != nil {
+		m.leaveQueue(func(ref harness.TurnRef) bool { return ref == msg.ref })
+		m.dropEchoes(mine)
+	} else if i := slices.IndexFunc(m.echoes, mine); i >= 0 && msg.err != nil {
+		m.echoes[i].hidden = false
+	}
 	switch {
 	case errors.Is(msg.err, conv.ErrNotQueued):
 		m.toast(ui.AI("queue-gone"), toastNotice)

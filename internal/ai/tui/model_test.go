@@ -1472,7 +1472,7 @@ func TestEnterAndSpaceTypedForTheComposerDoNotAnswerACardThatJustCame(t *testing
 		if a := convCalls(c, "Answer"); len(a) != 0 {
 			t.Fatalf("a key typed 100ms after the card came answered it: %+v", a)
 		}
-		if m.comp.Text() != "push it" || m.card == nil || m.card.sent {
+		if m.comp.Text() != "push it" || m.card == nil {
 			t.Fatalf("the draft is %q, the card %+v", m.comp.Text(), m.card)
 		}
 		// The arrows work meanwhile; once the guard is over, enter answers

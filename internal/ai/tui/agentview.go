@@ -181,7 +181,7 @@ func (m *Model) showAgent(id string, a *agentConv) tea.Cmd {
 		SaveImage: m.o.SaveImage, InPane: m.o.InPane, PaneGraphics: m.o.PaneGraphics, imgs: m.imgs}
 	cm := New(o, m.look, m.theme)
 	cm.nested = true
-	cm.parent = m.st.Title
+	cm.parent = m.titleShown()
 	cm.ro = &agentView{ac: a, from: id, cursor: true}
 	cm.tr.agents, cm.tr.below, cm.tr.overview = true, true, a.overview
 	cm.tr.sync(&cm.st) // again, as an overview: its agents go under their phases
@@ -252,13 +252,13 @@ func (m *Model) handDown(c *Model, id string) {
 
 // waits reports whether this view or one above it waits for an answer.
 func (m *Model) waits() bool {
-	return m.waiting || len(m.st.Requests) > 0 && !m.ended
+	return m.waiting || len(m.openRequests()) > 0 && !m.ended
 }
 
 // crumbsBelow are the titles a view shown in place of this one has above
 // it: those above this one, then its own.
 func (m *Model) crumbsBelow() []string {
-	title := m.st.Title
+	title := m.titleShown()
 	if strings.TrimSpace(title) == "" {
 		title = ui.AI("untitled")
 	}
@@ -661,6 +661,9 @@ func (m *Model) agentRow(i int, on bool, st *styles) *widget.Element {
 	t := widget.Label(agentTitle(it), title)
 	t.W = widget.Fill(1)
 	t.Truncate = true
+	if m.agentStops(it) {
+		word, style = ui.AI("agent-stops"), st.warning
+	}
 	spans := []widget.Span{{Text: word, Style: style}}
 	what := ""
 	switch {

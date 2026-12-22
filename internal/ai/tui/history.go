@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 
 	"devtools/internal/ai/conv"
@@ -8,7 +9,7 @@ import (
 )
 
 // The history of the composer: the messages sent in this conversation,
-// the user items of its state, oldest first, notes of devtools's own
+// the user items of its state and the messages on their way, oldest first, notes of devtools's own
 // (conv.IsNote) and messages of nothing but blanks left out, and a message
 // sent twice in a row listed once. In insert mode, up on the first line
 // of an empty composer puts the latest of them into it, and up again
@@ -44,7 +45,7 @@ type history struct {
 // prompts are the texts of the messages the history walks, oldest first.
 func (m *Model) prompts() []string {
 	var out []string
-	for _, it := range m.st.Items {
+	for _, it := range slices.Concat(m.st.Items, m.tr.echoes) {
 		if it.Type != harness.ItemUser || strings.TrimSpace(it.Text) == "" || conv.IsNote(it) {
 			continue
 		}

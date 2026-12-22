@@ -200,24 +200,27 @@ const (
 
 // convPicker is the state of the conversation picker.
 type convPicker struct {
-	search   SearchFunc
-	archive  ArchiveFunc        // ctrl+x; nil when nothing can be archived
-	archived bool               // the picker shows the archive, not the history
-	moved    map[index.Ref]bool // where ctrl+x put each result it archived or took out: in the archive (true) or not
-	remove   RemoveFunc         // alt+x twice (pickpreview.go); nil when nothing can be deleted
-	removing index.Ref          // the result the first alt+x asked to delete; zero when none
-	preview  PreviewFunc        // reads the preview pane (pickpreview.go); nil for none
-	pv       pickPreview        // the preview of the highlighted result
-	w        int                // the width the picker was drawn last, for follow
-	reads    uint64             // the reads of a preview started, which number them
-	scopes   []index.ScopeKind
-	scope    int // the index of the current scope in scopes
-	query    composer
-	home     string
-	now      func() time.Time
-	debounce time.Duration
-	ctx      context.Context // the lifetime of the searches: the view's
-	group    *searchGroup    // the searches of the program, which its end waits for
+	search        SearchFunc
+	archive       ArchiveFunc        // ctrl+x; nil when nothing can be archived
+	archived      bool               // the picker shows the archive, not the history
+	moved         map[index.Ref]bool // where ctrl+x put each result it archived or took out: in the archive (true) or not
+	deleted       map[index.Ref]bool // the results alt+x deleted, or is deleting
+	found         []index.Result     // what the searches of the results shown found, those keep holds back among them
+	foundArchived bool               // found in the archive
+	remove        RemoveFunc         // alt+x twice (pickpreview.go); nil when nothing can be deleted
+	removing      index.Ref          // the result the first alt+x asked to delete; zero when none
+	preview       PreviewFunc        // reads the preview pane (pickpreview.go); nil for none
+	pv            pickPreview        // the preview of the highlighted result
+	w             int                // the width the picker was drawn last, for follow
+	reads         uint64             // the reads of a preview started, which number them
+	scopes        []index.ScopeKind
+	scope         int // the index of the current scope in scopes
+	query         composer
+	home          string
+	now           func() time.Time
+	debounce      time.Duration
+	ctx           context.Context // the lifetime of the searches: the view's
+	group         *searchGroup    // the searches of the program, which its end waits for
 
 	gen     uint64             // bumped by every change of the query or the scope
 	shown   uint64             // the generation whose results are shown; 0 before any
@@ -375,10 +378,8 @@ func (p *convPicker) results(msg pickResultsMsg) bool {
 			p.err = msg.err
 			return true
 		}
-		room := maxPickRows - len(p.res.Items)
-		items := p.keep(msg.res.Items)
-		items = items[:min(len(items), max(room, 0))]
-		p.res.Items = append(p.res.Items, items...)
+		p.found = append(p.found, msg.res.Items...)
+		p.res.Items = p.keep()
 		p.res.Next = msg.res.Next
 		// A page of the machines scope asks every machine again, and a
 		// machine skipped is skipped again: a notice is held once.
@@ -390,10 +391,11 @@ func (p *convPicker) results(msg pickResultsMsg) bool {
 		return true
 	}
 	p.shown, p.res, p.err = msg.gen, msg.res, msg.err
-	p.res.Items = p.keep(p.res.Items)
 	if p.err != nil {
 		p.res = index.Results{}
 	}
+	p.found, p.foundArchived = p.res.Items, p.archived
+	p.res.Items = p.keep()
 	p.sel, p.top = 0, 0
 	return true
 }
@@ -427,7 +429,7 @@ func remotePick(r index.Result) (words string, lines []string, ok bool) {
 const archiveWait = 5 * time.Second
 
 // pickArchivedMsg is the answer of ctrl+x on the result ref of picker p:
-// archived says which way it went, err why it failed.
+// archived says which way it went, and err why it failed.
 type pickArchivedMsg struct {
 	p        *convPicker
 	ref      index.Ref
@@ -435,9 +437,25 @@ type pickArchivedMsg struct {
 	err      error
 }
 
+// refilter shows the results found as keep now has them, the highlight on
+// the result it was on, or, when that left, on the one after it, or the
+// one before for the last.
+func (p *convPicker) refilter() {
+	var on index.Ref
+	if p.sel >= 0 && p.sel < len(p.res.Items) {
+		on = p.res.Items[p.sel].Ref
+	}
+	p.res.Items = p.keep()
+	if i := slices.IndexFunc(p.res.Items, func(r index.Result) bool { return r.Ref == on }); i >= 0 {
+		p.sel = i
+	}
+	p.sel = max(min(p.sel, len(p.res.Items)-1), 0)
+}
+
 // toggleArchived is ctrl+x: the highlighted result goes into the archive
-// or, in the archive, back into the history. A result of another machine
-// is that machine's to archive: nothing here archives it.
+// or, in the archive, back into the history. It leaves the list at once,
+// which has it back should the call fail (archivedDone). A result of
+// another machine is that machine's to archive: nothing here archives it.
 func (p *convPicker) toggleArchived() tea.Cmd {
 	r, ok := p.chosen()
 	if !ok {
@@ -452,6 +470,11 @@ func (p *convPicker) toggleArchived() tea.Cmd {
 		return nil
 	}
 	archive, ctx, archived := p.archive, p.ctx, !p.archived
+	if p.moved == nil {
+		p.moved = map[index.Ref]bool{}
+	}
+	p.moved[r.Ref] = archived
+	p.refilter()
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(ctx, archiveWait)
 		defer cancel()
@@ -459,52 +482,39 @@ func (p *convPicker) toggleArchived() tea.Cmd {
 	}
 }
 
-// archivedDone takes the answer of ctrl+x: the result leaves the list it
-// no longer belongs to, the highlight staying on the result it was on
-// (the one after, when it was this one), and the footer says what was
-// done, or why it was not. A list that changed between the history and
-// the archive meanwhile is the one the result now belongs to, and keeps
-// it. The picker remembers where the result went, so that the page of a
-// search that read the archive before the change does not show it in the
-// list it left (results).
+// archivedDone takes the answer of ctrl+x: the footer says what was done,
+// or why it was not, and then the result is back in the list it left. The
+// picker remembers where the result went, so that the page of a search
+// that read the archive before the change does not show it in the list it
+// left (results).
 func (p *convPicker) archivedDone(msg pickArchivedMsg) {
-	if msg.err != nil {
+	switch {
+	case msg.err != nil:
 		p.said = []string{ui.AI("not-archived", msg.err.Error())}
-		return
-	}
-	if msg.archived {
+		// A result ctrl+x moved to this list before is of the list it
+		// was in when the call that failed was made.
+		p.moved[msg.ref] = !msg.archived
+		p.refilter()
+	case msg.archived:
 		p.said = []string{ui.AI("pick-archived")}
-	} else {
+	default:
 		p.said = []string{ui.AI("pick-unarchived")}
-	}
-	if p.moved == nil {
-		p.moved = map[index.Ref]bool{}
-	}
-	p.moved[msg.ref] = msg.archived
-	if msg.archived == p.archived {
-		return
-	}
-	var on index.Ref
-	if p.sel >= 0 && p.sel < len(p.res.Items) {
-		on = p.res.Items[p.sel].Ref
-	}
-	p.res.Items = p.keep(p.res.Items)
-	p.sel = max(min(p.sel, len(p.res.Items)-1), 0)
-	if i := slices.IndexFunc(p.res.Items, func(r index.Result) bool { return r.Ref == on }); i >= 0 {
-		p.sel = i
 	}
 }
 
-// keep returns the results of items that belong to the list shown: all
-// but those ctrl+x moved to the other list. It filters in place.
-func (p *convPicker) keep(items []index.Result) []index.Result {
-	if len(p.moved) == 0 {
-		return items
+// keep returns the results found that belong to the list they were
+// searched in: all but those ctrl+x moved to the other one and those alt+x
+// deletes, at most maxPickRows.
+func (p *convPicker) keep() []index.Result {
+	kept := p.found
+	if len(p.moved) > 0 || len(p.deleted) > 0 {
+		kept = slices.DeleteFunc(slices.Clone(p.found), func(r index.Result) bool {
+			archived, moved := p.moved[r.Ref]
+			return !r.Remote && (p.deleted[r.Ref] || moved && archived != p.foundArchived)
+		})
 	}
-	return slices.DeleteFunc(items, func(r index.Result) bool {
-		archived, ok := p.moved[r.Ref]
-		return ok && !r.Remote && archived != p.archived
-	})
+	n := min(len(kept), maxPickRows)
+	return kept[:n:n]
 }
 
 // step goes to the next scope (d 1) or the one before (-1), wrapping, and
@@ -1081,6 +1091,7 @@ func (m *pickModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.p == m.picker {
 			m.picker.archivedDone(msg)
 			m.dirty = true
+			return m, m.picker.follow()
 		}
 	case tea.KeyPressMsg:
 		cmd, out := m.picker.key(bindings[msg.String()], msg, m.picker.rowsFit(m.w, m.h))

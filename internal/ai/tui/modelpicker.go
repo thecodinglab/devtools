@@ -293,8 +293,12 @@ func modelRowOf(key string) (row, effort int, ok bool) {
 	return row, effort, err == nil
 }
 
-// modelWant is a model and an effort a /model asks for.
-type modelWant struct{ model, effort string }
+// modelWant is a model and an effort a /model asks for, and the number of
+// the guess that shows them (guessModel) once they are to be set.
+type modelWant struct {
+	model, effort string
+	guess         uint64
+}
 
 // modelWait is a /model typed while the models were not listed yet. Its
 // call into the conversation is made when it is typed, in the order of
@@ -366,7 +370,7 @@ func (m *Model) waitModel(want modelWant) tea.Cmd {
 			if !ok {
 				return doneMsg{op: opModel}
 			}
-			return doneMsg{op: opModel, err: c.SetModel(ctx, got.model, got.effort)}
+			return doneMsg{op: opModel, guess: got.guess, err: c.SetModel(ctx, got.model, got.effort)}
 		case <-ctx.Done():
 			return doneMsg{op: opModel, err: ctx.Err()}
 		}
@@ -378,6 +382,7 @@ func (m *Model) waitModel(want modelWant) tea.Cmd {
 func (m *Model) decideModels() {
 	for _, w := range m.modelWaits {
 		if m.checkModel(w.want) {
+			w.want.guess = m.guessModel(w.want.model, w.want.effort)
 			w.decided <- w.want
 		}
 		close(w.decided)
@@ -424,12 +429,12 @@ func (m *Model) checkModel(want modelWant) bool {
 }
 
 // setModel sets the model and the effort through the conversation, in
-// the order of the calls; the status bar shows them once the session
-// reports them, and only a failure is a notice.
+// the order of the calls; the status bar shows them at once (guess), and
+// only a failure is a notice.
 func (m *Model) setModel(model, effort string) tea.Cmd {
-	c := m.conv
+	c, n := m.conv, m.guessModel(model, effort)
 	return m.call(opModel, func(ctx context.Context) doneMsg {
-		return doneMsg{op: opModel, err: c.SetModel(ctx, model, effort)}
+		return doneMsg{op: opModel, guess: n, err: c.SetModel(ctx, model, effort)}
 	})
 }
 

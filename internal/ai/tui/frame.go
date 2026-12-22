@@ -81,6 +81,7 @@ const (
 	keyCompleteRow   = "complete/row/" // and the path's index
 	keyJump          = "jump/bottom"   // the pill that counts the rows below and goes to them
 	keyPill          = "pill"          // the line over the composer that holds the pill
+	keyEcho          = "echo/"         // and the number of a send: the message on its way to the harness
 	keyTurnFail      = "turn/failed/"  // and the row's number: the row of a failed turn
 	keyEnded         = "ended"         // the last row of a conversation that has ended
 	keyFold          = "turn/fold/"    // and the turn's key: the fold line of a turn
@@ -179,15 +180,16 @@ func (m *Model) ensureTick() tea.Cmd {
 }
 
 // animating reports whether anything on screen changes with time: what
-// runs in the transcript, the toasts that leave, and the times of the
-// running agents over the composer.
+// runs in the transcript, the toasts that leave, the values shown ahead of
+// the host that end (guess), and the times of the running agents over the
+// composer.
 func (m *Model) animating() bool {
 	if m.ended {
 		// nothing runs on in a conversation that has ended, however its
 		// last items were left
 		return m.toastsLeave()
 	}
-	return m.tr.running() || m.toastsLeave() || m.agentRuns() || m.stripShown()
+	return m.guessesLeave() || m.tr.running() || m.toastsLeave() || m.agentRuns() || m.stripShown()
 }
 
 // render lays the frame out, paints it and keeps its string. It is the

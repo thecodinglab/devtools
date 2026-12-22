@@ -163,6 +163,19 @@ func (p *Painter) SelectBy(m SelectMode, start, end Point) {
 // ClearSelection drops the selection.
 func (p *Painter) ClearSelection() { p.sel = selection{} }
 
+// RekeySelection keeps the ends of the selection, and of a drag held, that lie in the item or
+// element was, whose key is now from the next frame on.
+func (p *Painter) RekeySelection(was, now string) {
+	for _, e := range []*selEnd{&p.sel.a, &p.sel.b, &p.drag.anchor} {
+		if e.key == was {
+			e.key = now
+		}
+		if e.item == was {
+			e.item = now
+		}
+	}
+}
+
 // Selection returns the selection as points of the last frame, and whether
 // there is one whose ends the frame holds. An end in an item scrolled off
 // the screen has the line it would be at.

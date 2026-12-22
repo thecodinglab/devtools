@@ -148,7 +148,13 @@ func (m *Model) turnEnded(t *harness.Turn) {
 	// An interrupt that did not stop the turn is moot once it has ended.
 	m.dropToast(m.stuckToast)
 	m.stuckToast = ""
+	if m.st.Turn == "" {
+		// Not the end of a message steered in that never ran, which
+		// leaves the turn running.
+		m.interrupting = false
+	}
 	if t.Exited {
+		m.exits.waits = true
 		m.exitErr = t.Err
 		m.cutBack = m.cutMessages(t)
 		return

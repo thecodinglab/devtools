@@ -61,7 +61,53 @@ func (m *Model) restarted(n *harness.Notice) {
 		toast = ui.AI("cut-back", text)
 	}
 	m.cutBack = nil
+	m.exits.waits, m.exits.text = false, ""
+	if n.Code == harness.NoticeResumed {
+		m.exits.epoch, m.exits.text = m.turnEpoch, text
+	}
 	m.toast(toast, toastNotice)
+}
+
+// exitCuts follows the exits of the harness for the messages whose send
+// returns only after the exit that cut them short: whether an exit waits
+// for the notice of the restart, and the last crash the host started the
+// harness again after, by the turn events seen then and its words.
+type exitCuts struct {
+	waits bool
+	epoch uint64
+	text  string
+}
+
+// cutLate gives back the message of echo e, sent under ref, when the exit
+// of the harness cut it short before its send returned and nothing of it
+// came: with the others the restart is to put back (cutBack), or, once it
+// has, now.
+func (m *Model) cutLate(ref harness.TurnRef, e *echo) {
+	i := slices.IndexFunc(m.turnLog, func(t turnSeen) bool { return t.exit && t.ref == ref && t.epoch > e.epoch })
+	if i < 0 || strings.TrimSpace(e.item.Text) == "" || m.ro != nil {
+		return
+	}
+	came := func(l []conv.Queued) bool {
+		return slices.ContainsFunc(l, func(q conv.Queued) bool { return q.Ref == ref })
+	}
+	if came(m.prevQueue) || came(m.st.Queue) {
+		return
+	}
+	if it, ok := m.st.Find(string(ref)); ok && it.Type == harness.ItemUser {
+		return
+	}
+	if m.begun.Ref == ref && slices.ContainsFunc(m.st.Items, func(it harness.Item) bool {
+		return it.Type == harness.ItemUser && it.Turn == m.begun.ID
+	}) {
+		return
+	}
+	switch {
+	case m.exits.waits:
+		m.cutBack = append(m.cutBack, e.item.Text)
+	case m.exits.text != "" && m.turnLog[i].epoch <= m.exits.epoch:
+		m.putBack(draftSnap{s: e.item.Text})
+		m.toast(ui.AI("cut-back", m.exits.text), toastNotice)
+	}
 }
 
 // cutMessages returns the texts of the messages the exit of the harness
@@ -94,6 +140,13 @@ func (m *Model) cutMessages(t *harness.Turn) []string {
 	}
 	for _, q := range m.st.Queue {
 		add(q)
+	}
+	// A message whose turn it was, or that was queued behind it, may not
+	// have come as an item or in the queue yet.
+	for _, e := range m.echoes {
+		if e.ref != "" && (e.ref == t.Ref || slices.Contains(t.Covers, e.ref)) {
+			add(conv.Queued{Ref: e.ref, Text: e.item.Text})
+		}
 	}
 	return out
 }

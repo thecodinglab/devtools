@@ -771,7 +771,7 @@ func Message(kind string, args ...string) string {
 //	more-lines     the number of lines a card does not show
 //	item-cut, item-loading   none: the line of a card whose item the connection cut, and of one whose whole item loads
 //	not-loaded     the reason: the notice of a whole item that could not be loaded
-//	question, other, other-hint, answer, answering      the question card
+//	question, other, other-hint, answer                 the question card
 //	question-of    the number of the question, the number of questions
 //	approval       the harness's name
 //	elicitation    the name of the MCP server that asks
@@ -1041,8 +1041,6 @@ func AI(kind string, args ...string) string {
 		return "Type your own answer"
 	case "answer":
 		return "Answer"
-	case "answering":
-		return "Answering…"
 	case "approval":
 		return harnessName(arg(0)) + " asks for approval"
 	case "approval-agent":
@@ -1649,6 +1647,8 @@ func AI(kind string, args ...string) string {
 		return harnessName(arg(0)) + " does not offer " + oneLine(arg(1)) + "."
 	case "compact-busy":
 		return harnessName(arg(0)) + " compacts only between turns; try again once this one has ended."
+	case "status-interrupting":
+		return "interrupting"
 	case "status-compacting":
 		return "compacting"
 	case "queue-queued":
@@ -1673,6 +1673,8 @@ func AI(kind string, args ...string) string {
 		return "Press x again to stop " + oneLine(arg(0)) + "; the turn and the other agents go on."
 	case "agent-stopping":
 		return "Asked " + harnessName(arg(0)) + " to stop " + oneLine(arg(1))
+	case "agent-stops":
+		return "stopping"
 	case "agent-not-running":
 		return "That agent is not running"
 	case "agent-stop-unsupported":

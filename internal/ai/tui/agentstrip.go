@@ -103,10 +103,15 @@ func (m *Model) ran(a stripAgent) time.Duration {
 }
 
 // barStatus is the status the status bar says: working while an agent of
-// the conversation runs, or one it spawned works, and the conversation is
-// idle otherwise, its own status else.
+// the conversation runs, or one it spawned works, or a message is on its
+// way to it, and the conversation is idle otherwise; working too once
+// every request that blocks it was answered; its own status else.
 func (m *Model) barStatus() conv.Status {
-	if m.st.Status == conv.Idle && !m.ended && (len(m.runningAgents()) > 0 || len(m.childActive(false)) > 0) {
+	switch {
+	case m.ended:
+	case m.st.Status == conv.Idle && (len(m.echoes) > 0 || len(m.runningAgents()) > 0 || len(m.childActive(false)) > 0):
+		return conv.Working
+	case m.st.Status == conv.Blocked && len(m.st.Requests) > 0 && len(m.openRequests()) == 0:
 		return conv.Working
 	}
 	return m.st.Status
@@ -328,7 +333,9 @@ func (m *Model) stripRow(i int, a stripAgent, on bool) *widget.Element {
 	} else {
 		glyph, style, _ = agentLook(a.item.State, st)
 		name = agentTitle(a.item)
-		if last := oneLineText(firstLine(a.item.Run.Last)); last != "" {
+		if m.agentStops(a.item) {
+			what = append(what, widget.Span{Text: "  " + ui.AI("agent-stops"), Style: st.warning})
+		} else if last := oneLineText(firstLine(a.item.Run.Last)); last != "" {
 			what = append(what, widget.Span{Text: "  " + last, Style: st.comment})
 		}
 	}

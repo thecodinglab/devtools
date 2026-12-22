@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -152,11 +153,12 @@ type doneMsg struct {
 	to      harness.Name    // the harness of a switch
 	ref     harness.TurnRef // the ref a send returned, or of the message an unqueue takes back
 	steer   uint64          // a send with delivery Steer: the number of its steeredMsg; 0 for any other
-	send    uint64          // a send: its number among the view's sends (Model.sends)
+	send    uint64          // a send: its number among the view's sends (Model.sends); an unqueue: that of the echo taken back
+	guess   uint64          // a /title or a /model: the number of its guess
 	back    *draftSnap      // a send of the composer's draft: the draft, which a failure puts back (putBack)
-	text    string          // a rewind or a fork: the text of the message it cut before; a stop: the agent's title
+	text    string          // a fork: the text of the message it cut before; a stop: the agent's title
 	fork    string          // a fork: the id of the new conversation
-	id      string          // a read of an item whole: the item's id; an answer: its request's; a stop: the agent's item's
+	id      string          // a read of an item whole: the item's id; an answer: its request's; a stop: the agent's item's; a rewind: the message's
 	item    *harness.Item   // and the item read, nil when it failed
 	in      *harness.Input  // an unqueue: the message taken back, nil when it failed
 	edit    bool            // an unqueue that puts the message into the composer, not one that drops it
@@ -303,9 +305,28 @@ type Model struct {
 	turnEpoch uint64
 	turnLog   []turnSeen
 	// unqueuing holds the refs of the queued messages a call is taking
-	// back (queue.go, unqueue), so that a second press takes the one
-	// before.
+	// back (queue.go, unqueue) or dropping (hideQueue): they are not
+	// listed, and a second press takes the one before.
 	unqueuing map[harness.TurnRef]bool
+
+	// What the view shows ahead of the host (optimistic.go): the messages
+	// on their way, and the turn started last, whose ref tells their
+	// items; the cards answered whose request the state still holds, and
+	// those put aside for another while theirs waits (syncCard), by
+	// request; that an interrupt is on its way or its turn has not ended;
+	// the title, the model and the effort asked for; the rewind on its
+	// way; and the agents asked to stop, by item (agentstop.go).
+	echoes         []*echo
+	begun          harness.Turn
+	answered       map[string]*card
+	aside          map[string]*card
+	interrupting   bool
+	interrupts     int       // interrupts on their way
+	interruptIdle  time.Time // since when nothing runs though interruptOf has not ended, zero when not
+	interruptOf    string    // the turn that ran when it was interrupted, "" for one about to start
+	guess          guesses
+	rewinding      rewindCut
+	agentsStopping map[string]time.Time // by item, when the run asked to stop began
 
 	// A /compact on its way or running (compactState): set when it is
 	// asked for, with the turn that ran then and the refs of the messages
@@ -363,6 +384,7 @@ type Model struct {
 	// of an interrupt that did not stop the turn, which go when what they
 	// say no longer holds.
 	cutBack                []string
+	exits                  exitCuts
 	prevQueue              []conv.Queued
 	stallToast, stuckToast string
 
@@ -635,8 +657,10 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		if m.resume != nil && msg.p == m.resume {
 			m.resume.archivedDone(msg)
 			m.dirty = true
+			return m.followResume()
 		}
 	case tea.KeyPressMsg:
+		m.rewinding.moved = true
 		return m.key(msg)
 	case tea.PasteMsg:
 		switch {
@@ -663,10 +687,8 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 			m.dirty = true
 			return m.searchQuery()
 		case m.card != nil && m.card.isQuestion() && m.card.hasField():
-			if !m.card.sent {
-				m.card.sel = m.card.fieldIndex()
-				m.card.other.Insert(msg.Content)
-			}
+			m.card.sel = m.card.fieldIndex()
+			m.card.other.Insert(msg.Content)
 		case m.lines.on || m.side.focused:
 			// The transcript or the sidebar has the keys: a paste edits
 			// nothing, as typing there does not.
@@ -688,6 +710,9 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 	case tea.MouseMsg:
 		if m.child != nil {
 			return m.toChild(msg)
+		}
+		if _, motion := msg.(tea.MouseMotionMsg); !motion {
+			m.rewinding.moved = true
 		}
 		return m.mouse(msg)
 	}
@@ -716,8 +741,8 @@ func (m *Model) View() tea.View {
 // own or its child's.
 func (m *Model) frame() (string, *tea.Cursor) {
 	if cv := m.child; cv != nil {
-		if cv.m.parent != m.st.Title {
-			cv.m.parent, cv.m.dirty = m.st.Title, true
+		if t := m.titleShown(); cv.m.parent != t {
+			cv.m.parent, cv.m.dirty = t, true
 		}
 		m.handDown(cv.m, cv.id)
 		return cv.m.frame()
@@ -737,7 +762,7 @@ func (m *Model) title() string {
 			return ' '
 		}
 		return r
-	}, m.st.Title)
+	}, m.titleShown())
 	if strings.TrimSpace(t) == "" {
 		return ui.AI("title")
 	}
@@ -801,6 +826,11 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 			if ev.Harness != nil {
 				before := lastModel(&m.st)
 				prev := m.st.Session
+				if it := ev.Harness.Item; it != nil {
+					if _, had := m.st.Find(it.ID); !had {
+						m.itemArrived(*it, ev.Truncated)
+					}
+				}
 				m.st.Apply(*ev.Harness)
 				if ev.Harness.Session != nil {
 					m.modelNote(prev, m.st.Session)
@@ -814,7 +844,8 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 			}
 		case conv.KindStatus:
 			m.st.Status = ev.Status
-			if ev.Status == conv.Idle {
+			switch ev.Status {
+			case conv.Idle:
 				m.idleSteers()
 			}
 		case conv.KindTitle:
@@ -822,6 +853,7 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 		case conv.KindQueue:
 			m.prevQueue = m.st.Queue
 			m.st.Queue = slices.Clone(ev.Queue)
+			m.queueArrived(m.prevQueue, m.st.Queue)
 			m.compactQueued()
 		case conv.KindRewind:
 			// Items leave the transcript: the view takes the snapshot
@@ -838,9 +870,11 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 		}
 	}
 	if resync && m.conv != nil {
-		before := m.st.MCPFailed
+		before, was := m.st.MCPFailed, m.st
 		m.st = m.conv.Snapshot()
+		m.snapshotArrived(&was)
 		m.tr.sync(&m.st)
+		m.cutHeld()
 		m.tellMCPFailed(before)
 		m.compactItem = runningCompaction(&m.st)
 		m.compactQueued()
@@ -866,6 +900,7 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 		// an item that changed its turn in place moves the rail
 		m.tr.linkRail()
 	}
+	m.settle()
 	m.keepLines()
 	m.listAgents()
 	if m.models != nil && (resync || session) {
@@ -888,6 +923,9 @@ func (m *Model) events(msg eventsMsg) tea.Cmd {
 		m.picker, m.ask, m.models = nil, nil, nil
 		m.dropModels()
 		m.steered, m.compactItem = nil, ""
+		m.echoes, m.interrupting = nil, false
+		m.syncEchoes()
+		m.endCut()
 		m.endCompact()
 		m.closeMenus()
 		m.closeResume()
@@ -960,7 +998,8 @@ func (m *Model) segment(seg conv.Segment) {
 	}
 	// The messages steered into the outgoing harness and its compaction
 	// went with it, and so did an exit of it.
-	m.steered, m.compactItem = nil, ""
+	m.steered, m.compactItem, m.interrupting = nil, "", false
+	m.forgetCards()
 	m.endCompact()
 	m.forgetExit()
 }
@@ -979,11 +1018,22 @@ func (m *Model) harnessEvent(ev harness.Event, touched map[string]bool) {
 		if ev.Item.Type == harness.ItemCompaction {
 			m.compaction(*ev.Item)
 		}
+		if ev.Item.State != harness.ItemRunning {
+			// The same agent may run again later (Claude Code resumes one).
+			delete(m.agentsStopping, ev.Item.ID)
+		}
+	case ev.Resolved != nil:
+		delete(m.answered, ev.Resolved.ID)
+		delete(m.aside, ev.Resolved.ID)
+		if m.card != nil && m.card.req.ID == ev.Resolved.ID {
+			m.card.over = true
+		}
 	case ev.Delta != nil:
 		touched[ev.Delta.Item] = true
 	case ev.Turn != nil:
 		m.noteTurn(ev.Turn)
 		if ev.Turn.Phase == harness.TurnStarted {
+			m.begun = *ev.Turn
 			// The conversation goes on: an exit noted before it was
 			// not its end, and the requests that leave now are no
 			// exited harness's (syncCard).
@@ -997,8 +1047,18 @@ func (m *Model) harnessEvent(ev harness.Event, touched map[string]bool) {
 		m.tr.turnTook(ev.Turn.ID, ev.Turn.Duration)
 		m.compactTurnEnded(ev.Turn)
 		m.turnEnded(ev.Turn)
+		m.dropEchoes(func(e *echo) bool {
+			return e.ref != "" && (e.ref == ev.Turn.Ref || slices.Contains(ev.Turn.Covers, e.ref))
+		})
 	case ev.Notice != nil:
 		n := ev.Notice
+		if n.Ref != "" {
+			// The driver dropped the message, or its harness refused
+			// it: no turn comes of it, whatever the code, as the host
+			// takes it.
+			m.noteGone(n.Ref)
+			m.dropEchoes(func(e *echo) bool { return e.ref == n.Ref })
+		}
 		if n.Code == harness.NoticeStallCleared {
 			m.dropToast(m.stallToast)
 			m.stallToast = ""
@@ -1028,6 +1088,7 @@ func (m *Model) harnessEvent(ev harness.Event, touched map[string]bool) {
 			m.toast(m.stallToast, toastRetry)
 		case harness.NoticeStuck:
 			m.dropToast(m.stuckToast)
+			m.interrupting = false
 			m.stuckToast = ui.AI("interrupt-stuck", h)
 			m.toast(m.stuckToast, toastError)
 		case harness.NoticeResumed, harness.NoticeRestarted:
@@ -1078,9 +1139,22 @@ func (m *Model) tellMCPFailed(before string) {
 // requests with it. That card stays, gone (card.gone), grayed and saying
 // why, until it is put away (putAwayCard) or a request that waits takes
 // its place. The request of a card put away is shown no more.
+//
+// A card answered goes at once, while its answer is on its way, and comes
+// back as it was should the answer fail (answerFailed); the card that was
+// shown in its place meanwhile is put aside with what was chosen in it.
 func (m *Model) syncCard() {
-	if c := m.card; c != nil && c.gone == "" && !c.sent &&
-		(m.ended || !slices.ContainsFunc(m.st.Requests, func(r harness.Request) bool { return r.ID == c.req.ID })) {
+	open := func(id string) bool {
+		return slices.ContainsFunc(m.st.Requests, func(r harness.Request) bool { return r.ID == id })
+	}
+	for _, cards := range []map[string]*card{m.answered, m.aside} {
+		maps.DeleteFunc(cards, func(id string, _ *card) bool { return !m.ended && !open(id) })
+	}
+	if c := m.card; c != nil && c.over && c.gone == "" && !m.ended && open(c.req.ID) {
+		m.card, m.dirty = nil, true
+	}
+	if c := m.card; c != nil && c.gone == "" &&
+		(m.ended || !open(c.req.ID)) {
 		switch {
 		case m.ended:
 			c.gone = ui.AI("card-gone-ended")
@@ -1092,7 +1166,7 @@ func (m *Model) syncCard() {
 			m.dirty = true
 		}
 	}
-	reqs := m.st.Requests
+	reqs := m.openRequests()
 	if m.ended {
 		reqs = nil
 	}
@@ -1114,7 +1188,19 @@ func (m *Model) syncCard() {
 		}
 		return
 	}
-	m.card = newCard(r, m.st.Harness)
+	if c := m.card; c != nil && c.gone == "" && open(c.req.ID) {
+		if m.aside == nil {
+			m.aside = map[string]*card{}
+		}
+		m.aside[c.req.ID] = c
+	}
+	if c := m.aside[r.ID]; c != nil {
+		m.card = c
+		m.card.req = r
+		delete(m.aside, r.ID)
+	} else {
+		m.card = newCard(r, m.st.Harness)
+	}
 	m.card.waiting = waiting
 	m.harnessGone = false
 	if it, ok := m.st.Find(r.Agent); ok && r.Agent != "" && it.Type == harness.ItemSubagent {
@@ -1134,6 +1220,9 @@ func (m *Model) tick() {
 	if m.expireToasts(m.now()) {
 		m.dirty = true
 	}
+	if m.expireGuesses(m.now()) {
+		m.dirty = true
+	}
 	if m.tr.tick() || m.agentRuns() {
 		m.dirty = true
 	}
@@ -1148,6 +1237,7 @@ func (m *Model) done(msg doneMsg) {
 	case opSend:
 		m.pending = max(m.pending-1, 0)
 		delete(m.unsent, msg.send)
+		m.echoSent(msg)
 		m.compactSent(msg.send, msg.ref)
 		if msg.steer != 0 {
 			m.steerSent(msg.steer, msg.ref, msg.err)
@@ -1160,22 +1250,16 @@ func (m *Model) done(msg doneMsg) {
 		}
 	case opAnswer:
 		if msg.err != nil {
-			c := m.card
-			if c != nil && c.req.ID == msg.id {
-				c.sent = false
-			}
-			// A request no longer open can never be answered: its card
-			// says so, grayed, rather than take another answer that
-			// fails the same way.
-			open := slices.ContainsFunc(m.st.Requests, func(r harness.Request) bool { return r.ID == msg.id })
-			if c != nil && c.req.ID == msg.id && (errors.Is(msg.err, conv.ErrEnded) || !open) {
-				c.gone = ui.AI("card-gone", msg.err.Error())
-				c.declining = false
-			} else {
-				m.toast(ui.AI("not-answered", msg.err.Error()), toastError)
-			}
+			m.answerFailed(msg.id, msg.err)
 		}
 	case opInterrupt:
+		m.interrupts = max(m.interrupts-1, 0)
+		if msg.cancel {
+			m.queueDropped(msg.err)
+		}
+		if msg.err != nil {
+			m.interrupting = false
+		}
 		switch {
 		case msg.err != nil:
 			m.toast(ui.AI("not-interrupted", msg.err.Error()), toastError)
@@ -1189,6 +1273,7 @@ func (m *Model) done(msg doneMsg) {
 			m.toast(switchError(msg.err, msg.to), toastError)
 		}
 	case opModel:
+		m.guessDone(msg.guess, msg.err)
 		if msg.err != nil {
 			m.toast(m.notOffered(msg.err, cmdModel, ui.AI("not-set", msg.err.Error())), toastError)
 		}
@@ -1213,7 +1298,31 @@ func (m *Model) done(msg doneMsg) {
 	case opStopAgent:
 		m.agentStopped(msg)
 	}
+	m.settle()
 	m.dirty = true
+}
+
+// answerFailed brings back the card of the request id, whose answer
+// failed. A request no longer open can never be answered: its card says
+// so, grayed, rather than take another answer that fails the same way; it
+// takes no other card's place, and a toast says it then, as it says every
+// other failure.
+func (m *Model) answerFailed(id string, err error) {
+	c := m.answered[id]
+	delete(m.answered, id)
+	if c != nil && errors.Is(err, conv.ErrEnded) && m.card == nil {
+		c.gone, c.declining = ui.AI("card-gone", err.Error()), false
+		m.card = c
+		return
+	}
+	if c != nil {
+		if m.aside == nil {
+			m.aside = map[string]*card{}
+		}
+		m.aside[id] = c
+	}
+	m.toast(ui.AI("not-answered", err.Error()), toastError)
+	m.syncCard()
 }
 
 // toggleWhole shows the card of item id whole, or as before when it is
@@ -1368,10 +1477,12 @@ func (m *Model) turnRuns() bool {
 }
 
 // busyWord is what the status bar says the conversation is busy with
-// besides its status: a compaction asked for or running, or the summary a
-// switch waits for; "" for neither.
+// besides its status: an interrupt whose turn has not ended, a compaction
+// asked for or running, or the summary a switch waits for; "" for none.
 func (m *Model) busyWord() string {
 	switch {
+	case m.interrupting:
+		return ui.AI("status-interrupting")
 	case m.compacting || m.compactItem != "":
 		return ui.AI("status-compacting")
 	case m.summarizing:
@@ -1501,7 +1612,8 @@ func (m *Model) busy() bool {
 	return m.st.Status == conv.Working || m.st.Status == conv.Blocked || m.st.Turn != "" || len(m.st.Queue) > 0 || m.pending > 0
 }
 
-// sendText sends text as a message. Sent with enter (delivery Queue)
+// sendText sends text as a message, which shows at once as an echo unless
+// it is steered (optimistic.go). Sent with enter (delivery Queue)
 // while a turn runs it is queued by the harness's driver until the turn
 // ends; the host counts it in the queue, which the status bar shows and
 // the list above the composer holds. Sent with ctrl+s (delivery Steer)
@@ -1515,6 +1627,12 @@ func (m *Model) busy() bool {
 // the draft written as the view closes should the send not have started
 // by then (m.unsent).
 func (m *Model) sendText(text string, images []harness.Image, d harness.Delivery) tea.Cmd {
+	queued := m.switching || m.busy()
+	if !m.interruptIdle.IsZero() {
+		// What was interrupted has not begun; the turn of this message is
+		// none of it.
+		m.interrupting, m.interruptIdle = false, time.Time{}
+	}
 	m.pending++
 	m.sends++
 	send := m.sends
@@ -1547,10 +1665,18 @@ func (m *Model) sendText(text string, images []harness.Image, d harness.Delivery
 		}
 		m.steer(id, shown)
 	}
+	var e *echo
+	if d != harness.Steer {
+		e = m.addEcho(send, text, images, queued, held)
+	}
 	return m.call(opSend, func(ctx context.Context) doneMsg {
+		if e != nil && !e.gate.CompareAndSwap(0, gateSent) {
+			// Taken back before it was made (unqueue).
+			return doneMsg{op: opSend, dropped: true, send: send}
+		}
 		if held != nil {
 			if !held.start() {
-				return doneMsg{op: opSend, dropped: true}
+				return doneMsg{op: opSend, dropped: true, send: send}
 			}
 			defer held.started.Done()
 		}
@@ -1559,6 +1685,9 @@ func (m *Model) sendText(text string, images []harness.Image, d harness.Delivery
 			return doneMsg{op: opSend, err: context.Canceled, dropped: true, send: send}
 		}
 		ref, err := c.Send(ctx, harness.Input{Text: text, Images: images, Delivery: d})
+		if e != nil && err == nil {
+			e.got = ref
+		}
 		return doneMsg{op: opSend, err: err, ref: ref, steer: id, send: send, back: back}
 	})
 }
@@ -1639,11 +1768,21 @@ func (m *Model) interrupt() tea.Cmd {
 			}
 		}
 	}
+	if m.turnRuns() || m.pending > 0 {
+		m.interrupting, m.interruptOf, m.dirty = true, m.st.Turn, true
+	}
+	if second {
+		m.hideQueue(held)
+		m.syncEchoes()
+		m.dirty = true
+	}
 	if second && m.compactItem == "" {
 		// A /compact the driver held went with the queue.
 		m.endCompact()
 	}
 	c := m.conv
+	m.interrupts++
+	m.interruptIdle = time.Time{}
 	return m.call(opInterrupt, func(ctx context.Context) doneMsg {
 		if held != nil {
 			held.started.Wait()
@@ -1653,14 +1792,19 @@ func (m *Model) interrupt() tea.Cmd {
 	})
 }
 
-// answer sends the answer of the card's request.
+// answer sends the answer of the card's request, and puts the card away
+// for the next one's (syncCard).
 func (m *Model) answer(a harness.Answer) tea.Cmd {
-	if m.card == nil || m.card.sent {
+	if m.card == nil {
 		return nil
 	}
-	m.card.sent = true
-	m.dirty = true
 	c, id := m.conv, m.card.req.ID
+	if m.answered == nil {
+		m.answered = map[string]*card{}
+	}
+	m.answered[id], m.card = m.card, nil
+	m.syncCard()
+	m.dirty = true
 	return m.call(opAnswer, func(ctx context.Context) doneMsg {
 		return doneMsg{op: opAnswer, id: id, err: c.Answer(ctx, id, a)}
 	})
@@ -2052,12 +2196,11 @@ func typed(msg tea.KeyPressMsg) string {
 // the decision) of their number, enter answers, [ and shift+tab go back
 // to the question before, and in the field of an answer of one's own every
 // letter is typed, and esc goes back to the choices. ctrl+x opens the line
-// of a decline (declineKey). While its answer is on its way the card takes
-// none: the answer sent stays the one shown. A card whose request is gone
-// takes none either, but esc, enter, space and ctrl+x, which put it away.
+// of a decline (declineKey). A card whose request is gone takes no answer,
+// but esc, enter, space and ctrl+x, which put it away.
 func (m *Model) cardKey(act action, msg tea.KeyPressMsg) tea.Cmd {
 	c := m.card
-	if c.sent || (act == actNone && typed(msg) == "") {
+	if act == actNone && typed(msg) == "" {
 		return nil
 	}
 	if c.gone != "" {
@@ -2281,7 +2424,7 @@ func (m *Model) mouse(msg tea.MouseMsg) tea.Cmd {
 	if i, ok := stripRowOf(res.Target); ok {
 		return m.openStripAgent(i)
 	}
-	if m.card != nil && !m.card.sent && m.card.gone == "" && !m.card.declining {
+	if m.card != nil && m.card.gone == "" && !m.card.declining {
 		if res.Target == keyField {
 			m.card.sel, m.dirty = m.card.fieldIndex(), true
 			return nil
@@ -2373,7 +2516,7 @@ func (m *Model) tree() (*widget.Element, []widget.Overlay) {
 		// composer and the status bar.
 		kids = append(kids, m.agentBar())
 	} else {
-		kids = append(kids, m.composerElement(), statusBar(&m.st, m.barStatus(), m.o.Place, m.modeWord(), m.mainWidth(), m.busyWord(), m.now(), st))
+		kids = append(kids, m.composerElement(), statusBar(m.shown(), m.barStatus(), m.o.Place, m.modeWord(), m.mainWidth(), m.busyWord(), m.now(), st))
 	}
 	// The reading column, the status bar under it, across the area beside the sidebar.
 	col := widget.Col(kids...)

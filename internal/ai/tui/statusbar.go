@@ -16,13 +16,14 @@ import (
 // the keys (insert, normal, transcript or visual; vim.go), the status of
 // the conversation (working, needs you, idle; working too while an agent
 // runs, barStatus, which the agents over the composer list,
-// agentstrip.go), "compacting" while a compaction was asked for or runs,
+// agentstrip.go), "interrupting" from a ctrl+c until the turn has ended,
+// "compacting" while a compaction was asked for or runs,
 // "summarizing for the switch" while a switch asks for a summary,
 // a stall the host warns of ("no output for 5m", "retrying for 15m";
 // recover.go), the usage limit while it is reached ("limited until 14:30") or high
 // ("usage 85%"; limit.go), the harness, the model and its effort, which
-// follow a switch of harness at once (sessionLook) and a /model once the
-// session reports it; on the right the context meter, the tokens, the
+// follow a switch of harness (sessionLook) and a /model (Model.shown) at
+// once; on the right the context meter, the tokens, the
 // cost where the harness reports one (Claude Code), the messages queued
 // (listed above the composer, queue.go), and the worktree or directory.
 // When the line is too narrow for all of them the least important part
@@ -51,8 +52,9 @@ type barPart struct {
 // (Model.barStatus: working too while an agent runs); mode is the word of
 // the mode of the keys, in bold strong but for insert; place names the
 // worktree or the directory, busy is what the conversation is busy with
-// besides its status (Model.busyWord: a compaction asked for or running,
-// compactState, or the summary a switch asks for), which the bar says
+// besides its status (Model.busyWord: an interrupt, a compaction asked for
+// or running, compactState, or the summary a switch asks for), which the
+// bar says
 // after the status, and
 // so does the usage limit while it is reached or high (limitPart), its
 // reset in local time by now.

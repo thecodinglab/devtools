@@ -18,7 +18,8 @@ import (
 // that message: pressed twice within rewindWindow, since the message and
 // every turn after it leave the conversation; a turn that runs is
 // interrupted first. The message's text comes back into an empty
-// composer, to be edited and sent again. f there forks the conversation
+// composer, to be edited and sent again; the view shows both at once, and
+// takes them back when the rewind fails (startCut, cutDone). f there forks the conversation
 // at that message: a new conversation of the turns before it, which the
 // view ends with (Result.Forked) for its caller to show next, the message
 // in its composer. /rewind puts the line cursor on the last message for
@@ -43,8 +44,13 @@ type Forked struct {
 }
 
 // promptAt returns the message of the user of the turn of transcript row
-// i: the row itself when it is one, else the nearest one above it.
+// i: the row itself when it is one, else the nearest one above it. A
+// message on its way to the harness is none yet, nor is one above it its
+// turn's.
 func (m *Model) promptAt(i int) (harness.Item, bool) {
+	if i >= 0 && i < m.tr.Len() && m.tr.rows[i].kind == rowEcho {
+		return harness.Item{}, false
+	}
 	for j := min(i, m.tr.Len()-1); j >= 0; j-- {
 		if isPromptRow(m.tr, j) {
 			return m.tr.items[m.tr.rows[j].i], true
@@ -87,9 +93,9 @@ func (m *Model) rewindKey() tea.Cmd {
 	}
 	m.rewindArm.id = ""
 	c := m.conv
+	m.startCut(it)
 	return m.call(opRewind, func(ctx context.Context) doneMsg {
-		err := c.Rewind(ctx, conv.RewindTo{Item: it.ID, Interrupt: true})
-		return doneMsg{op: opRewind, err: err, text: it.Text}
+		return doneMsg{op: opRewind, id: it.ID, err: c.Rewind(ctx, conv.RewindTo{Item: it.ID, Interrupt: true})}
 	})
 }
 
@@ -156,18 +162,13 @@ func (m *Model) slashFork() tea.Cmd {
 	return m.fork("", "")
 }
 
-// rewound takes the end of a rewind: its text back into an empty
-// composer, in insert mode, or a notice of what failed.
+// rewound takes the end of a rewind, which startCut has shown already: a
+// notice that it is done, or of what failed.
 func (m *Model) rewound(msg doneMsg) {
+	m.cutDone(msg.id, msg.err)
 	if msg.err != nil {
 		m.toast(cutError(msg.err, ui.AI("not-rewound", msg.err.Error())), toastError)
 		return
-	}
-	if m.lines.on {
-		m.toComposer(true)
-	}
-	if m.comp.Empty() && msg.text != "" && !conv.IsNote(harness.Item{Type: harness.ItemUser, Text: msg.text}) {
-		m.comp.Replace(msg.text)
 	}
 	m.toast(ui.AI("rewound"), toastNotice)
 }

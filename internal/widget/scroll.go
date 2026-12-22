@@ -141,6 +141,14 @@ func (s *Scroll) ScrollToLine(key string, n int) {
 	s.top = anchor{key: key, idx: s.top.idx, line: max(n, 0)}
 }
 
+// Rekey keeps the anchor on the item was, whose key is now from the next
+// layout on.
+func (s *Scroll) Rekey(was, now string) {
+	if s.top.key == was {
+		s.top.key = now
+	}
+}
+
 // Top returns the anchor after the last layout: the key of the item in the
 // first row and the line of it shown there.
 func (s *Scroll) Top() (key string, line int) { return s.top.key, s.top.line }

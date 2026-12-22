@@ -50,14 +50,15 @@ func TestAltEPullsTheMessageQueuedLastBackIntoTheComposer(t *testing.T) {
 		t.Fatalf("no notice that the message is back:\n%s", screenText(m))
 	}
 
-	// With text typed since, the message comes back in front of it.
+	// With text typed since, the message before it comes back in front of
+	// the text.
 	m.comp.Reset()
 	typeText(t, m, "typed")
 	press(t, m, keyAltE)
-	if calls := convCalls(c, aitest.ConvUnqueue); len(calls) != 2 || calls[1].Ref != "q2" {
+	if calls := convCalls(c, aitest.ConvUnqueue); len(calls) != 2 || calls[1].Ref != "q1" {
 		t.Fatalf("the second alt+e took back %+v", calls)
 	}
-	if got := m.comp.Text(); got != "second queued"+draftGap+"typed" {
+	if got := m.comp.Text(); got != "first queued"+draftGap+"typed" {
 		t.Fatalf("the composer holds %q", got)
 	}
 }
@@ -248,7 +249,7 @@ func TestAnAnswerToARequestNoLongerOpenGraysTheCard(t *testing.T) {
 	c.FailNext(aitest.ConvAnswer, conv.ErrEnded)
 	press(t, m, keyCtrlX)
 	press(t, m, keyEnter)
-	if m.card == nil || m.card.gone == "" || m.card.sent {
+	if m.card == nil || m.card.gone == "" {
 		t.Fatalf("the card after a failed answer: %+v", m.card)
 	}
 	press(t, m, keyEsc)

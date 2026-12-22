@@ -2,6 +2,7 @@ package tui
 
 import (
 	"hash/fnv"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -118,6 +119,9 @@ type entry struct {
 	// wire (transcript.cut), and loading that its whole item is being
 	// read.
 	whole, cut, loading bool
+	// echo says that the item is a message on its way to the harness
+	// (setEchoes), whose mark is muted.
+	echo bool
 	// out is the converted output of a command or a tool, and outPanel
 	// the panel it is shown in; diff is the diff view of a file_change.
 	// Each keeps what the reader scrolled across every build of el.
@@ -226,6 +230,16 @@ type transcript struct {
 	fails   []turnFail
 	failSeq uint64
 	end     *endRow
+
+	// What the view shows ahead of the host (optimistic.go): echoes are
+	// the messages on their way to the harness, after every item, and
+	// cutAt the item a rewind on its way goes back to before, from which
+	// on no item is shown, "" for none.
+	echoes []harness.Item
+	cutAt  string
+	// cutTurns are the turns that rewind cuts, whose first messages may
+	// stand before cutAt.
+	cutTurns map[string]bool
 }
 
 // turnFail is the row of a turn that failed: the item it goes after ("" for
@@ -252,8 +266,8 @@ type endRow struct {
 // row is one row of the transcript's scroll view: the line about the
 // omitted items, an item (i into items), the divider of a segment (i into
 // segs), the row of a failed turn (i into fails), the last row of a
-// conversation that has ended, or the fold line of a turn (i into
-// groups).
+// conversation that has ended, the fold line of a turn (i into groups), or
+// a message on its way to the harness (i into echoes).
 type row struct {
 	kind rowKind
 	i    int
@@ -268,6 +282,7 @@ const (
 	rowFail
 	rowEnd
 	rowFold
+	rowEcho
 )
 
 func newTranscript(st *styles, now func() time.Time, imgs *imageStore) *transcript {
@@ -348,16 +363,62 @@ func (t *transcript) sync(s *conv.State) {
 		seen[it.ID] = true
 		t.put(it)
 	}
-	for id, e := range t.entries {
+	for _, it := range t.echoes {
+		seen[it.ID] = true
+	}
+	for id := range t.entries {
 		if !seen[id] {
-			if e.md != nil {
-				e.md.close()
-			}
-			t.imgs.release(e.images)
-			delete(t.entries, id)
+			t.forget(id)
 		}
 	}
 	t.linkRail()
+}
+
+// forget drops the entry of an item that is gone.
+func (t *transcript) forget(id string) {
+	e := t.entries[id]
+	if e == nil {
+		return
+	}
+	if e.md != nil {
+		e.md.close()
+	}
+	t.imgs.release(e.images)
+	delete(t.entries, id)
+}
+
+// setEchoes makes items the messages on their way to the harness, and
+// reports whether they are others than before. The item an echo stood for
+// is put before its echo goes (Model.events), so that the store keeps the
+// images the two share.
+func (t *transcript) setEchoes(items []harness.Item) bool {
+	same := func(a, b harness.Item) bool { return a.ID == b.ID }
+	if slices.EqualFunc(items, t.echoes, same) {
+		return false
+	}
+	was := t.echoes
+	t.echoes = items
+	for _, it := range items {
+		t.put(it).echo = true
+	}
+	for _, it := range was {
+		if !slices.ContainsFunc(items, func(o harness.Item) bool { return same(it, o) }) {
+			t.forget(it.ID)
+		}
+	}
+	t.layoutRows()
+	t.linkRail()
+	return true
+}
+
+// setCut hides the items of turns, and those from the one of the id item
+// on, "" for none.
+func (t *transcript) setCut(turns map[string]bool, item string) {
+	if t.cutAt != item || !maps.Equal(t.cutTurns, turns) {
+		t.cutTurns, t.cutAt = turns, item
+		t.layoutRows()
+		t.linkRail()
+	}
 }
 
 // put records the latest snapshot of one item, and whether it is held cut
@@ -496,8 +557,9 @@ func (t *transcript) close() {
 // switches back. An item a closed fold hides has no row; the fold line of
 // a turn goes right under its first message of the user, or before its
 // first item when none is held. The row of a failed turn goes after the
-// item it follows, hidden or not, and is gone with it; the last row of an
-// ended conversation goes last.
+// item it follows, hidden or not, and is gone with it; the messages on
+// their way to the harness go after every item, and the last row of an
+// ended conversation goes last. Nothing from the item cutAt on has a row.
 func (t *transcript) layoutRows() {
 	t.groupTurns()
 	var under, before map[int]int // the fold lines after and before an item, by the item's index
@@ -531,6 +593,13 @@ func (t *transcript) layoutRows() {
 	}
 	s := 1
 	for i := range t.items {
+		if t.cutAt != "" && t.items[i].ID == t.cutAt {
+			s = len(t.segs)
+			break
+		}
+		if t.cutTurns[t.items[i].Turn] {
+			continue
+		}
 		for ; s < len(t.segs) && t.segs[s].AtItem-t.omitted <= i; s++ {
 			if !t.segs[s].Restarted {
 				t.rows = append(t.rows, row{kind: rowDivider, i: s})
@@ -553,6 +622,9 @@ func (t *transcript) layoutRows() {
 		if !t.segs[s].Restarted {
 			t.rows = append(t.rows, row{kind: rowDivider, i: s})
 		}
+	}
+	for i := range t.echoes {
+		t.rows = append(t.rows, row{kind: rowEcho, i: i})
 	}
 	if t.end != nil {
 		t.rows = append(t.rows, row{kind: rowEnd})
@@ -638,7 +710,15 @@ func (t *transcript) Key(i int) string {
 	case rowFold:
 		return keyFold + t.groups[r.i].key
 	}
-	return t.items[r.i].ID
+	return t.itemOf(r).ID
+}
+
+// itemOf is the item of row r, an item's or a message's on its way.
+func (t *transcript) itemOf(r row) harness.Item {
+	if r.kind == rowEcho {
+		return t.echoes[r.i]
+	}
+	return t.items[r.i]
 }
 
 // dividerKey is the key of the divider of segment s: the item it goes
@@ -713,7 +793,7 @@ func (t *transcript) Version(i int) uint64 {
 	case rowFold:
 		return t.foldVersion(&t.groups[r.i])
 	}
-	if e := t.entries[t.items[r.i].ID]; e != nil {
+	if e := t.entries[t.itemOf(r).ID]; e != nil {
 		return e.ver ^ t.st.gen
 	}
 	return 1
@@ -750,7 +830,7 @@ func (t *transcript) Element(i int) *widget.Element {
 		el.Key, el.Version = t.Key(i), t.Version(i)
 		return el
 	}
-	it := t.items[r.i]
+	it := t.itemOf(r)
 	e := t.entries[it.ID]
 	if e == nil {
 		e = t.put(it)
@@ -847,7 +927,8 @@ func (st *styles) markCol(glyph string, style, ground screen.Style) *widget.Elem
 // it was typed, then its images below it (image.go), on the raised ground
 // where the theme has one. A note devtools queued itself (conv.IsNote, the
 // note of a spawned conversation's turn) is not the user's: its text goes
-// without the mark it opens with, under a muted label that says so.
+// without the mark it opens with, under a muted label that says so. The
+// mark of a message on its way to the harness is muted.
 func (t *transcript) userElement(e *entry) *widget.Element {
 	st := t.st
 	it := e.item
@@ -871,7 +952,11 @@ func (t *transcript) userElement(e *entry) *widget.Element {
 		text = widget.Col(images...)
 		text.W = widget.Fill(1)
 	}
-	row := widget.RowOf(st.railCol(st.theme.Glyph(ui.GlyphPrompt), st.accent, st.userGround, 0, false, e.down), text)
+	mark := st.accent
+	if e.echo {
+		mark = st.comment
+	}
+	row := widget.RowOf(st.railCol(st.theme.Glyph(ui.GlyphPrompt), mark, st.userGround, 0, false, e.down), text)
 	row.Style = st.userGround
 	out := widget.Col(row)
 	if e.gap {
@@ -1096,8 +1181,8 @@ func (t *transcript) linkRail() {
 	for i, r := range t.rows {
 		l := &links[i]
 		switch r.kind {
-		case rowItem:
-			if l.e = t.entries[t.items[r.i].ID]; l.e != nil && onRail(l.e.item.Type) {
+		case rowItem, rowEcho:
+			if l.e = t.entries[t.itemOf(r).ID]; l.e != nil && onRail(l.e.item.Type) {
 				l.it = &l.e.item
 			}
 		case rowFold:

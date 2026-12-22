@@ -19,7 +19,9 @@ import (
 // the same agent, asks the harness to stop that agent alone
 // (conv.AgentStopper): the turn, the queue and the other agents go on,
 // and the agent's card ends interrupted once the harness reports its end.
-// The first x says what the second does, as r does before a rewind.
+// The first x says what the second does, as r does before a rewind; from
+// the second on the agent's row says stopping, until it has ended or the
+// stop failed.
 // Claude Code stops it with its stop_task control request; Codex has no
 // request that stops one of its threads, so on Codex, and for a Codex
 // thread's card, x says that it cannot. An agent of an agent's transcript,
@@ -50,15 +52,30 @@ func (m *Model) stopAgentKey(id string) tea.Cmd {
 		return nil
 	}
 	m.stopArm.id = ""
+	if m.agentsStopping == nil {
+		m.agentsStopping = map[string]time.Time{}
+	}
+	m.agentsStopping[id], m.dirty = it.Started, true
 	title := agentTitle(it)
 	return m.call(opStopAgent, func(ctx context.Context) doneMsg {
 		return doneMsg{op: opStopAgent, id: id, text: title, err: as.StopAgent(ctx, id)}
 	})
 }
 
+// agentStops reports whether the agent of item it was asked to stop and
+// still runs. One that runs again under its item (Claude Code resumes an
+// agent) began at another time.
+func (m *Model) agentStops(it harness.Item) bool {
+	began, ok := m.agentsStopping[it.ID]
+	return ok && it.State == harness.ItemRunning && began.Equal(it.Started)
+}
+
 // agentStopped takes the outcome of a stop: a notice that the harness took
 // it, or why it did not.
 func (m *Model) agentStopped(msg doneMsg) {
+	if msg.err != nil {
+		delete(m.agentsStopping, msg.id)
+	}
 	switch {
 	case errors.Is(msg.err, errors.ErrUnsupported):
 		m.toast(ui.AI("agent-stop-unsupported", string(m.st.Harness)), toastNotice)

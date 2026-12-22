@@ -944,6 +944,19 @@ Code is highlighted with tree-sitter in package `internal/syntax`. It is used fo
   - A pasted image path, which is what `prefix ]` pastes, becomes an image chip.
   - `ctrl+v` reads the clipboard through `platform.Clipboard` and `clipboard.Choose`.
 
+### Optimistic updates
+
+What the user did shows in the frame of the key that did it, not once the host has answered: before a turn that starts from idle the host first takes the worktree's snapshot (up to 2 s), and codex adds a round trip. All of it is the view's (`tui/optimistic.go`); nothing is written into the folded `conv.State` ahead of the host, and every piece ends with the host's own event or is taken back, with the notice, when its call fails.
+
+- **A message sent** is drawn as an *echo*, a row at the transcript's end with a muted mark, or a row of the queue while a turn runs. The host's item or queue takes its place, told by the ref of the send. While the ref is not known yet it is told by the text, and shows again should the ref say that the message was another view's. An echo whose message never comes goes with the end of its turn, a notice that names it, a snapshot that does not queue it, or the conversation idle for 2 s. A message whose send has not started, behind a switch say, is taken back without ever being sent. A steered message shows as before.
+- **An answered card** goes at once and the next one shows; a failed answer brings it back as it was.
+- **A queued message** taken back or dropped, one by one or with the second `ctrl+c`, leaves the list at once.
+- **The title, the model and the effort** show as set. When the call has returned and no event has said so within 500 ms, the state's value shows again.
+- **A rewind** cuts the transcript, the message's whole turn as the host does, and fills the composer at the second `r`; one that fails gives the transcript back with the line cursor where it was.
+- **An interrupt and an agent's stop** say `interrupting` and `stopping`; the turn or the agent is shown as ended only once it has.
+- **The conversation picker** takes an archived or deleted conversation out of the list at once.
+- **Not optimistic:** a switch of harness and a fork, which can be refused or take long and have a progress line of their own.
+
 ### Interrupt
 
 - `esc` never interrupts.

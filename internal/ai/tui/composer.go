@@ -192,26 +192,27 @@ func (m *Model) compact() tea.Cmd {
 // conversation through the host, in the order of the calls, which takes
 // the title's first line, cut as a first message's is, and tells every
 // view (an event of kind title): the window title, the header of a view
-// shown in place and the picker of /resume follow it. A host older than
-// /title says so.
+// shown in place and the picker of /resume follow it. This view shows the
+// title at once (guess). A host older than /title says so.
 func (m *Model) slashTitle(title string) tea.Cmd {
 	if title == "" {
-		if t := strings.TrimSpace(oneLine(m.st.Title)); t != "" {
+		if t := strings.TrimSpace(oneLine(m.titleShown())); t != "" {
 			m.toast(ui.AI("title-is", t), toastNotice)
 		} else {
 			m.toast(ui.AI("title-none"), toastNotice)
 		}
 		return nil
 	}
-	c := m.conv
+	c, n := m.conv, m.guessTitle(title)
 	return m.call(opTitle, func(ctx context.Context) doneMsg {
-		return doneMsg{op: opTitle, err: c.SetTitle(ctx, title)}
+		return doneMsg{op: opTitle, guess: n, err: c.SetTitle(ctx, title)}
 	})
 }
 
 // titled takes the end of a /title: a notice of the new title, which the
 // event of kind title brings to the state, or of what failed.
 func (m *Model) titled(msg doneMsg) {
+	m.guessDone(msg.guess, msg.err)
 	switch {
 	case errors.Is(msg.err, errors.ErrUnsupported):
 		m.toast(ui.AI("title-unsupported"), toastError)

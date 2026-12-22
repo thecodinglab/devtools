@@ -622,7 +622,7 @@ func (m *Model) showChild(msg attachedMsg) tea.Cmd {
 	cm := New(o, m.look, m.theme)
 	cm.nested = true
 	cm.id = id
-	cm.parent = m.st.Title
+	cm.parent = m.titleShown()
 	cm.bg, cm.conns = m.bg, m.conns
 	if m.mode2027 {
 		cm.mode2027, cm.p.Mode2027, cm.styles.mode2027 = true, true, true
@@ -935,7 +935,7 @@ func sideRowOf(key string) (int, bool) {
 // the line.
 func (m *Model) headerElement() *widget.Element {
 	st := m.styles
-	name := m.st.Title
+	name := m.titleShown()
 	if strings.TrimSpace(name) == "" {
 		name = ui.AI("untitled")
 	}

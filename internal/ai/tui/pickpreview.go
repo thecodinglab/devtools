@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"slices"
 	"strings"
 	"time"
 
@@ -36,7 +35,8 @@ import (
 // included, takes the question back. A conversation that runs, of another
 // machine or of Claude Code or Codex alone (not devtools'), is refused
 // with the reason; RemoveFunc refuses one whose host started meanwhile
-// (store.ErrBusy). A conversation deleted leaves the list.
+// (store.ErrBusy). A conversation leaves the list with the second alt+x,
+// and comes back into it should its delete fail.
 
 // previewMinW is the narrowest picker that shows the preview pane.
 const previewMinW = 120
@@ -190,32 +190,29 @@ func (p *convPicker) askRemove() tea.Cmd {
 	}
 	p.removing, p.said = index.Ref{}, nil
 	remove, ctx := p.remove, p.ctx
-	return func() tea.Msg {
+	if p.deleted == nil {
+		p.deleted = map[index.Ref]bool{}
+	}
+	p.deleted[r.Ref] = true
+	p.refilter()
+	return tea.Batch(func() tea.Msg {
 		ctx, cancel := context.WithTimeout(ctx, archiveWait)
 		defer cancel()
 		return pickRemovedMsg{p: p, ref: r.Ref, err: remove(ctx, r)}
-	}
+	}, p.follow())
 }
 
-// removedDone takes the answer of a delete: the result leaves the list,
-// the highlight on the one after it (the one before for the last), and
-// the footer says what was done, or why not.
+// removedDone takes the answer of a delete: the footer says what was done,
+// or why not, and then the result is back in the list it left at once
+// (refilter).
 func (p *convPicker) removedDone(msg pickRemovedMsg) {
 	if msg.err != nil {
 		p.said = []string{ui.AI("not-deleted", msg.err.Error())}
+		delete(p.deleted, msg.ref)
+		p.refilter()
 		return
 	}
 	p.said = []string{ui.AI("pick-deleted")}
-	if i := slices.IndexFunc(p.res.Items, func(r index.Result) bool { return r.Ref == msg.ref }); i >= 0 {
-		p.res.Items = slices.Delete(p.res.Items, i, i+1)
-		if p.sel > i || p.sel >= len(p.res.Items) {
-			p.sel = max(p.sel-1, 0)
-		}
-	}
-	if p.pv.ref == msg.ref {
-		p.stopPreview()
-		p.pv = pickPreview{}
-	}
 }
 
 // previewElement builds the pane w wide and h high: the last messages of

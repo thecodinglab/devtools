@@ -59,6 +59,7 @@ import (
 
 // card is the state of the card of one request.
 type card struct {
+	over    bool // its request was settled, or its harness replaced: one of its id open now is another
 	req     harness.Request
 	harness harness.Name        // the harness that asks
 	agent   string              // the title of the agent that asks, when the conversation holds its item
@@ -69,7 +70,6 @@ type card struct {
 	picked  map[int]bool        // the options selected of a multi-select question
 	other   composer            // the field for an answer of one's own
 	top     int                 // the first button shown when not all fit
-	sent    bool                // the answer is on its way: the card takes no keys
 	// until is the end of the card's guard (guard), zero when it has
 	// none.
 	until time.Time
@@ -391,7 +391,7 @@ func (c *card) answer(labels []string) (harness.Answer, bool) {
 func (c *card) element(w, maxH int, st *styles) *widget.Element {
 	maxH = max(maxH, 3)
 	room := maxH - 2 // less the blank line and the title
-	if c.sent || c.declining {
+	if c.declining {
 		room--
 	}
 	var col *widget.Element
@@ -404,8 +404,6 @@ func (c *card) element(w, maxH int, st *styles) *widget.Element {
 	switch {
 	case c.gone != "":
 		col = c.goneBody(st)
-	case c.sent:
-		col.Children = append(col.Children, line(widget.Label(ui.AI("answering"), st.comment)))
 	case c.declining:
 		col.Children = append(col.Children, c.declineLine(w, st))
 	}
