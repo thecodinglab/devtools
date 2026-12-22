@@ -8,6 +8,7 @@ import (
 
 	"devtools/internal/ai/store"
 	"devtools/internal/ai/wire"
+	"devtools/internal/platform"
 )
 
 // ReadyWait bounds how long a spawn waits for its child's hello (section 2
@@ -17,8 +18,13 @@ import (
 // host took, is well beyond it.
 const ReadyWait = 10 * time.Second
 
-// readyPoll is how often WaitReady looks for the child's endpoint again.
-const readyPoll = 20 * time.Millisecond
+// readyRetry is how long WaitReady waits to say hello again to a host that
+// has its run file but does not answer yet: it is about to listen.
+const readyRetry = 20 * time.Millisecond
+
+// readyLook is how often WaitReady looks again while nothing says that a host
+// runs.
+const readyLook = time.Second
 
 // ErrNotReady is what WaitReady returns when no host of the conversation
 // said hello within its bound.
@@ -26,7 +32,8 @@ var ErrNotReady = errors.New("spawn: the spawned conversation did not answer")
 
 // WaitReady waits, for at most bound and within ctx, until the host of the
 // conversation id answers a hello as a view on its endpoint, and returns
-// its welcome. It looks for the endpoint every readyPoll through the run
+// its welcome. The kernel says when a run file is written
+// (platform.WatchDirs), and it looks for the endpoint through the run
 // files (store.Dir.Live: a live host, a socket of this user named for the
 // id), so it never connects to a socket another conversation or another
 // user put there, and it takes a welcome only when it names id. A host that
@@ -38,6 +45,8 @@ func WaitReady(ctx context.Context, d store.Dir, id string, bound time.Duration)
 	}
 	wctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
+	dir := platform.WatchDirs(readyRetry, d.Run()) // before the first look
+	defer dir.Close()
 	var last error
 	for {
 		if socket, ok := d.Live(id); ok {
@@ -51,10 +60,15 @@ func WaitReady(ctx context.Context, d store.Dir, id string, bound time.Duration)
 				return w, nil
 			}
 		}
-		t := time.NewTimer(readyPoll)
+		// A look can also fail for a moment, and the kernel says nothing
+		// when it would work again.
+		wait := readyLook
+		if _, runs := d.LiveRun(id); runs {
+			wait = readyRetry
+		}
+		retry := time.After(wait)
 		select {
 		case <-wctx.Done():
-			t.Stop()
 			if err := ctx.Err(); err != nil {
 				return wire.Welcome{}, err
 			}
@@ -62,7 +76,8 @@ func WaitReady(ctx context.Context, d store.Dir, id string, bound time.Duration)
 				return wire.Welcome{}, fmt.Errorf("%w within %v: %s: %v", ErrNotReady, bound, id, last)
 			}
 			return wire.Welcome{}, fmt.Errorf("%w within %v: %s", ErrNotReady, bound, id)
-		case <-t.C:
+		case <-dir.C:
+		case <-retry:
 		}
 	}
 }

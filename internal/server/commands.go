@@ -291,6 +291,15 @@ func (c *core) paneClose(cn *conn, m proto.Msg) (any, *model.Error) {
 	if err := decode(m, &q); err != nil {
 		return nil, err
 	}
+	// The window asks before it closes a pane that is busy. One that it takes
+	// for idle is looked at once more, as a program can start unnoticed
+	// (scan.go).
+	if ref, ok := c.panes[q.Pane]; ok && q.Idle {
+		if info := ref.p.Info(); info.State == proto.PaneRunning && info.Fg > 0 && info.Fg != info.Shell {
+			c.foreground(q.Pane, ref, info)
+			return nil, &model.Error{Code: proto.CodeBusy, Text: "a program started in the pane; close it again to end the program"}
+		}
+	}
 	r, err := c.model.ClosePane(q.Pane)
 	if err != nil {
 		return nil, err

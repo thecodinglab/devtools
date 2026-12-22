@@ -142,7 +142,7 @@ func (d Dir) RunFiles(id string) ([]Run, error) {
 // does not exist has no run files. A directory of more names gives the run
 // files among the first maxRunFiles the system lists, and no error.
 func (d Dir) Runs() ([]Run, error) {
-	runs, _, err := d.runs(context.Background())
+	runs, _, err := d.runs(context.Background(), ReadRunFile)
 	return runs, err
 }
 
@@ -157,7 +157,7 @@ var ErrTooManyFiles = errors.New("store: the directory holds more files than are
 // killed hosts stay behind, so a directory can grow past the bound over
 // time; the quota then refuses rather than count too few.
 func (d Dir) EveryRun() ([]Run, error) {
-	runs, complete, err := d.runs(context.Background())
+	runs, complete, err := d.runs(context.Background(), ReadRunFile)
 	if err != nil {
 		return nil, err
 	}
@@ -172,8 +172,9 @@ func (d Dir) EveryRun() ([]Run, error) {
 // directory that has it is not complete. It looks at ctx before each run
 // file it reads and returns ctx's error once it is done, so that a reader
 // with a deadline (the children sidebar) stops within one file's read of
-// it on a slow volume.
-func (d Dir) runs(ctx context.Context) (_ []Run, complete bool, _ error) {
+// it on a slow volume. read reads one: ReadRunFile, or the kept files of a
+// ChildWatch.
+func (d Dir) runs(ctx context.Context, read func(path string) (RunFile, error)) (_ []Run, complete bool, _ error) {
 	f, err := openDir(d.Run())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, true, nil
@@ -201,7 +202,7 @@ func (d Dir) runs(ctx context.Context) (_ []Run, complete bool, _ error) {
 		if err != nil || pid <= 0 || strconv.Itoa(pid) != digits {
 			continue
 		}
-		rf, err := ReadRunFile(d.RunPath(pid))
+		rf, err := read(d.RunPath(pid))
 		if err != nil {
 			continue
 		}

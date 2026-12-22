@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -210,6 +211,65 @@ func TestTheRunningBuildIsItsFile(t *testing.T) {
 	r2.point("b-devtools") // before the server's watch starts
 	ts2 := newTestServer(t, r2.options)
 	waitInstalled(t, ts2, "0.1.0+04c5fef")
+}
+
+// An update is found when it is installed, not at the next interval.
+func TestAnInstalledUpdateIsNoticedAtOnce(t *testing.T) {
+	r := newInstallRig(t)
+	ts := newTestServer(t, func(o *Options) { r.options(o); o.UpdateInterval = time.Hour })
+	r.build("b-devtools")
+	r.setVersion("b-devtools", "0.1.0+04c5fef")
+	r.point("b-devtools")
+	waitInstalled(t, ts, "0.1.0+04c5fef")
+	r.point("a-devtools")
+	waitInstalled(t, ts, "")
+}
+
+func TestTheDirectoriesOnTheWayToTheProgram(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(p string) string { return filepath.Join(root, p) }
+	for _, dir := range []string{"home", "state", "gen-1/bin", "gen-2/bin", "pkg"} {
+		if err := os.MkdirAll(at(dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(at("pkg/devtools"), nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"home/profile":       "../state/profile",
+		"state/profile":      "profile-1",
+		"state/profile-1":    at("gen-1"),
+		"gen-1/bin/devtools": at("pkg/devtools"),
+		"home/store":         "/nix/store/none/bin/devtools",
+		"home/loop":          "loop",
+	} {
+		if err := os.Symlink(target, at(link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, want := range map[string][]string{
+		"home/profile/bin/devtools": {"", "home", "state", "gen-1", "gen-1/bin", "pkg"},
+		"pkg/devtools":              {"", "pkg"},
+		"home/profile/lib/devtools": {"", "home", "state", "gen-1"}, // lib is missing
+		"home/store":                {"", "home"},
+		"home/loop":                 {"", "home"},
+	} {
+		for i := range want {
+			want[i] = at(want[i])
+		}
+		got := programDirs(at(path))
+		if !slices.Contains(got, filepath.Dir(root)) {
+			t.Errorf("programDirs(%s) = %q: the directories above are missing", path, got)
+		}
+		got = slices.DeleteFunc(got, func(dir string) bool { return !strings.HasPrefix(dir, root) })
+		if !slices.Equal(got, want) {
+			t.Errorf("programDirs(%s) = %q, want %q", path, got, want)
+		}
+	}
 }
 
 // Without a program path the server watches nothing.

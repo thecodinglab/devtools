@@ -114,9 +114,11 @@ type (
 	resizeDue struct{}          // the debounce of the window size ended
 	gateDue   struct{ gen int } // the typeahead gate gave up (2 s)
 	replyMsg  struct {          // the reply to a request the client sent
-		kind  string // the request's type
-		gated bool   // the request holds the typeahead gate
-		msg   proto.Msg
+		kind   string // the request's type
+		gated  bool   // the request holds the typeahead gate
+		gen    int    // the gate it opened
+		closes string // the pane a pane.close was to close
+		msg    proto.Msg
 	}
 )
 

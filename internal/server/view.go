@@ -141,8 +141,8 @@ func (h *handle) setViewer(cn *conn, on bool) {
 // of them draws none. A program told there are images draws its images
 // as kitty placeholders, which a window without graphics shows as
 // blanks; told there are none, devtools ai draws half blocks, which
-// every window shows (and asks again every few seconds, so it follows
-// the windows that come and go: internal/ai/tui/kitty.go).
+// every window shows (and asks again when the pane reports a change, so it
+// follows the windows that come and go: internal/ai/tui/kitty.go).
 func answering(vs []*conn) int {
 	n := 0
 	for _, v := range vs {

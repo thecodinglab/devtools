@@ -132,7 +132,7 @@ func TestEveryRequestActionSendsItsRequest(t *testing.T) {
 		{[]string{"v"}, proto.PaneSplit{Pane: "p1", Direction: "right"}},
 		{[]string{"\""}, proto.PaneSplit{Pane: "p1", Direction: "down"}},
 		{[]string{"-"}, proto.PaneSplit{Pane: "p1", Direction: "down"}},
-		{[]string{"x"}, proto.PaneClose{Pane: "p1"}},
+		{[]string{"x"}, proto.PaneClose{Pane: "p1", Idle: true}},
 		{[]string{"z"}, proto.PaneZoom{Pane: "p1"}},
 		{[]string{"L"}, proto.PaneResize{Pane: "p1", Direction: "right", Cells: 5}},
 		{[]string{"H"}, proto.PaneResize{Pane: "p1", Direction: "left", Cells: 5}},
@@ -377,6 +377,48 @@ func TestPaneCloseAsksWhenAProgramRunsAndClosesOnEnter(t *testing.T) {
 	}
 	if rs := d2.F.Requests(); len(rs) != 1 || rs[0].T != proto.TypePaneClose {
 		t.Fatalf("requests %v, want pane.close", rs)
+	}
+}
+
+// The server refuses to close a pane whose program the window has not heard
+// of: the window asks then, but not of keys typed before it could.
+func TestARefusedPaneCloseAsks(t *testing.T) {
+	const why = "a program started in the pane"
+	for _, late := range []bool{false, true} { // the gate gave up before
+		d := showOne(t, client.Options{}, proto.Pane{ID: "p1", Program: "zsh"})
+		d.Key("ctrl+space")
+		d.Key("x")
+		if late {
+			d.Advance(3 * time.Second)
+		}
+		d.Reply(proto.ErrReply(lastRequest(t, d.F).ID, proto.CodeBusy, why))
+		if st := client.ChromeStateOf(d.M); (st.Mode == "confirm") == late {
+			t.Fatalf("mode %q with a late reply %v", st.Mode, late)
+		}
+	}
+	for _, typed := range []bool{false, true} {
+		d := showOne(t, client.Options{}, proto.Pane{ID: "p1", Program: "zsh"})
+		d.Key("ctrl+space")
+		d.Key("x")
+		if typed {
+			d.Key("enter")
+		}
+		d.Reply(proto.ErrReply(lastRequest(t, d.F).ID, proto.CodeBusy, why))
+		st := client.ChromeStateOf(d.M)
+		if typed {
+			if st.Mode != "normal" || !d.Screen().Contains(why) {
+				t.Fatalf("with a key typed meanwhile: mode %q, screen\n%s", st.Mode, d.Screen().Plain())
+			}
+			continue
+		}
+		if st.Mode != "confirm" || st.Confirm == nil {
+			t.Fatalf("mode %q confirm %+v, want the confirm", st.Mode, st.Confirm)
+		}
+		n := len(d.F.Requests())
+		d.Key("enter")
+		if rs := d.F.Requests(); len(rs) != n+1 || rs[n].T != proto.TypePaneClose {
+			t.Fatalf("requests %v, want another pane.close", rs)
+		}
 	}
 }
 

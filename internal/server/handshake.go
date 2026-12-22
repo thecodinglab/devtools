@@ -180,14 +180,14 @@ func (c *core) paneOfProcess(id string, ancestors []int) bool {
 	return info.Pid > 0 && contains(ancestors, info.Pid)
 }
 
-// caps are welcome.caps: stateget, tree, update, zoom, ai-hosts and
-// graphics, which the core implements, ai-index when the server knows its
+// caps are welcome.caps: stateget, tree, update, zoom, ai-hosts, graphics
+// and graphics-report, which the core implements, ai-index when the server knows its
 // running image and its state directory of devtools ai (aisearch.go),
 // drop when it has a paste directory, upgrade when the server can upgrade
 // itself live, activity when it hands out the ssh agent (sshagent.go),
 // and what the extensions add.
 func (c *core) caps() []string {
-	caps := []string{proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom, proto.CapAIHosts, proto.CapGraphics}
+	caps := []string{proto.CapStateGet, proto.CapTree, proto.CapUpdate, proto.CapZoom, proto.CapAIHosts, proto.CapGraphics, proto.CapGraphicsReport}
 	if c.canSearchAI() {
 		caps = append(caps, proto.CapAIIndex)
 	}

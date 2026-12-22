@@ -618,6 +618,14 @@ func (t *term) SetColors(c Colors) {
 	}
 }
 
+// ReportScheme queues the report of the scheme as it is, while the program
+// has mode 2031 on.
+func (t *term) ReportScheme() {
+	if t.h != nil && t.schemeReports {
+		t.reportScheme()
+	}
+}
+
 // schemeMode reads mode 2031 from the library (scheme.go).
 func (t *term) schemeMode() bool { return C.dt_mode(t.h, modeSchemeReports) != 0 }
 

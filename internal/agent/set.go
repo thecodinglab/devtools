@@ -72,6 +72,13 @@ func (s *Set) Tick() (changes []Change, next time.Time) {
 	return changes, next
 }
 
+// Missing reports whether the last poll of the pane did not see its agent:
+// the next one decides whether it has ended (misses).
+func (s *Set) Missing(pane string) bool {
+	t, ok := s.panes[pane]
+	return ok && t.kind != "" && t.missed > 0
+}
+
 // Kind is the kind of agent the pane runs, "" when it runs none.
 func (s *Set) Kind(pane string) Kind {
 	if t, ok := s.panes[pane]; ok {

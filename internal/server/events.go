@@ -26,6 +26,7 @@ func (c *core) exited(id string, ref paneRef) {
 	if ex == nil || ex.ByServer {
 		return
 	}
+	c.forgetScan(id)
 	if ex.Signal != "" || ex.Text != "" {
 		c.apply(c.model.SetPane(id, func(p *proto.Pane) {
 			p.State = proto.PaneExited
@@ -110,6 +111,8 @@ func (c *core) paneEvent(ev pane.Event, gen uint64) {
 			c.observer.Report(c, ev.Pane, ev.Agent)
 			c.seenAgain(ev.Pane)
 		}
+	case pane.Output:
+		c.scanSoon(ev.Pane)
 	case pane.Exited:
 		c.exited(ev.Pane, ref)
 	case pane.Bell:

@@ -22,9 +22,6 @@ import (
 // (platform.StartTime) and the recorded command line, checked again right
 // before every signal, and nothing else is ever signalled.
 
-// pollEvery is how often EndLeftover looks whether the leftover is gone.
-const pollEvery = 10 * time.Millisecond
-
 // FindLeftover looks pid up in the process table (platform.Procs) and
 // reports whether it is the process a host started a harness as: started
 // at start (platform.StartTime) and running argv (see matchArgv for what
@@ -90,7 +87,7 @@ func EndLeftover(pid int, start int64, argv []string, b Budget) (bool, error) {
 	if ok, err := signal(syscall.SIGTERM); err != nil || !ok {
 		return ok, err
 	}
-	if waitGone(pid, b.Term) {
+	if waitGone(pid, start, b.Term) {
 		return true, nil
 	}
 	if ok, err := signal(syscall.SIGKILL); err != nil || !ok {
@@ -98,25 +95,35 @@ func EndLeftover(pid int, start int64, argv []string, b Budget) (bool, error) {
 		// belongs to another process now.
 		return true, err
 	}
-	if !waitGone(pid, reapBound) {
+	if !waitGone(pid, start, reapBound) {
 		return true, fmt.Errorf("%w (leftover pid %d, %v)", ErrNotReaped, pid, reapBound)
 	}
 	return true, nil
 }
 
-// waitGone polls at most d for pid to be gone and reports whether it is.
-// A leftover's parent is gone, so init reaps it as soon as it exits.
-func waitGone(pid int, d time.Duration) bool {
-	deadline := time.Now().Add(d)
-	for {
-		if !alive(pid) {
+// waitGone waits at most d for the process pid that started at start to end,
+// which the kernel says (platform.WatchExit), and reports whether it did. On a
+// system that cannot watch it, or when that was the end of another process,
+// it waits all of d and looks then.
+func waitGone(pid int, start int64, d time.Duration) bool {
+	if !alive(pid) {
+		return true
+	}
+	ended := make(chan struct{})
+	if stop, err := platform.WatchExit(pid, func() { close(ended) }); err == nil {
+		defer stop()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ended:
+		if runs, err := platform.Running(pid, start); err != nil || !runs {
 			return true
 		}
-		if !time.Now().Before(deadline) {
-			return false
-		}
-		time.Sleep(min(pollEvery, time.Until(deadline)))
+		<-t.C
+	case <-t.C:
 	}
+	return !alive(pid)
 }
 
 // alive reports whether a process pid exists that this user may signal.

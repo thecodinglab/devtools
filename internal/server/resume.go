@@ -110,7 +110,9 @@ func shellWords(words []string) (string, bool) {
 }
 
 // resumeRefresh is how often the conversation of a running agent is looked
-// up again: a conversation can change under the same process (/clear).
+// up again while the agent does something: a conversation can change under
+// the same process (/clear), which draws. The last lookup comes this long
+// after the last thing it did.
 var resumeRefresh = 5 * time.Second
 
 // resumeGrace is how long a record handed to a start stays saved without
@@ -156,8 +158,11 @@ type resumeWatch struct {
 	pid      int              // the process id is of; 0 while none was found
 	id       string           // what was recorded with SetResume ("" for a kind without ids)
 	recorded bool             // id was recorded
-	at       time.Time        // when the last lookup started; zero: look up at the next poll
+	at       time.Time        // when the last lookup started
 	running  bool             // a lookup runs on its goroutine
+	again    bool             // one more was asked for meanwhile
+	waits    bool             // a lookup is due resumeRefresh after it was asked for
+	stirred  bool             // a poll came since
 }
 
 // procStart reads the start time of a process (resume.Process.Start); the
@@ -167,12 +172,14 @@ var procStart = platform.StartTime
 // lookUpConversation keeps the saved record of what a pane runs up to date,
 // from one poll of its foreground group: when the pane runs something that
 // can be brought back (resume.Of), what it holds is looked up off the loop
-// at most once per resumeRefresh, and at once when its process changed.
+// at most once per resumeRefresh, and at once when its process changed; and
+// once more after the last poll, since the polls come as the program draws,
+// and it may write what Lookup reads after that.
 // What was found is recorded with Core.SetResume; a process that holds
 // nothing known has the record of an earlier process cleared, and so has a
 // pane that runs something else now, or nothing (Neovim quit; an agent
 // that ends is cleared by apply). A lookup whose processes are no longer
-// the pane's when it ends counts for nothing; the next poll looks again.
+// the pane's when it ends counts for nothing, and another one starts.
 func (st *crossState) lookUpConversation(core Core, pane string, group []agent.Proc) {
 	kind, found := resume.Of(st.agents.Kind(pane), group)
 	if w := st.resumes[pane]; w != nil && w.kind != kind {
@@ -204,11 +211,40 @@ func (st *crossState) lookUpConversation(core Core, pane string, group []agent.P
 	w.res, w.procs, w.seen = res, procs, pids
 	now := agentClock()
 	moved := w.pid != 0 && !slices.Contains(pids, w.pid)
-	if w.running || !w.at.IsZero() && now.Sub(w.at) < resumeRefresh && !moved {
+	if w.at.IsZero() || now.Sub(w.at) >= resumeRefresh || moved {
+		st.startLookup(core, pane, w)
+	}
+	w.stirred = true
+	st.lookUpLater(core, pane, w)
+}
+
+// lookUpLater has one lookup follow resumeRefresh from now, and another one
+// after it while polls came meanwhile.
+func (st *crossState) lookUpLater(core Core, pane string, w *resumeWatch) {
+	if w.waits || !w.stirred {
 		return
 	}
-	procs = placed(core, pane, procs)
-	w.running, w.at = true, now
+	w.waits, w.stirred = true, false
+	core.After(resumeRefresh, func(core Core) {
+		if st.resumes[pane] != w {
+			return
+		}
+		w.waits = false
+		st.startLookup(core, pane, w)
+		st.lookUpLater(core, pane, w)
+	})
+}
+
+// startLookup looks up what the processes of the latest poll hold, or notes
+// that another lookup is to follow the one that runs.
+func (st *crossState) startLookup(core Core, pane string, w *resumeWatch) {
+	if w.running {
+		w.again = true
+		return
+	}
+	w.again = false
+	res, pids, procs := w.res, w.seen, placed(core, pane, w.procs)
+	w.running, w.at = true, agentClock()
 	go func() {
 		id, pid, ok := resume.Find(res, started(procs))
 		core.Post(func(core Core) {
@@ -217,10 +253,13 @@ func (st *crossState) lookUpConversation(core Core, pane string, group []agent.P
 				return // the pane went, or what it runs ended or changed, meanwhile
 			}
 			if !slices.Equal(w.seen, pids) {
-				w.at = time.Time{} // about processes that are not the pane's now
+				st.startLookup(core, pane, w) // about processes that are not the pane's now
 				return
 			}
 			w.found(core, pane, pids, id, pid, ok)
+			if w.again && st.resumes[pane] == w {
+				st.startLookup(core, pane, w)
+			}
 		})
 	}()
 }

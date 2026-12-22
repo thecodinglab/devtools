@@ -18,6 +18,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/ansi/kitty"
 
 	"devtools/internal/ai/aitest"
@@ -889,6 +890,53 @@ func TestInAPaneWithGraphicsTheViewAsksAgainAndFollowsTheWindowsThatShowIt(t *te
 	m.imgs.quit()
 	if cmd := m.kittyReprobeTick(); cmd != nil {
 		t.Fatal("a view that quits asked again")
+	}
+}
+
+// A pane that reports a change of its answer is asked on a report, and never
+// on a clock.
+func TestInAPaneThatReportsChangesTheViewAsksOnAReportOnly(t *testing.T) {
+	c := aitest.NewConversation(fakeState(harness.Claude))
+	o := Options{Conv: c, In: strings.NewReader(""), InPane: true, PaneGraphics: true, PaneReports: true}
+	m := newModelWith(t, o, 80, 24, nil, truecolorLook)
+	if raws := initRaws(t, m); !slices.Contains(raws, ansi.SetModeLightDark+kittyQuery()) {
+		t.Fatalf("the view started with %q, want the mode and the query", raws)
+	}
+	asks := func(cmd tea.Cmd) bool {
+		raws := runCmds(t, m, cmd, true).raws
+		return len(raws) == 1 && raws[0] == kittyQuery()
+	}
+	answer := func(msgs ...tea.Msg) (cmd tea.Cmd) {
+		for _, msg := range msgs {
+			_, cmd = m.Update(msg)
+		}
+		return cmd
+	}
+	// The report of the DECSET comes before the answers: one more query.
+	if cmd := answer(uv.DarkColorSchemeEvent{}); cmd != nil {
+		t.Fatal("asked again while a query was out")
+	}
+	if cmd := answer(paneAnswers...); !asks(cmd) {
+		t.Fatal("a report during a query was forgotten")
+	}
+	if cmd := answer(paneAnswers...); cmd != nil || !m.imgs.kitty.on {
+		t.Fatalf("after the answers: another command %v, kitty %v; want none and on", cmd != nil, m.imgs.kitty.on)
+	}
+	// A plain window came: the pane reports, and answers DA1 alone.
+	if !asks(answer(uv.LightColorSchemeEvent{})) {
+		t.Fatal("a report was not followed by a query")
+	}
+	if cmd := answer(paneAnswers[2]); cmd != nil || m.imgs.kitty.on {
+		t.Fatalf("after DA1 alone: another command %v, kitty %v; want neither", cmd != nil, m.imgs.kitty.on)
+	}
+
+	// A view that did not enable the mode takes no report for one.
+	o.PaneReports = false
+	m = newModelWith(t, o, 80, 24, nil, truecolorLook)
+	initRaws(t, m)
+	answer(paneAnswers...)
+	if cmd := answer(uv.DarkColorSchemeEvent{}); cmd != nil {
+		t.Fatal("a report of a pane that reports nothing was followed by a query")
 	}
 }
 

@@ -164,11 +164,14 @@ func (s *Store) OnChange(f func()) {
 }
 
 // SetAnswer sets whether the query (a=q) is answered: while it is off the
-// query gets no reply at all, as from a terminal without kitty graphics.
-func (s *Store) SetAnswer(on bool) {
+// query gets no reply at all, as from a terminal without kitty graphics. It
+// reports whether that is a change.
+func (s *Store) SetAnswer(on bool) (changed bool) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed = s.answer != on
 	s.answer = on
-	s.mu.Unlock()
+	return changed
 }
 
 // imageMax is the bound of one image of the store: ImageMax (the store's

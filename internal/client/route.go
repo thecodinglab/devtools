@@ -489,7 +489,7 @@ func (m *Model) act(a keys.Action) tea.Cmd {
 			m.confirm = &confirmPane{pane: pane, program: programName(p.Program)}
 			return nil
 		}
-		return m.request(proto.PaneClose{Pane: pane})
+		return m.request(proto.PaneClose{Pane: pane, Idle: true})
 	case "zoom":
 		return m.request(proto.PaneZoom{Pane: pane})
 	case "paste-file":
@@ -539,9 +539,17 @@ func (m *Model) request(v proto.Typed) tea.Cmd {
 	kind := v.Type()
 	g := gated[kind]
 	reply := m.fleet.Request(proto.Request(id, v))
-	wait := m.hk.Await(reply, func(msg proto.Msg) tea.Msg { return replyMsg{kind: kind, gated: g, msg: msg} })
+	closes, _ := v.(proto.PaneClose)
+	var arm tea.Cmd
 	if g {
-		return tea.Batch(m.arm(), wait)
+		arm = m.arm()
+	}
+	gen := m.gate.gen
+	wait := m.hk.Await(reply, func(msg proto.Msg) tea.Msg {
+		return replyMsg{kind: kind, gated: g, gen: gen, closes: closes.Pane, msg: msg}
+	})
+	if g {
+		return tea.Batch(arm, wait)
 	}
 	return wait
 }
@@ -551,7 +559,14 @@ func (m *Model) request(v proto.Typed) tea.Cmd {
 func (m *Model) reply(r replyMsg) tea.Cmd {
 	var cmds []tea.Cmd
 	rep, ok := proto.AsReply(r.msg)
-	if ok && !rep.OK && rep.Code != proto.CodeLost {
+	if ok && rep.Code == proto.CodeBusy && r.closes != "" && r.closes == m.focusedPane() &&
+		m.mode() == "normal" && m.overlay == nil && m.gate.open && m.gate.gen == r.gen && len(m.gate.queue) == 0 {
+		// C4: the pane runs a program the window had not heard of yet. When
+		// something was typed meanwhile, or could be since the gate gave up,
+		// the next key may not be meant as an answer: then the refusal is a
+		// notice as any other
+		m.confirm = &confirmPane{pane: r.closes, program: programName("")}
+	} else if ok && !rep.OK && rep.Code != proto.CodeLost {
 		cmds = append(cmds, m.setNotice(ui.Notice("refused", m.machineName(m.target.Machine), rep.Text)))
 	}
 	if r.kind == proto.TypePaneText {

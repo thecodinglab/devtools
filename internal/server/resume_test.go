@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -328,11 +329,13 @@ func TestTheRecordFollowsTheConversationAndEndsWithTheAgent(t *testing.T) {
 	if r := savedResume(t, ts, p); r != nil {
 		t.Fatalf("recorded %+v without a session file", r)
 	}
-	writeSession(pgid, convID)
+	f.write(0, "welcome")
+	writeSession(pgid, convID) // after it drew: the last lookup comes later
 	waitSavedResume(t, ts, p, convID)
 
 	// /clear: the same process now holds another conversation.
 	const second = "0d5d7a35-2a52-4a3b-9b56-3a1e47c1c0aa"
+	f.write(0, "cleared")
 	writeSession(pgid, second)
 	waitSavedResume(t, ts, p, second)
 
@@ -343,12 +346,45 @@ func TestTheRecordFollowsTheConversationAndEndsWithTheAgent(t *testing.T) {
 	waitSavedResume(t, ts, p, "")
 
 	// Claude Code leaves the pane for its idle shell: nothing is resumed.
+	f.write(0, "a message")
 	writeSession(pgid+50, convID)
 	waitSavedResume(t, ts, p, convID)
 	setProcs(t, group(f.Info().Shell, "zsh")...)
 	f.setFg(f.Info().Shell)
 	a.WaitState("the agent is gone", func(st proto.State) bool { _, ok := st.Agents[p]; return !ok })
 	waitSavedResume(t, ts, p, "")
+}
+
+// A lookup that takes longer than resumeRefresh is followed by another one
+// when something happened after it began, though nothing happens after it.
+func TestASlowLookupIsFollowedByAnother(t *testing.T) {
+	old, oldStart := resumeRefresh, procStart
+	resumeRefresh = 50 * time.Millisecond
+	t.Cleanup(func() { resumeRefresh, procStart = old, oldStart })
+	pgid := fakePidBase + 9250
+	gate := make(chan struct{})
+	var lookups atomic.Int32
+	procStart = func(pid int) (int64, error) {
+		if pid == pgid {
+			lookups.Add(1)
+			<-gate
+		}
+		return oldStart(pid)
+	}
+	claudeConfig(t)
+	ts := agentServer(t)
+	c := ts.oneshot()
+	s, _, p := ts.open(c)
+	a := ts.interactive()
+	ts.view(a, s, 80, 24)
+	f := runClaude(t, ts, a, p, pgid)
+	f.write(0, "welcome")
+	time.Sleep(300 * time.Millisecond) // the last scan, and resumeRefresh after it
+	if n := lookups.Load(); n != 1 {
+		t.Fatalf("%d lookups at once", n)
+	}
+	close(gate)
+	testkit.Eventually(t, 5*time.Second, "another lookup", func() bool { return lookups.Load() > 1 })
 }
 
 func TestAnotherKindOfAgentInThePaneClearsTheRecord(t *testing.T) {
@@ -441,10 +477,9 @@ func TestNeovimIsSavedWhileItRunsAndStartedAfterARestart(t *testing.T) {
 }
 
 func TestNeovimThatQuitIsNotStartedAgain(t *testing.T) {
-	// The intervals of a real server (the scan at the change to the shell
-	// falls within ProcInterval of the poll before, which then does not
-	// reach the observer), but shorter.
-	ts := newTestServer(t, func(o *Options) { o.FgInterval = 10 * time.Millisecond; o.ProcInterval = 400 * time.Millisecond })
+	// The scan at the change to the shell falls within ProcInterval of the
+	// one before, so its group does not reach the observer: one more follows.
+	ts := newTestServer(t, func(o *Options) { o.ProcInterval = 400 * time.Millisecond })
 	c := ts.oneshot()
 	s, _, p := ts.open(c)
 	a := ts.interactive()
@@ -452,8 +487,7 @@ func TestNeovimThatQuitIsNotStartedAgain(t *testing.T) {
 	f := runNvim(t, ts, a, p, fakePidBase+9700)
 	waitSavedKind(t, ts, p, "nvim")
 
-	// The pane is its shell's again, and no other pane is busy: the scan
-	// goes on until the record is cleared.
+	// The pane is its shell's again, and nothing else happens in it.
 	setProcs(t, group(f.Info().Shell, "zsh")...)
 	f.setFg(f.Info().Shell)
 	a.WaitState("the pane is idle", func(st proto.State) bool { return !st.Panes[p].Busy })

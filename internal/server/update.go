@@ -2,7 +2,11 @@ package server
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"devtools/internal/platform"
@@ -13,8 +17,10 @@ import (
 // The installed update (CapUpdate). The service starts the server through
 // the devtools of the profile (nix/service.nix), a symlink that follows the
 // active generation, so an update changes where it points and not the
-// running server. Once per UpdateInterval the watch resolves that path
-// (Options.Program) and compares the file it names with the running image
+// running server. The watch resolves that path (Options.Program) as the
+// server starts and whenever an entry changed in a directory that decides
+// where it leads (programDirs; the kernel says so, platform.WatchDirs), and
+// compares the file it names with the running image
 // (Options.Self, which boot takes from the kernel and not from the
 // symlink, platform.SelfExecutable). Another file is another build, which
 // waits for a restart: the watch asks it its version ("<path> version",
@@ -23,6 +29,11 @@ import (
 // CapUpdate. A label equal to this build's version (two dirty builds of
 // one commit print the same stamp) or none is installedUnknown. The answer
 // is asked again only when Program names another file again.
+//
+// While the path leads nowhere (a profile in the middle of a switch) or an
+// automatic upgrade waits for its moment, the watch looks again every
+// UpdateInterval, and so it does on a system that cannot watch the
+// directories.
 //
 // The same look feeds the automatic upgrade (autoupgrade.go): what the
 // watch found installed is its candidate, so the build the windows are
@@ -36,6 +47,10 @@ const versionLimit = 3 * time.Second
 
 // maxInstalled bounds the version the installed build prints.
 const maxInstalled = 64
+
+// updateSettle is the wait between a change and the look at it: a switch is
+// several changes, and one of the directories can be a busy one (the home).
+const updateSettle = 100 * time.Millisecond
 
 // installedUnknown is welcome.installed of an installed build whose
 // version does not tell it from the running one: an older devtools without
@@ -57,13 +72,26 @@ func (s *Server) watchInstall() {
 	}()
 	auto := s.newAutoUpgrade()
 	var last *platform.Identity // the file Program named when the installed build was last decided
-	t := time.NewTicker(s.o.UpdateInterval)
-	defer t.Stop()
+	var dirs []string
+	var watch *platform.DirWatch
+	defer func() {
+		if watch != nil {
+			watch.Close()
+		}
+	}()
 	for {
-		select {
-		case <-t.C:
-		case <-s.quit:
-			return
+		// The directories are watched before the look, so a change that it
+		// does not see comes as a value. The way can change before they are
+		// watched, so it is followed again until it is the watched one.
+		for {
+			now := programDirs(s.o.Program)
+			if watch != nil && slices.Equal(now, dirs) {
+				break
+			}
+			if watch != nil {
+				watch.Close()
+			}
+			dirs, watch = now, platform.WatchDirs(s.o.UpdateInterval, now...)
 		}
 		id, err := platform.FileIdentity(s.o.Program)
 		found := installedCandidate(s.o.Program, id, err, s.o.Self)
@@ -83,7 +111,70 @@ func (s *Server) watchInstall() {
 		if auto != nil {
 			auto.look(found)
 		}
+		var again <-chan time.Time
+		if err != nil || auto != nil && auto.waits(found) {
+			again = time.After(s.o.UpdateInterval)
+		}
+		select {
+		case <-watch.C:
+			select {
+			case <-time.After(updateSettle):
+			case <-s.quit:
+				return
+			}
+		case <-again:
+		case <-s.quit:
+			return
+		}
 	}
+}
+
+// maxLinks bounds the symlinks programDirs follows, as the kernel does.
+const maxLinks = 40
+
+// programDirs returns the directories whose entries decide which file path
+// leads to: every one on the way, through the symlinks, up to that of the
+// file or of a missing entry. The Nix store is left out, as nothing in it
+// ever changes and builds write to it all the time, and so is a directory
+// that this user may not read, which cannot be watched.
+func programDirs(path string) []string {
+	var dirs []string
+	add := func(dir string) {
+		const read = 4 // R_OK
+		if dir != "/nix/store" && !strings.HasPrefix(dir, "/nix/store/") && !slices.Contains(dirs, dir) && syscall.Access(dir, read) == nil {
+			dirs = append(dirs, dir)
+		}
+	}
+	rest, at := strings.Split(filepath.Clean(path), "/"), "/"
+	for links := 0; len(rest) > 0; {
+		name := rest[0]
+		rest = rest[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			at = filepath.Dir(at)
+			continue
+		}
+		add(at)
+		next := filepath.Join(at, name)
+		target, err := os.Readlink(next)
+		if err != nil {
+			if _, err := os.Lstat(next); err != nil {
+				break
+			}
+			at = next
+			continue
+		}
+		if links++; links > maxLinks {
+			break
+		}
+		if filepath.IsAbs(target) {
+			at = "/"
+		}
+		rest = append(strings.Split(target, "/"), rest...)
+	}
+	return dirs
 }
 
 // installedCandidate is what one look of the watch found: the build behind

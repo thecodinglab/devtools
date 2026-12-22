@@ -404,7 +404,7 @@ func (agentObserver) Report(core Core, pane string, r vt.AgentReport) {
 	st.agentChanges(core, st.agents.Report(pane, agent.Report{State: r.State, Kind: r.Kind}))
 }
 
-func (agentObserver) Foreground(core Core, pane string, group []platform.Proc) {
+func (agentObserver) Foreground(core Core, pane string, group []platform.Proc) (again bool) {
 	procs := make([]agent.Proc, len(group))
 	for i, p := range group {
 		procs[i] = agent.Proc{Pid: p.Pid, Pgid: p.Pgid, Name: p.Name, Args: p.Args}
@@ -412,6 +412,7 @@ func (agentObserver) Foreground(core Core, pane string, group []platform.Proc) {
 	st := stateOf(core)
 	st.agentChanges(core, st.agents.Procs(pane, procs))
 	st.lookUpConversation(core, pane, procs)
+	return st.agents.Missing(pane)
 }
 
 func (agentObserver) Seen(core Core, pane string) {
@@ -425,8 +426,8 @@ func (agentObserver) Gone(core Core, pane string) {
 	st.agentChanges(core, st.agents.Gone(pane))
 }
 
-// Watching keeps the polls of a pane coming while its record is saved, so
-// the poll that sees what it is of gone (Neovim quit) clears it.
+// Watching has the end of what a pane runs told while its record is saved,
+// so that the scan that sees it gone (Neovim quit) clears the record.
 func (agentObserver) Watching(core Core, pane string) bool {
 	return stateOf(core).resumes[pane] != nil
 }

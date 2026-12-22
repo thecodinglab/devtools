@@ -16,12 +16,37 @@ func Procs() ([]Proc, error) {
 	if err != nil {
 		return nil, err
 	}
+	return withArgs(kps, false), nil
+}
+
+// zombie is SZOMB of sys/proc.h: a process that ended and waits for its
+// parent.
+const zombie = 5
+
+// ProcGroup returns the processes of the group pgid, which the kernel looks
+// up by itself (kern.proc.pgrp), without the ones that have ended
+// (zombies). root, the session leader of the group's terminal, is for
+// Linux.
+func ProcGroup(root, pgid int) ([]Proc, error) {
+	kps, err := unix.SysctlKinfoProcSlice("kern.proc.pgrp", pgid)
+	if err != nil {
+		return nil, err
+	}
+	return withArgs(kps, true), nil
+}
+
+// withArgs makes the processes of kps, with their arguments; running leaves
+// out the zombies.
+func withArgs(kps []unix.KinfoProc, running bool) []Proc {
 	procs := make([]Proc, 0, len(kps))
 	for i := range kps {
 		kp := &kps[i]
 		pid := int(kp.Proc.P_pid)
 		if pid <= 0 {
 			continue // kernel_task
+		}
+		if running && kp.Proc.P_stat == zombie {
+			continue
 		}
 		p := Proc{
 			Pid:  pid,
@@ -34,7 +59,7 @@ func Procs() ([]Proc, error) {
 		}
 		procs = append(procs, p)
 	}
-	return procs, nil
+	return procs
 }
 
 // Cwd is not answered on macOS: the directory of another process needs
@@ -53,6 +78,18 @@ func startTime(pid int) (int64, error) {
 	}
 	tv := kp.Proc.P_starttime
 	return int64(tv.Sec)*1_000_000 + int64(tv.Usec), nil
+}
+
+func running(pid int, start int64) (bool, error) {
+	kp, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if err != nil {
+		return false, err
+	}
+	if int(kp.Proc.P_pid) != pid {
+		return false, unix.ESRCH
+	}
+	tv := kp.Proc.P_starttime
+	return int64(tv.Sec)*1_000_000+int64(tv.Usec) == start && kp.Proc.P_stat != zombie, nil
 }
 
 func parentOf(pid int) (int, error) {

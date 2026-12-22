@@ -76,7 +76,7 @@ func TestPrefixCThenTypingReachesTheNewTab(t *testing.T) {
 	// text until the new tab is focused (3.2.4).
 	x.Type(keyPrefix + "c" + "abc")
 	x.WaitScreen("abc in the second tab", func(s golden.Screen) bool {
-		return strings.Contains(statusRow(s), "[2]") && hexOf(s) == hexBytes("abc")
+		return strings.Contains(statusRow(s), "[2") && hexOf(s) == hexBytes("abc")
 	})
 	// None of it reached the first tab.
 	press(x, "1")

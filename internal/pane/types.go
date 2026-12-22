@@ -88,6 +88,7 @@ const (
 	Bell
 	Clipboard
 	AgentReport
+	Output // the program wrote something, once after each NotifyOutput
 )
 
 // Event is what a pane reports through Options.Notify.

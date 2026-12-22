@@ -344,7 +344,8 @@ type Model struct {
 	// A nested Model shares both with the top view.
 	bg             *searchGroup
 	conns          *connSet
-	id             string // the conversation's id, whose children the polls list
+	id             string   // the conversation's id, whose children the polls list
+	kids           Children // Options.Children for id, once the first poll was asked for
 	children       []Child
 	childrenListed int  // the children the last poll listed, those cut to maxChildren too
 	childrenFailed bool // the last poll failed, and said so
@@ -630,6 +631,8 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		m.terminalVersion(msg.Name)
 	case uv.PrimaryDeviceAttributesEvent:
 		return m.deviceAttributes()
+	case uv.DarkColorSchemeEvent, uv.LightColorSchemeEvent:
+		return m.paneReported()
 	case kittyReprobeMsg:
 		return m.kittyReprobeTick()
 	case tea.ResumeMsg:

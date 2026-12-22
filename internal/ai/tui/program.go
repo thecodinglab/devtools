@@ -34,6 +34,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"devtools/internal/ai/conv"
 	"devtools/internal/ai/harness"
@@ -97,10 +98,10 @@ type Options struct {
 	Archive ArchiveFunc
 	Preview PreviewFunc
 	Remove  RemoveFunc
-	// Children lists the live conversations a conversation spawned, for
-	// the children sidebar (sidebar.go): the view polls it for Conv's id
-	// on a goroutine every childrenEvery while it runs, each poll bounded
-	// by childrenWait, and a child shown in place polls it for the
+	// Children watches the live conversations a conversation spawned, for
+	// the children sidebar (sidebar.go): the view lists those of Conv's id
+	// on a goroutine as it starts and whenever they changed, each poll
+	// bounded by childrenWait, and a child shown in place those of the
 	// child's id. nil shows no sidebar.
 	Children ChildrenFunc
 	// Attach opens the conversation of a child chosen in the sidebar, to
@@ -135,6 +136,10 @@ type Options struct {
 	// that draws images shows the pane, so elsewhere images are still
 	// half blocks. Without InPane it changes nothing.
 	PaneGraphics bool
+	// PaneReports says, with PaneGraphics, that the pane reports a change of
+	// its answer to that query (proto.CapGraphicsReport): the view then asks
+	// again on a report, and otherwise every kittyReprobe.
+	PaneReports bool
 
 	// imgs is the image store of the view a child shown in place belongs
 	// to, which it shares; nil for a view of its own.
@@ -219,6 +224,9 @@ func Run(ctx context.Context, o Options) (Result, error) {
 	final, err := runProgram(ctx, m, term, o.In, o.Out, o.Env, o.Width, o.Height)
 	if fm, ok := final.(*Model); ok && fm != nil {
 		m = fm
+	}
+	if o.Out != nil && m.imgs.kitty.reports && !term.isGone() {
+		_, _ = io.WriteString(o.Out, ansi.ResetModeLightDark) // the shell takes no reports
 	}
 	res := Result{Gone: m.gone || term.isGone(), Ended: m.ended, Lost: m.ended && m.lost, Picked: m.picked, Forked: m.forkedTo}
 	return res, programError(ctx, err, res.Gone)

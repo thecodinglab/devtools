@@ -32,7 +32,7 @@
         version = "0.1.0";
         src = self;
         proxyVendor = true;
-        vendorHash = "sha256-MrVsGFtJBqBcM7QobXn0iG2/31y2AWh6oWreM3sPrVA=";
+        vendorHash = "sha256-Ef8570rmJyQN0AE0/sFwFouBGCxgJmCnLlg8poxJ5hs=";
       };
 
       # The identity of the build that devtools version prints, that the

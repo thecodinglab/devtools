@@ -2207,7 +2207,8 @@ func TestTheViewOfAConversationListsItsLiveChildrenAndAttachesToThem(t *testing.
 	if snapID != h.ID() {
 		t.Fatalf("the view's conversation has the id %q, want %s", snapID, h.ID())
 	}
-	kids, err := view.Children(ctx, snapID)
+	source := view.Children(ctx, snapID)
+	kids, err := source.List(ctx)
 	want := []tui.Child{{ID: child, Harness: harness.Codex, Status: aiconv.Blocked, Title: "Write the release notes"}}
 	if err != nil || !slices.Equal(kids, want) {
 		t.Fatalf("Children = %+v, %v; want %+v", kids, err, want)
@@ -2242,7 +2243,7 @@ func TestTheViewOfAConversationListsItsLiveChildrenAndAttachesToThem(t *testing.
 	// A canceled poll lists nothing.
 	done, stop := context.WithCancel(context.Background())
 	stop()
-	if _, err := aiChildren(w.state)(done, h.ID()); err == nil {
+	if _, err := source.List(done); err == nil {
 		t.Fatal("a canceled poll listed the children")
 	}
 }
@@ -2376,7 +2377,7 @@ func TestTheViewOfAConversationThisCommandRunsHasTheSidebarToo(t *testing.T) {
 		// its snapshot has it. The child has no live host: it is not
 		// listed.
 		snapID = o.Conv.Snapshot().ID
-		kids, listErr = o.Children(ctx, snapID)
+		kids, listErr = o.Children(ctx, snapID).List(ctx)
 		attach = o.Attach
 		return tui.Result{}, nil
 	}
@@ -2823,19 +2824,21 @@ func TestTheCliSetsPaneGraphicsFromTheWelcomeCaps(t *testing.T) {
 		pane string
 		caps []string
 		want bool
+		says bool // PaneReports
 	}{
-		{"a pane of a server that passes images on", "p1", []string{proto.CapStateGet, proto.CapGraphics}, true},
-		{"a pane of a server older than graphics", "p1", []string{proto.CapStateGet, proto.CapCatalog}, false},
-		{"a pane of a server that lists no caps", "p1", nil, false},
-		{"outside a pane", "", []string{proto.CapGraphics}, false},
+		{"a pane of a server that passes images on", "p1", []string{proto.CapStateGet, proto.CapGraphics}, true, false},
+		{"a pane of a server that reports changes too", "p1", []string{proto.CapGraphics, proto.CapGraphicsReport}, true, true},
+		{"a pane of a server older than graphics", "p1", []string{proto.CapStateGet, proto.CapCatalog}, false, false},
+		{"a pane of a server that lists no caps", "p1", nil, false, false},
+		{"outside a pane", "", []string{proto.CapGraphics, proto.CapGraphicsReport}, false, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv(proto.EnvPane, c.pane)
 			f.set(func(f *fakeServer) { f.caps, f.hellos = c.caps, nil })
 			var view tui.Options
 			aiImages(&view, os.Environ(), d)
-			if view.InPane != (c.pane != "") || view.PaneGraphics != c.want {
-				t.Fatalf("InPane %v, PaneGraphics %v; want %v, %v", view.InPane, view.PaneGraphics, c.pane != "", c.want)
+			if view.InPane != (c.pane != "") || view.PaneGraphics != c.want || view.PaneReports != c.says {
+				t.Fatalf("InPane %v, PaneGraphics %v, PaneReports %v; want %v, %v, %v", view.InPane, view.PaneGraphics, view.PaneReports, c.pane != "", c.want, c.says)
 			}
 			hellos := f.Hellos()
 			if c.pane == "" {
@@ -2876,7 +2879,7 @@ func TestAServerThatDoesNotAnswerLeavesPaneGraphicsOff(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv(proto.EnvSocket, socket)
 			start := time.Now()
-			if aiPaneGraphics(os.Environ()) {
+			if on, _ := aiPaneGraphics(os.Environ()); on {
 				t.Fatal("PaneGraphics is on")
 			}
 			// Bounded by the wait, with room for a loaded machine.
@@ -2898,7 +2901,7 @@ func TestAWelcomeOfAGenerationThisBuildDoesNotSpeakLeavesPaneGraphicsOff(t *test
 	for _, gen := range []int{0, proto.Gen + 100} {
 		t.Run(fmt.Sprint("gen ", gen), func(t *testing.T) {
 			f.set(func(f *fakeServer) { f.gen, f.caps, f.hellos = &gen, []string{proto.CapGraphics}, nil })
-			if aiPaneGraphics(os.Environ()) {
+			if on, _ := aiPaneGraphics(os.Environ()); on {
 				t.Fatal("PaneGraphics is on")
 			}
 			caps, err := backend.ServerCaps(context.Background(), os.Environ(), version)
@@ -2912,7 +2915,7 @@ func TestAWelcomeOfAGenerationThisBuildDoesNotSpeakLeavesPaneGraphicsOff(t *test
 	}
 	// The same server in this build's generation passes images on.
 	f.set(func(f *fakeServer) { f.gen = nil })
-	if !aiPaneGraphics(os.Environ()) {
+	if on, _ := aiPaneGraphics(os.Environ()); !on {
 		t.Fatal("PaneGraphics is off for a welcome of this build's generation")
 	}
 }

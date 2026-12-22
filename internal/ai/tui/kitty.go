@@ -124,7 +124,8 @@ const (
 )
 
 // kittyReprobe is how long after DA1 answered the view asks again in a
-// devtools pane whose server passes images on (kittyState.pane): about the
+// devtools pane whose server passes images on (kittyState.pane) and is too
+// old to report a change (kittyState.reports): about the
 // longest a window that came to show the pane draws the view's images
 // wrongly (blanks, or half blocks where it could draw them). A probe is
 // some 50 bytes each way through the pane's own server, and changes
@@ -145,8 +146,14 @@ type kittyState struct {
 	placeholders bool
 	// pane: the view runs in a devtools pane whose server passes images
 	// on (Options.PaneGraphics), so the pane's XTVERSION answer counts,
-	// and it asks again kittyReprobe after each answer.
-	pane    bool
+	// and it asks again as the windows that show the pane change: on a
+	// report of the pane, or kittyReprobe after each answer.
+	pane bool
+	// reports: the pane reports a change (Options.PaneReports), with the
+	// colour scheme reports of mode 2031, which the view enables with its
+	// first query; and again: a report came while a query was undecided.
+	reports bool
+	again   bool
 	ticking bool
 	nextID  uint32
 }
@@ -252,6 +259,7 @@ func pngOf(img image.Image) []byte {
 func (s *imageStore) startKitty(o Options) {
 	s.probe = o.In != nil && (!o.InPane || o.PaneGraphics)
 	s.kitty.pane = o.InPane && o.PaneGraphics
+	s.kitty.reports = s.probe && s.kitty.pane && o.PaneReports
 }
 
 // probeKitty is the command of the query, sent as the view starts; nil
@@ -262,7 +270,26 @@ func (m *Model) probeKitty() tea.Cmd {
 		return nil
 	}
 	k.probe = kittyAsked
+	if k.reports {
+		return tea.Raw(ansi.SetModeLightDark + kittyQuery())
+	}
 	return tea.Raw(kittyQuery())
+}
+
+// paneReported takes a colour scheme report: in a pane that reports so that
+// its answer to the query changed, the view asks again, after the answers to
+// the query that is out. The mode itself is reported as it is set, so the
+// view asks twice as it starts.
+func (m *Model) paneReported() tea.Cmd {
+	k := &m.imgs.kitty
+	if !k.reports {
+		return nil
+	}
+	if k.probe != kittyDecided {
+		k.again = true
+		return nil
+	}
+	return m.kittyReprobeTick()
 }
 
 // kittyAnswer takes an answer of the terminal to a kitty graphics
@@ -295,7 +322,8 @@ func (m *Model) terminalVersion(version string) {
 // deviceAttributes takes the answer to DA1: the query is decided, with
 // kitty on when it answered first and the terminal draws placeholders,
 // off otherwise (a DA1 of no probe of the view's changes nothing). In a
-// pane whose server passes images on it returns the tick of the next
+// pane whose server passes images on it returns the next probe when the pane
+// reported a change meanwhile, or, when it reports none, the tick of the next
 // probe (kittyReprobe), one per probe; elsewhere nil.
 func (m *Model) deviceAttributes() tea.Cmd {
 	k := &m.imgs.kitty
@@ -307,7 +335,13 @@ func (m *Model) deviceAttributes() tea.Cmd {
 	default:
 		return nil
 	}
-	if !k.pane {
+	switch {
+	case !k.pane:
+		return nil
+	case k.reports && k.again:
+		k.again = false
+		return m.kittyReprobeTick()
+	case k.reports:
 		return nil
 	}
 	return tea.Tick(kittyReprobe, func(time.Time) tea.Msg { return kittyReprobeMsg{} })

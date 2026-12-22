@@ -122,14 +122,12 @@ func newServer(o Options, boot string) *Server {
 	return s
 }
 
-// start runs the loop, the saver, the scan's ticker and the watch of the
-// installed build.
+// start runs the loop, the saver and the watch of the installed build.
 func (s *Server) start() {
 	s.sleep.set(s.core.model.Working()) // the loop does not run yet
-	s.wg.Add(4)
+	s.wg.Add(3)
 	go s.loop()
 	go s.saver()
-	go s.ticker()
 	go s.watchInstall()
 }
 
@@ -144,8 +142,7 @@ func withDefaults(o Options) Options {
 		{&o.SyncHold, &d.SyncHold}, {&o.SaveDelay, &d.SaveDelay},
 		{&o.StallTimeout, &d.StallTimeout}, {&o.PingInterval, &d.PingInterval},
 		{&o.HelloTimeout, &d.HelloTimeout}, {&o.KillGrace, &d.KillGrace},
-		{&o.ProcInterval, &d.ProcInterval}, {&o.FgInterval, &d.FgInterval},
-		{&o.UpdateInterval, &d.UpdateInterval},
+		{&o.ProcInterval, &d.ProcInterval}, {&o.UpdateInterval, &d.UpdateInterval},
 	} {
 		if *f.v <= 0 {
 			*f.v = *f.def

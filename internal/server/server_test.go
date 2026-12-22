@@ -54,7 +54,7 @@ func TestMain(m *testing.M) {
 	paneEnv = func(server []string, hello map[string]string, id, socket string) []string {
 		return []string{"DEVTOOLS_PANE=" + id, "DEVTOOLS_SOCKET=" + socket}
 	}
-	procTable = readFakeTable
+	procGroup, watchExit = readFakeGroup, watchFakeExit
 	procStart = fakeStart
 	code := m.Run()
 	os.RemoveAll(home)
@@ -194,8 +194,9 @@ func (r *recordingObserver) Title(_ Core, pane, title string) { r.add("title " +
 func (r *recordingObserver) Report(_ Core, pane string, a vt.AgentReport) {
 	r.add("report " + pane + " " + a.Kind + " " + a.State)
 }
-func (r *recordingObserver) Foreground(_ Core, pane string, _ []platform.Proc) {
+func (r *recordingObserver) Foreground(_ Core, pane string, _ []platform.Proc) bool {
 	r.add("foreground " + pane)
+	return false
 }
 func (r *recordingObserver) Seen(_ Core, pane string)   { r.add("seen " + pane) }
 func (r *recordingObserver) Gone(_ Core, pane string)   { r.add("gone " + pane) }

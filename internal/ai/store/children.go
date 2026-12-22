@@ -37,10 +37,23 @@ type LiveChild struct {
 // no children, so a caller with a deadline never takes a list read past
 // it.
 func (d Dir) LiveChildren(ctx context.Context, parent string) ([]LiveChild, error) {
+	return d.liveChildren(ctx, parent, childReader{run: ReadRunFile, record: d.ReadRecord, running: platform.Running})
+}
+
+// childReader is what liveChildren reads with: the files themselves, or what
+// a ChildWatch kept of them.
+type childReader struct {
+	run     func(path string) (RunFile, error)
+	record  func(id string) (*Record, error)
+	running func(pid int, start int64) (bool, error)
+}
+
+// liveChildren is LiveChildren with the readers of read.
+func (d Dir) liveChildren(ctx context.Context, parent string, read childReader) ([]LiveChild, error) {
 	if err := checkID(parent); err != nil {
 		return nil, err
 	}
-	runs, _, err := d.runs(ctx)
+	runs, _, err := d.runs(ctx, read.run)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +65,7 @@ func (d Dir) LiveChildren(ctx context.Context, parent string) ([]LiveChild, erro
 		if r.HostStart == 0 || r.ID == parent {
 			continue
 		}
-		if start, err := platform.StartTime(r.Pid); err != nil || start != r.HostStart {
+		if ok, err := read.running(r.Pid, r.HostStart); err != nil || !ok {
 			continue
 		}
 		if best, ok := live[r.ID]; !ok || r.Gen > best.Gen {
@@ -64,7 +77,7 @@ func (d Dir) LiveChildren(ctx context.Context, parent string) ([]LiveChild, erro
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		rec, err := d.ReadRecord(id)
+		rec, err := read.record(id)
 		if err != nil || rec.Parent != parent {
 			continue
 		}

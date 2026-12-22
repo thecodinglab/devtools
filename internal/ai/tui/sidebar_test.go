@@ -31,6 +31,14 @@ var someChildren = []Child{
 
 var keyCtrlT = tea.KeyPressMsg{Code: 't', Mod: tea.ModCtrl}
 
+// childrenOf is Options.Children of a test: list lists, and changed says
+// that the children changed; nil: they never do.
+func childrenOf(changed <-chan struct{}, list func(ctx context.Context, parent string) ([]Child, error)) ChildrenFunc {
+	return func(_ context.Context, parent string) Children {
+		return Children{List: func(ctx context.Context) ([]Child, error) { return list(ctx, parent) }, Changed: changed}
+	}
+}
+
 // listChildren hands the model a poll's children, as the poll would.
 func listChildren(m *Model, kids []Child) {
 	m.Update(childrenMsg{children: kids})
@@ -464,6 +472,7 @@ func TestAFailedPollKeepsTheChildrenAndSaysSoOnce(t *testing.T) {
 func TestThePollsOfTheChildrenEndWithTheView(t *testing.T) {
 	c := aitest.NewConversation(fakeState(harness.Claude))
 	var calls, active atomic.Int32
+	changed := make(chan struct{}, 1)
 	children := func(ctx context.Context, parent string) ([]Child, error) {
 		active.Add(1)
 		defer active.Add(-1)
@@ -475,16 +484,26 @@ func TestThePollsOfTheChildrenEndWithTheView(t *testing.T) {
 	in := blockReader{done: make(chan struct{})}
 	defer close(in.done)
 	go func() {
-		_, err := Run(ctx, Options{Conv: c, In: in, Out: &lockedBuffer{}, Env: []string{"TERM=xterm-256color", "LANG=en_US.UTF-8"}, Width: 120, Height: 30, Children: children})
+		_, err := Run(ctx, Options{Conv: c, In: in, Out: &lockedBuffer{}, Env: []string{"TERM=xterm-256color", "LANG=en_US.UTF-8"}, Width: 120, Height: 30, Children: childrenOf(changed, children)})
 		done <- err
 	}()
 	deadline := time.Now().Add(10 * time.Second)
-	for calls.Load() < 2 {
-		if time.Now().After(deadline) {
-			t.Fatalf("the children were polled %d times in 10s", calls.Load())
+	polled := func(n int32) {
+		t.Helper()
+		for calls.Load() < n {
+			if time.Now().After(deadline) {
+				t.Fatalf("the children were polled %d times in 10s, want %d", calls.Load(), n)
+			}
+			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
+	polled(1)
+	time.Sleep(childrenEvery + childrenEvery/2)
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("the children were polled %d times and did not change", n)
+	}
+	changed <- struct{}{}
+	polled(2)
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -493,6 +512,7 @@ func TestThePollsOfTheChildrenEndWithTheView(t *testing.T) {
 		t.Fatalf("%d polls outlived the view", n)
 	}
 	after := calls.Load()
+	changed <- struct{}{}
 	time.Sleep(childrenEvery + childrenEvery/2)
 	if n := calls.Load(); n != after {
 		t.Fatalf("the children were polled %d times after the view ended", n-after)
@@ -636,11 +656,11 @@ func TestAPollThatOutlivesItsDeadlineIsNotTaken(t *testing.T) {
 	c := aitest.NewConversation(fakeState(harness.Claude))
 	m := newModel(t, c, 120, 30, nil)
 	var asked atomic.Value
-	m.o.Children = func(ctx context.Context, parent string) ([]Child, error) {
+	m.o.Children = childrenOf(nil, func(ctx context.Context, parent string) ([]Child, error) {
 		asked.Store(parent)
 		<-ctx.Done()
 		return someChildren, nil // a scan that went on past the deadline
-	}
+	})
 	msg, ok := m.pollChildren(0)().(childrenMsg)
 	if !ok || !errors.Is(msg.err, context.DeadlineExceeded) || msg.children != nil {
 		t.Fatalf("a poll past its deadline gave %+v", msg)
@@ -878,7 +898,7 @@ func TestAChildShownInPlaceListsAndOpensItsOwnChildren(t *testing.T) {
 	}}}})
 	var mu sync.Mutex
 	var asked []string
-	m.o.Children = func(ctx context.Context, parent string) ([]Child, error) {
+	m.o.Children = childrenOf(nil, func(ctx context.Context, parent string) ([]Child, error) {
 		mu.Lock()
 		asked = append(asked, parent)
 		mu.Unlock()
@@ -889,7 +909,7 @@ func TestAChildShownInPlaceListsAndOpensItsOwnChildren(t *testing.T) {
 			return []Child{{ID: cID, Harness: harness.Codex, Status: conv.Blocked, Title: cState.Title}}, nil
 		}
 		return nil, nil
-	}
+	})
 
 	// A opens B; B lists its own children with the same function, for
 	// its own id, and shows them in a sidebar of its own.

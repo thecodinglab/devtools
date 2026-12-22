@@ -377,6 +377,10 @@ func (s *Staged) Start() *Pane {
 		p.runExited()
 		return p
 	}
+	// The answer to the graphics query starts anew: no viewer is counted
+	// yet, which a program that was answered before is to hear, also when
+	// none that draws images comes back.
+	p.ops.push(func(a *actor) { a.term.ReportScheme(); a.replies() })
 	go p.a.run()
 	go p.read()
 	go p.write()

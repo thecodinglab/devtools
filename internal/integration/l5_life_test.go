@@ -79,7 +79,7 @@ func TestNoProcessIsLeftAfterAFullSession(t *testing.T) {
 	sc := x.WaitScreen("both panes' pids", func(s golden.Screen) bool { return len(panePids(s)) == 4 })
 	press(x, "c")
 	x.WaitScreen("the second tab's pids", func(s golden.Screen) bool {
-		return strings.Contains(statusRow(s), "[2]") && len(panePids(s)) == 2
+		return strings.Contains(statusRow(s), "[2") && len(panePids(s)) == 2
 	})
 	pids := append(panePids(sc), panePids(x.Screen())...)
 	client := x.Pid()

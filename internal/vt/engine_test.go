@@ -207,6 +207,24 @@ func TestModeSchemeReportsAreSentWhileTheProgramWantsThem(t *testing.T) {
 	}
 }
 
+// ReportScheme repeats the report, to a program that has the mode on.
+func TestReportSchemeRepeatsTheReport(t *testing.T) {
+	tm := New(Options{Cols: 20, Rows: 5, History: 10})
+	defer tm.Close()
+	tm.SetColors(Colors{Fg: "#c0caf5", Bg: "#1a1b26", Dark: true})
+	tm.Replies()
+	tm.ReportScheme()
+	if r := string(tm.Replies()); r != "" {
+		t.Fatalf("without mode 2031 the program was sent %q", r)
+	}
+	tm.Write([]byte("\x1b[?2031h"))
+	tm.Replies()
+	tm.ReportScheme()
+	if got, want := string(tm.Replies()), "\x1b[?997;1n"; got != want {
+		t.Fatalf("the report was %q, want %q", got, want)
+	}
+}
+
 // The report of a program that enables mode 2031 comes after the replies to
 // what it wrote before, in the order of its output.
 func TestTheSchemeReportFollowsTheRepliesBeforeIt(t *testing.T) {

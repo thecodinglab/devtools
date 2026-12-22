@@ -12,6 +12,11 @@ package platform
 // user may not see, is an error.
 func StartTime(pid int) (int64, error) { return startTime(pid) }
 
+// Running reports whether the process pid that started at start (StartTime)
+// still runs: a zombie does not. The error says why the process could not be
+// read; one that is gone is such an error too.
+func Running(pid int, start int64) (bool, error) { return running(pid, start) }
+
 // maxAncestors bounds the walk of Ancestors, so a process table that
 // changes under it (a pid reused as its own ancestor) cannot loop.
 const maxAncestors = 4096

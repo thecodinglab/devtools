@@ -1,11 +1,15 @@
 package server
 
 import (
+	"slices"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"devtools/internal/platform"
 	"devtools/internal/proto"
+	"devtools/internal/proto/prototest"
 	"devtools/internal/testkit"
 )
 
@@ -35,7 +39,7 @@ func TestEditorIsTrueForAnyMatchingProcessOfTheForegroundGroup(t *testing.T) {
 	}
 
 	// Through the server: the pane's foreground group is git with nvim.
-	ts := newTestServer(t, func(o *Options) { o.FgInterval = 10 * time.Millisecond })
+	ts := newTestServer(t)
 	c := ts.oneshot()
 	s, _, p := ts.open(c)
 	a := ts.interactive()
@@ -55,8 +59,8 @@ func TestEditorIsTrueForAnyMatchingProcessOfTheForegroundGroup(t *testing.T) {
 	}
 }
 
-func TestEditorIsCurrentWithin100msOfAForegroundGroupChange(t *testing.T) {
-	ts := newTestServer(t) // FgInterval 100 ms, ProcInterval 1 s
+func TestEditorIsCurrentAtOnceAfterAForegroundGroupChange(t *testing.T) {
+	ts := newTestServer(t) // ProcInterval 1 s
 	c := ts.oneshot()
 	s, _, p := ts.open(c)
 	a := ts.interactive()
@@ -68,18 +72,14 @@ func TestEditorIsCurrentWithin100msOfAForegroundGroupChange(t *testing.T) {
 	start := time.Now()
 	f.setFg(g)
 	a.WaitState("the pane runs an editor", func(st proto.State) bool { return st.Panes[p].Editor })
-	// 100 ms of the interval, a scan and a delta; far from the second of
-	// the periodic scan.
+	// A scan and a delta; it does not wait for ProcInterval.
 	if d := time.Since(start); d > 600*time.Millisecond {
 		t.Fatalf("editor became true %v after the foreground group changed", d)
 	}
 }
 
 func TestBusyIsTrueWhileAProgramOtherThanTheShellIsInTheForeground(t *testing.T) {
-	ts := newTestServer(t, func(o *Options) {
-		o.FgInterval = 10 * time.Millisecond
-		o.ProcInterval = 100 * time.Millisecond
-	})
+	ts := newTestServer(t)
 	c := ts.oneshot()
 	s, _, p := ts.open(c)
 	a := ts.interactive()
@@ -95,7 +95,7 @@ func TestBusyIsTrueWhileAProgramOtherThanTheShellIsInTheForeground(t *testing.T)
 	f.setFg(f.Info().Shell)
 	a.WaitState("not busy", func(st proto.State) bool { return !st.Panes[p].Busy })
 
-	// A pane nobody looks at is read once per ProcInterval.
+	// A pane nobody looks at is no different.
 	other, _, q := ts.openDir(c, mkdir(t, ts.dir+"/other"))
 	ts.display(other)
 	h := ts.pane(q)
@@ -103,44 +103,113 @@ func TestBusyIsTrueWhileAProgramOtherThanTheShellIsInTheForeground(t *testing.T)
 	a.WaitState("the hidden pane is busy", func(st proto.State) bool { return st.Panes[q].Busy })
 }
 
-func TestTheProcessScanRunsOnlyWhileAForegroundProgramRuns(t *testing.T) {
-	const interval = 40 * time.Millisecond
-	ts := newTestServer(t, func(o *Options) {
-		o.FgInterval = 10 * time.Millisecond
-		o.ProcInterval = interval
-	})
+// quietScan is the ProcInterval of a server of these tests: short, so
+// that a scan on a clock would show within a test.
+const quietScan = 40 * time.Millisecond
+
+func scanServer(t *testing.T) (ts *testServer, a *prototest.Client, p string, f *fakePane) {
+	ts = newTestServer(t, func(o *Options) { o.ProcInterval = quietScan })
 	c := ts.oneshot()
 	s, _, p := ts.open(c)
-	a := ts.interactive()
+	a = ts.interactive()
 	ts.view(a, s, 80, 24)
-	f := ts.pane(p)
-	// The first reading of a new pane's foreground group scans once.
-	time.Sleep(5 * interval)
-	idle := tableReads()
-	time.Sleep(10 * interval)
-	if n := tableReads() - idle; n != 0 {
-		t.Fatalf("%d scans while only the shell ran", n)
+	return ts, a, p, ts.pane(p)
+}
+
+// noScans fails the test when a pane is scanned while nothing happens.
+func noScans(t *testing.T, what string) {
+	t.Helper()
+	time.Sleep(4 * quietScan) // the last scan after the last event
+	n := tableReads()
+	time.Sleep(10 * quietScan)
+	if n = tableReads() - n; n != 0 {
+		t.Fatalf("%d scans while %s", n, what)
 	}
+}
+
+func TestAPaneIsScannedOnlyWhenSomethingHappensInIt(t *testing.T) {
+	_, a, p, f := scanServer(t)
+	noScans(t, "only the shell ran")
+	f.write(0, "$")
+	noScans(t, "the shell had printed its prompt")
+
 	g := fakePidBase + 8000
-	setProcs(t, group(g, "cargo")...)
+	setProcs(t, append(group(g, "cargo"), group(f.Info().Shell, "zsh")...)...)
 	f.setFg(g)
-	testkit.Eventually(t, 5*time.Second, "periodic scans", func() bool { return tableReads()-idle >= 4 })
+	a.WaitState("busy", func(st proto.State) bool { return st.Panes[p].Program == "cargo" })
+	noScans(t, "a program ran and wrote nothing")
+
+	// Output that never stops is a scan per ProcInterval.
+	from, start := tableReads(), time.Now()
+	for time.Since(start) < 10*quietScan {
+		f.write(0, time.Now().String())
+		time.Sleep(time.Millisecond)
+	}
+	if n, most := tableReads()-from, int(time.Since(start)/quietScan)+1; n < 3 || n > most {
+		t.Fatalf("%d scans while the program wrote for %v, want 3 to %d", n, time.Since(start), most)
+	}
+	noScans(t, "the program was quiet again")
+
 	f.setFg(f.Info().Shell)
 	a.WaitState("not busy", func(st proto.State) bool { return !st.Panes[p].Busy })
-	time.Sleep(3 * interval) // the scan of the change, and one that was running
-	done := tableReads()
-	time.Sleep(10 * interval)
-	if n := tableReads() - done; n != 0 {
-		t.Fatalf("%d scans after the program ended", n)
+	noScans(t, "the program had ended")
+	if pids := watchedPids(); len(pids) != 0 {
+		t.Fatalf("the processes %v are still watched", pids)
 	}
+}
+
+func TestAnEditorStartedInTheSameGroupIsSeenWhenItDraws(t *testing.T) {
+	_, a, p, f := scanServer(t)
+	g := fakePidBase + 8100
+	setProcs(t, group(g, "git")...)
+	f.setFg(g)
+	a.WaitState("git runs", func(st proto.State) bool { return st.Panes[p].Program == "git" })
+	noScans(t, "git was quiet")
+	setProcs(t, group(g, "git", "nvim")...)
+	f.write(0, "~")
+	a.WaitState("its editor runs", func(st proto.State) bool { return st.Panes[p].Editor })
+
+	// The editor ends and git writes nothing: the kernel says so.
+	noScans(t, "the editor was quiet")
+	setProcs(t, group(g, "git")...)
+	a.WaitState("the editor ended", func(st proto.State) bool { return !st.Panes[p].Editor })
+}
+
+func TestAnAgentThatEndsSilentlyIsGone(t *testing.T) {
+	ts, a, p, f := scanServer(t)
+	g := fakePidBase + 8200
+	setProcs(t, append(group(g, "claude"), group(f.Info().Shell, "zsh")...)...)
+	f.setFg(g)
+	agentOf := func(st proto.State) bool { _, ok := st.Agents[p]; return ok }
+	a.WaitState("the agent runs", agentOf)
+	noScans(t, "the agent was idle")
+
+	// It is killed, and the shell takes the terminal back without a word.
+	f.mu.Lock()
+	f.info.Fg = f.info.Shell
+	f.mu.Unlock()
+	setProcs(t, group(f.Info().Shell, "zsh")...)
+	a.WaitState("the agent is gone", func(st proto.State) bool { return !agentOf(st) && !st.Panes[p].Busy })
+	noScans(t, "the agent had ended")
+	ts.do(func(c *core) {})
+}
+
+func TestAProcessTheKernelCannotWatchIsLookedAtAgain(t *testing.T) {
+	saved := watchExit
+	t.Cleanup(func() { watchExit = saved })
+	watchExit = func(int, func()) (func(), error) { return nil, platform.ErrUnsupported }
+	_, a, p, f := scanServer(t)
+	g := fakePidBase + 8300
+	setProcs(t, group(g, "git", "nvim")...)
+	f.setFg(g)
+	a.WaitState("the editor runs", func(st proto.State) bool { return st.Panes[p].Editor })
+	setProcs(t, group(g, "git")...)
+	a.WaitState("the editor ended", func(st proto.State) bool { return !st.Panes[p].Editor })
 }
 
 func TestTheObserverGetsForegroundAndSeen(t *testing.T) {
 	const interval = 50 * time.Millisecond
-	ts := newTestServer(t, func(o *Options) {
-		o.FgInterval = 10 * time.Millisecond
-		o.ProcInterval = interval
-	})
+	ts := newTestServer(t, func(o *Options) { o.ProcInterval = interval })
 	rec := &recordingObserver{}
 	ts.do(func(c *core) { c.observer = rec })
 	c := ts.oneshot()
@@ -174,12 +243,117 @@ func TestTheObserverGetsForegroundAndSeen(t *testing.T) {
 	start := time.Now()
 	f.setFg(g)
 	testkit.Eventually(t, 5*time.Second, "Foreground", func() bool { return rec.has("foreground " + tn.Pane) })
-	time.Sleep(10 * interval)
+	for time.Since(start) < 10*interval {
+		f.write(0, time.Now().String())
+		time.Sleep(time.Millisecond)
+	}
 	n := rec.count("foreground " + tn.Pane)
 	if limit := int(time.Since(start)/interval) + 1; n > limit {
 		t.Fatalf("Foreground %d times in %v, at most %d", n, time.Since(start), limit)
 	}
 	if n < 3 {
-		t.Fatalf("Foreground only %d times while the program ran", n)
+		t.Fatalf("Foreground only %d times while the program wrote", n)
 	}
+}
+
+// A program that starts without a word, after its shell waited without one,
+// tells nobody. The window's request to close the pane finds it.
+func TestAPaneThatIsBusyUnnoticedIsNotClosedBeforeTheWindowAsked(t *testing.T) {
+	ts, a, p, f := scanServer(t)
+	c := ts.oneshot()
+	noScans(t, "only the shell ran")
+	g := fakePidBase + 8400
+	setProcs(t, group(g, "sleep")...)
+	f.mu.Lock()
+	f.info.Fg = g
+	f.mu.Unlock()
+	refusedWith(t, c, proto.PaneClose{Pane: p, Idle: true}, proto.CodeBusy)
+	a.WaitState("the pane is busy", func(st proto.State) bool { return st.Panes[p].Busy })
+	// Another window that did not know it either has not asked its user.
+	refusedWith(t, ts.oneshot(), proto.PaneClose{Pane: p, Idle: true}, proto.CodeBusy)
+	ok(t, c, proto.PaneClose{Pane: p})
+}
+
+func TestAnAgentThatAShellWithoutJobControlStartsIsSeen(t *testing.T) {
+	_, a, p, f := scanServer(t)
+	sh := f.Info().Shell
+	setProcs(t, group(sh, "zsh")...)
+	f.write(0, "$")
+	noScans(t, "the shell waited at its prompt")
+	setProcs(t, group(sh, "zsh", "claude")...)
+	f.write(0, "Claude Code")
+	a.WaitState("the agent runs", func(st proto.State) bool { _, ok := st.Agents[p]; return ok })
+}
+
+// The editor runs in the shell's own group, so the pane is not busy.
+func TestAnEditorOfAShellWithoutJobControlEnds(t *testing.T) {
+	_, a, p, f := scanServer(t)
+	sh := f.Info().Shell
+	setProcs(t, group(sh, "sh", "vim")...)
+	f.write(0, "~")
+	a.WaitState("the editor runs", func(st proto.State) bool { return st.Panes[p].Editor })
+	noScans(t, "the editor was quiet")
+	setProcs(t, group(sh, "sh")...)
+	a.WaitState("the editor ended", func(st proto.State) bool { return !st.Panes[p].Editor })
+}
+
+func TestAScanThatFailsIsMadeAgain(t *testing.T) {
+	ts, a, p, f := scanServer(t)
+	g := fakePidBase + 8500
+	setProcs(t, append(group(g, "claude"), group(f.Info().Shell, "zsh")...)...)
+	f.setFg(g)
+	agentOf := func(st proto.State) bool { _, ok := st.Agents[p]; return ok }
+	a.WaitState("the agent runs", agentOf)
+	noScans(t, "the agent was idle")
+
+	var broken atomic.Bool
+	var failed atomic.Int32
+	broken.Store(true)
+	ts.do(func(c *core) {
+		read := c.procs
+		c.procs = func(root, pgid int) ([]platform.Proc, error) {
+			if broken.Load() {
+				failed.Add(1)
+				return nil, syscall.EMFILE
+			}
+			return read(root, pgid)
+		}
+	})
+	f.mu.Lock()
+	f.info.Fg = f.info.Shell
+	f.mu.Unlock()
+	setProcs(t, group(f.Info().Shell, "zsh")...)
+	testkit.Eventually(t, 5*time.Second, "a scan that failed", func() bool { return failed.Load() > 0 })
+	broken.Store(false)
+	a.WaitState("the agent is gone", func(st proto.State) bool { return !agentOf(st) })
+	noScans(t, "the agent had ended")
+}
+
+func TestAGroupThatIsNotWatchedWholeIsLookedAtAgain(t *testing.T) {
+	_, a, p, f := scanServer(t)
+	g := fakePidBase + 8600
+	names := make([]string, maxExitWatches+1)
+	for i := range names {
+		names[i] = "node"
+	}
+	names[maxExitWatches] = "nvim" // the one no watch is left for
+	setProcs(t, group(g, names...)...)
+	f.setFg(g)
+	a.WaitState("the editor runs", func(st proto.State) bool { return st.Panes[p].Editor })
+	setProcs(t, group(g, names[:maxExitWatches]...)...)
+	a.WaitState("the editor ended", func(st proto.State) bool { return !st.Panes[p].Editor })
+}
+
+func TestTheWatchesOfAPaneEndWithTheLoop(t *testing.T) {
+	ts, a, p, f := scanServer(t)
+	g := fakePidBase + 8700
+	setProcs(t, group(g, "make", "cc")[1:]...) // its leader has ended
+	f.setFg(g)
+	a.WaitState("busy", func(st proto.State) bool { return st.Panes[p].Busy })
+	testkit.Eventually(t, 5*time.Second, "a group without its leader is watched", func() bool {
+		return slices.Equal(watchedPids(), []int{g + 1})
+	})
+	ts.s.abandon() // another server took the pane over; the program runs on
+	ts.s.ln.Close()
+	testkit.Eventually(t, 5*time.Second, "no process is watched", func() bool { return len(watchedPids()) == 0 })
 }

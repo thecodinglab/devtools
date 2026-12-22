@@ -93,12 +93,12 @@ func TestExtendAddsItsCapability(t *testing.T) {
 
 type testObserver struct{}
 
-func (testObserver) Title(Core, string, string)               {}
-func (testObserver) Report(Core, string, vt.AgentReport)      {}
-func (testObserver) Foreground(Core, string, []platform.Proc) {}
-func (testObserver) Seen(Core, string)                        {}
-func (testObserver) Gone(Core, string)                        {}
-func (testObserver) Watching(Core, string) bool               { return false }
+func (testObserver) Title(Core, string, string)                    {}
+func (testObserver) Report(Core, string, vt.AgentReport)           {}
+func (testObserver) Foreground(Core, string, []platform.Proc) bool { return false }
+func (testObserver) Seen(Core, string)                             {}
+func (testObserver) Gone(Core, string)                             {}
+func (testObserver) Watching(Core, string) bool                    { return false }
 
 func TestObserveTakesOneObserver(t *testing.T) {
 	mustPanic(t, "Observe(nil)", func() { Observe(nil) })
@@ -122,7 +122,7 @@ func TestDefaultsAreTheValuesOfTheContract(t *testing.T) {
 	if o.History != 10000 || o.FrameInterval.Milliseconds() != 16 || o.CosmeticDelay.Milliseconds() != 100 ||
 		o.SyncHold.Milliseconds() != 150 || o.SaveDelay.Seconds() != 5 || o.StallTimeout.Seconds() != 30 ||
 		o.PingInterval.Seconds() != 5 || o.HelloTimeout.Seconds() != 4 || o.KillGrace.Milliseconds() != 250 ||
-		o.ProcInterval.Seconds() != 1 || o.FgInterval.Milliseconds() != 100 {
+		o.ProcInterval.Seconds() != 1 {
 		t.Fatalf("Defaults() = %+v", o)
 	}
 	if o.NewPane != nil || o.Shell != nil || o.StateDir != "" {

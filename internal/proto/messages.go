@@ -431,9 +431,11 @@ type PaneResizeResult struct {
 	Moved bool `json:"moved"`
 }
 
-// PaneClose closes a pane.
+// PaneClose closes a pane. Idle says that the window saw no program in it, so
+// it asked nobody: the server refuses it with CodeBusy when one runs by now.
 type PaneClose struct {
 	Pane string `json:"pane"`
+	Idle bool   `json:"idle,omitempty"`
 }
 
 // PaneZoom zooms the pane's tab on the pane, which then fills the pane

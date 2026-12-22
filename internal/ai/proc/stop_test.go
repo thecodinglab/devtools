@@ -148,7 +148,7 @@ func TestNothingTheHarnessLeftInItsGroupOutlivesItOrHoldsItsPipes(t *testing.T) 
 	case <-time.After(5 * time.Second):
 		t.Fatal("stdout or stderr still open 5s after Stop: the harness's child holds them")
 	}
-	if !waitGone(child, 2*time.Second) {
+	if start, _ := platform.StartTime(child); !waitGone(child, start, 2*time.Second) {
 		t.Fatalf("the child %d of the harness outlived it", child)
 	}
 }

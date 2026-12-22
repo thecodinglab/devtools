@@ -15,7 +15,8 @@ import (
 // The automatic upgrade (PLAN-live-upgrade.md 6.6). The service starts the
 // server through the profile's symlink (Options.Program), which a
 // home-manager switch moves to the new build. The watch of the installed
-// build (update.go) looks behind it every UpdateInterval and hands what it
+// build (update.go) looks behind it when it changed, and every
+// UpdateInterval while a build waits here (waits), and hands what it
 // found to this policy: a file other than the running image that stays
 // the same for UpgradeSettle is a candidate; at the first moment no window
 // has had input for UpgradeIdle (at the latest an hour later) the server
@@ -149,6 +150,13 @@ func (u *autoUpgrade) look(found *candidate) {
 	if s.lastRefusal(c.id.Path) {
 		u.policy.refused[c.id.Path] = true
 	}
+}
+
+// waits reports whether found is a build that a later look may upgrade to
+// though nothing was installed meanwhile: it waits for UpgradeSettle, for an
+// idle moment or for UpgradeEvery.
+func (u *autoUpgrade) waits(found *candidate) bool {
+	return found != nil && u.policy.targetOK(found.id.Path) && !u.policy.refused[found.id.Path]
 }
 
 // lastAutoAttempt is when the journal of dir says the last automatic

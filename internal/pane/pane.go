@@ -31,11 +31,16 @@ const (
 	eofWait = 250 * time.Millisecond
 )
 
-// fgInterval is how often a running pane reads its foreground process group
-// on its own (3.2.1: once a second). The server reads it more often for the
-// focused pane of a displayed tab by calling Info, which reads it too.
-// Tests shorten it.
-var fgInterval = time.Second
+// fgLooks are the waits between the looks at the foreground process group
+// after something happened that may change it (3.2.1; actor.stirFg). No
+// kernel says when the group of a terminal changes, but what changes it
+// shows: the shell echoes the line it is about to run and prints a prompt
+// when it has the terminal back, both of which wake the pane, and the end of
+// a process is a notification of its own (Recheck). The change itself comes
+// a moment after, so the pane looks at once and after each of these waits,
+// and then not again until something happens. While output flows it looks
+// once per first wait. Tests replace it.
+var fgLooks = []time.Duration{100 * time.Millisecond, 400 * time.Millisecond, 2 * time.Second}
 
 // Pane is one pane: a child program on a PTY, parsed by a vt.Term (3.2.1).
 // Four goroutines serve a running pane: the actor, the only caller of the
@@ -61,6 +66,8 @@ type Pane struct {
 	exitc  chan Exit     // the waiter's report, buffered
 	room   chan struct{} // the writer made room in the queue
 	poke   chan struct{} // Info saw a new foreground group
+	stir   chan struct{} // Recheck: the foreground group may change
+	tell   atomic.Bool   // NotifyOutput: the next output is an Event
 	ops    opQueue
 	out    outQueue
 
@@ -169,6 +176,7 @@ func newPane(o Options) *Pane {
 		exitc:      make(chan Exit, 1),
 		room:       make(chan struct{}, 1),
 		poke:       make(chan struct{}, 1),
+		stir:       make(chan struct{}, 1),
 		watchers:   map[int]*watcher{},
 		reapedc:    make(chan struct{}),
 		exited:     make(chan struct{}),
@@ -399,6 +407,20 @@ func (p *Pane) Text(from, to vt.Pos, block bool) (text string, cut bool) {
 	}
 }
 
+// Recheck says that the foreground group may be about to change, because
+// one of its processes ended: the pane looks at it as after output, and
+// reports a change as InfoChanged.
+func (p *Pane) Recheck() {
+	select {
+	case p.stir <- struct{}{}:
+	default:
+	}
+}
+
+// NotifyOutput asks for one Output event, at the next output of the
+// program.
+func (p *Pane) NotifyOutput() { p.tell.Store(true) }
+
 // Info returns a copy; safe from any goroutine. For a running pane it reads
 // the foreground process group of the PTY at the call (one ioctl), so a
 // caller that asks often sees a change at once; a change also reaches
@@ -472,11 +494,19 @@ func (p *Pane) ImageData(id uint32, gen uint64) ([]byte, bool) {
 // kitty does, before the answer to a DA1 that follows it; otherwise the
 // query gets no answer, as from a terminal without kitty graphics, so a
 // program sends no image that nobody would see. Transmits are kept either
-// way. Safe from any goroutine; it does not block.
+// way. A program that enabled mode 2031 (devtools ai) is sent the report of
+// the colour scheme again when the answer changes, as the word to ask anew
+// (proto.CapGraphicsReport). Safe from any goroutine; it does not block.
 func (p *Pane) SetGraphicsViewers(n int) {
-	if p.store != nil {
-		p.store.SetAnswer(n > 0)
+	if p.store == nil || !p.store.SetAnswer(n > 0) {
+		return
 	}
+	p.ops.push(func(a *actor) {
+		a.term.ReportScheme()
+		if !a.frozen {
+			a.replies()
+		}
+	})
 }
 
 // watcher is one Watch: a goroutine that runs wake, and a signal of at most

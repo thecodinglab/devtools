@@ -23,9 +23,10 @@ import (
 // sidebar"): a parent's view lists the live conversations it spawned, each
 // with its harness, its status and its title. Those that work or wait on a
 // question are listed over the composer too, among the running agents, and
-// the card of the call that spawned one opens it (spawned.go). The list comes from Options.Children,
-// which the view polls on a goroutine every childrenEvery while it runs,
-// each poll bounded by childrenWait; the sidebar shows while the last
+// the card of the call that spawned one opens it (spawned.go). The list comes from Options.Children:
+// the view takes it once as it starts and again whenever that says that it
+// changed, on a goroutine, at most once per childrenEvery, each poll bounded
+// by childrenWait; the sidebar shows while the last
 // poll listed at least one child and the screen is at least
 // sidebarMinScreen wide, on the right of the transcript, the card and the
 // composer, above the status bar.
@@ -83,8 +84,14 @@ import (
 // its child is left, so that the end of the view closes a connection
 // whose attach answered too late to be shown, and none outlives Run.
 
-// childrenEvery is the interval of the polls of Options.Children.
-const childrenEvery = time.Second
+// childrenEvery is the shortest time between two polls of
+// Options.Children, however often the children change, and the wait before
+// a poll that failed is made again. childrenSettle is the wait after a
+// change: one often comes with others (a record and a run file).
+const (
+	childrenEvery  = time.Second
+	childrenSettle = 30 * time.Millisecond
+)
 
 // childrenWait bounds one poll of Options.Children: a list that comes
 // later is not taken, and the poll counts as failed. A variable for the
@@ -127,10 +134,18 @@ type Child struct {
 	Title string
 }
 
-// ChildrenFunc lists the live children of the conversation parent: the
-// view's own, or that of a child shown in place. It heeds ctx, which
-// bounds one poll.
-type ChildrenFunc func(ctx context.Context, parent string) ([]Child, error)
+// ChildrenFunc watches the live children of the conversation parent until
+// ctx is done: the view's own, or that of a child shown in place. It
+// returns at once.
+type ChildrenFunc func(ctx context.Context, parent string) Children
+
+// Children are the live children of one conversation. List lists them now
+// and heeds ctx, which bounds one poll; Changed gets a value when they may
+// have changed since the last List, or since the watch began.
+type Children struct {
+	List    func(ctx context.Context) ([]Child, error)
+	Changed <-chan struct{}
+}
 
 // AttachFunc opens the conversation of the child with this id, for the
 // view to show in place, whether a host runs it or its host has ended;
@@ -315,25 +330,45 @@ func closeConv(c conv.Conversation) {
 // returned, so a slow state volume never shows a list older than the
 // bound.
 func (m *Model) pollChildren(delay time.Duration) tea.Cmd {
-	f := m.o.Children
-	if f == nil {
+	return m.listAfter(func(ctx context.Context) { sleep(ctx, delay) })
+}
+
+// awaitChildren is the command of the next poll once Options.Children says
+// that the children changed, childrenEvery after the last one at the
+// earliest.
+func (m *Model) awaitChildren() tea.Cmd {
+	last := time.Now()
+	return m.listAfter(func(ctx context.Context) {
+		select {
+		case <-m.kids.Changed:
+			sleep(ctx, max(childrenSettle, childrenEvery-time.Since(last)))
+		case <-ctx.Done():
+		}
+	})
+}
+
+// listAfter is the command of one poll of Options.Children after until
+// returned.
+func (m *Model) listAfter(until func(ctx context.Context)) tea.Cmd {
+	if m.o.Children == nil {
 		return nil
 	}
-	ctx, bg, id, wait := m.ctx, m.bg, m.id, childrenWait
+	if m.kids.List == nil {
+		m.kids = m.o.Children(m.ctx, m.id)
+	}
+	ctx, bg, f, wait := m.ctx, m.bg, m.kids.List, childrenWait
 	return func() tea.Msg {
 		if !bg.enter() {
 			return nil
 		}
 		defer bg.leave()
-		if delay > 0 {
-			sleep(ctx, delay)
-		}
+		until(ctx)
 		if ctx.Err() != nil {
 			return nil
 		}
 		pctx, cancel := context.WithTimeout(ctx, wait)
 		defer cancel()
-		kids, err := f(pctx, id)
+		kids, err := f(pctx)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -344,7 +379,8 @@ func (m *Model) pollChildren(delay time.Duration) tea.Cmd {
 	}
 }
 
-// listedChildren takes a poll's children and asks for the next poll. A
+// listedChildren takes a poll's children and asks for the next poll, once
+// they change. A
 // poll that failed keeps the list before it and is a notice, once until a
 // poll succeeds again.
 func (m *Model) listedChildren(msg childrenMsg) tea.Cmd {
@@ -378,7 +414,7 @@ func (m *Model) listedChildren(msg childrenMsg) tea.Cmd {
 	m.side.sel = m.sideIndex(m.side.selID, 0)
 	m.syncSidebar()
 	m.syncStrip()
-	return tea.Batch(m.pollChildren(childrenEvery), m.childWaitToasts(was))
+	return tea.Batch(m.awaitChildren(), m.childWaitToasts(was))
 }
 
 // sameChildren reports whether two lists show the same.

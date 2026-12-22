@@ -125,6 +125,9 @@ type Term interface {
 	// mode 2031 is sent CSI ? 997 ; 1 n (dark) or 2 n (light) through
 	// Replies when the scheme flips, and when it enables the mode.
 	SetColors(c Colors)
+	// ReportScheme sends that report again, to a program that enabled the
+	// mode: something else it asks its terminal for has another answer now.
+	ReportScheme()
 	// Input. Each returns nil when there is nothing to send. The engine
 	// reads its own modes; the caller passes none.
 	EncodeKey(k Key) []byte                           // nil: unknown name, or a release the program did not ask for

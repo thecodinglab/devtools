@@ -35,8 +35,7 @@ type Options struct {
 	PingInterval  time.Duration // 5 s; receive timeout is twice this
 	HelloTimeout  time.Duration // 4 s
 	KillGrace     time.Duration // 250 ms
-	ProcInterval  time.Duration // 1 s
-	FgInterval    time.Duration // 100 ms: foreground group of the focused pane of a displayed tab (3.2.1)
+	ProcInterval  time.Duration // 1 s: the shortest time between two scans of one pane (scan.go)
 
 	// The running build and the installed one (update.go, upgrade.go).
 	// Program is the path the server was started as (argv[0], made
@@ -50,7 +49,7 @@ type Options struct {
 	// The watch of the installed build (update.go) resolves Program once
 	// per UpdateInterval. InstalledVersion asks the build at a path for its
 	// version; nil runs "<path> version".
-	UpdateInterval   time.Duration // 10 s
+	UpdateInterval   time.Duration // 10 s: between two looks while a build waits to be upgraded to
 	InstalledVersion func(ctx context.Context, path string) (string, error)
 
 	NewPane func(pane.Options) Pane // nil: pane.Start; tests of the core pass a fake
@@ -125,7 +124,6 @@ func Defaults() Options {
 		HelloTimeout:  4 * time.Second,
 		KillGrace:     250 * time.Millisecond,
 		ProcInterval:  time.Second,
-		FgInterval:    100 * time.Millisecond,
 		DropIdle:      time.Minute,
 
 		UpdateInterval: 10 * time.Second,
@@ -151,6 +149,8 @@ type Pane interface {
 	Text(from, to vt.Pos, block bool) (text string, cut bool)
 	Info() pane.Info
 	Watch(wake func()) (cancel func())
+	NotifyOutput() // one pane.Output event at the next output
+	Recheck()      // the foreground group may be about to change
 	Close()
 	// The kitty images of the pane's program (pane.go): read from any
 	// goroutine; the query is answered while a viewer draws images.

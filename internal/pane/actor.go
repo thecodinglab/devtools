@@ -21,6 +21,10 @@ type actor struct {
 	exited      bool
 	spawnFailed bool // or restored exited: Exited is reported once at the start
 	notifiedFg  int
+	fgTimer     *time.Timer
+	fgC         <-chan time.Time // the wait of fgLooks that runs, nil when none does
+	fgStep      int              // which one it is
+	fgStirred   bool             // something happened during the first
 	sizeGen     uint64
 
 	// frozen for a live upgrade (handover.go): no input, no exit report,
@@ -133,15 +137,15 @@ func (a *actor) run() {
 	if p.store != nil {
 		defer p.store.Close()
 	}
-	var tick <-chan time.Time
-	if p.master != nil {
-		t := time.NewTicker(fgInterval)
-		defer t.Stop()
-		tick = t.C
-	}
+	defer func() {
+		if a.fgTimer != nil {
+			a.fgTimer.Stop()
+		}
+	}()
 	if a.spawnFailed {
 		p.notify(Event{Kind: Exited})
 	}
+	a.stirFg() // a pane taken over in a live upgrade may have been between two looks
 	for {
 		var in chan input
 		if !a.exited && !a.frozen && !p.out.full() {
@@ -157,6 +161,7 @@ func (a *actor) run() {
 			p.ack <- struct{}{}
 		case ev := <-in:
 			a.input(ev)
+			a.stirFg() // a line typed with the echo off shows nothing
 		case <-p.room:
 		case <-p.ops.signal:
 			for _, op := range p.ops.take() {
@@ -183,8 +188,10 @@ func (a *actor) run() {
 		case <-a.syncC:
 			a.syncC, a.syncTimer = nil, nil
 			a.flushPending()
-		case <-tick:
-			a.checkFg()
+		case <-a.fgC:
+			a.fgDue()
+		case <-p.stir:
+			a.stirFg()
 		case <-p.poke:
 			a.checkFg()
 		case <-p.quit:
@@ -209,6 +216,10 @@ func (a *actor) write(b []byte) {
 	a.replies()
 	a.parsed.Add(1)
 	a.afterChange()
+	a.stirFg()
+	if a.p.tell.CompareAndSwap(true, false) {
+		a.p.notify(Event{Kind: Output})
+	}
 }
 
 // replies moves the terminal's replies (DA, DSR, OSC answers) to the writer
@@ -450,6 +461,48 @@ func (a *actor) exit(ex Exit) {
 	p.mu.Unlock()
 	close(p.exited)
 	p.notify(Event{Kind: Exited})
+}
+
+// stirFg says that something happened after which the foreground group may
+// change: it is looked at now and after each wait of fgLooks. While the
+// first wait runs, only that is noted.
+func (a *actor) stirFg() {
+	if a.p.master == nil || a.exited {
+		return
+	}
+	a.fgStirred = true
+	if a.fgC != nil && a.fgStep == 0 {
+		return
+	}
+	a.fgStirred = false
+	a.checkFg()
+	a.armFg(0)
+}
+
+// fgDue is a wait of fgLooks that ran out: a look, and then the next wait,
+// or the first again when something happened meanwhile.
+func (a *actor) fgDue() {
+	a.fgC = nil
+	a.checkFg()
+	step := a.fgStep + 1
+	if a.fgStirred {
+		step = 0
+	}
+	a.fgStirred = false
+	if step < len(fgLooks) && !a.exited {
+		a.armFg(step)
+	}
+}
+
+// armFg starts the wait step of fgLooks.
+func (a *actor) armFg(step int) {
+	a.fgStep = step
+	if a.fgTimer == nil {
+		a.fgTimer = time.NewTimer(fgLooks[step])
+	} else {
+		a.fgTimer.Reset(fgLooks[step])
+	}
+	a.fgC = a.fgTimer.C
 }
 
 // checkFg reads the foreground process group of the PTY and reports a

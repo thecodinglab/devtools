@@ -40,13 +40,8 @@ type core struct {
 	observer Observer // extensionObserver() at New; tests of the core set their own
 
 	// The process scan (scan.go).
-	procs        func() ([]platform.Proc, error)
-	fg           map[string]int       // per pane, the foreground group last read
-	lastObserved map[string]time.Time // per pane, the last Observer.Foreground
-	lastFgAll    time.Time
-	lastScan     time.Time
-	scanning     bool
-	scanAgain    bool
+	procs func(root, pgid int) ([]platform.Proc, error)
+	scans map[string]*paneScan // by pane
 
 	installed string // welcome.installed: the version of another build installed, "" none (update.go)
 
@@ -70,24 +65,23 @@ type paneRef struct {
 	gen    uint64
 }
 
-// procTable reads the process table; the tests of the core replace it
-// before they start a server.
-var procTable = platform.Procs
+// procGroup reads the processes of a foreground group; the tests of the core
+// replace it before they start a server.
+var procGroup = platform.ProcGroup
 
 func newCore(s *Server, m *model.State) *core {
 	c := &core{
-		s:            s,
-		model:        m,
-		known:        proto.NewState(m.Snapshot()),
-		panes:        map[string]paneRef{},
-		handles:      map[string]*handle{},
-		helloEnv:     map[string]string{},
-		colors:       map[string]vt.Colors{},
-		seen:         map[string]bool{},
-		observer:     extensionObserver(),
-		procs:        procTable,
-		fg:           map[string]int{},
-		lastObserved: map[string]time.Time{},
+		s:        s,
+		model:    m,
+		known:    proto.NewState(m.Snapshot()),
+		panes:    map[string]paneRef{},
+		handles:  map[string]*handle{},
+		helloEnv: map[string]string{},
+		colors:   map[string]vt.Colors{},
+		seen:     map[string]bool{},
+		observer: extensionObserver(),
+		procs:    procGroup,
+		scans:    map[string]*paneScan{},
 	}
 	c.reg.init()
 	stateOf(c).aiState = aiStateDir(s.o)
@@ -104,6 +98,7 @@ func newCore(s *Server, m *model.State) *core {
 // what was posted meanwhile runs after a rollback, or never.
 func (s *Server) loop() {
 	defer s.wg.Done()
+	defer s.core.endScans()
 	for {
 		if s.core.held {
 			select {
@@ -229,8 +224,7 @@ func (c *core) apply(r model.Result, now bool) {
 	}
 	for _, ch := range r.Changes {
 		if ch.Op == proto.OpDel && ch.Kind == proto.KindPane {
-			delete(c.fg, ch.ID)
-			delete(c.lastObserved, ch.ID)
+			c.forgetScan(ch.ID)
 			delete(c.seen, ch.ID)
 			if c.observer != nil {
 				c.observer.Gone(c, ch.ID)
@@ -306,8 +300,9 @@ func (c *core) paneOptions(h *handle, id, dir, session string, cols, rows int) (
 func (c *core) attach(h *handle, p Pane, gen uint64) {
 	c.s.track(p)
 	cancel := p.Watch(h.wake)
-	c.panes[h.id] = paneRef{p: p, cancel: cancel, gen: gen}
-	delete(c.fg, h.id)
+	ref := paneRef{p: p, cancel: cancel, gen: gen}
+	c.panes[h.id] = ref
+	c.startScan(h.id, ref)
 	h.swap(p)
 }
 
@@ -340,6 +335,7 @@ func (c *core) helloEnvCopy() map[string]string {
 func (c *core) kill(id string) {
 	if ref, ok := c.panes[id]; ok {
 		delete(c.panes, id)
+		c.forgetScan(id)
 		c.release(ref)
 	}
 	if h := c.handles[id]; h != nil {

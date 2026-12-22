@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -46,6 +47,7 @@ type fakePane struct {
 	gate        chan struct{} // while set, Key waits until it is closed
 	text        func(from, to vt.Pos, block bool) (string, bool)
 	onClose     func(*fakePane)
+	tell        bool // NotifyOutput: the next output is reported
 }
 
 var _ Pane = (*fakePane)(nil)
@@ -205,6 +207,16 @@ func (f *fakePane) Watch(wake func()) func() {
 	}
 }
 
+func (f *fakePane) NotifyOutput() {
+	f.mu.Lock()
+	f.tell = true
+	f.mu.Unlock()
+}
+
+// Recheck reports the foreground group, as the pane's looks do when it is
+// another one; the server ignores one it knows.
+func (f *fakePane) Recheck() { f.o.Notify(pane.Event{Pane: f.o.ID, Kind: pane.InfoChanged}) }
+
 func (f *fakePane) Close() {
 	f.mu.Lock()
 	hook := f.onClose
@@ -246,16 +258,21 @@ func (f *fakePane) report(r vt.AgentReport) {
 	f.o.Notify(pane.Event{Pane: f.o.ID, Kind: pane.AgentReport, Agent: r})
 }
 
-// write puts text into row y and wakes the watcher, as output does.
+// write puts text into row y, wakes the watcher and is reported when the
+// server asked for it, as output does.
 func (f *fakePane) write(y int, text string) {
 	f.mu.Lock()
 	if y < len(f.lines) {
 		f.lines[y] = text
 	}
-	wake := f.watch
+	wake, tell := f.watch, f.tell
+	f.tell = false
 	f.mu.Unlock()
 	if wake != nil {
 		wake()
+	}
+	if tell {
+		f.o.Notify(pane.Event{Pane: f.o.ID, Kind: pane.Output})
 	}
 }
 
@@ -269,11 +286,13 @@ func (f *fakePane) exit(code int, signal string) {
 	f.o.Notify(pane.Event{Pane: f.o.ID, Kind: pane.Exited})
 }
 
-// setFg sets the foreground process group of the PTY.
+// setFg sets the foreground process group of the PTY and reports it, as the
+// pane's looks do.
 func (f *fakePane) setFg(pgid int) {
 	f.mu.Lock()
 	f.info.Fg = pgid
 	f.mu.Unlock()
+	f.o.Notify(pane.Event{Pane: f.o.ID, Kind: pane.InfoChanged})
 }
 
 func (f *fakePane) setRange(first, base int64) {
@@ -399,31 +418,87 @@ func (fp *fakePanes) started() int {
 	return fp.n
 }
 
-// fakeTable is the process table of the tests (procTable): what the test
-// puts in, and how often it was read.
+// fakeTable is the process table of the tests (procGroup, watchExit): what
+// the test puts in, how often a group was read from it, and the watches of
+// its processes.
 var fakeTable struct {
-	mu    sync.Mutex
-	procs []platform.Proc
-	reads int
+	mu      sync.Mutex
+	procs   []platform.Proc
+	reads   int
+	watches map[int]map[*func()]bool // by pid
 }
 
-func readFakeTable() ([]platform.Proc, error) {
+func readFakeGroup(_, pgid int) ([]platform.Proc, error) {
 	fakeTable.mu.Lock()
 	defer fakeTable.mu.Unlock()
 	fakeTable.reads++
-	return append([]platform.Proc(nil), fakeTable.procs...), nil
+	var group []platform.Proc
+	for _, p := range fakeTable.procs {
+		if p.Pgid == pgid {
+			group = append(group, p)
+		}
+	}
+	return group, nil
+}
+
+// watchFakeExit is watchExit for the pids of the fake table: a process ends
+// when the test puts in a table without it.
+func watchFakeExit(pid int, fn func()) (func(), error) {
+	fakeTable.mu.Lock()
+	defer fakeTable.mu.Unlock()
+	if !slices.ContainsFunc(fakeTable.procs, func(p platform.Proc) bool { return p.Pid == pid }) {
+		go fn()
+		return func() {}, nil
+	}
+	if fakeTable.watches == nil {
+		fakeTable.watches = map[int]map[*func()]bool{}
+	}
+	if fakeTable.watches[pid] == nil {
+		fakeTable.watches[pid] = map[*func()]bool{}
+	}
+	fakeTable.watches[pid][&fn] = true
+	return func() {
+		fakeTable.mu.Lock()
+		defer fakeTable.mu.Unlock()
+		delete(fakeTable.watches[pid], &fn)
+	}, nil
+}
+
+// putProcs replaces the table and tells the watches of the processes that
+// are gone from it.
+func putProcs(procs []platform.Proc) {
+	fakeTable.mu.Lock()
+	defer fakeTable.mu.Unlock()
+	fakeTable.procs = procs
+	for pid, fns := range fakeTable.watches {
+		if slices.ContainsFunc(procs, func(p platform.Proc) bool { return p.Pid == pid }) {
+			continue
+		}
+		for fn := range fns {
+			go (*fn)()
+		}
+		delete(fakeTable.watches, pid)
+	}
+}
+
+// watchedPids returns the processes whose end is watched.
+func watchedPids() []int {
+	fakeTable.mu.Lock()
+	defer fakeTable.mu.Unlock()
+	var pids []int
+	for pid, fns := range fakeTable.watches {
+		if len(fns) > 0 {
+			pids = append(pids, pid)
+		}
+	}
+	slices.Sort(pids)
+	return pids
 }
 
 // setProcs replaces the process table for the running test.
 func setProcs(t *testing.T, procs ...platform.Proc) {
-	fakeTable.mu.Lock()
-	fakeTable.procs = procs
-	fakeTable.mu.Unlock()
-	t.Cleanup(func() {
-		fakeTable.mu.Lock()
-		fakeTable.procs = nil
-		fakeTable.mu.Unlock()
-	})
+	putProcs(procs)
+	t.Cleanup(func() { putProcs(nil) })
 }
 
 // fakeStart is the start time of a process (procStart): one of its own

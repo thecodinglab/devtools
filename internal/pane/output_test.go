@@ -222,6 +222,36 @@ func TestSchemeReportsCausedBySetColorsAreWritten(t *testing.T) {
 	waitScreen(t, p, hex("\x1b[?997;2n"))
 }
 
+// The report comes again when the pane's answer to the graphics query changes,
+// and not with a viewer more.
+func TestAChangeOfTheGraphicsAnswerIsReported(t *testing.T) {
+	p := start(t, graphicsOptions(t, NewGraphicsBudget(), "modes", `\e[?2031h`))
+	report := hex("\x1b[?997;1n")
+	n := 1
+	reported := func(what string) {
+		t.Helper()
+		testkit.Eventually(t, 20*time.Second, what, func() bool { return strings.Count(screen(p), report) == n })
+	}
+	reported("the report of the mode")
+	for _, viewers := range []int{1, 2, 0} {
+		if viewers != 2 {
+			n++
+		}
+		p.SetGraphicsViewers(viewers)
+		reported(fmt.Sprintf("%d reports with %d viewers", n, viewers))
+	}
+
+	// After a live upgrade no viewer is counted, whoever comes back.
+	p.SetGraphicsViewers(1)
+	n++
+	reported("the report of a viewer")
+	o := graphicsOptions(t, NewGraphicsBudget(), "modes")
+	o.Colors = p.o.Colors
+	p = adopt(t, p, freeze(t, p), o)
+	n++
+	reported("the report of the adoption")
+}
+
 func TestFloodEndsWithDoneAndBoundedMemory(t *testing.T) {
 	o, _ := options(t, "flood", "64")
 	o.Cols, o.Rows = 80, 24
@@ -339,9 +369,6 @@ func TestTitleCwdBellClipboardAndReportEvents(t *testing.T) {
 }
 
 func TestForegroundGroupChangeIsAnEvent(t *testing.T) {
-	old := fgInterval
-	fgInterval = 20 * time.Millisecond
-	t.Cleanup(func() { fgInterval = old })
 	p, r := startHelper(t, "fg")
 	out := waitScreen(t, p, "child ")
 	_, rest, _ := strings.Cut(out, "child ")
@@ -349,13 +376,52 @@ func TestForegroundGroupChangeIsAnEvent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the helper printed %q", out)
 	}
-	// The pane's own reading reports the change, without Info being asked.
+	// The pane's own looks after the output report the change, without Info
+	// being asked.
 	testkit.Eventually(t, 20*time.Second, "InfoChanged for the new foreground group", func() bool {
 		return r.count(InfoChanged) > 0
 	})
 	info := p.Info()
 	if info.Fg != child || info.Shell == child || info.Shell != info.Pid {
 		t.Errorf("Info: fg %d shell %d pid %d; the child in the foreground is %d", info.Fg, info.Shell, info.Pid, child)
+	}
+}
+
+func TestTheForegroundGroupIsLookedAtAFewTimesAfterAnEventOnly(t *testing.T) {
+	saved := fgLooks
+	fgLooks = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 30 * time.Millisecond}
+	t.Cleanup(func() { fgLooks = saved }) // after the pane's own cleanup ended its actor
+	p, _ := startHelper(t, "modes")
+	waitScreen(t, p, "ready")
+	waits := func() (running bool) {
+		done := make(chan struct{})
+		p.ops.push(func(a *actor) { running = a.fgC != nil; close(done) })
+		<-done
+		return running
+	}
+	quiet := func() { testkit.Eventually(t, 10*time.Second, "no more looks", func() bool { return !waits() }) }
+	quiet()
+	time.Sleep(50 * time.Millisecond)
+	if waits() {
+		t.Fatal("a quiet pane looks at its foreground group")
+	}
+	p.Recheck()
+	testkit.Eventually(t, 10*time.Second, "looks after Recheck", waits)
+	quiet()
+}
+
+func TestNotifyOutputTellsOfTheNextOutputOnce(t *testing.T) {
+	p, r := startHelper(t, "lines", "1")
+	waitScreen(t, p, "line 1")
+	if n := r.count(Output); n != 0 {
+		t.Fatalf("%d Output events nobody asked for", n)
+	}
+	p.NotifyOutput()
+	p.ops.push(func(a *actor) { a.write([]byte("a")); a.write([]byte("b")) })
+	testkit.Eventually(t, 10*time.Second, "the Output event", func() bool { return r.count(Output) > 0 })
+	p.Snapshot(0, false) // both writes are done
+	if n := r.count(Output); n != 1 {
+		t.Fatalf("%d Output events after one NotifyOutput", n)
 	}
 }
 

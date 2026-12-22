@@ -680,7 +680,9 @@ func aiDrafts(view *tui.Options, d store.Dir) {
 // (aiPaneGraphics).
 func aiImages(view *tui.Options, env []string, d store.Dir) {
 	view.InPane = host.InPane()
-	view.PaneGraphics = view.InPane && aiPaneGraphics(env)
+	if view.InPane {
+		view.PaneGraphics, view.PaneReports = aiPaneGraphics(env)
+	}
 	src, err := platform.SystemClipboard(env)
 	if err != nil {
 		return
@@ -706,37 +708,48 @@ var aiPaneGraphicsWait = time.Second
 // is not there or is older than the capability leaves it false, and the
 // view then draws its images in half blocks as before. An older server
 // answers the kitty graphics query from its engine all the same, which is
-// why the welcome, not the query, decides.
-func aiPaneGraphics(env []string) bool {
+// why the welcome, not the query, decides. reports says that the pane tells
+// the view when its answer to that query changes (proto.CapGraphicsReport).
+func aiPaneGraphics(env []string) (graphics, reports bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), aiPaneGraphicsWait)
 	defer cancel()
 	caps, err := backend.ServerCaps(ctx, env, version)
-	return err == nil && slices.Contains(caps, proto.CapGraphics)
+	if err != nil || !slices.Contains(caps, proto.CapGraphics) {
+		return false, false
+	}
+	return true, slices.Contains(caps, proto.CapGraphicsReport)
 }
 
-// aiChildren lists the live children of a conversation for the sidebar
-// (store.Dir.LiveChildren): each one's harness, last status and title
-// from its record. Each poll reads only the run files and the records of
-// live hosts, within the store's bounds, and stops with ctx's error once
-// ctx is done, looking at it before each file it reads; none of those
-// reads blocks on a foreign file.
+// aiChildren watches the live children of a conversation for the sidebar
+// (store.Dir.WatchChildren): each one's harness, last status and title
+// from its record. Each list reads only the run files and the records of
+// live hosts that were written since the last one, within the store's
+// bounds, and stops with its context's error once that is done, looking at
+// it before each file it reads; none of those reads blocks on a foreign
+// file.
 func aiChildren(d store.Dir) tui.ChildrenFunc {
-	return func(ctx context.Context, parent string) ([]tui.Child, error) {
-		live, err := d.LiveChildren(ctx, parent)
-		if err != nil {
-			return nil, err
-		}
-		out := make([]tui.Child, 0, len(live))
-		for _, c := range live {
-			r := c.Record
-			kid := tui.Child{ID: r.ID, Status: aiconv.Status(r.StatusLast), Title: r.Title}
-			if last, ok := r.Last(); ok {
-				kid.Harness = last.Harness
-			}
-			out = append(out, kid)
-		}
-		return out, nil
+	return func(ctx context.Context, parent string) tui.Children {
+		w := d.WatchChildren(ctx, parent)
+		return tui.Children{List: func(ctx context.Context) ([]tui.Child, error) { return listAIChildren(ctx, w) }, Changed: w.C}
 	}
+}
+
+// listAIChildren is one list of aiChildren.
+func listAIChildren(ctx context.Context, w *store.ChildWatch) ([]tui.Child, error) {
+	live, err := w.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tui.Child, 0, len(live))
+	for _, c := range live {
+		r := c.Record
+		kid := tui.Child{ID: r.ID, Status: aiconv.Status(r.StatusLast), Title: r.Title}
+		if last, ok := r.Last(); ok {
+			kid.Harness = last.Harness
+		}
+		out = append(out, kid)
+	}
+	return out, nil
 }
 
 // aiAttach opens the conversation of a child for the view of its parent: a

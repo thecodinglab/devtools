@@ -47,6 +47,12 @@ import "errors"
 // without the capability behaves as before.
 const CapGraphics = "graphics"
 
+// CapGraphicsReport: a pane sends a program that enabled DEC private mode 2031
+// (colour scheme reports) the report again when the answer to the kitty
+// graphics query changes, as windows that draw images come and go. A program
+// in a pane of a server without it has to ask from time to time.
+const CapGraphicsReport = "graphics-report"
+
 // Message types of the pane images.
 const (
 	TypeImagePut    = "image.put"

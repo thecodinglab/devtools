@@ -54,12 +54,15 @@ type Handler func(core Core, c Conn, m proto.Msg)
 type Observer interface {
 	Title(core Core, pane, title string)
 	Report(core Core, pane string, r vt.AgentReport)
-	Foreground(core Core, pane string, group []platform.Proc) // at most once per ProcInterval per pane
-	Seen(core Core, pane string)                              // the pane's tab is displayed by a connection with focus
+	// Foreground is a pane's foreground group, handed over when something
+	// happened in it, at most once per ProcInterval. again asks for it once
+	// more after ProcInterval, whatever happens.
+	Foreground(core Core, pane string, group []platform.Proc) (again bool)
+	Seen(core Core, pane string) // the pane's tab is displayed by a connection with focus
 	Gone(core Core, pane string)
-	// Watching reports whether the observer needs the pane's foreground
-	// group handed to it also while that is the shell's: the scan goes on
-	// until it says no.
+	// Watching reports whether the observer must hear when what the pane
+	// runs has ended: every process of the foreground group is watched
+	// then, and an empty group is handed to it too.
 	Watching(core Core, pane string) bool
 }
 
