@@ -46,7 +46,7 @@ func (c *core) saveSoon() {
 		return
 	}
 	c.saveDirty = false
-	st := c.model.Save()
+	st := c.saved()
 	select {
 	case <-c.s.saves: // the saver had not started on the older copy
 	default:
@@ -65,6 +65,12 @@ func (s *Server) saver() {
 				if err := persist.Save(s.statePath(), st); err != nil {
 					s.log.Error("saving the state failed", "file", s.statePath(), "err", err)
 				}
+			}
+			s.saveMu.Unlock()
+		case b := <-s.told:
+			s.saveMu.Lock()
+			if !s.saveDone && !s.savePaused {
+				s.writeNotices(b)
 			}
 			s.saveMu.Unlock()
 		case <-s.quit:

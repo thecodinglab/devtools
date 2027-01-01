@@ -45,6 +45,13 @@ type conn struct {
 	// registered the same conversation later (aihost.go).
 	aiHost string
 
+	// passive is the pane of a passive view (passive.go), nil without one;
+	// view is "" then. visitor: the connection had one at some time, so an
+	// ordinary view of it only borrows the size (fit.go).
+	passive *passiveView
+	visitor bool
+	typed   time.Time // the last input of a passive view, for the upgrade's idle wait alone
+
 	pending    bool               // view.set is between its steps 3 and 4 (view.go)
 	shownTab   string             // the tab of the lane's displayed set
 	shown      map[string]*handle // the lane's displayed set

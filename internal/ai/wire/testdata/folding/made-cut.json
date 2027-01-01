@@ -1,0 +1,13 @@
+{"name":"made-cut",
+"start":{"id":"0f8e6a3c-2b1d-4c5e-9f70-1a2b3c4d5e6f","seq":0,"status":"idle","title":"Glaze presets","harness":"claude","session":{"harness":"claude","id":"s1","cwd":"/w","model":"claude-opus-5-5"},"items":[{"id":"u0","turn":"t1","type":"user","state":"done","text":"Earlier"},{"id":"a0","turn":"t1","type":"agent","state":"done","text":"Yes."}],"history":2,"omitted":40,"segments":[{"harness":"claude","model":"claude-opus-5-5","reported":true,"at_item":0}]},
+"events":[
+{"seq":1,"kind":"harness","harness":{"seq":0,"at":"2026-01-01T00:00:00Z","kind":"item","item":{"id":"a1","turn":"t1","type":"agent","state":"running","text":"long"}},"truncated":true},
+{"seq":2,"kind":"harness","harness":{"seq":0,"at":"2026-01-01T00:00:00Z","kind":"item","item":{"id":"c1","turn":"t1","type":"command","state":"running"}}},
+{"seq":3,"kind":"harness","harness":{"seq":0,"at":"2026-01-01T00:00:00Z","kind":"delta","delta":{"item":"c1","field":"output","text":"more"}},"truncated":true},
+{"seq":4,"kind":"harness","harness":{"seq":0,"at":"2026-01-01T00:00:00Z","kind":"item","item":{"id":"a1","turn":"t1","type":"agent","state":"done","text":"whole"}}},
+{"seq":5,"kind":"harness","harness":{"seq":0,"at":"2026-01-01T00:00:00Z","kind":"delta","delta":{"item":"c1","field":"output","text":" and more"}}}
+],
+"checkpoints":[
+{"seq":3,"cut":["a1","c1"],"state":{"id":"0f8e6a3c-2b1d-4c5e-9f70-1a2b3c4d5e6f","seq":3,"status":"idle","title":"Glaze presets","harness":"claude","session":{"harness":"claude","id":"s1","cwd":"/w","model":"claude-opus-5-5"},"items":[{"id":"u0","turn":"t1","type":"user","state":"done","text":"Earlier"},{"id":"a0","turn":"t1","type":"agent","state":"done","text":"Yes."},{"id":"a1","turn":"t1","type":"agent","state":"running","text":"long"},{"id":"c1","turn":"t1","type":"command","state":"running","output":"more"}],"history":2,"omitted":40,"segments":[{"harness":"claude","model":"claude-opus-5-5","reported":true,"at_item":0}]}},
+{"seq":5,"cut":["c1"],"state":{"id":"0f8e6a3c-2b1d-4c5e-9f70-1a2b3c4d5e6f","seq":5,"status":"idle","title":"Glaze presets","harness":"claude","session":{"harness":"claude","id":"s1","cwd":"/w","model":"claude-opus-5-5"},"items":[{"id":"u0","turn":"t1","type":"user","state":"done","text":"Earlier"},{"id":"a0","turn":"t1","type":"agent","state":"done","text":"Yes."},{"id":"a1","turn":"t1","type":"agent","state":"done","text":"whole"},{"id":"c1","turn":"t1","type":"command","state":"running","output":"more and more"}],"history":2,"omitted":40,"segments":[{"harness":"claude","model":"claude-opus-5-5","reported":true,"at_item":0}]}}
+]}

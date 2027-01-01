@@ -1,0 +1,25 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 20,
+    "kind": "harness",
+    "harness": {
+      "seq": 50,
+      "at": "2026-01-01T00:00:00Z",
+      "kind": "request",
+      "request": {
+        "id": "7",
+        "kind": "elicitation",
+        "title": "tiles",
+        "text": "The tool server needs a region",
+        "decisions": [
+          "accept",
+          "decline",
+          "cancel"
+        ],
+        "schema": "{\"type\":\"object\",\"properties\":{\"region\":{\"type\":\"string\"}},\"required\":[\"region\"]}",
+        "token": "ffeeddccbbaa99887766554433221100"
+      }
+    }
+  }
+}

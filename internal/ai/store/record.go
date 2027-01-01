@@ -103,7 +103,29 @@ type Record struct {
 	// request), and the parent composes that note from this record.
 	Asking *Asking `json:"asking,omitempty"`
 
+	// Clients are the ids senders gave their messages (wire.Send.Client),
+	// the newest wire.MaxClients of them, in the order they came, and
+	// ClientsDropped the time in the newest id let go for a later one, in
+	// milliseconds since 1970, 0 while none was: an id that is not here and
+	// not newer than it may have been sent (host/client.go). A rewind keeps
+	// both; a fork starts without.
+	Clients        []Client `json:"clients,omitempty"`
+	ClientsDropped int64    `json:"clients_dropped,omitempty"`
+
+	// First is the first message of a conversation that was prepared
+	// (Prepared.First), nil for any other.
+	First *First `json:"first,omitempty"`
+
 	Segments []Segment `json:"segments"`
+}
+
+// Client is a message by its sender's id: Ref is what the message got from
+// the harness, "" from before the harness gets it until the ref is known. A
+// host that finds one without a ref in the record of a host before it cannot
+// tell whether the message was sent.
+type Client struct {
+	ID  string          `json:"id"`
+	Ref harness.TurnRef `json:"ref,omitempty"`
 }
 
 // Asking is a request a conversation waits on the user for: the request's

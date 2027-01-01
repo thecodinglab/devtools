@@ -17,6 +17,7 @@ import (
 // lets the test binary run as the helper programs of these tests.
 func TestMain(m *testing.M) {
 	testkit.RegisterHelper(movingGitHelper, helperMovingGit)
+	testkit.RegisterHelper(mergeKilledHelper, helperMergeKilled)
 	testkit.RunHelper()
 	tmp, err := os.MkdirTemp("", "devtools-devgit-test")
 	if err != nil {

@@ -342,3 +342,18 @@ func TestAPaneGetsTheStateDirectoryOfDevtoolsAiOfItsServer(t *testing.T) {
 		t.Fatalf("withAIState without a directory: %q", env)
 	}
 }
+
+// writeAIView writes the view file of the process pid, as a devtools ai does
+// that shows a conversation whose host is another process.
+func writeAIView(t *testing.T, ts *testServer, pid int, id string) {
+	t.Helper()
+	start, _ := fakeStart(pid)
+	body := `{"id":"` + id + `","start":` + strconv.FormatInt(start, 10) + `}` + "\n"
+	dir := mkdir(t, filepath.Join(ts.state, "ai", "views"))
+	if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(pid)+".json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// aiReport is the OSC 7501 report of a host of devtools ai.
+func aiReport(state string) vt.AgentReport { return vt.AgentReport{State: state, Kind: "ai"} }

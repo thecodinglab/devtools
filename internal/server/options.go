@@ -107,6 +107,11 @@ type Options struct {
 	// (sleep.go): boot's is platform.InhibitSleep unless
 	// DEVTOOLS_INHIBIT_SLEEP=0. nil: the server never holds it.
 	InhibitSleep func(who, why string) (SleepHold, error)
+
+	// Push has a push sent to the paired devices (notice.go, push.go):
+	// boot's is PushProgram. nil: nobody is told anything, and the server
+	// does not announce CapAINotices.
+	Push PushRunner
 }
 
 // Defaults returns the production values of 5.3.6. StateDir, Shell, Env,

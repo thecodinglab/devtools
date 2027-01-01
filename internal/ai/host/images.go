@@ -160,7 +160,7 @@ func (h *Host) imagesFor(name harness.Name, in harness.Input) (harness.Input, er
 // be a regular file of at most harness.MaxImageBytes, checked on the
 // descriptor and again by the read, which takes at most one byte more.
 // Its first bytes must be those of a PNG, JPEG, GIF or WebP image
-// (sniffImage).
+// (sniffImage). A file that is not there is conv.ErrNoImage.
 func readImage(path string) ([]byte, string, error) {
 	name := filepath.Base(path)
 	if path == "" || !filepath.IsAbs(path) || len(path) > harness.MaxImagePath {
@@ -169,6 +169,9 @@ func readImage(path string) ([]byte, string, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, syscall.ELOOP) {
 		return nil, "", fmt.Errorf("the image %q is a symlink, not a file", name)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, "", fmt.Errorf("the image %q cannot be read: %w", name, conv.ErrNoImage)
 	}
 	if err != nil {
 		return nil, "", fmt.Errorf("the image %q cannot be read: %w", name, unwrapPath(err))

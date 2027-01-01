@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -107,6 +108,8 @@ func newRootCommand(stdout, stderr io.Writer) *cobra.Command {
 		paneCommand(a, stdout),
 		serverCommand(a, stdout),
 		bridgeCommand(),
+		phoneCommand(a, stdout),
+		pairCommand(a, stdout),
 		versionCommand(stdout),
 		aiCommand(a),
 	)
@@ -417,9 +420,14 @@ func mergeCommand(a *app, stdout io.Writer) *cobra.Command {
 // closes the feature's session, which may end devtools when it runs in
 // there, so call it last.
 func (a *app) mergeWorktree(root, project, worktree string, squash bool) (devgit.MergeResult, func() error, error) {
-	result, err := devgit.MergeWorktreeToMain(root, project, worktree, devgit.MergeOptions{
-		Squash: squash,
+	// a signal ends the merge, which then takes back what it prepared; it is
+	// too late once main has moved
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	result, err := devgit.MergeWorktreeToMain(ctx, root, project, worktree, devgit.MergeOptions{
+		Squash:   squash,
+		Terminal: true,
 	})
+	stop()
 	if err != nil {
 		return devgit.MergeResult{}, nil, err
 	}
@@ -440,6 +448,7 @@ func (a *app) mergeWorktree(root, project, worktree string, squash bool) (devgit
 	_, err = devgit.RemoveWorktree(root, project, worktree, devgit.RemoveOptions{
 		Force:        true,
 		DeleteBranch: true,
+		Merged:       &result,
 	})
 	if err != nil {
 		restoreHangup()

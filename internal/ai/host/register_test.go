@@ -32,6 +32,7 @@ type fakeServer struct {
 	mu         sync.Mutex
 	conns      []*fakeServerConn
 	refuseWith string // an err code to answer ai.host with; "" answers ok
+	refuseTold string // the same for ai.notice
 }
 
 // fakeServerConn is one connection the fake accepted.
@@ -42,6 +43,7 @@ type fakeServerConn struct {
 	mu      sync.Mutex
 	hello   proto.Hello
 	reports []proto.AIHostReport
+	told    []proto.AIHostNotice
 	types   []string // every message type after the hello, in order
 }
 
@@ -111,7 +113,10 @@ func (s *fakeServer) serve(c *fakeServerConn) {
 	c.mu.Lock()
 	c.hello = h
 	c.mu.Unlock()
-	if proto.WriteMsg(c.nc, proto.Encode(proto.Welcome{Gen: h.Gen, Caps: s.caps, Client: "c1"})) != nil {
+	s.mu.Lock()
+	caps := s.caps
+	s.mu.Unlock()
+	if proto.WriteMsg(c.nc, proto.Encode(proto.Welcome{Gen: h.Gen, Caps: caps, Client: "c1"})) != nil {
 		return
 	}
 	for {
@@ -141,6 +146,21 @@ func (s *fakeServer) serve(c *fakeServerConn) {
 			if code != "" {
 				reply = proto.ErrReply(m.ID, code, "refused by the test")
 			}
+		case proto.TypeAINotice:
+			var q proto.AIHostNotice
+			if m.Decode(&q) != nil || q.Check() != nil {
+				return
+			}
+			c.mu.Lock()
+			c.told = append(c.told, q)
+			c.mu.Unlock()
+			s.mu.Lock()
+			code := s.refuseTold
+			s.mu.Unlock()
+			reply = proto.OKReply(m.ID, proto.AIHostNoticeResult{})
+			if code != "" {
+				reply = proto.ErrReply(m.ID, code, "refused by the test")
+			}
 		default:
 			continue
 		}
@@ -155,6 +175,21 @@ func (s *fakeServer) refuse(code string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.refuseWith = code
+}
+
+// refuseNotices makes the fake answer ai.notice with an err of code, or
+// with ok for "".
+func (s *fakeServer) refuseNotices(code string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refuseTold = code
+}
+
+// setCaps makes caps those of the next welcomes.
+func (s *fakeServer) setCaps(caps ...string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.caps = caps
 }
 
 // connections is the connections accepted so far.

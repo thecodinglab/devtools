@@ -1,0 +1,36 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 18,
+    "kind": "harness",
+    "harness": {
+      "seq": 48,
+      "at": "2026-01-01T00:00:00Z",
+      "kind": "request",
+      "request": {
+        "id": "q1",
+        "kind": "question",
+        "item": "toolu_ask1",
+        "questions": [
+          {
+            "id": "How should existing sessions be handled?",
+            "header": "Sessions",
+            "text": "How should existing sessions be handled?",
+            "options": [
+              {
+                "label": "Convert on the next request",
+                "description": "Nobody is logged out."
+              },
+              {
+                "label": "Sign everyone out once"
+              }
+            ],
+            "other": true,
+            "blocking": true
+          }
+        ],
+        "token": "6f0c1d2e3b4a59687786a5b4c3d2e1f0"
+      }
+    }
+  }
+}

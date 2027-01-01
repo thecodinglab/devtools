@@ -112,6 +112,9 @@ var repoLocatingEnv = []string{
 	"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
 	"GIT_OBJECT_DIRECTORY", "GIT_NAMESPACE", "GIT_PREFIX",
 	"GIT_OPTIONAL_LOCKS", "GIT_TERMINAL_PROMPT",
+	// not the repository's place, but whose child a git takes itself for
+	// (gitWatch)
+	"GIT_TRACE2_PARENT_SID",
 }
 
 // boundedEnv is the environment of a bounded git: this process's, without
@@ -120,6 +123,11 @@ var repoLocatingEnv = []string{
 // GIT_TERMINAL_PROMPT=0, so that git never waits on a terminal nobody
 // watches, and with extra last.
 func boundedEnv(extra []string) []string {
+	return append(append(plainEnv(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0"), extra...)
+}
+
+// plainEnv is this process's environment without repoLocatingEnv.
+func plainEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
@@ -133,8 +141,7 @@ func boundedEnv(extra []string) []string {
 			env = append(env, kv)
 		}
 	}
-	env = append(env, "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
-	return append(env, extra...)
+	return env
 }
 
 // limitWriter keeps the first max bytes written to it. A write past max is
@@ -202,6 +209,23 @@ func runGit(ctx context.Context, dir string, extraEnv []string, sink func(stop f
 // runGitWith is runGit with stdin as git's standard input; nil is none
 // (the null device).
 func runGitWith(ctx context.Context, dir string, extraEnv []string, stdin io.Reader, sink func(stop func()) io.Writer, args ...string) error {
+	stderr := &limitWriter{max: stderrBytes}
+	err := runGitTo(ctx, dir, extraEnv, stdin, sink, stderr, args...)
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) {
+		return err
+	}
+	msg := strings.TrimSpace(string(stderr.buf))
+	if msg == "" {
+		msg = err.Error()
+	}
+	return fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+}
+
+// runGitTo is runGitWith with git's stderr going to stderr, and with the
+// *exec.ExitError of a git that failed as it is, for a caller that reads
+// the exit status or keeps the messages in its own way.
+func runGitTo(ctx context.Context, dir string, extraEnv []string, stdin io.Reader, sink func(stop func()) io.Writer, stderr io.Writer, args ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -217,7 +241,6 @@ func runGitWith(ctx context.Context, dir string, extraEnv []string, stdin io.Rea
 	cmd.Env = boundedEnv(extraEnv)
 	cmd.Stdin = stdin
 	cmd.Stdout = sink(stop)
-	stderr := &limitWriter{max: stderrBytes}
 	cmd.Stderr = stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = waitDelay
@@ -262,11 +285,11 @@ func runGitWith(ctx context.Context, dir string, extraEnv []string, stdin io.Rea
 	if stopped.Load() || err == nil {
 		return nil
 	}
-	msg := strings.TrimSpace(string(stderr.buf))
-	if msg == "" {
-		msg = err.Error()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		return err
 	}
-	return fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+	return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 }
 
 // gitBounded runs git and keeps at most max bytes of its stdout. truncated

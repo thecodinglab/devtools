@@ -63,6 +63,34 @@ func (r AI) Lookup(a Process) (string, bool) {
 	return rf.ID, true
 }
 
+// maxViewFile bounds the read of a view file, as the view's own bound does
+// (internal/ai/store.MaxViewFile).
+const maxViewFile = 4 << 10
+
+// Viewed is the conversation the process a shows without running it: a view
+// of a conversation whose host is another process has no run file and keeps
+// <state>/ai/views/<pid>.json instead, its id and the view's own start time
+// (internal/ai/store.ViewFile). It says what a pane shows
+// (proto.Agent.Conversation) and never what the pane resumes after a
+// restart, so Lookup does not know it.
+func (r AI) Viewed(a Process) (string, bool) {
+	if a.Pid <= 0 || a.Start == 0 || r.State == "" || !filepath.IsAbs(r.State) {
+		return "", false
+	}
+	b, ok := readRegular(filepath.Join(r.State, "views", strconv.Itoa(a.Pid)+".json"), maxViewFile)
+	if !ok {
+		return "", false
+	}
+	var vf struct {
+		ID    string `json:"id"`
+		Start int64  `json:"start"`
+	}
+	if err := json.Unmarshal(b, &vf); err != nil || !isConversationID(vf.ID) || vf.Start != a.Start {
+		return "", false
+	}
+	return vf.ID, true
+}
+
 // readRegular reads the regular file at path, at most max bytes; ok is
 // false for anything else: a file that is longer, one that cannot be read,
 // and what is not a regular file. A FIFO is opened without waiting for a

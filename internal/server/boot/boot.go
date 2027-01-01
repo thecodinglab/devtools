@@ -304,6 +304,9 @@ func (r *run) options(host string) server.Options {
 	r.upgradeOptions(&o)
 	r.agentOptions(&o)
 	sleepOptions(&o)
+	if r.selfErr == nil {
+		o.Push = server.PushProgram(o)
+	}
 	o.PasteDir = pasteDir(r.stateDir)
 	return o
 }

@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"devtools/internal/agent"
 	"devtools/internal/pane"
 	"devtools/internal/platform"
 	"devtools/internal/proto"
@@ -33,6 +34,7 @@ type core struct {
 	colors   map[string]vt.Colors // per session, the colours its panes were last given (size.go)
 	seen     map[string]bool      // panes a focused connection displays (focus.go)
 	ticks    uint64               // the order of interactions (size.go)
+	lent     map[string]before    // per session whose size a visitor has, what it had before (fit.go)
 
 	reg registry
 	out deltas
@@ -52,6 +54,12 @@ type core struct {
 	held bool // a live upgrade holds the model (upgrade.go)
 
 	searches aiSearches // the searches of ai.search that run (aisearch.go)
+	// reserved are the conversations ai.open started whose host was not
+	// seen yet, by id, at most maxReserved (aiopen.go).
+	reserved map[string]*reservation
+	notices  notices // what was reported for the user, and what is told of it (notice.go)
+	pushes   pushes  // the programs that send it (push.go)
+
 	// hosts are the conversations of devtools ai outside devtools, by id,
 	// at most proto.MaxAIHosts (aihost.go); never saved.
 	hosts map[string]*aiHost
@@ -79,12 +87,16 @@ func newCore(s *Server, m *model.State) *core {
 		helloEnv: map[string]string{},
 		colors:   map[string]vt.Colors{},
 		seen:     map[string]bool{},
+		lent:     map[string]before{},
 		observer: extensionObserver(),
 		procs:    procGroup,
 		scans:    map[string]*paneScan{},
+		reserved: map[string]*reservation{},
 	}
 	c.reg.init()
 	stateOf(c).aiState = aiStateDir(s.o)
+	c.restoreReserved()
+	c.loadNotices()
 	return c
 }
 
@@ -212,7 +224,7 @@ func (c *core) apply(r model.Result, now bool) {
 		c.changed(r.Changes)
 		for _, ch := range r.Changes {
 			if ch.Kind == proto.KindAgent {
-				c.s.sleep.set(c.model.Working())
+				c.keepAwake()
 				break
 			}
 		}
@@ -225,6 +237,7 @@ func (c *core) apply(r model.Result, now bool) {
 	for _, ch := range r.Changes {
 		if ch.Op == proto.OpDel && ch.Kind == proto.KindPane {
 			c.forgetScan(ch.ID)
+			c.endReserved(ch.ID)
 			delete(c.seen, ch.ID)
 			if c.observer != nil {
 				c.observer.Gone(c, ch.ID)
@@ -435,6 +448,9 @@ func (c *core) SetResume(paneID, kind, id string) {
 	var r *persist.Resume
 	if kind != "" {
 		r = &persist.Resume{Kind: kind, ID: id}
+	}
+	if kind == string(agent.AI) {
+		c.endReserved(paneID)
 	}
 	if c.model.SetResume(paneID, r) {
 		c.unsaved()

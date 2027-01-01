@@ -37,6 +37,7 @@ type Server struct {
 	core *core            // owned by the loop goroutine
 
 	saves chan persist.State // to the saver; capacity 1, the newest wins
+	told  chan []byte        // to the saver too: notices.json (notice.go); capacity 1, the newest wins
 
 	mu       sync.Mutex
 	ln       net.Listener
@@ -111,6 +112,7 @@ func newServer(o Options, boot string) *Server {
 		hmail:   make(chan func(*core), 16),
 		quit:    make(chan struct{}),
 		saves:   make(chan persist.State, 1),
+		told:    make(chan []byte, 1),
 		live:    map[Pane]bool{},
 		conns:   map[*conn]bool{},
 		stopped: make(chan struct{}),
@@ -124,7 +126,8 @@ func newServer(o Options, boot string) *Server {
 
 // start runs the loop, the saver and the watch of the installed build.
 func (s *Server) start() {
-	s.sleep.set(s.core.model.Working()) // the loop does not run yet
+	s.core.keepAwake() // the loop does not run yet
+	s.postSoon((*core).resumeNotices)
 	s.wg.Add(3)
 	go s.loop()
 	go s.saver()

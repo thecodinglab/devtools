@@ -1,0 +1,10 @@
+{
+  "t": "ai.send",
+  "id": 4,
+  "text": "then commit",
+  "images": [
+    "/home/me/.local/state/devtools/ai/images/0011223344556677/photo.jpeg"
+  ],
+  "delivery": "steer",
+  "client": "01a2c12c-abe0-7a4b-8c1d-2e3f4a5b6c7d"
+}

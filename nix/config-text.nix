@@ -8,8 +8,8 @@
 # `ssh-agent-fallback` (each when set), `ai-spawn` (when set, an attribute
 # set of depth, perConversation and perMachine, integers, and perMinute, an
 # integer written as a fourth number, or null or absent for none),
-# `ai-cleanup` (when set, an integer of days). Every
-# line ends with a newline;
+# `ai-cleanup` (when set, an integer of days), `phone-push` (when set, an
+# attribute set of keyFile, keyId and teamId). Every line ends with a newline;
 # no option set gives the empty text. The grammar is the one of
 # internal/config (4.6); the values are checked by the module's assertions
 # (nix/home-module.nix), not here.
@@ -22,6 +22,7 @@
 , sshAgentFallback ? null
 , aiSpawn ? null
 , aiCleanupDays ? null
+, phonePush ? null
 }:
 let
   sortedLines = set: f: map (name: f name set.${name}) (builtins.attrNames set);
@@ -59,6 +60,9 @@ let
 
   aiCleanupLines = if aiCleanupDays == null then [ ] else [ "ai-cleanup ${toString aiCleanupDays}" ];
 
+  phonePushLines =
+    if phonePush == null then [ ] else [ "phone-push ${phonePush.keyFile} ${phonePush.keyId} ${phonePush.teamId}" ];
+
   lines =
     multiplexerLines
     ++ rootLines
@@ -67,6 +71,7 @@ let
     ++ colorLines
     ++ sshAgentLines
     ++ aiSpawnLines
-    ++ aiCleanupLines;
+    ++ aiCleanupLines
+    ++ phonePushLines;
 in
 builtins.concatStringsSep "" (map (line: line + "\n") lines)

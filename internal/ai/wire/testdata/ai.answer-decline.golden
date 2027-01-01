@@ -1,0 +1,8 @@
+{
+  "t": "ai.answer",
+  "id": 5,
+  "request": "q2",
+  "decision": "deny",
+  "message": "use the benchmark of this tree",
+  "token": "00112233445566778899aabbccddeeff"
+}

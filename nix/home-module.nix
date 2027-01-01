@@ -36,6 +36,8 @@ let
   # A name of server.environment ends up in DEVTOOLS_PASS_ENV, a list
   # joined with commas, so it must be a plain variable name.
   validVariable = name: builtins.match "[A-Za-z_][A-Za-z0-9_]*" name != null;
+  # A key id and a team id of Apple's.
+  validAppleId = id: builtins.match "[A-Z0-9]{10}" id != null;
   hasNewline = s: lib.hasInfix "\n" s;
   hasWhiteSpace = s: builtins.match ".*[[:space:]].*" s != null;
 
@@ -214,6 +216,41 @@ in
       '';
     };
 
+    phone.push = mkOption {
+      type = types.nullOr (
+        types.submodule {
+          options = {
+            keyFile = mkOption {
+              type = types.str;
+              example = "~/.config/devtools/AuthKey.p8";
+              description = ''
+                The .p8 file of Apple's push service on this machine: absolute
+                or beginning with ~/, readable by you alone. A string, never a
+                path literal, which would copy the key into the Nix store,
+                where everybody may read it.
+              '';
+            };
+            keyId = mkOption {
+              type = types.str;
+              example = "ABCDE12345";
+              description = "The id of that key, ten capital letters and digits.";
+            };
+            teamId = mkOption {
+              type = types.str;
+              example = "TEAM123456";
+              description = "The id of the Apple developer team the key and the app belong to.";
+            };
+          };
+        }
+      );
+      default = null;
+      description = ''
+        The key with which this machine sends notifications to the paired
+        phones (devtools pair), written as the line `phone-push <path> <key
+        id> <team id>`. null writes no line: nothing is sent.
+      '';
+    };
+
     multiplexer = mkOption {
       type = types.nullOr (types.enum backends);
       default = null;
@@ -263,6 +300,20 @@ in
             message = "programs.devtools.sshAgent: socket must be an absolute path, and neither it nor fallback may contain a newline";
           }
           {
+            assertion =
+              cfg.phone.push == null
+              || (
+                (lib.hasPrefix "/" cfg.phone.push.keyFile || lib.hasPrefix "~/" cfg.phone.push.keyFile)
+                && !(lib.hasPrefix builtins.storeDir cfg.phone.push.keyFile)
+                && !(hasNewline cfg.phone.push.keyFile)
+              );
+            message = "programs.devtools.phone.push: keyFile must be an absolute path or begin with ~/, without a newline and outside the Nix store, where everybody could read the key";
+          }
+          {
+            assertion = cfg.phone.push == null || (validAppleId cfg.phone.push.keyId && validAppleId cfg.phone.push.teamId);
+            message = "programs.devtools.phone.push: keyId and teamId are ten capital letters and digits each";
+          }
+          {
             assertion = lib.all validVariable (builtins.attrNames cfg.server.environment);
             message = "programs.devtools.server.environment: every name must be a variable name of letters, digits and '_'";
           }
@@ -296,6 +347,7 @@ in
           sshAgentFallback = if cfg.sshAgent.enable then cfg.sshAgent.fallback else null;
           aiSpawn = cfg.ai.spawn;
           aiCleanupDays = cfg.ai.cleanupDays;
+          phonePush = cfg.phone.push;
         };
       }
 

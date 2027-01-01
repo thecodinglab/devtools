@@ -12,7 +12,11 @@ import "devtools/internal/proto"
 // windowFocus is input.focus of cn. A window that gains the focus counts as
 // an interaction for the size owner (3.2.3: any input message); one that
 // loses it does not, so the window the user left does not take the size.
+// A passive view has no window (passive.go).
 func (c *core) windowFocus(cn *conn, focused bool) {
+	if cn.passive != nil {
+		return
+	}
 	cn.focused = focused
 	if focused && cn.view != "" {
 		c.interacted(cn)

@@ -39,6 +39,28 @@ type AgentStopper interface {
 	StopAgent(ctx context.Context, item string) error
 }
 
+// ClientSender is offered by a Conversation that knows a message by an id
+// its sender gave it (wire.Send.Client), so that a sender whose reply was
+// lost asks again without sending the message twice.
+type ClientSender interface {
+	// SendClient is Send for the message of the id client: a version 7
+	// UUID, or the id of the conversation itself. The first call of an id
+	// sends; one that comes while it is under way waits for its outcome, and
+	// one after it gets the ref it got. ErrUncertain, ErrClientTooOld and
+	// ErrBadClient send nothing; after any other error the message was not
+	// sent, and the same id may be used again.
+	SendClient(ctx context.Context, in harness.Input, client string) (harness.TurnRef, error)
+}
+
+// TokenAnswerer is offered by a Conversation that answers a request by the
+// token its host gave it (harness.Request.Token), which no later request
+// has, unlike the id.
+type TokenAnswerer interface {
+	// AnswerToken answers the open request of token, and nothing when none
+	// is open: ErrSuperseded.
+	AnswerToken(ctx context.Context, token string, a harness.Answer) error
+}
+
 // Unqueuer is offered by a Conversation whose host can take a queued
 // message back from the harness before its turn starts, as a switch of
 // harness takes the queue (harness.Session.Withdraw): a view pulls a

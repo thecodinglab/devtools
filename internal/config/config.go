@@ -73,6 +73,16 @@ const (
 	MaxAISpawnRate     = 600
 )
 
+// PhonePush is the `phone-push <path> <key id> <team id>` line: the key with
+// which devtools phone sends notifications to the paired phones through
+// Apple's service (docs/mobile-protocol.md, section 9). KeyPath is the .p8
+// file Apple gave, as written; it lies outside the Nix store, since
+// everybody may read that. The app's bundle id, Apple's topic, is none of
+// the line: the app names its own with push.set.
+type PhonePush struct {
+	KeyPath, KeyID, TeamID string
+}
+
 // MaxAICleanupDays bounds the ai-cleanup line: a hundred years.
 const MaxAICleanupDays = 36500
 
@@ -101,6 +111,11 @@ type Config struct {
 	// `ai-cleanup 0`, removes none. A line of the local file replaces one
 	// of the main file, and a later line of one file an earlier one.
 	AICleanupDays int
+
+	// PhonePush is the `phone-push` line, nil without one: no notification
+	// is sent. A line of the local file replaces one of the main file, and
+	// a later line of one file an earlier one.
+	PhonePush *PhonePush
 
 	// The directives of 4.6, in file order, the main file before the local
 	// one. Line is the line number inside the file the line came from.
@@ -132,8 +147,8 @@ func LocalPath(path string) string {
 
 // Load reads path and then LocalPath(path), with the same grammar, into one
 // Config. List directives append, so the lines of the local file come after
-// those of the main file; a `multiplexer`, `ssh-agent`, `ai-spawn` or `ai-cleanup` line
-// of the local file replaces one of the main file. A missing file is no error. A malformed line or an
+// those of the main file; a `multiplexer`, `ssh-agent`, `ai-spawn`, `ai-cleanup` or
+// `phone-push` line of the local file replaces one of the main file. A missing file is no error. A malformed line or an
 // unknown directive in either file is a fatal error that names the file and
 // the line, and so is a machine named twice, within a file or across both.
 func Load(path string) (Config, error) {
@@ -229,6 +244,12 @@ func (p *parser) parse(path, content string) error {
 				return fmt.Errorf("%s:%d: ai-cleanup %q is not a whole number of days from 0 to %d", path, n, fields[0], MaxAICleanupDays)
 			}
 			cfg.AICleanupDays = days
+		case "phone-push":
+			p, err := phonePush(path, n, rest)
+			if err != nil {
+				return err
+			}
+			cfg.PhonePush = p
 		case "machine":
 			if err := p.machine(path, n, fields); err != nil {
 				return err
@@ -312,6 +333,24 @@ func aiSpawn(path string, n int, fields []string) (*AISpawn, error) {
 		v[i] = x
 	}
 	return &AISpawn{Depth: v[0], Children: v[1], Machine: v[2], Rate: v[3]}, nil
+}
+
+// phonePush checks one `phone-push <path> <key id> <team id>` line. The path
+// may hold spaces: the ids are the last two words, ten capital letters and
+// digits each, as Apple makes them.
+func phonePush(path string, n int, rest string) (*PhonePush, error) {
+	fields := strings.Fields(rest)
+	if len(fields) < 3 {
+		return nil, fmt.Errorf("%s:%d: phone-push requires the path of the key, its key id and the team id", path, n)
+	}
+	key, team := fields[len(fields)-2], fields[len(fields)-1]
+	for _, id := range []string{key, team} {
+		if len(id) != 10 || strings.Trim(id, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != "" {
+			return nil, fmt.Errorf("%s:%d: phone-push: %q is no id of Apple's: ten capital letters and digits", path, n, id)
+		}
+	}
+	file := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(strings.TrimSuffix(rest, team)), key))
+	return &PhonePush{KeyPath: file, KeyID: key, TeamID: team}, nil
 }
 
 func isHexColor(s string) bool {

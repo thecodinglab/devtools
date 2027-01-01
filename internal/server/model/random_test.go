@@ -9,11 +9,14 @@ import (
 	"testing"
 
 	"devtools/internal/proto"
+	"devtools/internal/server/persist"
 	"devtools/internal/session"
 )
 
-// checkInvariants fails when the model breaks an invariant of 3.3.
-func checkInvariants(s *State) error {
+// checkInvariants fails when the model breaks an invariant of 3.3. started
+// is the panes Start was called for: they alone run in a session that was
+// never displayed.
+func checkInvariants(s *State, started map[string]bool) error {
 	if len(s.byDir) != len(s.sessions) {
 		return fmt.Errorf("%d directories for %d sessions", len(s.byDir), len(s.sessions))
 	}
@@ -103,7 +106,7 @@ func checkInvariants(s *State) error {
 			return fmt.Errorf("pane %s has state %q", id, p.State)
 		}
 		x, t := s.sessions[p.Session], s.tabs[p.Tab]
-		if p.State != proto.PaneDormant && !x.displayed {
+		if p.State != proto.PaneDormant && !x.displayed && !started[id] {
 			return fmt.Errorf("pane %s is %s in a session never displayed", id, p.State)
 		}
 		if x.Current != t.ID {
@@ -224,6 +227,7 @@ func TestRandomOperationsKeepInvariantsAndDeltasEqualSnapshots(t *testing.T) {
 	dirs := []string{"/a", "/b", "/c", "/d/e", "/gone/f", "/g"}
 	seen := map[string]bool{} // every id ever in the state
 	present := map[string]bool{}
+	started := map[string]bool{} // by Start, since the last restart
 
 	pick := func(ids []string) string {
 		if len(ids) == 0 || rng.IntN(20) == 0 {
@@ -265,7 +269,7 @@ func TestRandomOperationsKeepInvariantsAndDeltasEqualSnapshots(t *testing.T) {
 		var r Result
 		var err *Error
 		var name string
-		switch op := rng.IntN(18); op {
+		switch op := rng.IntN(20); op {
 		case 0:
 			name = "open"
 			_, _, r = s.OpenSession(dir(), fmt.Sprintf("label-%d", i))
@@ -277,6 +281,18 @@ func TestRandomOperationsKeepInvariantsAndDeltasEqualSnapshots(t *testing.T) {
 		case 2:
 			name = "new-tab"
 			_, _, r, err = s.NewTab(pick(keys("s")), cwd())
+		case 18:
+			name = "add-tab"
+			_, _, r, err = s.AddTab(pick(keys("s")), cwd())
+		case 19:
+			name = "start"
+			p, again := pick(keys("p")), rng.IntN(2) == 0
+			var did bool
+			did, r, err = s.Start(p, persist.Resume{Kind: "devtools-ai", ID: "id"}, again)
+			if did {
+				started[p] = true
+				delete(m.live, p) // the server closes the program it replaces
+			}
 		case 3:
 			name = "select-tab"
 			switch rng.IntN(3) {
@@ -359,7 +375,7 @@ func TestRandomOperationsKeepInvariantsAndDeltasEqualSnapshots(t *testing.T) {
 		if e := m.apply(r); e != nil {
 			t.Fatalf("op %d %s: %v", i, name, e)
 		}
-		if e := checkInvariants(s); e != nil {
+		if e := checkInvariants(s, started); e != nil {
 			t.Fatalf("op %d %s: %v", i, name, e)
 		}
 		want := proto.NewState(s.Snapshot())
@@ -407,7 +423,8 @@ func TestRandomOperationsKeepInvariantsAndDeltasEqualSnapshots(t *testing.T) {
 			}
 			s = s2
 			m = &mirror{state: proto.NewState(s.Snapshot()), live: map[string]bool{}}
-			if e := checkInvariants(s); e != nil {
+			started = map[string]bool{}
+			if e := checkInvariants(s, started); e != nil {
 				t.Fatalf("op %d after the restart: %v", i, e)
 			}
 		}

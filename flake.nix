@@ -66,7 +66,11 @@
 
               subPackages = [ "cmd/devtools" ];
 
-              ldflags = [ "-X devtools/internal/cli.buildVersion=${buildVersion}" ];
+              # A push to a phone needs a curl with HTTP/2: the one of macOS
+              # has it, a Linux machine may have none at all.
+              ldflags = [ "-X devtools/internal/cli.buildVersion=${buildVersion}" ]
+                ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux
+                "-X devtools/internal/platform.curlProgram=${pkgs.curl}/bin/curl";
 
               nativeBuildInputs = [ pkgs.pkg-config ];
               buildInputs = [ libghostty-vt ];

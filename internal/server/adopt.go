@@ -105,6 +105,11 @@ func Stage(o Options, r *handover.Reader, masters map[int]*os.File) (st *Staged,
 			}
 		}
 		hd := newHandle(hp.ID)
+		// The payload does not say whether somebody typed into the pane, and
+		// a field for it would be refused by the build before. So it counts
+		// as typed into: a conversation that did not start in it gets a pane
+		// of its own, rather than one that is somebody's shell (aiopen.go).
+		hd.touched.Store(true)
 		hd.setCols(hp.Cols)
 		po, gen := c.paneOptions(hd, hp.ID, mp.Cwd, mp.Session, hp.Cols, hp.Rows)
 		info := pane.Info{Title: hp.Title, Cwd: hp.Cwd, Pid: hp.Pid, Shell: hp.Shell, Fg: hp.Fg, TTY: hp.TTY}
@@ -185,6 +190,8 @@ func (st *Staged) Commit() *Server {
 		id, gen := p.h.id, p.gen
 		s.postSoon(func(c *core) { c.paneEvent(pane.Event{Pane: id, Kind: pane.InfoChanged}, gen) })
 	}
+	// A session whose size a visitor had borrowed has its own again.
+	s.postSoon(func(c *core) { c.apply(c.model.Settle(), true) })
 	if u := st.header.Upgraded; u != nil {
 		s.setLast(proto.Upgraded{ID: u.ID, From: u.From, To: u.To, At: u.At, Kept: u.Kept})
 	}

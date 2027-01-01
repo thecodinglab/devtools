@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"devtools/internal/agent"
+	"devtools/internal/agent/resume"
 	"devtools/internal/catalog"
 	"devtools/internal/config"
 	"devtools/internal/platform"
@@ -487,14 +488,21 @@ func (st *crossState) apply(core Core, changes []agent.Change) {
 		if !ch.State.Since.IsZero() {
 			since = ch.State.Since.UnixMilli()
 		}
-		core.PutAgent(ch.Pane, proto.Agent{
+		a := proto.Agent{
 			Pane:   ch.Pane,
 			Kind:   string(ch.State.Kind),
 			Status: string(ch.State.Status),
 			Title:  ch.State.Title,
 			Cwd:    p.Cwd,
 			Since:  since,
-		})
+		}
+		if w := st.resumes[ch.Pane]; w != nil && ch.State.Kind == agent.AI && w.kind == resume.Kind(agent.AI) {
+			a.Conversation = w.shows
+		}
+		core.PutAgent(ch.Pane, a)
+		if ch.Event != "" {
+			core.AgentEvent(a, ch.Event)
+		}
 		if ch.Notify {
 			notifyAgent(core, state, p, ch.State)
 		}

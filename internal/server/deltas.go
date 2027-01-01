@@ -40,6 +40,7 @@ func (c *core) publish(changes []proto.Change, now bool) {
 		// The model produced a change the wire cannot carry: a bug.
 		panic("server: the model's changes do not apply: " + err.Error())
 	}
+	defer c.followStatuses(changes)
 	if cosmetic {
 		c.hold(changes)
 		return

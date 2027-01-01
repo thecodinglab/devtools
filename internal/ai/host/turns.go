@@ -125,12 +125,24 @@ type turnOut struct {
 	usage    *harness.Usage
 	requests []waiting  // in the order they opened
 	msgs     []*turnMsg // the messages that map to it, known or forgotten
+
+	// withdrawn is set for a message that was taken back or dropped before
+	// its turn started: it is no turn the conversation had (latest).
+	withdrawn bool
 }
 
 // waiting is a request that waits during a turn, cut as ai.turn reports it.
 type waiting struct {
 	id string
 	p  wire.Pending
+}
+
+// pending is r as ai.turn reports it, with the id and the token to answer
+// it by.
+func pending(r harness.Request) wire.Pending {
+	p := wire.CutPending(r)
+	p.Request, p.Token = r.ID, r.Token
+	return p
 }
 
 // turnKey names a turn by its segment and the harness's id of it.
@@ -246,7 +258,7 @@ func (lg *ledger) clearRequests(o *turnOut) {
 // end ends o in phase, turnDone or turnCut, with status and err, and
 // forgets its messages that are no longer kept.
 func (lg *ledger) end(o *turnOut, phase turnPhase, status harness.TurnStatus, err string) {
-	o.phase, o.status, o.err = phase, status, err
+	o.phase, o.status, o.err, o.withdrawn = phase, status, err, false
 	lg.clearRequests(o)
 	delete(lg.live, o)
 	if lg.cur == o {
@@ -348,6 +360,7 @@ func (lg *ledger) drop(seg int, ref harness.TurnRef, status harness.TurnStatus, 
 	}
 	if m.out.phase == turnSent {
 		lg.end(m.out, turnDone, status, err)
+		m.out.withdrawn = status == harness.TurnInterrupted
 	}
 }
 
@@ -455,7 +468,7 @@ func (lg *ledger) apply(seg int, ev harness.Event) *turnOut {
 		if o == nil {
 			return nil // the conversation's status says blocked; reply sees it
 		}
-		w := waiting{id: ev.Request.ID, p: wire.CutPending(*ev.Request)}
+		w := waiting{id: ev.Request.ID, p: pending(*ev.Request)}
 		if i := slices.IndexFunc(o.requests, func(x waiting) bool { return x.id == w.id }); i >= 0 {
 			o.requests[i] = w
 		} else if len(o.requests) < requestsMax {
@@ -567,8 +580,15 @@ func (lg *ledger) harnessEnded() *turnOut {
 	return newest
 }
 
-// latest returns the newest kept ref, "" when there is none.
+// latest returns the newest kept ref, "" when there is none. A message
+// that was taken back is passed over, as the turn before it stays the last
+// one, unless there is nothing else.
 func (lg *ledger) latest() harness.TurnRef {
+	for _, ref := range slices.Backward(lg.order) {
+		if m := lg.byRef[ref]; m != nil && !m.out.withdrawn {
+			return ref
+		}
+	}
 	if n := len(lg.order); n > 0 {
 		return lg.order[n-1]
 	}
@@ -609,7 +629,7 @@ func (lg *ledger) reply(ref harness.TurnRef, status conv.Status, blocked []harne
 	case status == conv.Blocked:
 		r.Status = wire.TurnNeedsYou
 		if len(blocked) > 0 {
-			p := wire.CutPending(blocked[0])
+			p := pending(blocked[0])
 			r.PendingQuestion = &p
 		}
 	default:

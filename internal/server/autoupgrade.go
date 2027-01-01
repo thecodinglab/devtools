@@ -185,8 +185,8 @@ func (s *Server) idleFor() time.Duration {
 	var last time.Time
 	if !s.onLoop(func(c *core) {
 		for _, cn := range c.reg.list() {
-			if cn.kind == proto.KindInteractive && cn.lastInput.After(last) {
-				last = cn.lastInput
+			if at := cn.lastKeys(); cn.kind == proto.KindInteractive && at.After(last) {
+				last = at
 			}
 		}
 	}) {
@@ -196,6 +196,15 @@ func (s *Server) idleFor() time.Duration {
 		return maxIdleWait
 	}
 	return time.Since(last)
+}
+
+// lastKeys is the last interaction of the window, or the last input of its
+// passive view, whichever came later.
+func (cn *conn) lastKeys() time.Time {
+	if cn.typed.After(cn.lastInput) {
+		return cn.typed
+	}
+	return cn.lastInput
 }
 
 // noteRefusal records that the preflight refused a target, for the

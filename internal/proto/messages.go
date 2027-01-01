@@ -211,6 +211,17 @@ type ViewSet struct {
 	Pane    string `json:"pane,omitempty"`
 	Cols    int    `json:"cols"`
 	Rows    int    `json:"rows"`
+	// Passive shows one pane on this connection only (CapViewPassive):
+	// Session and Pane are set, Dir and Name are not, and Cols and Rows are
+	// ignored: the frames come at the size the pane has. The session's
+	// current tab, focus, zoom, size and colours stay as they are, nothing
+	// counts as seen, and keys go to that pane alone without counting as
+	// interaction. A later view.set without it is an ordinary view, and one
+	// with it gives the size back.
+	Passive bool `json:"passive,omitempty"`
+	// Clipboard, with Passive, asks for the event.clipboard of the pane,
+	// which a passive view does not get otherwise.
+	Clipboard bool `json:"clipboard,omitempty"`
 }
 
 // ViewOK is the named success reply of view.set.

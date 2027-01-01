@@ -20,12 +20,28 @@ const emptyLogRead = 1 << 20
 // one), it is no spawn (whose first prompt is its message), no
 // continuation and no adoption of a session a harness keeps itself (which
 // has messages of its own), it has no draft (one written and not sent is
-// what its view would open with, and WriteDraft removes an empty one), and
+// what its view would open with, and WriteDraft removes an empty one), no
+// first message from a phone waits for its next start (Prepared), and
 // its item log holds no message of the user or of the agent. Such a
 // conversation is left out of the history while nothing has it open; it
 // costs a read of the log only when the record says nothing else.
 func (d Dir) Empty(r *Record) bool {
-	if r.Title != "" || r.Turns > 0 || r.LastTurn != nil || r.TurnBase != nil ||
+	if r.Title != "" {
+		return false
+	}
+	if fi, err := os.Lstat(d.DraftPath(r.ID)); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+		return false
+	}
+	if _, err := os.Lstat(d.PreparedPath(r.ID)); err == nil {
+		return false // its first message, from a phone, waits for the next start
+	}
+	return d.silent(r)
+}
+
+// silent reports whether nothing was ever said in the conversation of r, as
+// far as its record and its item log tell.
+func (d Dir) silent(r *Record) bool {
+	if r.Turns > 0 || r.LastTurn != nil || r.TurnBase != nil ||
 		r.SpawnTurn != "" || r.ContinuedFrom != nil || r.Origin == OriginSpawn {
 		return false
 	}
@@ -33,9 +49,6 @@ func (d Dir) Empty(r *Record) bool {
 		if s.Adopted {
 			return false
 		}
-	}
-	if fi, err := os.Lstat(d.DraftPath(r.ID)); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
-		return false
 	}
 	fi, err := os.Lstat(d.ItemsPath(r.ID))
 	switch {
@@ -60,8 +73,8 @@ func (d Dir) Empty(r *Record) bool {
 
 // Remove deletes the conversation id and everything of it under the state
 // directory: its item log, carried context, headless log, spawn spec,
-// spawn times and composer draft and the files its harness sessions were
-// handed, then its
+// spawn times and composer draft, what it was prepared from and the files
+// its harness sessions were handed, then its
 // record, so that a removal cut short leaves the record by which the
 // next cleanup finds the rest, and last its lock. It
 // takes the conversation's lock without waiting, and returns ErrBusy when
@@ -85,7 +98,7 @@ func (d Dir) removeLocked(id string) error {
 	}
 	for _, path := range []string{
 		d.ItemsPath(id), d.CarriedPath(id), d.LogPath(id), d.SpawnSpecPath(id), d.SpawnTimesPath(id),
-		d.DraftPath(id), d.RecordPath(id),
+		d.DraftPath(id), d.PreparedPath(id), d.StartFailurePath(id), d.RecordPath(id),
 	} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("store: %w", err)

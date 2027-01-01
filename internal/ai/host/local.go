@@ -142,7 +142,7 @@ func (l local) session(ctx context.Context, kind callKind, pre func() <-chan str
 // snapshot of its turn's base before it goes, and one that comes
 // meanwhile waits for it to have gone (turnbase.go).
 func (l local) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
-	return l.send(ctx, in, nil)
+	return l.send(ctx, in, nil, nil)
 }
 
 // send is Send, and with review set the start of that review instead of
@@ -151,8 +151,9 @@ func (l local) Send(ctx context.Context, in harness.Input) (harness.TurnRef, err
 // included, and only its call into the harness differs (deliver), which
 // sends in as a message when the session does not review. in is
 // then the review's text, which titles a conversation that has no title,
-// and no image.
-func (l local) send(ctx context.Context, in harness.Input, review *harness.ReviewTarget) (harness.TurnRef, error) {
+// and no image. op, nil for a message without one, is the call of its
+// sender's own id (client.go), which deliver writes into the record.
+func (l local) send(ctx context.Context, in harness.Input, review *harness.ReviewTarget, op *clientSend) (harness.TurnRef, error) {
 	if !in.Delivery.Valid() {
 		return "", fmt.Errorf("host: no delivery %q", in.Delivery)
 	}
@@ -223,7 +224,7 @@ func (l local) send(ctx context.Context, in harness.Input, review *harness.Revie
 			return "", errCut
 		}
 	}
-	return h.deliver(ctx, s, in, wasIdle, nil, n, claim, review)
+	return h.deliver(ctx, s, in, wasIdle, nil, n, claim, review, op)
 }
 
 // The messages that wait behind a running turn (section 4, "The user's
@@ -292,13 +293,24 @@ func (h *Host) beginSend() (wasIdle bool) {
 // that started is a turn about to start, whatever the host saw before:
 // the harness starts it at once, and it never waits in the queue.
 //
+// op, nil for a message without a client id, is written into the record as
+// pending first, and the message goes only when that write succeeds; the
+// call into the harness then runs under the lifetime of the host, and how
+// it went is written beside the id (client.go).
+//
 // It returns the ledger's public ref of the message (turns.go), which is
 // the ref s returned unless an earlier session gave that ref too; the
 // ref s returned when the host has ended meanwhile.
-func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input, wasIdle bool, was *takenMsg, reserved int64, claim *baseClaim, review *harness.ReviewTarget) (harness.TurnRef, error) {
+func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input, wasIdle bool, was *takenMsg, reserved int64, claim *baseClaim, review *harness.ReviewTarget, op *clientSend) (harness.TurnRef, error) {
 	var ref harness.TurnRef
 	var err error
 	send := review == nil
+	if op != nil {
+		if err = h.pendClient(ctx, op); err != nil {
+			send = false
+		}
+		ctx = h.ctx
+	}
 	if review != nil {
 		if r, ok := s.(harness.Reviewer); ok {
 			ref, err = r.Review(ctx, *review)
@@ -315,6 +327,9 @@ func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input,
 	}
 	if send {
 		ref, err = s.Send(ctx, in)
+		if op != nil {
+			h.step(stepReturned)
+		}
 	}
 	pub := ref
 	h.do(context.Background(), func() {
@@ -338,8 +353,14 @@ func (h *Host) deliver(ctx context.Context, s harness.Session, in harness.Input,
 			h.turns.drop(was.seg, was.Ref, harness.TurnFailed, conv.CutText("the message did not reach the harness: "+err.Error(), wire.TurnErrMax))
 		}
 		h.settleBase(claim, pub, err == nil)
+		if op != nil {
+			h.settleClient(op, pub, err)
+		}
 		h.updateStatus()
 	})
+	if op != nil && errors.Is(err, harness.ErrMaybeSent) {
+		return "", fmt.Errorf("%w: %w", conv.ErrUncertain, err)
+	}
 	if err != nil {
 		return ref, err
 	}

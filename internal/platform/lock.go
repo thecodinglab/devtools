@@ -1,8 +1,10 @@
 package platform
 
 import (
+	"context"
 	"errors"
 	"os"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -34,4 +36,24 @@ func Lock(path string) (*os.File, error) {
 		return nil, &os.PathError{Op: "flock", Path: path, Err: err}
 	}
 	return f, nil
+}
+
+// lockPoll is how often LockWait tries again: the lock is held for a few
+// file writes at a time.
+const lockPoll = 10 * time.Millisecond
+
+// LockWait is Lock, trying again until ctx ends while another holds the
+// lock; then it returns ErrLocked.
+func LockWait(ctx context.Context, path string) (*os.File, error) {
+	for {
+		f, err := Lock(path)
+		if !errors.Is(err, ErrLocked) {
+			return f, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ErrLocked
+		case <-time.After(lockPoll):
+		}
+	}
 }

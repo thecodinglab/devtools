@@ -3,6 +3,7 @@ package server
 import (
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"devtools/internal/pane"
@@ -42,6 +43,11 @@ type handle struct {
 	// another; it is never held while h.mu is wanted by the pane's own
 	// goroutine (OnReflow), so a pane that blocks in Follow cannot deadlock.
 	fmu sync.Mutex
+
+	// touched: a connection sent input to the pane since its program was
+	// started by ai.open (aiopen.go), or may have, for a pane taken over
+	// from another image (Stage).
+	touched atomic.Bool
 
 	// focus reports to the program (mode 1004), sent by a goroutine of
 	// their own because Pane.Focus blocks while the pane's input queue is
@@ -143,9 +149,11 @@ func (h *handle) setViewer(cn *conn, on bool) {
 // blanks; told there are none, devtools ai draws half blocks, which
 // every window shows (and asks again when the pane reports a change, so it
 // follows the windows that come and go: internal/ai/tui/kitty.go).
+//
+// A passive viewer does not count: it changes nothing for the desktop.
 func answering(vs []*conn) int {
 	n := 0
-	for _, v := range vs {
+	for _, v := range activeViewers(vs) {
 		if !v.graphics {
 			return 0
 		}
@@ -363,6 +371,7 @@ func (h *handle) endScroll(cn *conn) bool {
 type viewState struct {
 	session string
 	panes   map[string]*handle
+	passive bool // a passive view: input counts as nothing else (passive.go)
 }
 
 // --- on the loop ---
@@ -404,6 +413,10 @@ func (c *core) viewSet(cn *conn, m proto.Msg) {
 		c.Fail(cn, m.ID, err.Code, err.Text)
 		return
 	}
+	if q.Passive {
+		c.passiveSet(cn, m.ID, q)
+		return
+	}
 	if err := c.viewTarget(cn, &q); err != nil {
 		c.Fail(cn, m.ID, err.Code, err.Text)
 		return
@@ -414,8 +427,10 @@ func (c *core) viewSet(cn *conn, m proto.Msg) {
 	// is recomputed before the dormant panes are spawned, so they start at
 	// their final size.
 	c.leave(cn)
+	cn.passive = nil
 	cn.view = sid
 	cn.pending = true
+	c.atDesk(cn)
 	cn.cols, cn.rows = proto.ClampSize(q.Cols, q.Rows)
 	c.interacted(cn)
 	c.syncSizes()
@@ -497,7 +512,7 @@ func (c *core) viewResize(cn *conn, m proto.Msg) {
 // viewColors is view.colors; valid with or without a view.
 func (c *core) viewColors(cn *conn, m proto.Msg) {
 	var q proto.ViewColors
-	if m.Decode(&q) != nil || q.Fg == "" || q.Bg == "" {
+	if m.Decode(&q) != nil || q.Fg == "" || q.Bg == "" || cn.passive != nil {
 		return
 	}
 	cn.colors.Fg, cn.colors.Bg, cn.colors.Dark = q.Fg, q.Bg, q.Dark
@@ -507,7 +522,7 @@ func (c *core) viewColors(cn *conn, m proto.Msg) {
 // viewClear is view.clear: frames stop, the state goes on.
 func (c *core) viewClear(cn *conn) {
 	c.leave(cn)
-	cn.view = ""
+	cn.view, cn.passive = "", nil
 	c.show(cn, nil)
 }
 
@@ -541,12 +556,13 @@ func (c *core) displayed(sessionID string) (string, map[string]*handle) {
 }
 
 // stale reports whether the displayed set of cn's lane is no longer the
-// current tab of its session.
+// what its view displays (displayedOn): the current tab of its session, or
+// the pane of a passive view.
 func (c *core) stale(cn *conn) bool {
-	if cn.view == "" || cn.pending {
+	if !cn.displays() || cn.pending {
 		return false
 	}
-	tab, now := c.displayed(cn.view)
+	tab, now := c.displayedOn(cn)
 	if tab != cn.shownTab || len(now) != len(cn.shown) {
 		return true
 	}
@@ -575,8 +591,8 @@ func (c *core) show(cn *conn, m *proto.Msg) {
 	}
 	var tab string
 	var now map[string]*handle
-	if cn.view != "" {
-		tab, now = c.displayed(cn.view)
+	if cn.displays() {
+		tab, now = c.displayedOn(cn)
 	}
 	for id, h := range cn.shown {
 		if h == nil {
@@ -596,10 +612,13 @@ func (c *core) show(cn *conn, m *proto.Msg) {
 		sources[id] = h
 		panes[id] = h
 	}
-	if cn.view == "" {
-		cn.viewp.Store(nil)
-	} else {
+	switch {
+	case cn.passive != nil:
+		cn.viewp.Store(&viewState{session: cn.passive.session, panes: panes, passive: true})
+	case cn.view != "":
 		cn.viewp.Store(&viewState{session: cn.view, panes: panes})
+	default:
+		cn.viewp.Store(nil)
 	}
 	cn.shown, cn.shownTab = now, tab
 	for _, h := range panes {
@@ -650,9 +669,9 @@ func (c *core) syncViews() {
 func (c *core) ended(sessionID, dir string) {
 	m := proto.Encode(proto.ViewEnded{Session: sessionID, Dir: dir})
 	for _, cn := range c.reg.list() {
-		if cn.view == sessionID {
+		if cn.view == sessionID || cn.passive != nil && cn.passive.session == sessionID {
 			c.leave(cn)
-			cn.view = ""
+			cn.view, cn.passive = "", nil
 			c.show(cn, &m)
 		}
 	}

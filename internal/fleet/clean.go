@@ -134,6 +134,10 @@ func cleanAgent(a proto.Agent) (proto.Agent, bool) {
 		a.Cwd = ""
 	}
 	a.Title = cleanTitle(a.Title)
+	// The key a host of the same conversation has (cleanAIHost).
+	if a.Conversation != "" && !(resume.AI{}).Valid(a.Conversation) {
+		a.Conversation = ""
+	}
 	return a, true
 }
 

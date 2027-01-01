@@ -189,7 +189,7 @@ type linked struct {
 // holds the path of the worktree's .git file: absolute, or relative to
 // that directory when git writes relative paths
 // (worktree.useRelativePaths). A worktree whose directory is gone, which
-// git would prune, is left out.
+// git would prune, is left out, and so is one inside gitDir itself.
 func linkedWorktrees(gitDir string, known []Target) []linked {
 	admin := filepath.Join(gitDir, "worktrees")
 	if info, err := os.Stat(gitDir); err != nil || !info.IsDir() {
@@ -223,7 +223,9 @@ func linkedWorktrees(gitDir string, known []Target) []linked {
 			dotGit = filepath.Join(dir, dotGit)
 		}
 		path := filepath.Dir(filepath.Clean(dotGit))
-		if have[path] {
+		// one inside the git directory is a tool's own and nobody works
+		// there: devtools merge prepares its commits in one (internal/devgit)
+		if have[path] || insideOf(path, gitDir) {
 			continue
 		}
 		info, err := os.Stat(path)
@@ -247,6 +249,17 @@ func linkedWorktrees(gitDir string, known []Target) []linked {
 		out = append(out, linked{name: entry.Name(), path: path})
 	}
 	return out
+}
+
+// insideOf reports whether path lies below dir once the symbolic links of
+// both are resolved, as git writes the one and the user the other.
+func insideOf(path, dir string) bool {
+	p, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	d, err := filepath.EvalSymlinks(dir)
+	return err == nil && strings.HasPrefix(p, d+string(filepath.Separator))
 }
 
 // sortTargets sorts targets by label, as Scan lists them.

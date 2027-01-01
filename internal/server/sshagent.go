@@ -279,6 +279,13 @@ func ageOf(ms int64) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
+// worked records input the user typed into the window of cn at t, for the
+// ssh agent and for whether somebody is at this machine (notice.go).
+func (c *core) worked(cn *conn, t time.Time) {
+	cn.activeAt(t)
+	c.atDesk(cn)
+}
+
 // activeAt records input of the window at t; an older report than what is
 // known changes nothing.
 func (cn *conn) activeAt(t time.Time) {

@@ -121,6 +121,8 @@ type Client struct {
 	welcome  proto.Welcome
 	state    *proto.State
 	view     string // the session of the last view.ok, "" without a view
+	passive  bool   // the last view.ok answered a passive view.set: a pane of view, and not its current tab
+	asked    bool   // the last view.set was passive
 	panes    map[string]*paneScreen
 	received []proto.Msg
 	waiting  map[uint64]chan proto.Msg
@@ -468,8 +470,8 @@ func (c *Client) reset(panes ...string) {
 // the state names them; "" and nil without a view or a known tab. c.mu is
 // held.
 func (c *Client) displayed() (string, []string) {
-	if c.view == "" || c.state == nil {
-		return "", nil
+	if c.view == "" || c.passive || c.state == nil {
+		return "", nil // the set of a passive view does not change with the state
 	}
 	tab := c.state.Sessions[c.view].Current
 	if tab == "" {
@@ -513,7 +515,7 @@ func (c *Client) applyView(m proto.Msg) error {
 		if err := m.Decode(&ok); err != nil {
 			return err
 		}
-		c.view = ok.Session
+		c.view, c.passive = ok.Session, c.asked
 	case proto.TypeViewEnded:
 		c.view = ""
 	default:
@@ -720,6 +722,9 @@ func (c *Client) Request(m any) proto.Reply {
 	id := c.nextID
 	ch := make(chan proto.Msg, 1)
 	c.waiting[id] = ch
+	if v, ok := m.(proto.ViewSet); ok {
+		c.asked = v.Passive
+	}
 	c.mu.Unlock()
 	msg := c.encode(m, id)
 	if err := c.write(msg); err != nil {

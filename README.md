@@ -36,6 +36,7 @@ The first root is the primary root: `new` and `clone` create projects there. All
 - Go 1.26 or newer, with cgo: the terminal engine is libghostty-vt, which the Nix dev shell provides
 - Git
 - ssh, for other machines
+- for a phone: sshd with an ed25519 host key on this machine, and curl with HTTP/2 for notifications (macOS has both; the Nix package brings its own curl on Linux)
 - tmux or herdr, only to use them as the backend
 - Nix, optional, for the provided dev shell and package build
 
@@ -79,6 +80,9 @@ devtools session list --json
 devtools pane list --json
 devtools pane focus --direction left|right|up|down
 devtools server [status [--json] | restart [--yes] [--cold]]
+devtools pair <name>
+devtools pair list
+devtools pair remove [--machines | --forget <machine>] <name>
 devtools version
 devtools bookmark add <name> [path]
 devtools bookmark remove <name>
@@ -161,6 +165,52 @@ The ssh logins to a machine are shared: the first one becomes an OpenSSH shared 
 
 Nothing received from another machine adds, renames or removes a machine, and everything it sends is drawn without its control characters. Only the devtools backend has other machines; tmux and herdr show this machine only.
 
+## A phone
+
+The iOS app (`ios/`) reaches a machine over ssh, as you do: it logs in to the machine's own sshd, over your private network, with a key in the phone's Secure Enclave that Face ID opens. Nothing of devtools listens on the network, and there is no server in between. Each machine is paired once:
+
+```sh
+devtools pair iphone
+```
+
+shows a QR code for the app to scan, or to paste as text. The code holds the machine's addresses, its host key and a throwaway key; it works once, for five minutes, and only while the command runs. Then the phone and the terminal show three words, and nothing is paired until you say in the terminal that they are the same: whoever photographed the code and was faster has other words. The phone needs a sshd that lets your user log in with a key (on a Mac: System Settings, Sharing, Remote Login).
+
+The key's line in `~/.ssh/authorized_keys` allows one command, `devtools phone`, without a terminal and without forwarding. That command takes the words for the server's protocol, a conversation of `devtools ai`, and a fixed list of calls, and hands none of them to a shell. **It is not a small permission all the same:** the app starts and answers agents and types into panes, so who holds the unlocked phone and your Face ID has what you have on that machine. `--from 100.64.0.0/10` accepts the key from these addresses alone.
+
+**A lost phone.** On any machine whose config names the others:
+
+```sh
+devtools pair remove --machines iphone
+```
+
+removes it there and, over ssh, on every machine of the config, also where it has another name. The phone is refused from that moment on, also by a machine whose `authorized_keys` cannot be written, and what it has open ends. The command names the machines that did not confirm it; run it there, or again later.
+
+The paired phones, what they asked to be told and a log of their logins (never content) lie in `phone/` under the state directory. A phone that has a removed id is refused for good; pair it again for a new one.
+
+### Keys that Nix declares
+
+Where `~/.ssh/authorized_keys` leads into the Nix store, devtools cannot add a line, and says so. Either let sshd read a second file and make it once; devtools then writes its lines there:
+
+```nix
+services.openssh.authorizedKeysFiles = [ "%h/.local/state/devtools/phone/authorized_keys" ];
+```
+
+```sh
+mkdir -p -m 700 ~/.local/state/devtools/phone && touch ~/.local/state/devtools/phone/authorized_keys
+```
+
+(outside NixOS, an `AuthorizedKeysFile` line of sshd_config that names both files). Or carry the keys by hand: the app shows its public keys as text, and `devtools pair iphone --key '<text>'` prints the line to declare and the text for the app.
+
+### Notifications
+
+With a key of Apple's push service, the server has a notification sent when an agent of this machine asks something, when a turn fails, and when a conversation you follow in the app is done. If you used a window of this server in the last two minutes it waits a minute first, and drops it when you answered. After one it keeps the machine awake for 30 minutes. The key is a `.p8` file of the Apple developer account that signed the app; it goes on every machine that notifies, outside the Nix store and readable by you alone:
+
+```text
+phone-push ~/.config/devtools/AuthKey.p8 ABCDE12345 TEAM123456
+```
+
+Apple learns that this phone was sent something, and when. The text is encrypted to the phone and signed by the machine; the clear part says "An agent needs you" whatever happened. A Live Activity is the exception: Apple can read whether its conversation works, waits or is done, and since when, never its name. Without the line nothing is sent, and the app says so.
+
 ## The ssh agent
 
 The programs in the panes run under the server, not under the terminal you type in, so they have no ssh agent of their own. With an `ssh-agent` line in the [config](#configuration), the server hands one out: a socket at that path which passes every connection on to the ssh agent of the window you worked in last. Point the panes' `SSH_AUTH_SOCK` there (the home-manager module does it, `programs.devtools.sshAgent`), and a `git push` in a pane asks the agent of the machine in front of you, wherever the window runs:
@@ -218,7 +268,7 @@ The view runs on the terminal's alternate screen, which takes the terminal's own
 
 **Both harnesses run with every permission.** Claude Code runs with `--permission-mode bypassPermissions`, Codex with the approval policy `never` and the sandbox `danger-full-access`: nothing asks before a command runs or a file is written, and a conversation can do anything you can do, in any directory, with your credentials. Start one only where you would run the agent that way yourself. An approval the harness asks for anyway is shown with exactly the choices the harness offers, and devtools never answers one by itself.
 
-A conversation works in the directory it was started in and is kept under the state directory (`ai/` in `$XDG_STATE_HOME/devtools`, by default `~/.local/state/devtools/ai`, or `DEVTOOLS_AI_STATE`): a record of its harness, model and directory, and a log of its messages and cards, from which `devtools ai resume <id>` draws it again. What devtools hands a harness by path rather than on its command line, the context carried over from another harness and its MCP configuration, goes into files under `ai/mcp` that only you can read, removed when that harness ends (or, after a crash, when the conversation is next opened). Only one `devtools ai` at a time runs a conversation; a second one that resumes it attaches to it as a second view, and only when it cannot (see [`ai`](#ai)) waits two seconds, attaches if the conversation's host has begun to take views meanwhile, and otherwise says that it is open elsewhere. Closing the view of the `devtools ai` that runs the conversation stops the harness, and `devtools ai resume` starts it again where it was; closing an attached view leaves it running. Closing the terminal of the `devtools ai` that runs it stops it too inside a devtools pane, where the pane is closing; outside one the conversation goes on headless: the turn that runs runs to its end, the view lets go of the terminal, and what the conversation would have printed goes to its log, `ai/log/<id>.log` under the state directory, readable by you alone. A headless conversation ends by itself after 30 minutes in which no turn ran, no question waited and no view was attached; until then `devtools ai resume <id>` attaches a view to it, in any terminal, showing the turn it ran meanwhile, and closing that view leaves it running; once it has ended `devtools ai resume <id>` starts it again, so nothing is lost. Outside a devtools pane a conversation also keeps the machine from going to sleep on its own while it is working, with a lock of its own like the server's (`caffeinate -i` on macOS, `systemd-inhibit --what=sleep` on Linux, listed as `devtools ai`), released when the turn ends, a question waits or the conversation ends, and kept while it runs headless and while a switch of harness has the outgoing one summarize the oldest turns; inside a pane the server's lock covers it. `DEVTOOLS_INHIBIT_SLEEP=0` in the environment of `devtools ai` turns it off; a machine without either program, or whose system refuses or drops the lock, says so once in the log and goes on, asking for the lock again while the conversation works, after a second at first and at most once a minute. Inside a devtools pane the view reports the conversation as working, waiting on you, or idle, which [the switcher](#the-switcher) shows like any other agent: the pane's row in the agents scope is `ai`, `● working` while a turn runs, `◆ needs you` while a question waits, and `done` or `○ idle` once the turn has ended, and `devtools agents --json` lists it with the kind `ai`. Only `devtools ai` and `devtools ai resume` count as an agent there; the harness runs outside the pane's foreground. Outside a devtools pane, in any terminal, in a tmux window, or headless, a conversation tells the devtools server of the machine how it stands itself, when one runs: it connects to the server's socket, registers (only with a server of your own user: a socket held by another user's process is told nothing, and the log says so), and says each time its status or title changes, so the agents scope of the switcher lists it among the agents of that machine, with its status, its title (else the name of its directory) and `ai`, and `devtools agents --json` prints it with its id in `conversation`. A server started after the conversation, or restarted (a live upgrade included), is told again within 30 seconds; a server older than this is asked once and then left alone. The conversation leaves the list when it ends, and a conversation gone headless stays in it. Such a row has no pane to jump to: picking it keeps the switcher open and says how to attach to the conversation, `Runs outside devtools: devtools ai resume <id>.`, or with the machine's name and `there` for a conversation of another machine; a switcher too narrow for the whole sentence shortens the words before the command, so that the id stays whole. `DEVTOOLS_AI_REGISTER=0` in the environment of `devtools ai` keeps a conversation from registering; inside a devtools pane none registers, as its pane reports it. After a restart of the server, a reboot or a crash, a pane that had a conversation open runs `devtools ai resume <id>` again from its shell and shows the same conversation, as Claude Code and Codex are resumed.
+A conversation works in the directory it was started in and is kept under the state directory (`ai/` in `$XDG_STATE_HOME/devtools`, by default `~/.local/state/devtools/ai`, or `DEVTOOLS_AI_STATE`): a record of its harness, model and directory, and a log of its messages and cards, from which `devtools ai resume <id>` draws it again. What devtools hands a harness by path rather than on its command line, the context carried over from another harness and its MCP configuration, goes into files under `ai/mcp` that only you can read, removed when that harness ends (or, after a crash, when the conversation is next opened). Only one `devtools ai` at a time runs a conversation; a second one that resumes it attaches to it as a second view, and only when it cannot (see [`ai`](#ai)) waits two seconds, attaches if the conversation's host has begun to take views meanwhile, and otherwise says that it is open elsewhere. Closing the view of the `devtools ai` that runs the conversation stops the harness, and `devtools ai resume` starts it again where it was; closing an attached view leaves it running. Closing the terminal of the `devtools ai` that runs it stops it too inside a devtools pane, where the pane is closing; outside one the conversation goes on headless: the turn that runs runs to its end, the view lets go of the terminal, and what the conversation would have printed goes to its log, `ai/log/<id>.log` under the state directory, readable by you alone. A headless conversation ends by itself after 30 minutes in which no turn ran, no question waited and no view was attached; until then `devtools ai resume <id>` attaches a view to it, in any terminal, showing the turn it ran meanwhile, and closing that view leaves it running; once it has ended `devtools ai resume <id>` starts it again, so nothing is lost. Outside a devtools pane a conversation also keeps the machine from going to sleep on its own while it is working, with a lock of its own like the server's (`caffeinate -i` on macOS, `systemd-inhibit --what=sleep` on Linux, listed as `devtools ai`), released when the turn ends, a question waits or the conversation ends, and kept while it runs headless and while a switch of harness has the outgoing one summarize the oldest turns; inside a pane the server's lock covers it. `DEVTOOLS_INHIBIT_SLEEP=0` in the environment of `devtools ai` turns it off; a machine without either program, or whose system refuses or drops the lock, says so once in the log and goes on, asking for the lock again while the conversation works, after a second at first and at most once a minute. Inside a devtools pane the view reports the conversation as working, waiting on you, or idle, which [the switcher](#the-switcher) shows like any other agent: the pane's row in the agents scope is `ai`, `● working` while a turn runs, `◆ needs you` while a question waits, and `done` or `○ idle` once the turn has ended, and `devtools agents --json` lists it with the kind `ai`. Only `devtools ai` and `devtools ai resume` count as an agent there; the harness runs outside the pane's foreground. Outside a devtools pane, in any terminal, in a tmux window, or headless, a conversation tells the devtools server of the machine how it stands itself, when one runs: it connects to the server's socket, registers (only with a server of your own user: a socket held by another user's process is told nothing, and the log says so), and says each time its status or title changes, so the agents scope of the switcher lists it among the agents of that machine, with its status, its title (else the name of its directory) and `ai`, and `devtools agents --json` prints it with its id in `conversation`. A server started after the conversation, or restarted (a live upgrade included), is told again within 30 seconds; a server older than this is asked once and then left alone. The conversation leaves the list when it ends, and a conversation gone headless stays in it. Such a row has no pane to jump to: picking it keeps the switcher open and says how to attach to the conversation, `Runs outside devtools: devtools ai resume <id>.`, or with the machine's name and `there` for a conversation of another machine; a switcher too narrow for the whole sentence shortens the words before the command, so that the id stays whole. `DEVTOOLS_AI_REGISTER=0` in the environment of `devtools ai` keeps a conversation from registering, and, inside a pane too, from telling the server of questions and ended turns, so that a paired phone gets no notification of it; inside a devtools pane none registers, as its pane reports it. After a restart of the server, a reboot or a crash, a pane that had a conversation open runs `devtools ai resume <id>` again from its shell and shows the same conversation, as Claude Code and Codex are resumed.
 
 When a message starts a turn while nothing runs, and the conversation's directory is inside a git worktree, the message waits until devtools has taken a snapshot of that worktree: every file in it, tracked or untracked but not ignored, written as a git tree through a copy of the index, so your index, `HEAD`, branches and files stay as they were and only unreachable objects are added to the repository, which `git gc` prunes in time like any other. No git hook of the repository runs for it (git would run `post-index-change` on the copy) and no filesystem monitor; the clean filters of `.gitattributes`, such as Git LFS's, do, as on any `git add`. The conversation's record keeps the snapshot of the latest such turn, the base from which what the turn changed can be shown, the changes of the commands it ran included. A message steered into a running turn or queued behind it, and a slash command, typed or chosen in the palette, take none. A message, `/compact` or a slash command sent from another view while the snapshot is taken waits until the first message has reached the harness, so it never starts its turn ahead of it, and an interrupt from any view in that time stops the first message before the harness sees it (the view that sent it says it was not sent); an interrupt that also drops the queue drops the messages waiting behind it too. The snapshot takes at most 2 seconds: one that takes longer or fails is noted with the lines `devtools ai` prints when its view closes (or in the log of a headless conversation), the message goes on without it, and the record keeps the snapshot before; while a snapshot that went past its time has still not ended, no other is started. A directory with no `.git` in it or above it, with its symbolic links resolved as git resolves them, is passed over without running git.
 
@@ -518,6 +568,27 @@ Every attempt is recorded in `upgrade.json` in the state directory, and `devtool
 
 A change to the service itself, the unit or the agent the home-manager module writes, reaches the server on its own too. On Linux the unit is never restarted by a switch (`X-SwitchMethod = keep-old`); the switch's daemon-reload hands the new restart and stop settings to the running unit. On macOS home-manager replaces a changed agent, which restarts the server and its programs, as `--cold` does. An environment change (`programs.devtools.server.environment`) needs that restart on Linux too: `devtools server restart --cold`.
 
+### `pair`
+
+`devtools pair <name>` pairs a phone, see [a phone](#a-phone). The name is of small letters, digits and `-`. It needs a terminal, since it asks you to compare three words, and a window large enough for the code; the text under it says the same.
+
+```sh
+devtools pair iphone
+devtools pair iphone --address box.example --address 192.168.1.20 --port 2222
+devtools pair list
+devtools pair remove iphone
+devtools pair remove --machines iphone
+```
+
+- `--address`, repeatable: where the phone reaches this machine, in the order to try. Without it these are the addresses of its interfaces, those of a private network such as Tailscale first.
+- `--port`: the port of sshd, 22 without it.
+- `--from`: patterns of sshd's `from=`, separated by commas; the key is accepted from there alone.
+- `--program`: the devtools the phone starts, an absolute path outside the Nix store that stays the same after an update. Without it, it is the one on `PATH`.
+- `--sshd-key`: the file of sshd's public ed25519 key, when it is not `/etc/ssh/ssh_host_ed25519_key.pub`. The key the phone will pin is the one sshd shows; a file that says another is refused.
+- `--key`: pair by hand with the text the app shows, where [Nix declares the keys](#keys-that-nix-declares).
+
+`pair list` prints the name, the day and the id of each. `pair remove` exits with status 4 when no phone has the name. A machine that did not confirm the removal to `--machines`, because it was not reached or its `devtools` is older than `pair`, is remembered: `pair list` names it, and `pair remove --machines` with the name or the id asks it again. `pair remove --forget <machine>` with the name or the id gives up on a machine that is gone for good. It removes nothing there: should the machine still run, the phone can still use it. `devtools phone` is the command behind the phone's key and is not for typing.
+
 ### `version`
 
 Prints the version of this build: the Nix package's version and the commit it was built from, `0.1.0+04c5fef`, with `-dirty` when the tree had uncommitted changes. A `go build` in a checkout prints the commit alone, and a build without either `dev`. `devtools --version` prints the same.
@@ -635,9 +706,12 @@ ai-spawn 4 16 32
 
 # remove the conversations of devtools ai unchanged for this many days
 ai-cleanup 30
+
+# the key for notifications to a phone: the .p8 file, its key id, the team id
+phone-push ~/.config/devtools/AuthKey.p8 ABCDE12345 TEAM123456
 ```
 
-`root` lines are used only when neither `--root` nor `DEVTOOLS_ROOT` is set. `ssh-agent` and `ssh-agent-fallback` are read by the server, see [the ssh agent](#the-ssh-agent). `ai-spawn` takes three whole numbers, the depth from 1 to 16 and the two others from 1 to 256, and replaces all three defaults, and an optional fourth, the spawns a conversation may make in a minute, from 1 to 600, which replaces the rate of 10, see [AI conversations](#ai-conversations); a later line, or one of the `.local` file, wins. With home-manager it is `programs.devtools.ai.spawn = { depth = 4; perConversation = 16; perMachine = 32; };`, with `perMinute = 2;` for the fourth. `ai-cleanup` takes a whole number of days from 0 to 36500: the conversations of `devtools ai` that have not changed for that long, and are neither running nor archived, are removed, once a day (see [AI conversations](#ai-conversations)); 0, or no line, removes none, and a later line, or one of the `.local` file, wins. With home-manager it is `programs.devtools.ai.cleanupDays = 30;`. `bookmark` lines are managed by `devtools bookmark add` and `devtools bookmark remove`, but can also be edited by hand. `multiplexer` is overridden by `DEVTOOLS_MULTIPLEXER` and is not read inside a multiplexer. A line a backend has no use for (`machine` on tmux, `bind` on herdr) is read and ignored, so one config serves every backend.
+`root` lines are used only when neither `--root` nor `DEVTOOLS_ROOT` is set. `ssh-agent` and `ssh-agent-fallback` are read by the server, see [the ssh agent](#the-ssh-agent). `ai-spawn` takes three whole numbers, the depth from 1 to 16 and the two others from 1 to 256, and replaces all three defaults, and an optional fourth, the spawns a conversation may make in a minute, from 1 to 600, which replaces the rate of 10, see [AI conversations](#ai-conversations); a later line, or one of the `.local` file, wins. With home-manager it is `programs.devtools.ai.spawn = { depth = 4; perConversation = 16; perMachine = 32; };`, with `perMinute = 2;` for the fourth. `ai-cleanup` takes a whole number of days from 0 to 36500: the conversations of `devtools ai` that have not changed for that long, and are neither running nor archived, are removed, once a day (see [AI conversations](#ai-conversations)); 0, or no line, removes none, and a later line, or one of the `.local` file, wins. With home-manager it is `programs.devtools.ai.cleanupDays = 30;`. `phone-push` names the key for [notifications](#notifications): a path, absolute or beginning with `~/`, that may contain spaces, and two ids of ten capital letters and digits; a later line, or one of the `.local` file, wins. With home-manager it is `programs.devtools.phone.push = { keyFile = "~/.config/devtools/AuthKey.p8"; keyId = "ABCDE12345"; teamId = "TEAM123456"; };`. `bookmark` lines are managed by `devtools bookmark add` and `devtools bookmark remove`, but can also be edited by hand. `multiplexer` is overridden by `DEVTOOLS_MULTIPLEXER` and is not read inside a multiplexer. A line a backend has no use for (`machine` on tmux, `bind` on herdr) is read and ignored, so one config serves every backend.
 
 ## Development
 

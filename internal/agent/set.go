@@ -119,7 +119,8 @@ func (s *Set) input(pane string, create bool, f func(*Tracker, time.Time)) []Cha
 }
 
 // change describes the step from before to after. Notify is set on a
-// transition into blocked or done.
+// transition into blocked or done, Event on one into blocked and on one out
+// of working into idle or done.
 func change(pane string, before, after State) Change {
 	c := Change{Pane: pane, State: after}
 	if after.Kind == "" {
@@ -127,6 +128,13 @@ func change(pane string, before, after State) Change {
 		return c
 	}
 	c.Notify = after.Status != before.Status && (after.Status == Blocked || after.Status == Done)
+	switch {
+	case after.Status == before.Status:
+	case after.Status == Blocked:
+		c.Event = EventAsked
+	case before.Status == Working && before.Kind == after.Kind && (after.Status == Idle || after.Status == Done):
+		c.Event = EventFinished
+	}
 	return c
 }
 

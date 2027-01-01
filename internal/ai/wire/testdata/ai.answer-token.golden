@@ -1,0 +1,11 @@
+{
+  "t": "ai.answer",
+  "id": 5,
+  "request": "q1",
+  "answers": {
+    "How should existing sessions be handled?": [
+      "Convert on the next request"
+    ]
+  },
+  "token": "6f0c1d2e3b4a59687786a5b4c3d2e1f0"
+}

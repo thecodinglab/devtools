@@ -71,6 +71,7 @@ type Session struct {
 	held       []heldMsg // messages that wait for the running turn to end
 	requests   map[string]*openRequest
 	approvals  int
+	serial     uint64 // of the last request (onServerRequest)
 	status     harness.StatusState
 	statusText string
 	started    bool        // the Session event is out; a Status before it waits for it
@@ -1345,7 +1346,8 @@ func userInputs(in harness.Input) []userInput {
 //     that the message will not run (interruptAndSend).
 //
 // A message sent while a turn/start is in flight is held, whatever its
-// delivery. A ctx that has ended already sends nothing.
+// delivery. A ctx that has ended already sends nothing. A message written
+// and neither answered nor refused is harness.ErrMaybeSent (unanswered).
 func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -1375,11 +1377,11 @@ func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, 
 		}
 		raw, err := s.await(ctx, c)
 		if err != nil {
-			return "", err
+			return "", unanswered(err)
 		}
 		var r turnResponse
 		if err := json.Unmarshal(raw, &r); err != nil || r.Turn.ID == "" {
-			return "", fmt.Errorf("codex: turn/start answered without a turn: %s", raw)
+			return "", harness.MaybeSent(fmt.Errorf("codex: turn/start answered without a turn: %s", raw))
 		}
 		return harness.TurnRef(r.Turn.ID), nil
 	case t != nil && in.Delivery == harness.Steer && !t.review:
@@ -1402,11 +1404,11 @@ func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, 
 		}
 		raw, err := s.await(ctx, c)
 		if err != nil {
-			return "", err
+			return "", unanswered(err)
 		}
 		var r turnSteerResponse
 		if err := json.Unmarshal(raw, &r); err != nil || r.TurnID == "" {
-			return "", fmt.Errorf("codex: turn/steer answered without a turn: %s", raw)
+			return "", harness.MaybeSent(fmt.Errorf("codex: turn/steer answered without a turn: %s", raw))
 		}
 		return harness.TurnRef(r.TurnID), nil
 	case t != nil && in.Delivery == harness.Now:
@@ -1417,6 +1419,18 @@ func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, 
 		s.mu.Unlock()
 		return harness.TurnRef(ref), nil
 	}
+}
+
+// unanswered is the error of a message whose turn/start or turn/steer was
+// written, or was about to be: Codex's own refusal is certain, and any
+// other error (the end of the process, of the write or of the wait) leaves
+// open whether Codex has the message (harness.ErrMaybeSent).
+func unanswered(err error) error {
+	var refused *RPCError
+	if errors.As(err, &refused) {
+		return err
+	}
+	return harness.MaybeSent(err)
 }
 
 // interruptAndSend holds a message first in line and interrupts the
@@ -1567,13 +1581,13 @@ func (s *Session) Answer(ctx context.Context, requestID string, a harness.Answer
 		return harness.ErrClosed
 	}
 	req := s.requests[requestID]
-	if req == nil {
+	if req == nil || a.Serial != 0 && a.Serial != req.serial {
 		s.mu.Unlock()
-		return fmt.Errorf("codex: no open request %q", requestID)
+		return fmt.Errorf("codex: %w %q", harness.ErrNoRequest, requestID)
 	}
 	if req.answered {
 		s.mu.Unlock()
-		return fmt.Errorf("codex: the request %q is answered already", requestID)
+		return fmt.Errorf("codex: %w %q: it is answered already", harness.ErrNoRequest, requestID)
 	}
 	result, err := req.answer(a)
 	var line []byte

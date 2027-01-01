@@ -9,6 +9,7 @@ package cli
 // a standalone pick), never a multiplexer call from here (N15).
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 
@@ -54,13 +55,14 @@ func (hubActions) Merge(item hub.Item) (hub.Item, error) {
 	if item.Root == "" || filepath.Join(item.Root, item.Project, devgit.WorktreeName(item.Worktree)) != filepath.Clean(item.Path) {
 		return hub.Item{}, fmt.Errorf("%s is not in %s; merge it with git", item.Path, filepath.Join(item.Root, item.Project))
 	}
-	result, err := devgit.MergeWorktreeToMain(item.Root, item.Project, item.Worktree, devgit.MergeOptions{})
+	result, err := devgit.MergeWorktreeToMain(context.Background(), item.Root, item.Project, item.Worktree, devgit.MergeOptions{})
 	if err != nil {
 		return hub.Item{}, err
 	}
 	if _, err := devgit.RemoveWorktree(item.Root, item.Project, item.Worktree, devgit.RemoveOptions{
 		Force:        true,
 		DeleteBranch: true,
+		Merged:       &result,
 	}); err != nil {
 		return hub.Item{}, err
 	}

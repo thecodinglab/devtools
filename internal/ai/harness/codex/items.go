@@ -472,6 +472,7 @@ type openRequest struct {
 	raw       map[string]json.RawMessage // an approval's decision as Codex spelt it, by the name shown
 	asked     json.RawMessage            // the permissions a permissions approval asks for
 	answered  bool
+	serial    uint64 // harness.Request.Serial
 }
 
 // The decisions of the approvals that do not list their own, from the
@@ -604,6 +605,8 @@ func (s *Session) onServerRequest(m rpcMessage, line []byte) {
 		s.approvals++
 	}
 	ev.Kind, ev.Decisions = req.kind, req.decisions
+	s.serial++
+	req.serial, ev.Serial = s.serial, s.serial
 	s.requests[id] = req
 	s.frames.Known(m.Method)
 	s.emit(harness.Event{Request: &ev})

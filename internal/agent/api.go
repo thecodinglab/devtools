@@ -60,4 +60,21 @@ type Change struct {
 	Pane   string
 	State  State // Kind "" means the pane is no longer an agent
 	Notify bool  // a transition into blocked or done: emit event.agent
+	// Event is what the change tells a user who is away from the machine
+	// (docs/mobile-plan.md, section 7). It does not depend on Seen: a turn
+	// that ends while a window shows the pane goes to idle and not to done,
+	// and is EventFinished all the same.
+	Event Event
 }
+
+// Event is something a user who is away may want to be told of; "" is
+// nothing.
+type Event string
+
+const (
+	// EventAsked: the agent waits for the user now and did not before.
+	EventAsked Event = "asked"
+	// EventFinished: the agent left working without asking. How the turn
+	// ended, well or not, no pane says.
+	EventFinished Event = "finished"
+)

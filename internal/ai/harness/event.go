@@ -337,6 +337,17 @@ type Request struct {
 	// Schema is the JSON schema of the content an elicitation asks for,
 	// as the MCP server sent it.
 	Schema string `json:"schema,omitempty"`
+
+	// Token names this very request: 32 hex digits of crypto/rand that the
+	// host sets when it first folds the request in, never a driver. ID is
+	// the harness's and may come again for a later request, so an answer
+	// that must not reach another one names the Token (wire.Answer).
+	Token string `json:"token,omitempty"`
+
+	// Serial numbers the requests of a session, from 1: the driver sets
+	// it, and an Answer that carries it reaches that request alone, also
+	// when the harness has used its ID again since. It stays in the host.
+	Serial uint64 `json:"-"`
 }
 
 // RequestKind is the kind of a Request.
@@ -597,3 +608,27 @@ func (e *Emitter) Close() {
 
 // ErrClosed is returned by the methods of a Session that has ended.
 var ErrClosed = errors.New("harness: the session has ended")
+
+// ErrNoRequest is wrapped by Session.Answer for a request that is not open:
+// the session does not know its id, or it was answered or withdrawn.
+var ErrNoRequest = errors.New("no open request")
+
+// ErrMaybeSent marks an error of Session.Send after which the harness may
+// have the message all the same: it was handed over, and the harness ended
+// or the wait did before it was known to be taken. Any other error of Send
+// means that the harness never gets the message.
+var ErrMaybeSent = errors.New("harness: the message may have reached the harness")
+
+// MaybeSent returns err marked as ErrMaybeSent, with its text and all that
+// errors.Is and errors.As find in it kept; nil for nil.
+func MaybeSent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return maybeSent{err}
+}
+
+type maybeSent struct{ error }
+
+func (e maybeSent) Unwrap() error        { return e.error }
+func (e maybeSent) Is(target error) bool { return target == ErrMaybeSent }

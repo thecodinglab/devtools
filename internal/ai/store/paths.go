@@ -15,6 +15,9 @@
 //	<state>/ai/log/<id>.log                    the output of a headless host (P3)
 //	<state>/ai/images/<16 hex>/<name>          an image a view took from the clipboard (images.go)
 //	<state>/ai/drafts/<id>.json                what a view's composer holds of the conversation, unsent (drafts.go)
+//	<state>/ai/prepared/<id>.json              a conversation started from a phone, until its first message is sent (prepared.go)
+//	<state>/ai/prepared/<id>.failed            why the last start of a conversation failed (startfailure.go)
+//	<state>/ai/views/<pid>.json                the conversation a view shows whose host is another process (viewfile.go)
 //
 // The state directory is fixed once, by Resolve: DEVTOOLS_AI_STATE when it
 // is set to an absolute path, else proto.StateDir()/ai. The host passes it

@@ -507,6 +507,9 @@ func everyText() []string {
 	for kind, args := range aiKinds {
 		all = append(all, AI(kind, args...))
 	}
+	for kind, args := range phoneKinds {
+		all = append(all, Phone(kind, args...))
+	}
 	return all
 }
 
@@ -566,6 +569,46 @@ func TestEveryUpgradeKindHasWords(t *testing.T) {
 		t.Errorf("upgrading = %q, want %q", got, want)
 	}
 	if !panics(func() { Upgrade("nope") }) {
+		t.Errorf("an unknown kind does not panic")
+	}
+}
+
+// phoneKinds is every kind of Phone with the arguments of an example.
+var phoneKinds = map[string][]string{
+	"scan": {"5"}, "scan-text": nil, "small": {"65", "33"}, "waiting": nil, "words": {"iPhone"}, "confirm": nil,
+	"paired": {"iphone", "/home/me/.ssh/authorized_keys"}, "replaced": {"old"}, "remove-hint": {"iphone"},
+	"refused": nil, "expired": {"/home/me/.ssh/authorized_keys"}, "lost": nil, "second": nil, "bad-keys": nil, "bad-proof": nil,
+	"bad-name": nil, "name-taken": {"iphone"}, "too-many": {"32"}, "runs-already": nil, "no-terminal": nil,
+	"no-program": nil, "bad-program": {"/a b"}, "old-program": {"/usr/bin/devtools", "unknown command"}, "bad-from": nil,
+	"bad-address": {"a b"}, "no-address": nil, "no-sshd": {"22", "refused"}, "other-key": {"/etc/ssh/key.pub", "22"}, "bad-key-file": {"/x"},
+	"nix-keys": {"/a", "/b"}, "nix-keys-write": {"/a"}, "bad-code": nil, "declare": {"iphone"}, "machine-code": nil,
+	"none": nil, "not-paired": {"iphone"}, "removed": {"iphone"}, "removed-open": {"2"}, "left-running": {"1, 2"}, "key-not-paired": nil,
+	"left-line": {"/a", "read-only"}, "left-declared": {"/a", "devtools:iphone"},
+	"no-machines": nil, "machine-removed": {"desktop"}, "machine-not-paired": {"desktop"}, "machine-old": {"desktop"},
+	"machine-failed": {"desktop", "no route"}, "machines-left": {"desktop", "iphone"}, "machines-left-unknown": {"desktop", "iphone"}, "still-open": {"iphone", "Mon 2 Jan", "desktop", "id"},
+	"forgotten": {"desktop", "iphone"}, "not-open": {"desktop", "iphone"}, "list": {"iphone", "Mon 2 Jan", "id"},
+}
+
+func TestEveryPhoneKindHasWords(t *testing.T) {
+	src, err := os.ReadFile("words.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body, _ := strings.Cut(string(src), "\nfunc Phone(")
+	for _, m := range regexp.MustCompile(`(?m)^\tcase "([a-z-]+)":`).FindAllStringSubmatch(body, -1) {
+		if _, ok := phoneKinds[m[1]]; !ok {
+			t.Errorf("Phone(%q) is not looked at", m[1])
+		}
+	}
+	for kind, args := range phoneKinds {
+		if got := Phone(kind, args...); got == "" || strings.Contains(got, "%") {
+			t.Errorf("Phone(%q) = %q", kind, got)
+		}
+		if len(args) > 0 && !panics(func() { Phone(kind, args[1:]...) }) {
+			t.Errorf("Phone(%q) with too few arguments does not panic", kind)
+		}
+	}
+	if !panics(func() { Phone("nope") }) {
 		t.Errorf("an unknown kind does not panic")
 	}
 }

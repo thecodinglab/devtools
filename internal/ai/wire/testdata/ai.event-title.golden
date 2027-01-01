@@ -1,0 +1,8 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 22,
+    "kind": "title",
+    "title": "Session expiry"
+  }
+}

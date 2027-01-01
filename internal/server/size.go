@@ -53,6 +53,7 @@ func (c *core) syncSizes() {
 		if o == nil {
 			continue
 		}
+		c.borrow(sid, o)
 		cols, rows := proto.ClampSize(o.cols, o.rows)
 		if have, haveRows, ok := c.model.Size(sid); ok && (have != cols || haveRows != rows) {
 			c.apply(c.model.SetSize(sid, cols, rows), true)
@@ -62,6 +63,7 @@ func (c *core) syncSizes() {
 			c.paintSession(sid, o.colors)
 		}
 	}
+	c.giveBack()
 	for sid := range c.colors {
 		if _, ok := c.known.Sessions[sid]; !ok {
 			delete(c.colors, sid)

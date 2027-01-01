@@ -273,6 +273,8 @@ func TestProjectWorktreesListsTheWorktreesGitRecordsElsewhere(t *testing.T) {
 	linkWorktree(t, bare, "rel", filepath.Join(base, "other", "rel"), true)
 	linkWorktree(t, bare, "feat1", filepath.Join(base, "wt", "feat"), false)
 	linkWorktree(t, bare, "agent", filepath.Join(proj, "main", ".claude", "worktrees", "agent"), false)
+	// the one a merge prepares its commits in, which is nobody's
+	linkWorktree(t, bare, "0011aabb", filepath.Join(bare, "devtools-merge", "0011aabb"), false)
 	// one deleted since, which git would prune, and one whose record is
 	// broken
 	linkWorktree(t, bare, "gone", filepath.Join(base, "gone"), false)

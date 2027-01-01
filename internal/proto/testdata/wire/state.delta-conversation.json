@@ -1,0 +1,1 @@
+{"t":"state.delta","rev":46,"changes":[{"op":"put","kind":"agent","id":"p52","value":{"pane":"p52","tab":"t17","session":"s4","kind":"ai","status":"blocked","title":"Session expiry","cwd":"/home/me/dev/orchard/session-expiry","since":1795000007000,"conversation":"3d4a6f1c-8b2e-4c7a-9f10-2b5e6d7c8a90"}}]}

@@ -1,0 +1,6 @@
+{
+  "t": "err",
+  "id": 4,
+  "code": "client-too-old",
+  "text": "the conversation no longer keeps ids of that time"
+}

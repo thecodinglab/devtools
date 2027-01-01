@@ -94,6 +94,8 @@ package host
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -198,6 +200,13 @@ type Options struct {
 	// unless DEVTOOLS_AI_REGISTER is 0; tests leave it empty, so that no
 	// host of theirs reaches a real server.
 	Register string
+	// Notices is the socket of the devtools server the host tells what a
+	// user who is away may have to know, its questions and the ends of its
+	// turns (notice.go), inside a pane as outside; "" tells nothing. A host
+	// that registers tells it on the same connection, so the two name one
+	// server. The CLI sets it to proto.SocketPath() unless
+	// DEVTOOLS_AI_REGISTER is 0, and tests leave it empty.
+	Notices string
 	// Inhibit takes a hold on the machine's sleep, held while the
 	// conversation works (keepAwake); nil is platform.InhibitSleep.
 	// DEVTOOLS_INHIBIT_SLEEP=0 in the host's environment turns the hold
@@ -254,6 +263,10 @@ type Options struct {
 	// without (a record it could not write, no endpoint); nil drops them.
 	// Once the host is headless its lines go to its log file instead.
 	Log func(format string, args ...any)
+
+	// step, when set, is called at each step of a message under a client
+	// id (client.go): a test kills the host there.
+	step func(name string)
 }
 
 // InPane reports whether this process runs inside a devtools pane.
@@ -361,7 +374,11 @@ type Host struct {
 	spec      *store.SpawnSpec
 	carried   *store.SpawnCarry
 	strictMCP bool
-	depth     int // the record's depth: a tool call's Caller.Depth
+	// prepared is the conversation a phone prepared that this start began,
+	// or whose first message a host before this one did not see through
+	// (prepared.go); nil for none, and once that message has a ref.
+	prepared *store.Prepared
+	depth    int // the record's depth: a tool call's Caller.Depth
 
 	cmds      chan func()
 	quit      chan struct{} // closed by the stop sequence: the owner ends
@@ -379,14 +396,15 @@ type Host struct {
 	seq       uint64
 	subs      map[*conv.Sub]struct{}
 	running   map[string]bool
-	bgAgents  map[string]bool // the item ids of the background agents that run past their turn (agents.go)
-	awaitTurn bool            // a message or a command was sent with nothing running; its turn has not started
-	claim     *baseClaim      // the claim of the Send that began from idle and takes its turn's base, until its part in deliver (turnbase.go)
-	drops     uint64          // the Interrupts that cancelled the queue: a call that waits behind a claim since before one is dropped (claimWait)
-	inflight  int             // calls of Send in progress
-	controls  int             // control calls in progress (local.control); a switch waits for them as for inflight
-	started   uint64          // the turn starts folded in, which only grows: a control call tells a start meanwhile (endControl)
-	taken     []takenMsg      // the messages a switch took back from the outgoing driver, for the next (switch.go)
+	bgAgents  map[string]bool        // the item ids of the background agents that run past their turn (agents.go)
+	awaitTurn bool                   // a message or a command was sent with nothing running; its turn has not started
+	claim     *baseClaim             // the claim of the Send that began from idle and takes its turn's base, until its part in deliver (turnbase.go)
+	drops     uint64                 // the Interrupts that cancelled the queue: a call that waits behind a claim since before one is dropped (claimWait)
+	inflight  int                    // calls of Send in progress
+	sending   map[string]*clientSend // the calls of SendClient under way, by their id (client.go)
+	controls  int                    // control calls in progress (local.control); a switch waits for them as for inflight
+	started   uint64                 // the turn starts folded in, which only grows: a control call tells a start meanwhile (endControl)
+	taken     []takenMsg             // the messages a switch took back from the outgoing driver, for the next (switch.go)
 	recent    []harness.TurnRef
 	turns     *ledger // what became of the turn of every ref (turns.go)
 	ended     bool
@@ -450,7 +468,9 @@ type Host struct {
 	logShut      bool                    // under logMu: closeLog ran, and a detach from then on does nothing
 	idleExit     time.Duration           // Options.IdleExit or DefaultIdleExit
 	awake        *awake                  // the keep-awake lock; nil when turned off
-	reg          *register               // the registration with the server outside a pane; nil inside one or without Options.Register
+	reg          *register               // the registration with the server and the notices to it (register.go); nil without either
+	notices      *notices                // what the host tells the server of (notice.go), nil without Options.Notices
+	asked        map[string]bool         // owned by the owner goroutine: the tokens of the requests a notice was made for
 	since        time.Time               // owned by the owner goroutine: when the status last changed, for the registration
 	headless     bool                    // owned by the owner goroutine: the host is headless
 	idleT        *time.Timer             // owned by the owner goroutine: runs while the headless host has nothing to do
@@ -477,6 +497,8 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 		subs:        map[*conv.Sub]struct{}{},
 		running:     map[string]bool{},
 		bgAgents:    map[string]bool{},
+		sending:     map[string]*clientSend{},
+		asked:       map[string]bool{},
 		turns:       newLedger(),
 		imageMax:    queuedImageMax,
 		stopping:    make(chan struct{}),
@@ -541,6 +563,10 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	started := false
 	defer func() {
 		if err != nil && !started {
+			var se *StartError
+			if h.lock != nil && errors.As(err, &se) {
+				h.noteFailure(err)
+			}
 			if h.created && h.lock != nil {
 				if derr := h.dir.Discard(h.id); derr != nil {
 					h.logf("the record of %s, whose start failed: %v", h.id, derr)
@@ -752,8 +778,13 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 	if os.Getenv(EnvInhibit) != "0" {
 		h.awake = newAwake(o.Inhibit, h.logf)
 	}
-	if !o.InPane && o.Register != "" {
-		h.reg = newRegister(o.Register, h.logf, o.OwnUID, o.PeerUID)
+	if hosts := !o.InPane && o.Register != ""; hosts || o.Notices != "" {
+		path := o.Notices
+		if hosts {
+			path = o.Register
+		}
+		h.reg = newRegister(path, hosts, o.Notices != "", h.logf, o.OwnUID, o.PeerUID)
+		h.notices = h.reg.notes
 		h.report()
 	}
 	h.checkIdle() // a host headless from the start has nothing to do yet
@@ -777,6 +808,19 @@ func Start(ctx context.Context, o Options) (_ *Host, err error) {
 			return nil, perr
 		}
 	}
+	// That of a conversation prepared on a phone goes the same way.
+	if h.prepared != nil {
+		if perr := h.sendPrepared(ctx); perr != nil {
+			started = true
+			h.noteFailure(perr)
+			h.Stop()
+			<-h.Done()
+			return nil, perr
+		}
+	}
+	if err := h.dir.RemoveStartFailure(h.id); err != nil {
+		h.logf("the failed start of %s: %v", h.id, err)
+	}
 	if h.ep != nil {
 		go h.ep.serve()
 	}
@@ -789,11 +833,20 @@ func (h *Host) loadRecord() (store.Segment, error) {
 	o := h.o
 	if o.Resume {
 		r, err := h.dir.ReadRecord(h.id)
-		if errors.Is(err, os.ErrNotExist) {
-			return h.claimSpawn()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return store.Segment{}, err
+		}
+		if perr := h.takePrepared(); perr != nil {
+			if err != nil {
+				return store.Segment{}, perr
+			}
+			h.logf("the prepared conversation %s: %v", h.id, perr) // its record goes on without
+		}
+		if err != nil && h.prepared != nil {
+			return h.startPrepared(), nil
 		}
 		if err != nil {
-			return store.Segment{}, err
+			return h.claimSpawn()
 		}
 		h.rec = *r
 		seg, ok := h.rec.Last()
@@ -1287,9 +1340,14 @@ func (h *Host) apply(l *live, ev harness.Event) {
 			h.keepAwake()
 		}
 	}
+	if ev.Request != nil {
+		r := h.tokened(*ev.Request)
+		ev.Request = &r
+	}
 	h.st.Apply(ev)
 	if o := h.turns.apply(l.seg, ev); o != nil {
 		h.noteLastTurn(o) // written with the count of turns below
+		h.noteTurnEnd(h.rec.LastTurn)
 	}
 	switch {
 	case ev.Session != nil:
@@ -1327,6 +1385,20 @@ func (h *Host) apply(l *live, ev harness.Event) {
 	}
 	h.emit(conv.Event{Kind: conv.KindHarness, Harness: &ev})
 	h.updateStatus()
+}
+
+// tokened returns r with the token of this very request (Request.Token):
+// a new one, or the one it has when it is open already and the driver only
+// says it again.
+func (h *Host) tokened(r harness.Request) harness.Request {
+	if i := slices.IndexFunc(h.st.Requests, func(x harness.Request) bool { return x.ID == r.ID && x.Serial == r.Serial }); i >= 0 && r.Serial != 0 {
+		r.Token = h.st.Requests[i].Token
+		return r
+	}
+	var b [16]byte
+	rand.Read(b[:]) // never fails (crypto/rand)
+	r.Token = hex.EncodeToString(b[:])
+	return r
 }
 
 // noteSession writes what a Session event of l says into l's segment: the
@@ -1515,6 +1587,7 @@ func (h *Host) emit(ev conv.Event) {
 func (h *Host) updateStatus() {
 	defer h.checkIdle()
 	defer h.watchStatus()
+	h.noteQuestions()
 	s := conv.Idle
 	switch {
 	case h.ended:
@@ -1607,12 +1680,18 @@ func (h *Host) keepAwake() {
 	h.awake.set(unseen || !h.o.InPane && h.st.Status == conv.Working)
 }
 
-// writeRecord writes the record, stamped now.
+// writeRecord writes the record, stamped now; a failure is logged, and the
+// host goes on.
 func (h *Host) writeRecord() {
-	h.rec.Updated = h.now()
-	if err := h.dir.WriteRecord(&h.rec); err != nil {
+	if err := h.saveRecord(); err != nil {
 		h.logf("the record of %s: %v", h.id, err)
 	}
+}
+
+// saveRecord writes the record, stamped now.
+func (h *Host) saveRecord() error {
+	h.rec.Updated = h.now()
+	return h.dir.WriteRecord(&h.rec)
 }
 
 // spawner is the harness.Spawner of a host: proc's, keeping the process

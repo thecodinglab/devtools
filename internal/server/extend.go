@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"devtools/internal/agent"
 	"devtools/internal/platform"
 	"devtools/internal/proto"
 	"devtools/internal/vt"
@@ -43,6 +44,9 @@ type Core interface {
 	// of a kind without ids (id ""); kind "" clears it. It goes into
 	// state.json, not into the state of the wire.
 	SetResume(pane, kind, id string)
+	// AgentEvent says that the agent of a pane asked the user something or
+	// finished, for a user who is away (notice.go).
+	AgentEvent(a proto.Agent, ev agent.Event)
 	After(d time.Duration, f func(Core)) // a timer on the loop
 	Post(f func(Core))                   // from any goroutine
 }

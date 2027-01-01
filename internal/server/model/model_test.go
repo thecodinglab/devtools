@@ -335,7 +335,7 @@ func TestSplitNestsWithoutAPaneLimit(t *testing.T) {
 	if n < 6 {
 		t.Fatalf("only %d panes before the limit", n)
 	}
-	if err := checkInvariants(s); err != nil {
+	if err := checkInvariants(s, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -901,7 +901,7 @@ func TestResizeMovesTheClosestBorder(t *testing.T) {
 		if !moved && (len(r.Changes)+len(r.Effects) != 0 || !reflect.DeepEqual(before, s.tab(t, tid))) {
 			t.Fatalf("resize %s %s that did not move changed %s", st.pane, st.dir, changes(r.Changes))
 		}
-		if err := checkInvariants(s); err != nil {
+		if err := checkInvariants(s, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -927,7 +927,7 @@ func TestZoomGivesThePaneTheWholeAreaUntilItIsToggledOff(t *testing.T) {
 		t.Fatalf("zoom p3 = %v: zoomed %q focused %q", zoomed, tb.Zoomed, tb.Focused)
 	}
 	wantEffects(t, r, "resize p3 121x41") // the hidden panes keep their size
-	if err := checkInvariants(s); err != nil {
+	if err := checkInvariants(s, nil); err != nil {
 		t.Fatal(err)
 	}
 	// The layout is kept; a new size resizes the zoomed pane to all of it.
@@ -942,7 +942,7 @@ func TestZoomGivesThePaneTheWholeAreaUntilItIsToggledOff(t *testing.T) {
 		t.Fatal("the second zoom did not end it")
 	}
 	wantEffects(t, r, "resize p3 50x15")
-	if err := checkInvariants(s); err != nil {
+	if err := checkInvariants(s, nil); err != nil {
 		t.Fatal(err)
 	}
 	// One pane does not zoom.
@@ -984,7 +984,7 @@ func TestTheLayoutChangingOrTheFocusLeavingEndsTheZoom(t *testing.T) {
 			if got := s.tab(t, tid).Zoomed; (got == "") != st.ended {
 				t.Fatalf("zoomed %q after %s, want ended %v", got, st.name, st.ended)
 			}
-			if err := checkInvariants(s); err != nil {
+			if err := checkInvariants(s, nil); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -1085,7 +1085,7 @@ func TestClosingANestedPaneGivesItsSpaceToItsNeighbour(t *testing.T) {
 	if rs["p1"].W != 90 || rs[p4].W+rs[p6].W+1 != 30 {
 		t.Fatalf("rects = %v", rs)
 	}
-	if err := checkInvariants(s); err != nil {
+	if err := checkInvariants(s, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1216,4 +1216,83 @@ func TestSetResumeSaysWhetherTheFileChanges(t *testing.T) {
 	if r := s.Display(sid); len(r.Effects) != 1 || r.Effects[0].Resume == nil || r.Effects[0].Resume.ID != "a" {
 		t.Fatalf("the spawn does not resume: %s %+v", effects(r.Effects), r.Effects)
 	}
+}
+
+func aiResume(id string) persist.Resume { return persist.Resume{Kind: "devtools-ai", ID: id} }
+
+func TestStartRunsAPaneNobodyDisplays(t *testing.T) {
+	s := newModel()
+	sid := open(t, s, "/w")
+	s.SetSize(sid, 100, 30)
+	first := s.sessions[sid].Current
+	tab, p, r, err := s.AddTab(sid, "")
+	ok(t, err)
+	if s.sessions[sid].Current != first || s.pane(t, p).State != proto.PaneDormant || s.pane(t, p).Cwd != "/w" || s.tab(t, tab).Index != 2 {
+		t.Fatalf("after AddTab the session is %+v, the pane %+v", s.sessions[sid].Session, s.pane(t, p))
+	}
+	if len(r.Effects) != 0 {
+		t.Fatalf("AddTab has the effects %s", effects(r.Effects))
+	}
+	_, _, _, err = s.AddTab("s999", "")
+	wantCode(t, err, proto.CodeNoSession)
+
+	started, r, err := s.Start(p, aiResume("one"), false)
+	ok(t, err)
+	if !started || len(r.Effects) != 1 || r.Effects[0].Kind != Spawn || r.Effects[0].Pane != p || r.Effects[0].Cols != 100 ||
+		r.Effects[0].Rows != 30 || r.Effects[0].Resume == nil || *r.Effects[0].Resume != aiResume("one") {
+		t.Fatalf("Start gave %t %+v", started, r)
+	}
+	if got := s.Handed(); len(got) != 1 || got[p] != aiResume("one") {
+		t.Fatalf("handed %+v", got)
+	}
+	if x := s.sessions[sid]; x.Current != first || x.displayed {
+		t.Fatalf("Start displayed the session: %+v", x)
+	}
+	// One that runs is left alone, unless its program is to be replaced.
+	started, r, err = s.Start(p, aiResume("two"), false)
+	ok(t, err)
+	if started || len(r.Effects)+len(r.Changes) != 0 || *s.Resume(p) != aiResume("one") {
+		t.Fatalf("a second Start gave %t %+v", started, r)
+	}
+	started, r, err = s.Start(p, aiResume("two"), true)
+	ok(t, err)
+	if !started || len(r.Effects) != 1 || *s.Resume(p) != aiResume("two") {
+		t.Fatalf("Start again gave %t %+v", started, r)
+	}
+	// An exited pane is started, its exit gone.
+	s.SetPane(p, func(p *proto.Pane) { p.State, p.Exit = proto.PaneExited, &proto.PaneExit{Code: 1} })
+	if started, _, _ = s.Start(p, aiResume("two"), false); !started || s.pane(t, p).Exit != nil {
+		t.Fatalf("an exited pane: started %t, %+v", started, s.pane(t, p))
+	}
+	_, _, err = s.Start("p999", aiResume("one"), false)
+	wantCode(t, err, proto.CodeNoPane)
+
+	// What the agent itself reported is not handed any more.
+	rec := aiResume("two")
+	s.SetResume(p, &rec)
+	if got := s.Handed(); len(got) != 0 {
+		t.Fatalf("handed after the agent was found: %+v", got)
+	}
+	// Displaying the tab starts only what does not run.
+	_, r, err = s.SelectTab(sid, tab, 0, 0)
+	ok(t, err)
+	r2 := s.Display(sid)
+	for _, e := range append(r.Effects, r2.Effects...) {
+		if e.Kind == Spawn && e.Pane == p {
+			t.Fatal("displaying the tab started the pane again")
+		}
+	}
+}
+
+func TestSettleGivesThePanesTheirSize(t *testing.T) {
+	s := newModel()
+	sid := open(t, s, "/w")
+	s.SetSize(sid, 100, 30)
+	s.Display(sid)
+	p := s.tabs[s.sessions[sid].Current].Panes[0]
+	if r := s.Settle(); len(r.Effects)+len(r.Changes) != 0 {
+		t.Fatalf("a settled state gave %+v", r)
+	}
+	s.sessions[sid].cols = 60 // as after an adoption whose session had lent its size
+	wantEffects(t, s.Settle(), "resize "+p+" 60x30")
 }

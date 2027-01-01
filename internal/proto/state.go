@@ -221,6 +221,11 @@ type Agent struct {
 	Title   string `json:"title"`
 	Cwd     string `json:"cwd"`
 	Since   int64  `json:"since"` // unix ms of the last status change
+	// Conversation is the id of the conversation of devtools ai the pane
+	// shows (Kind AgentAI), "" while it is not known: the server looks it
+	// up at most every few seconds. It may be shown without its host
+	// running in the pane, by a view of a host that runs elsewhere.
+	Conversation string `json:"conversation,omitempty"`
 }
 
 // Snapshot is state.snapshot: the whole state at revision Rev. It is the

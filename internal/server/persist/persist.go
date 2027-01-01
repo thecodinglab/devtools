@@ -182,7 +182,7 @@ func setAside(path string) (string, error) {
 // is written and fsynced, renamed to path, and the directory is fsynced. On
 // an error the old file is unchanged and no temp file is left behind. The
 // version written is always Version.
-func Save(path string, s State) (err error) {
+func Save(path string, s State) error {
 	s.Version = Version
 	if s.Sessions == nil {
 		s.Sessions = []Session{}
@@ -191,7 +191,12 @@ func Save(path string, s State) (err error) {
 	if err != nil {
 		return err
 	}
-	b = append(b, '\n')
+	return WriteFile(path, append(b, '\n'))
+}
+
+// WriteFile writes b to path as Save writes the state: atomically, with mode
+// 0600 and fsynced, and an error leaves the old file and no temp file.
+func WriteFile(path string, b []byte) (err error) {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
 	if err != nil {

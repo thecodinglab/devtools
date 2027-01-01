@@ -53,6 +53,7 @@ func (s *Server) shutdown() {
 
 	// Take the state and save it before any pane is closed.
 	got := make(chan persist.State, 1)
+	var told []byte // set before got is sent
 	timer := time.NewTimer(stateWait)
 	defer timer.Stop()
 	take := func(c *core) {
@@ -60,13 +61,14 @@ func (s *Server) shutdown() {
 			fo.BeforeFinalSave(c)
 		}
 		c.final = true
-		got <- c.model.Save()
+		told = c.noticesFile()
+		got <- c.saved()
 	}
 	select {
 	case s.mail <- take:
 		select {
 		case st := <-got:
-			s.saveFinal(st)
+			s.saveFinal(st, told)
 		case <-timer.C:
 			s.log.Error("the state loop did not hand over the state; it is not saved", "after", stateWait.String())
 		}
@@ -143,7 +145,7 @@ type FinalObserver interface {
 
 // saveFinal is the synchronous save of the stop; the saver writes nothing
 // after it.
-func (s *Server) saveFinal(st persist.State) {
+func (s *Server) saveFinal(st persist.State, told []byte) {
 	if s.o.StateDir == "" {
 		return
 	}
@@ -153,4 +155,5 @@ func (s *Server) saveFinal(st persist.State) {
 	if err := persist.Save(s.statePath(), st); err != nil {
 		s.log.Error("saving the state at shutdown failed", "file", s.statePath(), "err", err)
 	}
+	s.writeNotices(told)
 }

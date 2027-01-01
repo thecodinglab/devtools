@@ -56,6 +56,7 @@ func (a *app) runAIHost(id string) error {
 		// And so it registers with the server of the machine, when one
 		// runs, so that the hub lists it.
 		Register: aiRegister(false),
+		Notices:  aiRegister(false),
 		// As in a view: each turn begun from idle starts from a snapshot
 		// of the worktree.
 		Snapshot: devgit.SnapshotTop,

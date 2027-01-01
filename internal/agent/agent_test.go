@@ -741,3 +741,53 @@ func TestAiStatusFollowsItsReportsAndNeverItsTitle(t *testing.T) {
 		t.Fatalf("state %+v", st)
 	}
 }
+
+// What a user who is away is told does not depend on what a window shows:
+// a turn that ends finishes whether the pane was seen before or not, and
+// only a turn that ran does.
+func TestAChangeSaysWhatTheAgentAskedOrFinished(t *testing.T) {
+	clock := t0
+	s := NewSet(func() time.Time { return clock })
+	report := func(state string) func() []Change {
+		return func() []Change { return s.Report("p1", Report{State: state}) }
+	}
+	tick := func() []Change { ch, _ := s.Tick(); return ch }
+	for _, st := range []struct {
+		ms   int
+		f    func() []Change
+		want Event
+		what string
+	}{
+		{0, func() []Change { return s.Procs("p1", []Proc{nixClaude}) }, "", "identification"},
+		{1, report("idle"), "", "idle without a turn"},
+		{1000, report("working"), "", "working"},
+		{1100, func() []Change { return s.Seen("p1") }, "", "seen while it works"},
+		{2000, report("blocked"), EventAsked, "blocked"},
+		{2100, report("blocked"), "", "still blocked"},
+		{3000, report("working"), "", "answered"},
+		{4000, report("idle"), "", "idle waits"},
+		{4500, tick, EventFinished, "idle after the debounce"},
+		{4600, func() []Change { return s.Seen("p1") }, "", "seen"},
+		{5000, report("blocked"), EventAsked, "blocked from idle"},
+		{6000, report("idle"), "", "a question that was dismissed"},
+		{7000, func() []Change { return s.Gone("p1") }, "", "gone"},
+	} {
+		clock = at(st.ms)
+		var got Event
+		for _, c := range st.f() {
+			if c.Event != "" {
+				got = c.Event
+			}
+		}
+		if got != st.want {
+			t.Errorf("%s: event %q, want %q", st.what, got, st.want)
+		}
+	}
+	// To idle at once, as when nothing marks the turn as unseen.
+	if c := change("p1", State{Kind: Claude, Status: Working}, State{Kind: Claude, Status: Idle}); c.Event != EventFinished || c.Notify {
+		t.Errorf("working to idle: %+v", c)
+	}
+	if c := change("p1", State{Kind: Claude, Status: Working}, State{Kind: Codex, Status: Idle}); c.Event != "" {
+		t.Errorf("another agent in the pane: %+v", c)
+	}
+}

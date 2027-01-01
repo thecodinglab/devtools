@@ -368,6 +368,7 @@ func (p *peer) hello(m proto.Msg) bool {
 	h.mu.Unlock()
 	err := p.write(proto.OKReply(m.ID, wire.Welcome{
 		Version: wire.Version, Conversation: h.id, Gen: h.gen, Harness: name, SpawnTurn: spawnTurn, Images: true,
+		Features: []string{wire.FeatureStateLimit, wire.FeatureClientID, wire.FeatureRequestToken},
 	}))
 	return err == nil
 }
@@ -387,7 +388,11 @@ func (p *peer) request(m proto.Msg) error {
 	}
 	switch m.T {
 	case wire.TypeState:
-		return p.write(wire.FitState(m.ID, cv.Snapshot()))
+		var r wire.State
+		if err := m.Decode(&r); err != nil {
+			return p.fail(m.ID, proto.CodeInvalid, err.Error())
+		}
+		return p.write(wire.FitStateWithin(m.ID, cv.Snapshot(), r))
 	case wire.TypeWatch:
 		if p.sub == nil {
 			p.sub = cv.Subscribe()
@@ -407,12 +412,22 @@ func (p *peer) request(m proto.Msg) error {
 		if !r.Delivery.Valid() {
 			return p.fail(m.ID, proto.CodeInvalid, "no delivery "+string(r.Delivery))
 		}
+		cs, ok := cv.(conv.ClientSender)
+		if !ok && r.Client != "" {
+			return p.fail(m.ID, proto.CodeUnsupported, "the conversation knows no message by its sender's id")
+		}
 		in, err := r.Input()
 		if err != nil {
 			return p.fail(m.ID, proto.CodeInvalid, err.Error())
 		}
-		return p.startCall(m.ID, func(ctx context.Context) (proto.Msg, error) {
-			ref, err := cv.Send(ctx, in)
+		return p.startSend(m.ID, r.Client != "", func(ctx context.Context) (proto.Msg, error) {
+			var ref harness.TurnRef
+			var err error
+			if r.Client != "" {
+				ref, err = cs.SendClient(ctx, in, r.Client)
+			} else {
+				ref, err = cv.Send(ctx, in)
+			}
 			if err != nil {
 				return proto.Msg{}, err
 			}
@@ -500,7 +515,17 @@ func (p *peer) request(m proto.Msg) error {
 		if err := m.Decode(&r); err != nil {
 			return p.fail(m.ID, proto.CodeInvalid, err.Error())
 		}
-		err := cv.Answer(p.ctx, r.Request, harness.Answer{Answers: r.Answers, Decision: r.Decision, Content: r.Content, Message: r.Message})
+		a := harness.Answer{Answers: r.Answers, Decision: r.Decision, Content: r.Content, Message: r.Message}
+		var err error
+		if r.Token != "" {
+			ta, ok := cv.(conv.TokenAnswerer)
+			if !ok {
+				return p.fail(m.ID, proto.CodeUnsupported, "the conversation knows no question by its token")
+			}
+			err = ta.AnswerToken(p.ctx, r.Token, a)
+		} else {
+			err = cv.Answer(p.ctx, r.Request, a)
+		}
 		if err != nil {
 			return p.failWith(m.ID, err)
 		}
@@ -690,9 +715,12 @@ func (p *peer) track(id uint64) (context.Context, context.CancelFunc) {
 
 // queuedCall is an ai.send or a control call that waits for the sender:
 // run makes the call under ctx and returns its ok reply, which is sent
-// when it returns no error.
+// when it returns no error. known: it is a message under its sender's own
+// id, whose run says what an earlier one of the id came to when its context
+// has ended (Host.unadmitted), and sends nothing then.
 type queuedCall struct {
 	id     uint64
+	known  bool
 	run    func(ctx context.Context) (proto.Msg, error)
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -702,6 +730,11 @@ type queuedCall struct {
 // starts with the first, and returns at once; the sender answers it. A
 // call beyond wire.MaxQueuedSends is refused at once.
 func (p *peer) startCall(id uint64, run func(ctx context.Context) (proto.Msg, error)) error {
+	return p.startSend(id, false, run)
+}
+
+// startSend is startCall for a message, known as queuedCall says.
+func (p *peer) startSend(id uint64, known bool, run func(ctx context.Context) (proto.Msg, error)) error {
 	if p.sends == nil {
 		p.sends = make(chan queuedCall, wire.MaxQueuedSends-1)
 		p.calls.Add(1)
@@ -709,10 +742,17 @@ func (p *peer) startCall(id uint64, run func(ctx context.Context) (proto.Msg, er
 	}
 	ctx, cancel := p.track(id)
 	select {
-	case p.sends <- queuedCall{id: id, run: run, ctx: ctx, cancel: cancel}:
+	case p.sends <- queuedCall{id: id, known: known, run: run, ctx: ctx, cancel: cancel}:
 		return nil
 	default:
 		cancel()
+		if known {
+			if reply, err := run(ctx); err == nil {
+				return p.write(reply)
+			} else if !errors.Is(err, context.Canceled) || errors.Is(err, conv.ErrUncertain) || errors.Is(err, conv.ErrClientTooOld) {
+				return p.failWith(id, err)
+			}
+		}
 		return p.fail(id, proto.CodeInternal, "too many messages and calls wait on one connection")
 	}
 }
@@ -724,7 +764,8 @@ func (p *peer) startCall(id uint64, run func(ctx context.Context) (proto.Msg, er
 // ai.cancel gave up while it waited is answered with its context's error
 // and not made: Host.do may pick a ready call over an ended context, and
 // a driver's control call, such as codex's SetModel, may change the
-// session without looking at its context.
+// session without looking at its context. A message under its sender's own
+// id is asked for all the same (queuedCall.known).
 func (p *peer) sender() {
 	defer p.calls.Done()
 	for {
@@ -736,7 +777,7 @@ func (p *peer) sender() {
 		}
 		var reply proto.Msg
 		err := q.ctx.Err()
-		if err == nil {
+		if err == nil || q.known {
 			reply, err = q.run(q.ctx)
 		}
 		q.cancel()
@@ -836,6 +877,16 @@ func (p *peer) startAgent(id uint64, r wire.Agent) error {
 // failWith answers a request that failed with err.
 func (p *peer) failWith(id uint64, err error) error {
 	switch {
+	case errors.Is(err, conv.ErrSuperseded):
+		return p.fail(id, wire.CodeSuperseded, err.Error())
+	case errors.Is(err, conv.ErrUncertain):
+		return p.fail(id, wire.CodeUncertain, err.Error())
+	case errors.Is(err, conv.ErrClientTooOld):
+		return p.fail(id, wire.CodeClientTooOld, err.Error())
+	case errors.Is(err, conv.ErrNoImage):
+		return p.fail(id, wire.CodeNoImage, err.Error())
+	case errors.Is(err, conv.ErrBadClient):
+		return p.fail(id, proto.CodeInvalid, err.Error())
 	case errors.Is(err, conv.ErrEnded):
 		return p.fail(id, wire.CodeEnded, err.Error())
 	case errors.Is(err, conv.ErrNoItem):

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -98,7 +99,7 @@ func examples() []example {
 			Code string `json:"code"`
 			Text string `json:"text"`
 		}{}},
-	}, append(controlExamples(), agentExamples()...)...)
+	}, slices.Concat(controlExamples(), agentExamples(), featureExamples())...)
 }
 
 // agentExamples are the examples of ai.agent, its reply, the err of an
@@ -278,6 +279,53 @@ func TestTheStateReplyCutsItemsThenDropsTheOldestToFit(t *testing.T) {
 	}
 	if len(s.Items[0].Text) != 100<<10 {
 		t.Fatal("FitState changed the state it was given")
+	}
+}
+
+func TestTheStateReplyKeepsTheNewestItemsWithinTheBoundsAskedFor(t *testing.T) {
+	s := conv.State{ID: "x", Omitted: 3, History: 90, Segments: []conv.Segment{{AtItem: 0}, {AtItem: 80}},
+		Requests: []harness.Request{{ID: "q", Text: strings.Repeat("?", 300<<10)}}}
+	for i := range 100 {
+		it := harness.Item{ID: fmt.Sprintf("i%d", i), Text: strings.Repeat("t", 10<<10)}
+		if i%10 == 5 {
+			it.Text = strings.Repeat("t", 100<<10)
+		}
+		s.Items = append(s.Items, it)
+	}
+	for _, c := range []struct {
+		ask  State
+		n    int
+		cuts int
+	}{
+		{State{}, 100, 10},
+		{State{Limit: 200}, 100, 10},
+		{State{Limit: 6}, 6, 1},
+		{State{Bytes: 200 << 10}, 14, 1}, // one cut to 64 KiB, 13 of 10 KiB
+		{State{Limit: 20, Bytes: 200 << 10}, 14, 1},
+		{State{Limit: 1, Bytes: 1}, 1, 0},
+		{State{Bytes: 1}, 7, 1}, // MinStateBytes: 64 KiB and six of 10 KiB
+	} {
+		r := decodeState(t, FitStateWithin(1, s, c.ask))
+		n := len(r.State.Items)
+		size, _ := json.Marshal(r.State.Items)
+		if c.ask.Bytes > 0 && len(size) > max(c.ask.Bytes, MinStateBytes) {
+			t.Errorf("%+v: the items take %d bytes", c.ask, len(size))
+		}
+		if c.ask.Limit > 0 && n > c.ask.Limit || c.ask == (State{}) && n != 100 && r.State.Omitted == 3 {
+			t.Errorf("%+v: %d items", c.ask, n)
+		}
+		if c.ask != (State{}) && c.ask.Limit != 200 && (n != c.n || len(r.Cut) != c.cuts) {
+			t.Errorf("%+v: %d items, %d cut; want %d, %d", c.ask, n, len(r.Cut), c.n, c.cuts)
+		}
+		if r.State.Omitted != 103-n || r.State.History != max(0, 90-(100-n)) || r.State.Items[n-1].ID != "i99" {
+			t.Errorf("%+v: %d omitted, history %d, the last item %s", c.ask, r.State.Omitted, r.State.History, r.State.Items[n-1].ID)
+		}
+		if len(r.State.Requests) != 1 || len(r.State.Requests[0].Text) != 300<<10 || len(r.State.Segments) != 2 || r.State.Segments[1].AtItem != 80 {
+			t.Errorf("%+v: the requests or the segments changed", c.ask)
+		}
+	}
+	if len(s.Items) != 100 || s.Omitted != 3 || len(s.Items[5].Text) != 100<<10 {
+		t.Fatal("the state given was changed")
 	}
 }
 

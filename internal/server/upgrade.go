@@ -549,7 +549,7 @@ func (s *Server) prepare(ctx context.Context, req upgradeReq, id string, target 
 		}
 		if req.idle > 0 {
 			for _, cn := range c.reg.list() {
-				if cn.kind == proto.KindInteractive && time.Since(cn.lastInput) < req.idle {
+				if cn.kind == proto.KindInteractive && time.Since(cn.lastKeys()) < req.idle {
 					holdErr = upgradeErr(proto.CodeBusy, "a window had input again")
 					return
 				}
@@ -566,6 +566,11 @@ func (s *Server) prepare(ctx context.Context, req upgradeReq, id string, target 
 		// interval, as after input that came meanwhile.
 		if len(c.searches.running) > 0 {
 			holdErr = upgradeErr(proto.CodeBusy, "a search of conversations (ai.search) runs")
+			return
+		}
+		// A program that sends a push (push.go) is such a child too.
+		if len(c.pushes.running) > 0 {
+			holdErr = upgradeErr(proto.CodeBusy, "a notification is being sent")
 			return
 		}
 		// The windows that are connected now are the ones that must come
@@ -634,6 +639,7 @@ func (s *Server) prepare(ctx context.Context, req upgradeReq, id string, target 
 	// build's panes then keep none.
 	h := &Handover{Attempt: id, Target: target, Data: &handover.Writer{Schema: choice.Schema}}
 	var st persist.State
+	var told []byte
 	var collectErr error
 	s.onLoop(func(c *core) {
 		h.Header = handover.Header{
@@ -659,7 +665,8 @@ func (s *Server) prepare(ctx context.Context, req upgradeReq, id string, target 
 				h.Header.Ext[name] = data
 			}
 		}
-		st = c.model.Save()
+		c.ownSizes(&h.Header)
+		st, told = c.saved(), c.noticesFile()
 		// Every running and exited pane of the model has its object.
 		for _, p := range h.Header.State.Panes {
 			if p.State != proto.PaneDormant {
@@ -735,6 +742,7 @@ func (s *Server) prepare(ctx context.Context, req upgradeReq, id string, target 
 	if s.o.StateDir != "" {
 		s.saveMu.Lock()
 		err := persist.Save(s.statePath(), st)
+		s.writeNotices(told)
 		s.saveMu.Unlock()
 		if err != nil {
 			s.log.Error("upgrade: saving the state failed", "err", err.Error())

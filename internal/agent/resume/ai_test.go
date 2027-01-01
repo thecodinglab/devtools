@@ -189,3 +189,38 @@ func TestTheAiResumerRefusesWhatIsNotARegularFile(t *testing.T) {
 		t.Fatalf("Lookup through a link to a run file = %q, %v", got, ok)
 	}
 }
+
+func TestTheAiResumerReadsTheViewFileOfAPid(t *testing.T) {
+	state := aiStateFor(t)
+	views := filepath.Join(state, "views")
+	if err := os.MkdirAll(views, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const id = "0b9bd2a5-6d2f-4a8c-9e57-1c64b1b6f5a1"
+	r := AI{State: state}
+	host := Process{Pid: 41, Start: 1795000000}
+	for name, tc := range map[string]struct {
+		body string
+		want string
+	}{
+		"its own":            {`{"id":"` + id + `","start":1795000000}`, id},
+		"of another process": {`{"id":"` + id + `","start":1794000000}`, ""},
+		"without a start":    {`{"id":"` + id + `"}`, ""},
+		"no id":              {`{"id":"../../etc","start":1795000000}`, ""},
+		"no JSON":            {`{"id":`, ""},
+		"too long":           {`{"id":"` + id + `","start":1795000000}` + strings.Repeat(" ", maxViewFile), ""},
+	} {
+		if err := os.WriteFile(filepath.Join(views, "41.json"), []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := Viewed(r, []Process{{Pid: 40, Start: 1}, host}); got != tc.want {
+			t.Errorf("%s: %q, want %q", name, got, tc.want)
+		}
+		if got, ok := r.Lookup(host); ok {
+			t.Errorf("%s: a view is resumed as %q", name, got)
+		}
+	}
+	if got := Viewed(Claude{}, []Process{host}); got != "" {
+		t.Errorf("Claude Code views %q", got)
+	}
+}

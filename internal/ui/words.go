@@ -2016,3 +2016,120 @@ func AIDecision(d string) string {
 	}
 	return oneLine(d)
 }
+
+// Phone returns the words of devtools pair, printed in a terminal. An
+// argument of another program or of the phone is one line already.
+func Phone(kind string, args ...string) string {
+	arg := func(i int) string { return oneLine(need("Phone", kind, args, i)) }
+	switch kind {
+	case "scan": // minutes
+		return "Scan this with devtools on your iPhone, within " + plural(arg(0), "minute", "minutes") + ". It works once."
+	case "scan-text":
+		return "Or paste this text there:"
+	case "small": // the cells and the lines a code takes
+		return "This window is too small for the code, which takes " + arg(0) + " by " + arg(1) + ". Make it larger and run this again, or paste this text into devtools on your iPhone:"
+	case "waiting":
+		return "Waiting for the phone. ctrl-c ends the pairing."
+	case "words": // the phone's name for itself
+		return arg(0) + " shows three words. They must be these:"
+	case "confirm":
+		return "Does the phone show the same words? [y/N] "
+	case "paired": // name, the file with the line of its key
+		return arg(0) + " is paired. Its key is in " + arg(1) + "."
+	case "replaced": // the former name
+		return "It was paired as " + arg(0) + " before; that pairing is removed."
+	case "remove-hint": // name
+		return "devtools pair remove " + arg(0) + " removes it again."
+	case "refused":
+		return "Nothing was paired."
+	case "expired": // the file sshd has to read
+		return "No phone came in time; nothing was paired. If the phone could not log in, check that it reaches this machine and that sshd reads " + arg(0) + "."
+	case "lost":
+		return "The phone went away before you confirmed; nothing was paired. Run devtools pair again for a new code."
+	case "second":
+		return "The code was used a second time; nothing was paired. Somebody else may have seen it. Run devtools pair again for a new one."
+	case "bad-keys":
+		return "The phone sent keys that are none; nothing was paired."
+	case "bad-proof":
+		return "The phone did not prove that it has its key; nothing was paired."
+	case "bad-name":
+		return "A name is of small letters, digits and -, at most 64."
+	case "name-taken": // name
+		return arg(0) + " is paired already. Remove it first with devtools pair remove " + arg(0) + ", or choose another name."
+	case "too-many": // how many
+		return plural(arg(0), "phone is", "phones are") + " paired already, which is the most."
+	case "runs-already":
+		return "Another devtools pair is waiting for a phone. End it first."
+	case "no-terminal":
+		return "devtools pair asks you to compare three words, so it needs a terminal."
+	case "no-program":
+		return "No devtools for the phone to start was found on PATH. Install it, or name it with --program: an absolute path that stays the same after an update, not one in the Nix store."
+	case "bad-program": // path
+		return arg(0) + " cannot be the program the phone starts: it needs an absolute path outside the Nix store, of letters, digits and . _ + @ - alone."
+	case "old-program": // path, what it said
+		return arg(0) + " is a build of devtools without devtools pair (" + arg(1) + "). Install this one there first, since the phone starts it."
+	case "bad-from":
+		return "--from takes addresses, networks and names, separated by commas."
+	case "bad-address": // address
+		return arg(0) + " is no address."
+	case "no-address":
+		return "This machine has no address a phone could reach. Name one with --address."
+	case "no-sshd": // port, what failed
+		return "No sshd with an ed25519 key answers on port " + arg(0) + " of this machine (" + arg(1) + "). The phone needs one: turn it on (on a Mac: Remote Login, in System Settings under Sharing), or name its port with --port."
+	case "other-key": // path, port
+		return "The sshd on port " + arg(1) + " shows another host key than " + arg(0) + " holds. Name the file of its ed25519 host key with --sshd-key."
+	case "bad-key-file": // path
+		return arg(0) + " holds no public ed25519 host key."
+	case "nix-keys": // the file, the second file
+		return arg(0) + " lies in the Nix store, so devtools cannot add a key to it. There are two ways:\n" +
+			"- Have sshd read a second file: add " + arg(1) + " to its AuthorizedKeysFile (services.openssh.authorizedKeysFiles in NixOS), make the file once with touch, and run devtools pair again.\n" +
+			"- Or carry the keys by hand: in the app choose Pair by Text, and run devtools pair <name> --key with the text it shows."
+	case "nix-keys-write": // the file
+		return arg(0) + " lies in the Nix store; devtools cannot change it."
+	case "bad-code":
+		return "That is not the whole text the app shows. Copy it again."
+	case "declare": // name
+		return "Add this line to the keys that may log in to this machine, as you add any other key, and " + arg(0) + " can connect:"
+	case "machine-code":
+		return "Then paste this text into the app:"
+	case "none":
+		return "No phone is paired. devtools pair <name> pairs one."
+	case "not-paired": // name
+		return "No phone named " + arg(0) + " is paired with this machine."
+	case "key-not-paired":
+		return "No phone with this key is paired with this machine."
+	case "removed": // name
+		return arg(0) + " is removed. It can no longer use this machine."
+	case "removed-open": // how many channels ended
+		return plural(arg(0), "open channel", "open channels") + " of it ended."
+	case "left-running": // the pids
+		return "These processes of a removed phone may still run: " + arg(0) + ". Remove it again to end them, or end them with kill -9."
+	case "left-line": // the file, what failed
+		return "Its line is still in " + arg(0) + " (" + arg(1) + "). devtools refuses it whatever the line says; take it out when you can."
+	case "left-declared": // the file, the end of the line
+		return "Its line is still declared in " + arg(0) + ", which lies in the Nix store. devtools refuses it whatever the line says; take out the line that ends in " + arg(1) + "."
+	case "no-machines":
+		return "The config names no other machine."
+	case "machine-removed": // machine
+		return arg(0) + ": removed."
+	case "machine-not-paired": // machine
+		return arg(0) + ": was not paired there."
+	case "machine-old": // machine
+		return arg(0) + ": its devtools is older than devtools pair, so it cannot remove a phone. One whose key starts another devtools there can still use it. Update devtools there and try again."
+	case "machine-failed": // machine, what failed
+		return arg(0) + ": not reached (" + arg(1) + "). Run devtools pair remove there."
+	case "machines-left": // names, the phone's name
+		return "Not removed on " + arg(0) + ". Run devtools pair remove " + arg(1) + " --machines again when they are reachable; until then devtools pair list names what is open. For a machine that is gone for good, devtools pair remove --forget <machine> " + arg(1) + " stops asking."
+	case "machines-left-unknown": // names, the phone's name
+		return "Not removed on " + arg(0) + ". This machine never knew the phone, so it does not remember that: run devtools pair remove " + arg(1) + " --machines again when they are reachable."
+	case "still-open": // name, day, names, id
+		return arg(0) + " was removed here on " + arg(1) + ", but may still use " + arg(2) + ". devtools pair remove --machines " + arg(3) + " removes it there; --forget <machine> in place of --machines gives up on one that is gone for good."
+	case "forgotten": // machine, the phone's name
+		return arg(0) + " is not asked again to remove " + arg(1) + ". Nothing was removed there: if the machine still runs, " + arg(1) + " can still use it."
+	case "not-open": // machine, the phone's name
+		return "No removal of a phone named " + arg(1) + " is open on " + arg(0) + ". devtools pair list names those that are."
+	case "list": // name, day, id
+		return arg(0) + "\tpaired " + arg(1) + "\t" + arg(2)
+	}
+	panic("ui.Phone: unknown kind " + strconv.Quote(kind))
+}

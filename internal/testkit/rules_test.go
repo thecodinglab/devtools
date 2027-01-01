@@ -15,8 +15,9 @@ import (
 	"testing"
 )
 
-// The import rules of 5.2 that are held as data: rules 1 to 8 and 12 to 18
-// (14 to 17 from section 6 of docs/ai-plan.md, 18 from its phase P6b).
+// The import rules of 5.2 that are held as data: rules 1 to 8 and 12 to 19
+// (14 to 17 from section 6 of docs/ai-plan.md, 18 from its phase P6b, 19
+// from section 2 of docs/mobile-plan.md).
 // Rules 9 to 11 and the second half of rule 13 are source-level tests of
 // internal/srccheck (7.4).
 //
@@ -223,6 +224,30 @@ var rules = []rule{
 		// leans on none of them.
 		ID: "18", Text: "internal/graphics imports no devtools package",
 		In: []pattern{"devtools/internal/graphics/..."}, Allow: []pattern{}, AllowAll: true,
+	},
+	{
+		// The phone's side reaches the server, the conversations and git
+		// from outside, as the CLI does; nothing may come to lean on it.
+		ID: "19", Text: "internal/phone is imported by internal/cli and itself only",
+		In: all, Of: []pattern{"devtools/internal/phone/..."},
+		Only: []pattern{"devtools/internal/cli", "devtools/internal/phone/..."},
+	},
+	{
+		// It speaks to the server and to a host over their sockets, as any
+		// client; it is neither, and draws nothing.
+		ID: "19", Text: "internal/phone imports neither the server, a client, a host nor a multiplexer, and draws nothing",
+		In: []pattern{"devtools/internal/phone/..."},
+		Deny: append([]pattern{
+			"devtools/internal/server/...", "devtools/internal/client/...", "devtools/internal/fleet/...", "devtools/internal/hub/...",
+			"devtools/internal/mux/...", "devtools/internal/backend/...", "devtools/internal/ai/host/...", "devtools/internal/ai/tui/...",
+		}, bubbletea...),
+	},
+	{
+		// The contract with the app, which its tests read as data: nothing
+		// that starts, opens or draws anything.
+		ID: "19", Text: "internal/phone/phonewire imports the standard library, internal/proto, internal/ai/conv and internal/ai/harness only",
+		In:    []pattern{"devtools/internal/phone/phonewire"},
+		Allow: []pattern{"devtools/internal/proto", "devtools/internal/ai/conv", "devtools/internal/ai/harness"},
 	},
 }
 
@@ -514,6 +539,9 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 	write("internal/ai/mcp/m.go", "package mcp\nimport (\n\t_ \"encoding/json\"\n\t_ \"bufio\"\n)\n")
 	// The view of devtools ai imports bubbletea, the canvas and widget.
 	write("internal/ai/tui/t.go", "package tui\nimport (\n\t_ \"charm.land/bubbletea/v2\"\n\t_ \"devtools/internal/screen\"\n\t_ \"devtools/internal/widget\"\n)\n")
+	// devtools phone may use what the CLI uses, and the CLI uses it.
+	write("internal/phone/p.go", "package phone\nimport (\n\t_ \"devtools/internal/ai/store\"\n\t_ \"devtools/internal/devgit\"\n\t_ \"devtools/internal/phone/phonewire\"\n)\n")
+	write("internal/cli/p.go", "package cli\nimport _ \"devtools/internal/phone\"\n")
 	// The canvas may share the labels of ui and the highlighting of syntax.
 	write("internal/screen/c.go", "package screen\nimport (\n\t_ \"devtools/internal/syntax\"\n\t_ \"devtools/internal/ui\"\n\t_ \"github.com/charmbracelet/x/ansi\"\n)\n")
 	// The one forbidden import: the server names the client (rule 1).
@@ -590,6 +618,11 @@ func TestImportRulesCatchAViolation(t *testing.T) {
 		{"internal/ai/mcp/h.go", "package mcp\nimport _ \"devtools/internal/ai/harness\"\n", "17"},
 		{"internal/ai/mcp/x.go", "package mcp\nimport _ \"golang.org/x/sync/errgroup\"\n", "17"},
 		{"internal/graphics/g.go", "package graphics\nimport _ \"devtools/internal/screen\"\n", "18"},
+		{"internal/server/p.go", "package server\nimport _ \"devtools/internal/phone/phonewire\"\n", "19"},
+		{"internal/ai/host/p.go", "package host\nimport _ \"devtools/internal/phone\"\n", "19"},
+		{"internal/phone/p.go", "package phone\nimport _ \"devtools/internal/server\"\n", "19"},
+		{"internal/phone/phonewire/s.go", "package phonewire\nimport _ \"devtools/internal/ai/store\"\n", "19"},
+		{"internal/phone/phonewire/x.go", "package phonewire\nimport _ \"golang.org/x/crypto/ssh\"\n", "19"},
 	} {
 		dir := t.TempDir()
 		root = dir

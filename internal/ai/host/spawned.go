@@ -282,7 +282,7 @@ func (h *Host) firstTurn(ctx context.Context) (harness.TurnRef, error) {
 		return h.Conversation().Send(ctx, in)
 	}
 	t := harness.ReviewTarget{Kind: harness.ReviewCustom, Instructions: h.spec.Prompt}
-	return local{h}.send(ctx, in, &t)
+	return local{h}.send(ctx, in, &t, nil)
 }
 
 // SpawnTurn returns the ref of the first message of a spawned

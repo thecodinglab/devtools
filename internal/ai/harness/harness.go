@@ -284,7 +284,9 @@ type Session interface {
 	Events() <-chan Event
 	// Send delivers a user message and returns the TurnRef of the turn it
 	// starts or joins. A queued message is held by the driver until the
-	// running turn ends; nothing queued reaches the harness before.
+	// running turn ends; nothing queued reaches the harness before. An
+	// error that is ErrMaybeSent leaves open whether the harness has the
+	// message; after any other it never gets it.
 	Send(ctx context.Context, in Input) (TurnRef, error)
 	// Interrupt ends the running turn. cancelQueued also drops the
 	// messages the driver holds (the second esc of section 8).
@@ -307,7 +309,8 @@ type Session interface {
 	// that is not held (its turn has started, or it was never queued) is
 	// left out of what it returns, which is then empty for it.
 	Withdraw(refs ...TurnRef) ([]Held, error)
-	// Answer answers the Request with this id.
+	// Answer answers the Request with this id, once: an id that is not
+	// open (any more) is ErrNoRequest.
 	Answer(ctx context.Context, requestID string, a Answer) error
 	SetModel(ctx context.Context, model, effort string) error
 	Compact(ctx context.Context) error
@@ -588,11 +591,15 @@ func CutCommands(cs []Command) []Command {
 // declined, or an approval denied. Claude Code gets it in the message of
 // its deny, which the model reads; Codex's answers carry no text, and its
 // driver leaves it out.
+//
+// Serial, when set, is the Request.Serial the answer is for: the driver
+// refuses it with ErrNoRequest when the open request of the id is another.
 type Answer struct {
 	Answers  map[string][]string
 	Decision string
 	Content  json.RawMessage
 	Message  string
+	Serial   uint64
 }
 
 // IDs makes the ids a driver puts on the wire: claude request ids and user

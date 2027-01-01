@@ -126,6 +126,56 @@ func (s *State) NewTab(session, cwd string) (tab, pane string, r Result, err *Er
 	return tab, pane, b.result(), nil
 }
 
+// AddTab appends a tab with one pane to a session, as NewTab does, and leaves
+// the session's current tab as it is. The pane is dormant until its tab is
+// displayed or Start starts it.
+func (s *State) AddTab(session, cwd string) (tab, pane string, r Result, err *Error) {
+	x, ok := s.sessions[session]
+	if !ok {
+		return "", "", Result{}, errf(proto.CodeNoSession, "session %s does not exist", session)
+	}
+	if cwd == "" {
+		cwd = x.Dir
+	}
+	b := s.batch()
+	tab, pane = s.addTab(b, x, cwd)
+	return tab, pane, b.result(), nil
+}
+
+// Start starts the program of a pane, whose shell resumes r first, although
+// nobody displays its session (ai.open): at its place in the layout, in its
+// directory. r replaces the pane's record and is handed to this start, so
+// it is saved with the pane from now on. A dormant and an exited pane are
+// started; one that runs is left alone, started false, unless again, which
+// replaces its program (the server closes the old one).
+//
+// It is the one way a pane of a session that was never displayed runs.
+func (s *State) Start(pane string, r persist.Resume, again bool) (started bool, res Result, err *Error) {
+	p, ok := s.panes[pane]
+	if !ok {
+		return false, Result{}, errf(proto.CodeNoPane, "pane %s does not exist", pane)
+	}
+	if p.State == proto.PaneRunning && !again {
+		return false, Result{}, nil
+	}
+	x := s.sessions[p.Session]
+	p.resume, p.handed = &r, false
+	b := s.batch()
+	s.spawn(b, x, p, s.rectOf(x, p))
+	return true, b.result(), nil
+}
+
+// Settle gives the running panes of every session's current tab the size of
+// their layout. Every operation leaves them so; a state adopted with another
+// session size than its panes have (server/fit.go) does not.
+func (s *State) Settle() Result {
+	b := s.batch()
+	for _, id := range sortedIDs(s.sessions) {
+		s.reconcile(b, s.sessions[id])
+	}
+	return b.result()
+}
+
 // makeCurrent makes tab the current tab of x: its panes are spawned or
 // resized, and the viewers' frames reset.
 func (s *State) makeCurrent(b *batch, x *sess, tab string) {
@@ -714,6 +764,18 @@ func (s *State) Resume(pane string) *persist.Resume {
 	}
 	c := *p.resume
 	return &c
+}
+
+// Handed is the records that were handed to a start and not replaced since,
+// by pane: what the pane was started for has not been found in it yet.
+func (s *State) Handed() map[string]persist.Resume {
+	out := map[string]persist.Resume{}
+	for id, p := range s.panes {
+		if p.State == proto.PaneRunning && p.handed && p.resume != nil {
+			out[id] = *p.resume
+		}
+	}
+	return out
 }
 
 // DropHanded clears the pane's record when it is r and was handed to a

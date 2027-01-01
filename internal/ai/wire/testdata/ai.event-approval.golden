@@ -1,0 +1,24 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 19,
+    "kind": "harness",
+    "harness": {
+      "seq": 49,
+      "at": "2026-01-01T00:00:00Z",
+      "kind": "request",
+      "request": {
+        "id": "q2",
+        "kind": "approval",
+        "title": "Bash",
+        "text": "cd ../main \u0026\u0026 git stash list",
+        "reason": "This command changes directory before running a version-control command.",
+        "decisions": [
+          "allow",
+          "deny"
+        ],
+        "token": "00112233445566778899aabbccddeeff"
+      }
+    }
+  }
+}

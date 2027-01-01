@@ -75,6 +75,7 @@ type Session struct {
 	lastStatus    harness.TurnStatus // how the last turn ended
 	ended         bool
 	approvals     int
+	serial        uint64   // of the last request (ask)
 	ctxUsed       int64    // the context the last message took
 	lastTotal     *float64 // the last result's total_cost_usd
 	// plan is claude's checklist as the plan tools' calls that succeeded
@@ -194,6 +195,7 @@ type heldMsg struct {
 // openRequest is a request of claude's that waits for Answer.
 type openRequest struct {
 	kind      harness.RequestKind
+	serial    uint64          // harness.Request.Serial
 	input     json.RawMessage // can_use_tool: the tool's input
 	questions []harness.Question
 	decisions []string
@@ -698,7 +700,8 @@ func (s *Session) await(ctx context.Context, id, subtype string, w *waiter, done
 //
 // The TurnRef is the uuid the driver sets on the message. Send returns
 // once the message is written, or at once when it is held. A ctx that has
-// ended already sends nothing.
+// ended already sends nothing. An error of the write, or the end of ctx
+// while the line waits for the writer, is harness.ErrMaybeSent.
 func (s *Session) Send(ctx context.Context, in harness.Input) (harness.TurnRef, error) {
 	return s.send(ctx, in, "", "")
 }
@@ -753,7 +756,7 @@ func (s *Session) send(ctx context.Context, in harness.Input, command, args stri
 	if done == nil {
 		return harness.TurnRef(ref), nil
 	}
-	return harness.TurnRef(ref), s.wait(ctx, done)
+	return harness.TurnRef(ref), harness.MaybeSent(s.wait(ctx, done))
 }
 
 // writeUser writes a message while no turn runs: it starts the message's
@@ -916,9 +919,9 @@ func (s *Session) Answer(ctx context.Context, requestID string, a harness.Answer
 		return harness.ErrClosed
 	}
 	req := s.requests[requestID]
-	if req == nil {
+	if req == nil || a.Serial != 0 && a.Serial != req.serial {
 		s.mu.Unlock()
-		return fmt.Errorf("claude: no open request %q", requestID)
+		return fmt.Errorf("claude: %w %q", harness.ErrNoRequest, requestID)
 	}
 	body, err := answerBody(req, a)
 	var line []byte

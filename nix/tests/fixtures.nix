@@ -56,6 +56,12 @@ in
       perMachine = 32;
       perMinute = 10;
     };
+    # made-up ids; a path with a space, which the line allows
+    phonePush = {
+      keyFile = "~/.config/devtools/Auth Key.p8";
+      keyId = "ABCDE12345";
+      teamId = "TEAM123456";
+    };
   };
 
   # The desktop as 8.4.5 sets it: no multiplexer (F38), no roots, no

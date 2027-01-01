@@ -2,8 +2,11 @@ package devgit
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -28,17 +31,26 @@ type RemoveOptions struct {
 	Force        bool
 	DeleteBranch bool
 	AllowMain    bool
+	// Merged, when set, is what MergeWorktreeToMain returned for the
+	// worktree. It is then removed only while it is as the merge left it,
+	// but for files git does not know, and so is its branch.
+	Merged *MergeResult
 }
 
 type MergeResult struct {
 	Result
 	MainWorktree     string
 	MainWorktreePath string
+	MainBranch       string
 	Branch           string
+	Head             string // the commit the branch is at, which main has
 }
 
 type MergeOptions struct {
-	Squash bool
+	Squash bool // into one commit, whose message is written in the editor
+	// Terminal: the user sits at this process's terminal
+	// (MergeRequest.Terminal). A squash needs it, for its editor.
+	Terminal bool
 }
 
 type PushResult struct {
@@ -171,6 +183,11 @@ func RemoveWorktree(root, project, worktree string, opts RemoveOptions) (Result,
 			return Result{}, errors.New("worktree has untracked files; pass --force to remove anyway")
 		}
 	}
+	if opts.Merged != nil {
+		if err := asMerged(worktreePath, *opts.Merged); err != nil {
+			return Result{}, fmt.Errorf("%s is merged into %s, but its worktree was left as it is: %w", opts.Merged.Branch, opts.Merged.MainBranch, err)
+		}
+	}
 
 	// A worktree can hold a build's worth of ignored files, hundreds of
 	// thousands of them, and deleting those takes minutes. So it is moved
@@ -186,7 +203,11 @@ func RemoveWorktree(root, project, worktree string, opts RemoveOptions) (Result,
 	if err := gitBare(barePath, "worktree", "prune"); err != nil {
 		return Result{}, err
 	}
-	if opts.DeleteBranch && plan.branch != "" {
+	if opts.DeleteBranch && opts.Merged != nil {
+		if err := deleteBranchAt(context.Background(), barePath, opts.Merged.Branch, opts.Merged.Head); err != nil {
+			return Result{}, err
+		}
+	} else if opts.DeleteBranch && plan.branch != "" {
 		deleteArgs := []string{"branch", "-D", plan.branch}
 		if err := gitBare(barePath, deleteArgs...); err != nil {
 			return Result{}, err
@@ -194,6 +215,81 @@ func RemoveWorktree(root, project, worktree string, opts RemoveOptions) (Result,
 	}
 	emptyTrash(barePath)
 	return plan.result, nil
+}
+
+// asMerged says what has changed in the worktree at path since it was
+// merged, nil when nothing has: it is on the branch and the commit the merge
+// left it at, and no tracked file is changed.
+func asMerged(path string, merged MergeResult) error {
+	ctx := context.Background()
+	_, gitDir, _, err := gitDirs(ctx, path)
+	if err != nil {
+		return err
+	}
+	now, err := stateOf(ctx, path, gitDir, false)
+	switch {
+	case err != nil:
+		return err
+	case now.branch != merged.Branch || now.head != merged.Head:
+		return errors.New(moved(merged.Branch, merged.Head, now))
+	case now.operation:
+		return errors.New("a rebase, a merge or a cherry-pick is under way in it")
+	case now.changes > 0:
+		return errors.New("files in it were changed since")
+	}
+	return nil
+}
+
+// deleteBranchAt deletes the branch whose worktree was just removed, and
+// only while it is at commit and no other worktree uses it, which git branch
+// -D looks at and git update-ref does not. common is the git directory of
+// the repository.
+func deleteBranchAt(ctx context.Context, common, branch, commit string) error {
+	user, err := branchUser(ctx, common, branch)
+	if err == nil && user != "" {
+		err = fmt.Errorf("%s uses it", user)
+	}
+	if err != nil {
+		return fmt.Errorf("the worktree is removed, but not its branch %s: %w", branch, err)
+	}
+	if _, err := gitSmall(ctx, common, nil, "update-ref", "-d", "refs/heads/"+branch, commit); err != nil {
+		return fmt.Errorf("the worktree is removed, but not its branch %s: %w", branch, err)
+	}
+	// what git branch -d forgets too: its upstream
+	_ = runGit(ctx, common, nil, func(func()) io.Writer { return io.Discard }, "config", "--remove-section", "branch."+branch)
+	return nil
+}
+
+// branchUser is a worktree that has the branch checked out, or that a rebase
+// or a bisect will bring back to it; "" for none.
+func branchUser(ctx context.Context, common, branch string) (string, error) {
+	path, found := "", ""
+	w := &recordWriter{each: func(line string) {
+		if rest, ok := strings.CutPrefix(line, "worktree "); ok {
+			path = rest
+		} else if line == "branch refs/heads/"+branch {
+			found = path
+		}
+	}}
+	err := runGit(ctx, common, nil, func(func()) io.Writer { return w }, "worktree", "list", "--porcelain", "-z")
+	if err != nil || found != "" {
+		return found, err
+	}
+	// their HEAD is on no branch meanwhile
+	admins := map[string]string{"": filepath.Dir(common)}
+	maps.Copy(admins, mergePlace{common: common}.records())
+	for name, path := range admins {
+		admin := common
+		if name != "" {
+			admin = filepath.Join(common, "worktrees", name)
+		}
+		for _, file := range []string{"rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"} {
+			if was, err := readSmall(filepath.Join(admin, file)); err == nil && strings.TrimPrefix(was, "refs/heads/") == branch {
+				return path, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 // trashDirName holds removed worktrees inside the bare repository, where
@@ -262,7 +358,15 @@ func canonicalPath(path string) string {
 	return path
 }
 
-func MergeWorktreeToMain(root, project, worktree string, opts MergeOptions) (MergeResult, error) {
+// MergeWorktreeToMain merges the branch of the named worktree into the
+// project's main branch, for devtools merge and the hub, whose user is at
+// the machine: MergeWorktree with the heads as they are now. The branch
+// follows, and its worktree is left for the caller to remove, with
+// RemoveOptions.Merged. An error says
+// that main is as it was, but for the one that says that main is merged and
+// the branch could not follow; its worktree must then not be removed, since
+// something changed in it.
+func MergeWorktreeToMain(ctx context.Context, root, project, worktree string, opts MergeOptions) (MergeResult, error) {
 	plan, err := planRemoveWorktree(root, project, worktree, RemoveOptions{
 		Force:        true,
 		DeleteBranch: true,
@@ -270,70 +374,45 @@ func MergeWorktreeToMain(root, project, worktree string, opts MergeOptions) (Mer
 	if err != nil {
 		return MergeResult{}, err
 	}
-	if plan.branch == "main" || plan.branch == "master" {
-		return MergeResult{}, fmt.Errorf("refusing to merge %s worktree into itself", plan.branch)
-	}
-	clean, err := isClean(plan.result.WorktreePath)
-	if err != nil {
-		return MergeResult{}, err
-	}
-	if !clean {
-		return MergeResult{}, errors.New("worktree has uncommitted changes; commit or stash them before merging")
-	}
-
 	mainWorktree, mainWorktreePath, err := mainWorktree(root, project)
 	if err != nil {
 		return MergeResult{}, err
 	}
-	clean, err = isClean(mainWorktreePath)
+	r := MergeRequest{
+		Root: root, Project: project, Path: plan.result.WorktreePath,
+		Style: MergeRebase, Terminal: opts.Terminal, IgnoreUntracked: true,
+	}
+	if opts.Squash {
+		r.Style = MergeSquash
+	}
+	if r.Head, err = revParseCommit(ctx, plan.result.WorktreePath, "HEAD"); err != nil {
+		return MergeResult{}, err
+	}
+	if r.Main, err = revParseCommit(ctx, mainWorktreePath, "HEAD"); err != nil {
+		return MergeResult{}, err
+	}
+	report, err := MergeWorktree(ctx, r)
+	var failed *MergeError
+	if errors.As(err, &failed) && failed.Reason == MergeConflicts {
+		does := "rebase"
+		if opts.Squash {
+			does = "merge"
+		}
+		return MergeResult{}, fmt.Errorf("%s does not %s cleanly onto %s; run devtools rebase in %s, resolve the conflicts, then merge again", plan.branch, does, mainWorktree, plan.result.WorktreePath)
+	}
 	if err != nil {
 		return MergeResult{}, err
 	}
-	if !clean {
-		return MergeResult{}, errors.New("main worktree has uncommitted changes; commit or stash them before merging")
+	if len(report.Unfinished) > 0 {
+		return MergeResult{}, fmt.Errorf("%s is merged into %s, but its worktree was left as it is: %s", plan.branch, report.MainBranch, report.Unfinished[0].Text)
 	}
-
-	if opts.Squash {
-		if err := git(mainWorktreePath, "merge", "--squash", plan.branch); err != nil {
-			return MergeResult{}, err
-		}
-		if err := gitInteractive(mainWorktreePath, "commit", "--quiet"); err != nil {
-			return MergeResult{}, err
-		}
-	} else {
-		// main only ever fast-forwards: the branch is replayed onto main
-		// first, and a rebase that stops on a conflict is undone, leaving
-		// the branch as it was
-		mainBranch, err := currentBranch(mainWorktreePath)
-		if err != nil {
-			return MergeResult{}, err
-		}
-		if mainBranch == "" {
-			return MergeResult{}, fmt.Errorf("%s worktree is on a detached HEAD; check out its branch before merging", mainWorktree)
-		}
-		// a plain rebase drops merge commits, and with them whatever a merge
-		// changed by itself, a conflict resolution say
-		merges, err := gitOutput(plan.result.WorktreePath, "rev-list", "--merges", mainBranch+".."+plan.branch)
-		if err != nil {
-			return MergeResult{}, err
-		}
-		if strings.TrimSpace(merges) != "" {
-			return MergeResult{}, fmt.Errorf("%s contains merge commits, which rebasing would drop; merge it with devtools merge --squash instead", plan.branch)
-		}
-		if err := git(plan.result.WorktreePath, "rebase", mainBranch); err != nil {
-			_ = git(plan.result.WorktreePath, "rebase", "--abort")
-			return MergeResult{}, fmt.Errorf("%s does not rebase cleanly onto %s; run devtools rebase in %s, resolve the conflicts, then merge again", plan.branch, mainBranch, plan.result.WorktreePath)
-		}
-		if err := git(mainWorktreePath, "merge", "--ff-only", plan.branch); err != nil {
-			return MergeResult{}, err
-		}
-	}
-
 	return MergeResult{
 		Result:           plan.result,
 		MainWorktree:     mainWorktree,
 		MainWorktreePath: mainWorktreePath,
+		MainBranch:       report.MainBranch,
 		Branch:           plan.branch,
+		Head:             report.Branch,
 	}, nil
 }
 
@@ -369,7 +448,7 @@ func UpdateMainWorktree(root, project string) (Result, error) {
 	if !status.HasUpstream {
 		return Result{}, fmt.Errorf("%s has no upstream", status.Branch)
 	}
-	if err := git(worktreePath, "merge", "--ff-only", status.Upstream); err != nil {
+	if err := git(worktreePath, "merge", "--ff-only", "--no-overwrite-ignore", status.Upstream); err != nil {
 		return Result{}, err
 	}
 	return Result{Project: project, Worktree: worktree, ProjectPath: projectPath, BarePath: barePath, WorktreePath: worktreePath}, nil
@@ -942,18 +1021,6 @@ func exists(path string) bool {
 func git(dir string, args ...string) error {
 	_, err := gitOutput(dir, args...)
 	return err
-}
-
-func gitInteractive(dir string, args ...string) error {
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("git %s: %s", strings.Join(args, " "), err.Error())
-	}
-	return nil
 }
 
 func gitBare(barePath string, args ...string) error {

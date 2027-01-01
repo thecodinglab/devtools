@@ -470,6 +470,17 @@ var noMultiplexer = [][]string{
 	// one; without its query in the environment it refuses before it
 	// would read anything
 	{"ai", "search-answer"},
+	// what sshd starts for a phone, its enrolment and its notifications
+	// talk to the server and the hosts of the machine only; these forms
+	// refuse their argument before they would read anything
+	{"phone", "extra"},
+	{"phone", "enroll", "extra"},
+	{"phone", "push", "extra"},
+	// pairing writes the state directory and the keys file of ssh; these
+	// forms refuse their arguments before they would write anything
+	{"pair"},
+	{"pair", "list", "extra"},
+	{"pair", "remove"},
 }
 
 // directiveRows maps each directive of internal/config to its row.
@@ -485,6 +496,9 @@ var directiveRows = map[string]string{
 	// read by devtools ai only, for the cleanup of its old conversations; a
 	// command loads it and goes on, on every backend
 	"ai-cleanup": "cfg.root",
+	// read by devtools phone only, for the notifications of a phone; a
+	// command loads it and goes on, on every backend
+	"phone-push": "cfg.root",
 }
 
 func TestFeatureTableCoversEveryCommand(t *testing.T) {

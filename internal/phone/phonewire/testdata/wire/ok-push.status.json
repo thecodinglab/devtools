@@ -1,0 +1,1 @@
+{"t":"ok","id":1,"notifies":true,"last":{"at":1798537260000,"state":"failed","status":400,"reason":"BadDeviceToken","attempts":1},"last_activity":{"at":1798537260000,"state":"sent","status":200,"attempts":1}}

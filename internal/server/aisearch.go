@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"devtools/internal/handover"
 	"devtools/internal/platform"
 	"devtools/internal/proto"
 )
@@ -180,16 +181,22 @@ func (c *core) aiSearch(cn *conn, m proto.Msg) {
 // without any credential of a conversation; DEVTOOLS_AI_STATE is the state
 // directory the server's panes run with, and DEVTOOLS_AI_SEARCH the query.
 func aiSearchEnv(server []string, state, query string) []string {
+	return ownEnv(server, state, proto.AISearchEnv, query)
+}
+
+// ownEnv is the environment of a program of the server's own image, with
+// what it is asked in the variable name.
+func ownEnv(server []string, state, name, value string) []string {
 	env := make([]string, 0, len(server)+2)
 	for _, kv := range server {
-		name, _, _ := strings.Cut(kv, "=")
-		switch name {
-		case proto.EnvPane, envAICred, proto.AISearchEnv:
+		have, _, _ := strings.Cut(kv, "=")
+		switch have {
+		case proto.EnvPane, envAICred, proto.AISearchEnv, proto.PushJobEnv, handover.EnvVar:
 			continue
 		}
 		env = append(env, kv)
 	}
-	return append(withAIState(env, state), proto.AISearchEnv+"="+query)
+	return append(withAIState(env, state), name+"="+value)
 }
 
 // aiSearchAnswer is the result of one run of the program: its output, the
@@ -301,8 +308,11 @@ var selfExecutable = func() (string, error) {
 // absolute path, or is no longer the file the server runs (a store path
 // collected, a local build replaced in place), and the server then does
 // not search.
-func (c *core) aiExecutable() string {
-	if self := c.s.o.Self; self.Path != "" {
+func (c *core) aiExecutable() string { return c.s.o.image() }
+
+// image is aiExecutable for the server of o.
+func (o Options) image() string {
+	if self := o.Self; self.Path != "" {
 		if !filepath.IsAbs(self.Path) || !runnable(self.Path) {
 			return ""
 		}

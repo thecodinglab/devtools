@@ -1,0 +1,13 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 23,
+    "kind": "queue",
+    "queue": [
+      {
+        "ref": "r5",
+        "text": "Then update the changelog."
+      }
+    ]
+  }
+}

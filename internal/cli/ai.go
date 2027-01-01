@@ -438,6 +438,7 @@ func (a *app) runAIRemote(id, socket, draft string) (next *aiNext, attached bool
 		return nil, false, nil
 	}
 	defer r.Close()
+	defer aiHoldView(id)()
 	viewCtx, endView := context.WithCancel(context.Background())
 	defer endView()
 	sigs := make(chan os.Signal, 1)
@@ -492,6 +493,22 @@ func (a *app) runAIRemote(id, socket, draft string) (next *aiNext, attached bool
 	return aiNextOf(res), true, runErr
 }
 
+// aiHoldView keeps, inside a pane, the file that tells the server which
+// conversation the pane shows while its host is another process
+// (store.ViewFile), until the function it returns is called. A file that
+// cannot be written leaves the pane's conversation unknown to the server,
+// as before there was one.
+func aiHoldView(id string) (release func()) {
+	if host.InPane() {
+		if d, err := store.Resolve(); err == nil {
+			if release, err := d.HoldView(id); err == nil {
+				return release
+			}
+		}
+	}
+	return func() {}
+}
+
 // runAIOnce is one host and its view of runAI, draft in the view's
 // composer; it returns the conversation the view ended into (aiNextOf),
 // nil when none or when the host went headless and has ended since.
@@ -500,6 +517,7 @@ func (a *app) runAIOnce(o host.Options, prompt, draft string) (*aiNext, error) {
 	o.Log = logs.add
 	o.InPane = host.InPane()
 	o.Register = aiRegister(o.InPane)
+	o.Notices = aiRegister(false) // inside a pane too
 	// Each turn begun from idle starts from a snapshot of the worktree,
 	// the base of the diff of what the turn changed.
 	o.Snapshot = devgit.SnapshotTop

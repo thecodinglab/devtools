@@ -157,6 +157,11 @@
 // (NotifyNoRequest) and notes once in the same way. A host older
 // than ai.notify answers it with an err of code unsupported.
 //
+// What a host does beyond these, with a member that an older one ignores
+// and answers ok to, it names in the welcome (Welcome.Features): the bounds
+// of ai.state, the sender's own id of an ai.send and the token of a
+// question. docs/mobile-protocol.md, section 6, is their contract.
+//
 // No message has a member "id" of its own: the envelope's "id" is the
 // request's.
 //
@@ -179,6 +184,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -272,6 +278,40 @@ const (
 	// running agent of the harness that runs now (harness.ErrNoAgent).
 	CodeNotQueued = "not-queued"
 	CodeNoAgent   = "no-agent"
+	// CodeSuperseded answers ai.answer with a Token that is not the one of
+	// an open request: it was answered, withdrawn or replaced by a later
+	// one, whatever its id (FeatureRequestToken).
+	CodeSuperseded = "superseded"
+	// CodeUncertain answers ai.send for a Client whose message was being
+	// handed to the harness when the host before this one ended, or the
+	// harness did: it may have reached it or not. Nothing is sent. It also
+	// answers an ai.cancel that came after the harness had the message,
+	// which a repeat then tells the outcome of. CodeClientTooOld answers one that
+	// is older than the ids the conversation still keeps, so that the host
+	// cannot tell whether it was sent; nothing is sent either
+	// (FeatureClientID).
+	CodeUncertain    = "uncertain"
+	CodeClientTooOld = "client-too-old"
+	// CodeNoImage answers ai.send with an image whose file is not there
+	// (conv.ErrNoImage): it was not sent. A repeat of a message the host has
+	// is answered by its id, whether the files are still there or not.
+	CodeNoImage = "no-image"
+)
+
+// The features a host names in Welcome.Features: what it does with members
+// that a host without the feature would ignore without a word. A client
+// uses the member only when the feature is named. A host names one only
+// once it does all that the feature says.
+const (
+	// FeatureStateLimit: State.Limit and State.Bytes.
+	FeatureStateLimit = "state-limit"
+	// FeatureClientID: Send.Client, with CodeUncertain and
+	// CodeClientTooOld.
+	FeatureClientID = "client-id"
+	// FeatureRequestToken: harness.Request.Token in the state and the
+	// events, Pending.Request and Pending.Token, and Answer.Token with
+	// CodeSuperseded.
+	FeatureRequestToken = "request-token"
 )
 
 // The variables the host gives the devtools MCP process of each harness
@@ -327,10 +367,29 @@ type Welcome struct {
 	// the text alone and answer ok. So a view sends images only to a host
 	// that says it reads them (Remote.Send, ErrImagesUnsupported).
 	Images bool `json:"images,omitempty"`
+	// Features names what else the host does that an older one would
+	// ignore: the Feature constants. Images stays a member of its own.
+	Features []string `json:"features,omitempty"`
 }
 
-// State asks for the snapshot.
-type State struct{}
+// State asks for the snapshot. Limit, when positive, asks for at most so
+// many of the newest items, and Bytes, when positive, for a reply whose
+// items take at most about so many bytes of JSON (at least MinStateBytes;
+// a smaller one counts as that): both hold, and what they leave out is
+// counted in State.Omitted as what does not fit is, with State.History as it
+// is then; the at_item of a segment counts from the start of the
+// conversation all the same. The open requests are sent
+// whole whatever Bytes says, and the queue is cut as without it. 0 asks for
+// what a State without the member asks for. A host that does not name
+// FeatureStateLimit ignores both and sends the whole snapshot.
+type State struct {
+	Limit int `json:"limit,omitempty"`
+	Bytes int `json:"bytes,omitempty"`
+}
+
+// MinStateBytes is the least a State's Bytes asks for: one item cut to
+// StateItemMax always fits.
+const MinStateBytes = 128 << 10
 
 func (State) Type() string { return TypeState }
 
@@ -367,6 +426,40 @@ type Send struct {
 	Text     string           `json:"text"`
 	Images   []string         `json:"images,omitempty"`
 	Delivery harness.Delivery `json:"delivery,omitempty"`
+	// Client, when set, is the sender's own id of the message, so that a
+	// repeat never sends it twice (FeatureClientID): a version 7 UUID in
+	// lower case, whose time is when the sender made it (ClientTime), or
+	// the id of the conversation itself, for the first message of a
+	// prepared one. The host admits an id once. A repeat while the first is
+	// on its way waits for it, and one after it gets the same ref. The
+	// host keeps the newest MaxClients ids of a conversation in its record,
+	// each written as pending before the message goes to the harness and
+	// with its ref after; when the first of these writes fails, the message
+	// is refused (proto.CodeInternal) and was not sent. A pending id found
+	// at the start of a host is CodeUncertain from then on, and an id that
+	// is not kept and not newer than the newest one ever dropped is
+	// CodeClientTooOld. Text, Images and Delivery of an id the host knows are
+	// not looked at; a sender still gives them all again, since the message
+	// before may never have come.
+	Client string `json:"client,omitempty"`
+}
+
+// MaxClients is how many of the newest ids of ai.send a conversation
+// keeps.
+const MaxClients = 64
+
+// ClientTime returns the time in the id of a Send.Client, to the
+// millisecond, and whether the id is a version 7 UUID in lower case.
+func ClientTime(id string) (time.Time, bool) {
+	if len(id) != 36 || id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' || strings.ToLower(id) != id {
+		return time.Time{}, false
+	}
+	b, err := hex.DecodeString(strings.ReplaceAll(id, "-", ""))
+	if err != nil || len(b) != 16 || b[6]>>4 != 7 || b[8]>>6 != 2 {
+		return time.Time{}, false
+	}
+	ms := int64(b[0])<<40 | int64(b[1])<<32 | int64(b[2])<<24 | int64(b[3])<<16 | int64(b[4])<<8 | int64(b[5])
+	return time.UnixMilli(ms), true
 }
 
 // ErrImagePaths is the error of a message whose images cannot go over the
@@ -428,6 +521,12 @@ type Answer struct {
 	Decision string              `json:"decision,omitempty"`
 	Content  json.RawMessage     `json:"content,omitempty"`
 	Message  string              `json:"message,omitempty"`
+	// Token, when set, is the harness.Request.Token of the request the
+	// answer was made for (FeatureRequestToken): the host answers the open
+	// request of that token, whatever Request says, and refuses the answer
+	// with CodeSuperseded when none is open. Without it the answer goes to
+	// the open request of the id Request.
+	Token string `json:"token,omitempty"`
 }
 
 func (Answer) Type() string { return TypeAnswer }
@@ -846,7 +945,8 @@ const (
 )
 
 // Turn asks how the turn of a ref stands: the ref ai.send returned for a
-// message, or "" for the conversation's latest turn. It never waits.
+// message, or "" for the conversation's latest turn, which a queued message
+// that was taken back is not. It never waits.
 type Turn struct {
 	Turn harness.TurnRef `json:"turn,omitempty"`
 }
@@ -897,6 +997,12 @@ type Pending struct {
 	Text      string              `json:"text,omitempty"`
 	Questions []harness.Question  `json:"questions,omitempty"`
 	Truncated bool                `json:"truncated,omitempty"`
+	// Request and Token are the id and the token of the request, so that
+	// whoever reads it here can answer it (FeatureRequestToken); "" from a
+	// host that does not name the feature. CutPending leaves both to the
+	// host.
+	Request string `json:"request,omitempty"`
+	Token   string `json:"token,omitempty"`
 }
 
 // FinalMax bounds the final message of a TurnReply, in bytes: enough for
@@ -1081,7 +1187,19 @@ func EncodeEvent(ev conv.Event) proto.Msg {
 // quarter of proto.MaxMessage (fitQueue), every item cut to StateItemMax,
 // then the oldest items dropped, and counted in Omitted, until the reply
 // fits proto.MaxMessage with id.
-func FitState(id uint64, s conv.State) proto.Msg {
+func FitState(id uint64, s conv.State) proto.Msg { return FitStateWithin(id, s, State{}) }
+
+// FitStateWithin is FitState for a view that asked for less (State.Limit,
+// State.Bytes): the oldest items beyond ask.Limit are left out first, then
+// those that make the JSON of the items longer than ask.Bytes, and what
+// remains is fitted to the wire as FitState does it. All that is left out
+// is counted in Omitted and taken off History; the AtItem of a segment
+// counts from the start of the conversation and stays. The requests are
+// whole and the queue is cut whatever ask says.
+func FitStateWithin(id uint64, s conv.State, ask State) proto.Msg {
+	if ask.Limit > 0 && len(s.Items) > ask.Limit {
+		dropFront(&s, len(s.Items)-ask.Limit) // before the clone: it copies what is sent alone
+	}
 	s = s.Clone()
 	var queueCut bool
 	s.Queue, queueCut = fitQueue(s.Queue, proto.MaxMessage/4)
@@ -1092,27 +1210,51 @@ func FitState(id uint64, s conv.State) proto.Msg {
 			cut = append(cut, it.ID)
 		}
 	}
+	if ask.Bytes > 0 {
+		if n := itemsWithin(s.Items, max(ask.Bytes, MinStateBytes)); n < len(s.Items) {
+			cut = dropCut(cut, s.Items[:len(s.Items)-n])
+			dropFront(&s, len(s.Items)-n)
+		}
+	}
 	for {
 		m := proto.OKReply(id, StateReply{State: s, Cut: cut, QueueCut: queueCut})
 		if len(m.Body) <= proto.MaxMessage || len(s.Items) == 0 {
 			return m
 		}
 		drop := max(1, len(s.Items)/8)
-		gone := map[string]bool{}
-		for _, it := range s.Items[:drop] {
-			gone[it.ID] = true
-		}
-		s.Items = s.Items[drop:]
-		s.Omitted += drop
-		s.History = max(0, s.History-drop)
-		kept := cut[:0]
-		for _, c := range cut {
-			if !gone[c] {
-				kept = append(kept, c)
-			}
-		}
-		cut = kept
+		cut = dropCut(cut, s.Items[:drop])
+		dropFront(&s, drop)
 	}
+}
+
+// itemsWithin returns how many of the newest items have at most bytes of
+// JSON together, the commas between them counted.
+func itemsWithin(items []harness.Item, bytes int) int {
+	n := 0
+	for i := len(items) - 1; i >= 0; i-- {
+		b, err := json.Marshal(items[i])
+		if bytes -= len(b) + 1; err != nil || bytes < 0 {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+// dropFront leaves out the n oldest items of s and counts them.
+func dropFront(s *conv.State, n int) {
+	s.Items = s.Items[n:]
+	s.Omitted += n
+	s.History = max(0, s.History-n)
+}
+
+// dropCut returns cut without the ids of the items gone.
+func dropCut(cut []string, gone []harness.Item) []string {
+	ids := make(map[string]bool, len(gone))
+	for _, it := range gone {
+		ids[it.ID] = true
+	}
+	return slices.DeleteFunc(cut, func(id string) bool { return ids[id] })
 }
 
 // ItemJSON is one snapshot of an item as ai.item sends it: its JSON and
@@ -1499,8 +1641,14 @@ func (c *Client) NotifyAsking(ctx context.Context, child, request string) (Notif
 
 // State returns the snapshot.
 func (c *Client) State(ctx context.Context) (StateReply, error) {
+	return c.StateWithin(ctx, State{})
+}
+
+// StateWithin returns the snapshot within the bounds of ask, which a host
+// without FeatureStateLimit ignores.
+func (c *Client) StateWithin(ctx context.Context, ask State) (StateReply, error) {
 	var r StateReply
-	err := c.Call(ctx, State{}, &r)
+	err := c.Call(ctx, ask, &r)
 	return r, err
 }
 
@@ -1518,9 +1666,33 @@ func (c *Client) Send(ctx context.Context, in harness.Input) (harness.TurnRef, e
 	return r.Ref, err
 }
 
+// SendClient sends a user message under the sender's own id of it
+// (Send.Client), which a repeat after a lost reply never sends twice. The
+// caller looks at Welcome.Features for FeatureClientID first: a host without
+// it sends the message as often as it is asked to. An err of CodeUncertain
+// or CodeClientTooOld says that nothing was sent now; after any other err of
+// the host the message was not sent at all.
+func (c *Client) SendClient(ctx context.Context, in harness.Input, client string) (harness.TurnRef, error) {
+	paths, err := ImagePaths(in.Images)
+	if err != nil {
+		return "", err
+	}
+	var r SendReply
+	err = c.Call(ctx, Send{Text: in.Text, Images: paths, Delivery: in.Delivery, Client: client}, &r)
+	return r.Ref, err
+}
+
 // Answer answers the request with this id.
 func (c *Client) Answer(ctx context.Context, requestID string, a harness.Answer) error {
 	return c.Call(ctx, Answer{Request: requestID, Answers: a.Answers, Decision: a.Decision, Content: a.Content, Message: a.Message}, nil)
+}
+
+// AnswerToken answers the request of this token (Answer.Token), which the
+// caller sends only to a host of FeatureRequestToken; requestID is the
+// request's id, for the reader of a log alone. An err of CodeSuperseded
+// says that the request is no longer open.
+func (c *Client) AnswerToken(ctx context.Context, requestID, token string, a harness.Answer) error {
+	return c.Call(ctx, Answer{Request: requestID, Answers: a.Answers, Decision: a.Decision, Content: a.Content, Message: a.Message, Token: token}, nil)
 }
 
 // Interrupt ends the running turn.

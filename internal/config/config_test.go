@@ -668,3 +668,37 @@ func TestAiCleanupRefusesNegativeTooLargeAndMalformedDays(t *testing.T) {
 		t.Errorf("a bad local line: err = %v, want it to name %s:1", err, LocalPath(path))
 	}
 }
+
+// phone-push takes the path of the key, which may hold spaces, and the two
+// ids of Apple's; a later line, and one of the local file, replaces an
+// earlier one, and no line is nil.
+func TestPhonePushLineIsParsed(t *testing.T) {
+	cfg, err := Load(writeConfig(t, "root ~/dev\n"))
+	if err != nil || cfg.PhonePush != nil {
+		t.Fatalf("without a line: %+v, %v; want nil", cfg.PhonePush, err)
+	}
+	for line, want := range map[string]PhonePush{
+		"phone-push ~/.config/devtools/AuthKey.p8 ABCDE12345 TEAM123456":               {"~/.config/devtools/AuthKey.p8", "ABCDE12345", "TEAM123456"},
+		"  phone-push \t/a b/Auth  Key.p8\t ABCDE12345  \tTEAM123456  ":                {"/a b/Auth  Key.p8", "ABCDE12345", "TEAM123456"},
+		"phone-push /old ABCDE12345 TEAM123456\nphone-push /new ABCDE12346 TEAM123457": {"/new", "ABCDE12346", "TEAM123457"},
+	} {
+		cfg, err := Load(writeConfig(t, line+"\n"))
+		if err != nil || cfg.PhonePush == nil || *cfg.PhonePush != want {
+			t.Errorf("%q: %+v, %v; want %+v", line, cfg.PhonePush, err, want)
+		}
+	}
+	for _, line := range []string{
+		"phone-push", "phone-push /key", "phone-push /key ABCDE12345", "phone-push /key abcde12345 TEAM123456",
+		"phone-push /key ABCDE12345 TEAM12345", "phone-push ABCDE12345 TEAM123456",
+	} {
+		path := writeConfig(t, line+"\n")
+		if _, err := Load(path); err == nil || !strings.HasPrefix(err.Error(), path+":1: phone-push") {
+			t.Errorf("%q: err = %v, want one that names the line", line, err)
+		}
+	}
+	path := writeConfig(t, "phone-push /main ABCDE12345 TEAM123456\n")
+	write(t, LocalPath(path), "phone-push /local ABCDE12345 TEAM123456\n")
+	if cfg, err := Load(path); err != nil || cfg.PhonePush == nil || cfg.PhonePush.KeyPath != "/local" {
+		t.Errorf("with a local line: %+v, %v; want the local one", cfg.PhonePush, err)
+	}
+}

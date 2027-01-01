@@ -16,7 +16,13 @@
 #
 # gives "ai-spawn 4 16 32\n" (a depth of 17, or a limit of 0, is a type
 # error of the bounded integer); perMinute = 2 adds a fourth number,
-# "ai-spawn 4 16 32 2\n".
+# "ai-spawn 4 16 32 2\n". A key in the Nix store, which everybody may read,
+#
+#   nix eval --impure --expr '(import ./nix/tests/module-eval.nix {
+#     settings = { enable = true; phone.push = { keyFile = "/nix/store/x.p8";
+#       keyId = "ABCDE12345"; teamId = "TEAM123456"; }; }; }).text'
+#
+# fails with the assertion of phone.push.
 { settings
 , system ? builtins.currentSystem
 , flake ? builtins.getFlake (toString ../..)

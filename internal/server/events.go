@@ -63,7 +63,8 @@ func (c *core) bell(id string) {
 }
 
 // clipboard is event.clipboard: sent to the connections that display the
-// pane's tab; never empty, at most MaxClip bytes (4.2.8).
+// pane's tab, and to a passive view of the pane
+// that asked for it; never empty, at most MaxClip bytes (4.2.8).
 func (c *core) clipboard(id string, data []byte) {
 	if len(data) == 0 || len(data) > proto.MaxClip {
 		return
@@ -74,10 +75,7 @@ func (c *core) clipboard(id string, data []byte) {
 	}
 	m := proto.Encode(proto.Clipboard{Pane: id, Data: data})
 	for _, cn := range c.reg.list() {
-		if cn.kind != proto.KindInteractive || cn.view != p.Session || cn.pending {
-			continue
-		}
-		if sess := c.known.Sessions[cn.view]; sess.Current == p.Tab {
+		if c.getsClipboard(cn, p) {
 			c.send(cn, m)
 		}
 	}

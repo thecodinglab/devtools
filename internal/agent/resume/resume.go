@@ -114,6 +114,28 @@ type argsResumer interface {
 	FromArgs(a Process) (id string, ok bool)
 }
 
+// viewResumer is a Resumer whose program can also show what another process
+// holds (AI.Viewed).
+type viewResumer interface {
+	Viewed(a Process) (id string, ok bool)
+}
+
+// Viewed is what the processes of one pane show without holding it: the
+// first answer of the Resumer's Viewed, "" for a kind without one. The
+// caller asks when Find found nothing.
+func Viewed(r Resumer, procs []Process) string {
+	v, ok := r.(viewResumer)
+	if !ok {
+		return ""
+	}
+	for _, p := range procs {
+		if id, ok := v.Viewed(p); ok {
+			return id
+		}
+	}
+	return ""
+}
+
 // Find looks up what the processes of one pane hold: Lookup for each in
 // turn, then FromArgs for each, so the arguments of one process (a
 // launcher) do not hide what another (the program it started) holds. pid

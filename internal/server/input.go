@@ -61,7 +61,7 @@ func (s *Server) inReader(cn *conn, m proto.Msg) bool {
 		at := time.Now().Add(-ageOf(a.Ago))
 		s.post(func(c *core) {
 			if !cn.gone {
-				cn.activeAt(at)
+				c.worked(cn, at)
 			}
 		})
 		return true
@@ -123,16 +123,13 @@ func (s *Server) input(cn *conn, m proto.Msg) {
 	if err != nil || h == nil {
 		return
 	}
-	now := time.Now()
-	s.post(func(c *core) {
-		if !cn.gone {
-			c.interacted(cn)
-			cn.activeAt(now) // typed by the user, unlike a view.set or input.focus of a resume
-		}
-	})
+	if m.T != proto.TypePaneScroll {
+		h.touched.Store(true)
+	}
+	s.tookInput(cn, v)
 	switch m.T {
 	case proto.TypeInputKey:
-		s.key(cn, h, q.key)
+		s.key(cn, v, h, q.key)
 	case proto.TypeInputMouse:
 		if p := h.pane(); p != nil {
 			p.Mouse(vt.Mouse{Kind: q.mouse.Kind, Button: q.mouse.Button, X: q.mouse.X, Y: q.mouse.Y, Mod: q.mouse.Mod})
@@ -144,10 +141,29 @@ func (s *Server) input(cn *conn, m proto.Msg) {
 	}
 }
 
+// tookInput has the loop count a message of the user for the pane of the
+// view v: as an interaction for the size owner and as work in the window,
+// typed by the user, unlike a view.set or input.focus of a resume. Input of
+// a passive view is neither; it only keeps the automatic upgrade waiting.
+func (s *Server) tookInput(cn *conn, v *viewState) {
+	now := time.Now()
+	s.post(func(c *core) {
+		switch {
+		case cn.gone:
+		case v.passive:
+			cn.typed = now
+		default:
+			c.interacted(cn)
+			c.worked(cn, now)
+		}
+	})
+}
+
 // key applies input.key. Typing ends the connection's scrolling in the pane
 // (4.2.7). Enter without a modifier on an exited pane starts its program
-// again instead of reaching it (3.3); an unknown key name is ignored.
-func (s *Server) key(cn *conn, h *handle, k proto.Key) {
+// again instead of reaching it (3.3), but from a passive view, which starts
+// nothing; an unknown key name is ignored.
+func (s *Server) key(cn *conn, v *viewState, h *handle, k proto.Key) {
 	if !proto.ValidKey(k.Key) {
 		return
 	}
@@ -157,6 +173,9 @@ func (s *Server) key(cn *conn, h *handle, k proto.Key) {
 		return
 	}
 	if k.Key == "enter" && k.Mod&^(proto.ModCaps|proto.ModNum) == 0 && !k.Release && p.Info().State == proto.PaneExited {
+		if v.passive {
+			return
+		}
 		id := h.id
 		s.post(func(c *core) { c.respawn(id) })
 		return

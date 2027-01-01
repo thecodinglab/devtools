@@ -383,7 +383,7 @@ func (h *Host) deliverNote(s harness.Session, in harness.Input, claim *baseClaim
 			return
 		}
 	}
-	if _, err := h.deliver(ctx, s, in, wasIdle, nil, 0, claim, nil); err != nil {
+	if _, err := h.deliver(ctx, s, in, wasIdle, nil, 0, claim, nil, nil); err != nil {
 		h.logf("the note queued into %s did not reach its harness: %v", h.id, err)
 	}
 }

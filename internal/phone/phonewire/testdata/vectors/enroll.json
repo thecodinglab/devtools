@@ -1,0 +1,35 @@
+{
+  "pairing_id": "101112131415161718191a1b1c1d1e1f",
+  "expires": 1798537260,
+  "host_key": "29acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7",
+  "throwaway_seed": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+  "throwaway_public": "2543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d",
+  "ssh_private": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+  "ssh_public": "04bf97d0ee1866aac6f80826ebadc42f3d81e1b6b8f298f5d3ebe7542b7cb483a7de8f14ddde9aa2e765b2e60ece60cfa1b095683a8f6f62af8bacee7f4dfa18ea",
+  "push_private": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f",
+  "push_public": "493e82fc74464a59268817623d2053c5eb8e2cc4a988b4fee179ec6b010d531d",
+  "sign_public": "4fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c4",
+  "challenge": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+  "name": "iPhone",
+  "device": "00112233445566778899aabbccddeeff",
+  "user": "me",
+  "port": 22,
+  "machine": "atlas",
+  "addresses": [
+    "atlas.example",
+    "100.64.0.7",
+    "fd7a::7"
+  ],
+  "pairing_code": "devtools-pair-1.ARAREhMUFRYXGBkaGxwdHh9rM4AsKay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbddAQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eXwAWAm1lBWF0bGFzAw1hdGxhcy5leGFtcGxlCjEwMC42NC4wLjcHZmQ3YTo6NzFyxr0",
+  "keys_code": "devtools-keys-1.AQS_l9DuGGaqxvgIJuutxC89geG2uPKY9dPr51QrfLSDp96PFN3emqLnZbLmDs5gz6GwlWg6j29ir4us7n9N-hjqST6C_HRGSlkmiBdiPSBTxeuOLMSpiLT-4XnsawENUx0GaVBob25ljAMprg",
+  "machine_code": "devtools-machine-1.AQARIjNEVWZ3iJmqu8zd7v8prLrhQbzK8LIuGpTTTQvHNh5SbQv-EsiXlLyTIpZt10_QmczUfXiT3-nsJEFOyw2bVCAjKq0w2RxGW-M8vmXEABYCbWUFYXRsYXMDDWF0bGFzLmV4YW1wbGUKMTAwLjY0LjAuNwdmZDdhOjo3x_wlHQ",
+  "transcript": "00000011646576746f6f6c732d656e726f6c6c2d3100000010101112131415161718191a1b1c1d1e1f0000002029acbae141bccaf0b22e1a94d34d0bc7361e526d0bfe12c89794bc9322966dd7000000202543b92ff1095511476adc8369db6ddc933665a11978dda1404ee1066ca9559d0000004104bf97d0ee1866aac6f80826ebadc42f3d81e1b6b8f298f5d3ebe7542b7cb483a7de8f14ddde9aa2e765b2e60ece60cfa1b095683a8f6f62af8bacee7f4dfa18ea00000020493e82fc74464a59268817623d2053c5eb8e2cc4a988b4fee179ec6b010d531d000000204fd099ccd47d7893dfe9ec24414ecb0d9b5420232aad30d91c465be33cbe65c400000020c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf000000066950686f6e65",
+  "hash": "186daacfda191d73bc552de69a3bc750ea259223022c25bedfd2fcb8a11c7e2d",
+  "words": [
+    "blur",
+    "hood",
+    "recycle"
+  ],
+  "proof_input": "646576746f6f6c732d656e726f6c6c2d70726f6f662d310a186daacfda191d73bc552de69a3bc750ea259223022c25bedfd2fcb8a11c7e2d",
+  "signature": "2beb1f8eef72ddf6fbbbb3636637790e86b259d6a7b90db7af705238bf34f3c7b88111c0ecc0e952c785454b0fa5c925573f2cc36b7d6e414d1c3100bdc562b2"
+}

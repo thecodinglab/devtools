@@ -1,0 +1,15 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 21,
+    "kind": "harness",
+    "harness": {
+      "seq": 51,
+      "at": "2026-01-01T00:00:00Z",
+      "kind": "resolved",
+      "resolved": {
+        "id": "q1"
+      }
+    }
+  }
+}

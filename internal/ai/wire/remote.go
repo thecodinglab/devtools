@@ -561,6 +561,14 @@ func convError(err error) error {
 		return conv.ErrNoTitle
 	case CodeNotQueued:
 		return conv.ErrNotQueued
+	case CodeSuperseded:
+		return conv.ErrSuperseded
+	case CodeUncertain:
+		return hostErr{conv.ErrUncertain, we}
+	case CodeClientTooOld:
+		return conv.ErrClientTooOld
+	case CodeNoImage:
+		return hostErr{conv.ErrNoImage, we}
 	case CodeNoAgent:
 		return hostErr{harness.ErrNoAgent, we}
 	case CodeNotOffered, proto.CodeUnsupported:

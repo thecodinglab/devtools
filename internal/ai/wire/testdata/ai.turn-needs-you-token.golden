@@ -1,0 +1,29 @@
+{
+  "t": "ok",
+  "id": 13,
+  "status": "needs_you",
+  "turn": "r4",
+  "pending_question": {
+    "kind": "question",
+    "questions": [
+      {
+        "id": "How should existing sessions be handled?",
+        "header": "Sessions",
+        "text": "How should existing sessions be handled?",
+        "options": [
+          {
+            "label": "Convert on the next request",
+            "description": "Nobody is logged out."
+          },
+          {
+            "label": "Sign everyone out once"
+          }
+        ],
+        "other": true,
+        "blocking": true
+      }
+    ],
+    "request": "q1",
+    "token": "6f0c1d2e3b4a59687786a5b4c3d2e1f0"
+  }
+}

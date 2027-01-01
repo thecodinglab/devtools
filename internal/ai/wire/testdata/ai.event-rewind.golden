@@ -1,0 +1,10 @@
+{
+  "t": "ai.event",
+  "event": {
+    "seq": 24,
+    "kind": "rewind",
+    "rewind": {
+      "item": "u4"
+    }
+  }
+}

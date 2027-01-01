@@ -223,6 +223,7 @@ func (c *core) scanned(id string, ref paneRef, st *paneScan, pgid int, group []p
 	}
 	st.failed = false
 	st.fg = pgid
+	c.fellBack(id, info, group)
 	leader, busy, editor := leaderOf(group, pgid), pgid != info.Shell, isEditor(group)
 	c.apply(c.model.SetPane(id, func(p *proto.Pane) {
 		if leader != "" {

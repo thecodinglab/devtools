@@ -13,7 +13,7 @@ import (
 // loop. The core answers session.open, session.close, tab.*, pane.split,
 // pane.focus, pane.resize, pane.close, pane.zoom, state.get and
 // image.resend here,
-// ai.host in aihost.go, ai.search in aisearch.go (its answer comes later,
+// ai.host in aihost.go, ai.notice in notice.go, ai.open in aiopen.go, ai.search in aisearch.go (its answer comes later,
 // from a program the loop does not wait for, as server.upgrade's does) and the view messages in view.go; input, pane.scroll and
 // pane.text never reach the loop (input.go); a registered extension
 // answers its own types; any other request is answered unsupported and
@@ -37,6 +37,8 @@ var requests = map[string]request{
 	proto.TypePaneClose:    (*core).paneClose,
 	proto.TypePaneZoom:     (*core).paneZoom,
 	proto.TypeAIHost:       (*core).aiHost,
+	proto.TypeAINotice:     (*core).aiNotice,
+	proto.TypeAIOpen:       (*core).aiOpen,
 }
 
 // handle runs one message of a connection on the loop.

@@ -67,13 +67,22 @@ import (
 //     connection on which the server took a report starts the delays
 //     over.
 //
+// The same connection carries the notices (ai.notice, notice.go) when
+// Options.Notices names a socket and the server claims ai-notices; a server
+// without it takes the reports alone. A host that does not register, one in
+// a pane, dials only while a notice waits for an answer, and closes the
+// connection once none does. A server that then lacks ai-notices is asked
+// again after registerOlder, since it may upgrade itself live. An err to a
+// notice drops that notice and is logged once; it never ends the
+// registration, nor does the refusal of a registration end the notices.
+//
 // Stop closes the connection (close), and the server deletes the record
 // when the connection ends, so the conversation leaves the hub with its
 // host. A host that goes headless keeps its registration: it goes on
 // running, only its terminal has gone.
 
-// EnvRegister names the variable whose value 0 keeps a host outside a
-// pane from registering with the server.
+// EnvRegister names the variable whose value 0 keeps a host from talking to
+// the server of itself: it neither registers nor sends notices.
 const EnvRegister = "DEVTOOLS_AI_REGISTER"
 
 // The timings of the registration. Variables, so that tests can shorten
@@ -83,6 +92,7 @@ var (
 	registerRetryMax = 30 * time.Second
 	registerPing     = 2500 * time.Millisecond
 	registerHello    = 4 * time.Second
+	registerOlder    = 10 * time.Minute
 )
 
 // registerSilence is how long a registered connection may bring nothing
@@ -110,15 +120,19 @@ const (
 	regDown   regEnd = iota // ended, or never came up: dial again after the delay
 	regUp                   // ended after the server took a report: dial again after the shortest delay
 	regGiveUp               // this server will not take the registration: never dial again
+	regIdle                 // ended with nothing left to tell: dial again when there is
+	regOlder                // this server takes no notices: dial again after registerOlder
 	regQuit                 // close was called
 )
 
-// register keeps the host registered while it runs. Its methods may be
-// called on a nil *register, which registers nothing: a host in a pane,
-// or without a socket to register with.
+// register keeps the host registered while it runs, and tells the server
+// its notices. Its methods may be called on a nil *register, which does
+// neither: a host without a socket to talk to.
 type register struct {
-	path string
-	logf func(format string, args ...any)
+	path  string
+	hosts bool     // it registers: ai.host
+	notes *notices // what it tells: ai.notice; nil for nothing
+	logf  func(format string, args ...any)
 	// ownUID and peerUID check the process at the other end of a
 	// connection (Options.OwnUID and PeerUID): it must be of this user.
 	ownUID  func() uint32
@@ -129,20 +143,23 @@ type register struct {
 
 	ctx    context.Context // ends at close
 	cancel context.CancelFunc
+	flush  chan struct{} // closed by close: end once no notice waits, or at the first failure
 
-	retryMin, retryMax, ping, hello time.Duration // as newRegister found them
+	retryMin, retryMax, ping, hello, older time.Duration // as newRegister found them
 
 	mu  sync.Mutex
 	rep proto.AIHostReport // the newest report
 	has bool               // rep holds one
 
-	logged bool // owned by the goroutine: a failure has been logged
+	logged  bool // owned by the goroutine: a failure has been logged
+	refused bool // owned by the goroutine: the server refused a report, and hears the notices alone
 }
 
 // newRegister starts the registration with the server at path; it sends
-// nothing until the first set. nil ownUID and peerUID are getuid and
+// nothing until the first set. hosts says whether it registers, notes
+// whether it tells notices. nil ownUID and peerUID are getuid and
 // platform.PeerUID.
-func newRegister(path string, logf func(string, ...any), ownUID func() uint32, peerUID func(*net.UnixConn) (uint32, error)) *register {
+func newRegister(path string, hosts, notes bool, logf func(string, ...any), ownUID func() uint32, peerUID func(*net.UnixConn) (uint32, error)) *register {
 	if ownUID == nil {
 		ownUID = func() uint32 { return uint32(os.Getuid()) }
 	}
@@ -151,10 +168,13 @@ func newRegister(path string, logf func(string, ...any), ownUID func() uint32, p
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &register{
-		path: path, logf: logf, ownUID: ownUID, peerUID: peerUID,
+		path: path, hosts: hosts, logf: logf, ownUID: ownUID, peerUID: peerUID,
 		kick: make(chan struct{}, 1), done: make(chan struct{}),
-		ctx: ctx, cancel: cancel,
-		retryMin: registerRetryMin, retryMax: registerRetryMax, ping: registerPing, hello: registerHello,
+		ctx: ctx, cancel: cancel, flush: make(chan struct{}),
+		retryMin: registerRetryMin, retryMax: registerRetryMax, ping: registerPing, hello: registerHello, older: registerOlder,
+	}
+	if notes {
+		r.notes = &notices{kick: r.wake}
 	}
 	go r.run()
 	return r
@@ -162,12 +182,17 @@ func newRegister(path string, logf func(string, ...any), ownUID func() uint32, p
 
 // set makes rep the report to send; it never blocks.
 func (r *register) set(rep proto.AIHostReport) {
-	if r == nil {
+	if r == nil || !r.hosts {
 		return
 	}
 	r.mu.Lock()
 	r.rep, r.has = rep, true
 	r.mu.Unlock()
+	r.wake()
+}
+
+// wake makes the goroutine look at the report and the notices again.
+func (r *register) wake() {
 	select {
 	case r.kick <- struct{}{}:
 	default:
@@ -182,14 +207,26 @@ func (r *register) newest() (proto.AIHostReport, bool) {
 }
 
 // close ends the registration, closing its connection, and returns once
-// the goroutine has ended: within one write's bound at worst. Idempotent.
+// the goroutine has ended: within one write's bound at worst, after at most
+// noticeFlush in which the notices that wait may still go. The stop
+// sequence calls it once.
 func (r *register) close() {
 	if r == nil {
 		return
 	}
+	if r.notes.waiting() {
+		close(r.flush)
+		select {
+		case <-r.done:
+		case <-time.After(noticeFlush):
+		}
+	}
 	r.cancel()
 	<-r.done
 }
+
+// registers reports whether the goroutine keeps a connection for ai.host.
+func (r *register) registers() bool { return r.hosts && !r.refused }
 
 // logOnce logs the first failure worth a line, and no later one.
 func (r *register) logOnce(format string, args ...any) {
@@ -206,17 +243,37 @@ func (r *register) run() {
 	defer close(r.done)
 	wait := r.retryMin
 	for {
+		if !r.registers() && !r.notes.waiting() {
+			select {
+			case <-r.kick:
+				continue
+			case <-r.flush:
+				return
+			case <-r.ctx.Done():
+				return
+			}
+		}
+		pause := wait
 		switch r.connection() {
 		case regQuit, regGiveUp:
 			return
+		case regIdle:
+			wait = r.retryMin
+			continue
+		case regOlder:
+			pause = r.older
 		case regUp:
 			wait = r.retryMin
+			pause = wait
 		}
-		t := time.NewTimer(wait)
+		t := time.NewTimer(pause)
 		select {
 		case <-r.ctx.Done():
 			t.Stop()
 			return
+		case <-r.flush:
+			t.Stop()
+			return // no server answers: what waits is not told
 		case <-t.C:
 		}
 		wait = min(2*wait, r.retryMax)
@@ -227,6 +284,7 @@ func (r *register) run() {
 // until the connection ends, and says how it ended. The connection and its
 // reader have ended when it returns.
 func (r *register) connection() regEnd {
+	r.notes.begin()
 	d := net.Dialer{Timeout: r.hello}
 	nc, err := d.DialContext(r.ctx, "unix", r.path)
 	if err != nil {
@@ -242,24 +300,23 @@ func (r *register) connection() regEnd {
 	uc, _ := nc.(*net.UnixConn)
 	switch uid, err := r.peerUID(uc); {
 	case err != nil:
-		r.logOnce("the devtools server at %s: its user could not be checked: %v; the conversation is not registered with it yet", r.path, err)
+		r.logOnce("the devtools server at %s: its user could not be checked: %v; the conversation is not told to it yet", r.path, err)
 		return regDown
 	case uid != r.ownUID():
-		r.logOnce("the devtools server at %s belongs to another user (uid %d); the conversation is not registered with it", r.path, uid)
+		r.logOnce("the devtools server at %s belongs to another user (uid %d); the conversation is not told to it", r.path, uid)
 		return regGiveUp
 	}
 
-	end, ok := r.greet(nc)
-	if !ok {
+	hosts, notes, end := r.greet(nc)
+	if !hosts && !notes {
 		return end
 	}
 
 	// The reader: every message is read, so that the server's writes never
-	// stall; an ok says the server took a report, an err to a report ends
-	// the connection with it.
-	var up bool
-	var failed *proto.Reply
+	// stall; the replies go to the loop below.
+	replies := make(chan proto.Msg)
 	ended := make(chan struct{})
+	over := make(chan struct{}) // the loop has ended
 	go func() {
 		defer close(ended)
 		for {
@@ -268,16 +325,17 @@ func (r *register) connection() regEnd {
 			if err != nil {
 				return
 			}
-			if rp, ok := proto.AsReply(m); ok && m.ID != 0 {
-				if !rp.OK {
-					failed = &rp
+			if _, ok := proto.AsReply(m); ok && m.ID != 0 {
+				select {
+				case replies <- m:
+				case <-over:
 					return
 				}
-				up = true
 			}
 		}
 	}()
 	defer func() {
+		close(over)
 		nc.Close()
 		<-ended
 	}()
@@ -290,9 +348,15 @@ func (r *register) connection() regEnd {
 	defer ping.Stop()
 	var sent proto.AIHostReport
 	var id uint64
-	looked := false // sent holds the report looked at last
+	var up bool             // the server took a report or a notice
+	var failed *proto.Reply // its err to a report
+	looked := false         // sent holds the report looked at last
+	told := map[*said]bool{}
+	var asked *said // the notice whose answer is waited for, asked under askedID
+	var askedID uint64
+	flush := r.flush
 	for {
-		if rep, ok := r.newest(); ok && (!looked || rep != sent) {
+		if rep, ok := r.newest(); hosts && ok && (!looked || rep != sent) {
 			sent, looked = rep, true
 			if err := rep.Check(); err != nil {
 				// The server would refuse it: nothing is sent until the
@@ -305,11 +369,52 @@ func (r *register) connection() regEnd {
 				}
 			}
 		}
+		if notes && asked == nil {
+			if s, n, ok := r.notes.next(told); ok {
+				id++
+				asked, askedID = s, id
+				if !write(proto.Request(id, n)) {
+					break
+				}
+			}
+		}
+		closing := flush == nil
+		if asked == nil && (!notes || !r.notes.waiting()) {
+			switch {
+			case closing:
+				return regQuit
+			case failed == nil && !r.registers():
+				return regIdle
+			}
+			if failed != nil {
+				break
+			}
+		}
 		select {
 		case <-r.ctx.Done():
 			return regQuit
 		case <-ended:
 		case <-r.kick:
+			continue
+		case <-flush:
+			flush = nil // from here on the end of what waits is the end
+			continue
+		case m := <-replies:
+			rp, _ := proto.AsReply(m)
+			switch {
+			case asked != nil && m.ID == askedID:
+				if !rp.OK {
+					r.logOnce("the devtools server refused a notice of the conversation: %s: %s", rp.Code, rp.Text)
+				}
+				r.notes.answered(asked)
+				asked, up = nil, true
+				continue
+			case rp.OK:
+				up = true
+				continue
+			}
+			// No more reports; the notices that wait still go.
+			failed, hosts = &rp, false
 			continue
 		case <-ping.C:
 			if write(proto.Encode(proto.Ping{})) {
@@ -318,8 +423,6 @@ func (r *register) connection() regEnd {
 		}
 		break
 	}
-	nc.Close()
-	<-ended
 	switch {
 	case r.ctx.Err() != nil:
 		return regQuit
@@ -329,6 +432,9 @@ func (r *register) connection() regEnd {
 		return regDown
 	case failed != nil:
 		r.logOnce("the devtools server refused the registration of the conversation: %s: %s", failed.Code, failed.Text)
+		if r.refused = true; r.notes != nil {
+			return regIdle
+		}
 		return regGiveUp
 	case up:
 		return regUp
@@ -336,37 +442,51 @@ func (r *register) connection() regEnd {
 	return regDown
 }
 
-// greet says hello on nc as a one-shot with no pane claiming ai-hosts and
-// reads the welcome within the hello's bound; false with the end of the
-// connection when it did not come or lacks ai-hosts. Pings before the
-// welcome are skipped: nothing else comes before it.
-func (r *register) greet(nc net.Conn) (regEnd, bool) {
+// greet says hello on nc as a one-shot with no pane claiming what the host
+// has to send and reads the welcome within the hello's bound. It returns
+// what the server takes, reports and notices, and when it takes neither the
+// end of the connection. Pings before the welcome are skipped: nothing else
+// comes before it.
+func (r *register) greet(nc net.Conn) (hosts, notes bool, end regEnd) {
 	nc.SetDeadline(time.Now().Add(r.hello))
-	hello := proto.Hello{Gen: proto.Gen, Version: registerVersion, Caps: []string{proto.CapAIHosts}, Kind: proto.KindOneshot}
+	var caps []string
+	if r.registers() {
+		caps = append(caps, proto.CapAIHosts)
+	}
+	if r.notes != nil {
+		caps = append(caps, proto.CapAINotices)
+	}
+	hello := proto.Hello{Gen: proto.Gen, Version: registerVersion, Caps: caps, Kind: proto.KindOneshot}
 	if err := proto.WriteMsg(nc, proto.Encode(hello)); err != nil {
-		return r.down(), false
+		return false, false, r.down()
 	}
 	for {
 		m, err := readSmall(nc)
 		if err != nil {
-			return r.down(), false
+			return false, false, r.down()
 		}
 		switch m.T {
 		case proto.TypeWelcome:
 			var w proto.Welcome
 			if m.Decode(&w) != nil {
-				return r.down(), false
+				return false, false, r.down()
 			}
-			if !slices.Contains(w.Caps, proto.CapAIHosts) {
-				return regGiveUp, false // an older server: left alone, quietly
+			hosts = r.registers() && slices.Contains(w.Caps, proto.CapAIHosts)
+			notes = r.notes != nil && slices.Contains(w.Caps, proto.CapAINotices)
+			switch {
+			case hosts || notes:
+				nc.SetDeadline(time.Time{})
+			case r.notes != nil:
+				end = regOlder // it may be a newer one after an upgrade
+			default:
+				end = regGiveUp // an older server: left alone, quietly
 			}
-			nc.SetDeadline(time.Time{})
-			return regUp, true
+			return hosts, notes, end
 		case proto.TypeRefuse:
 			var rf proto.Refuse
 			m.Decode(&rf)
 			r.logOnce("the devtools server refused the registration of the conversation: %s: %s", rf.Code, rf.Text)
-			return regGiveUp, false
+			return false, false, regGiveUp
 		}
 	}
 }

@@ -1307,36 +1307,45 @@ func (s *Session) onControlRequest(f controlRequestFrame) bool {
 			s.notice(harness.NoticeWarn, harness.NoticeBadFrame, err.Error())
 			return true
 		}
-		s.requests[id] = &openRequest{kind: harness.RequestQuestion, input: r.Input, questions: qs}
 		req := &harness.Request{ID: id, Kind: harness.RequestQuestion, Item: r.ToolUseID, Questions: qs}
+		req.Serial = s.ask(id, &openRequest{kind: harness.RequestQuestion, input: r.Input, questions: qs})
 		s.markAgent(req, r.AgentID)
 		s.emit(harness.Event{Request: req})
 	case r.Subtype == "can_use_tool":
 		s.approvals++
 		decisions := []string{"allow", "deny"}
-		s.requests[id] = &openRequest{kind: harness.RequestApproval, input: r.Input, decisions: decisions}
 		req := &harness.Request{
 			ID: id, Kind: harness.RequestApproval, Item: r.ToolUseID,
 			Title: approvalTitle(r), Text: approvalSubject(r.Input), Reason: strings.TrimSpace(r.DecisionReason),
 			Decisions: decisions,
+			Serial:    s.ask(id, &openRequest{kind: harness.RequestApproval, input: r.Input, decisions: decisions}),
 		}
 		s.markAgent(req, r.AgentID)
 		s.emit(harness.Event{Request: req})
 	case r.Subtype == "elicitation":
 		decisions := []string{"accept", "decline", "cancel"}
-		s.requests[id] = &openRequest{kind: harness.RequestElicitation, decisions: decisions}
 		schema := ""
 		if len(r.RequestedSchema) > 0 {
 			schema = compactJSON(r.RequestedSchema)
 		}
 		s.emit(harness.Event{Request: &harness.Request{
 			ID: id, Kind: harness.RequestElicitation, Title: r.ServerName, Text: r.text(), Decisions: decisions, Schema: schema,
+			Serial: s.ask(id, &openRequest{kind: harness.RequestElicitation, decisions: decisions}),
 		}})
 	default:
 		s.refuse(id, "devtools ai does not serve "+r.Subtype)
 		return false
 	}
 	return true
+}
+
+// ask keeps req as the open request of id and returns its serial. mu is
+// held.
+func (s *Session) ask(id string, req *openRequest) uint64 {
+	s.serial++
+	req.serial = s.serial
+	s.requests[id] = req
+	return req.serial
 }
 
 // markAgent marks req, a question or an approval, as asked by one of the

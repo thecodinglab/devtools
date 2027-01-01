@@ -27,6 +27,7 @@ func TestMain(m *testing.M) {
 	testkit.RegisterHelper(helperHolder, runHolder)
 	testkit.RegisterHelper(helperSleeper, runSleeper)
 	testkit.RegisterHelper(helperHeadless, runHeadless)
+	testkit.RegisterHelper(helperClient, runClient)
 	testkit.RunHelper()
 	// No host of these tests holds the machine's sleep: those outside a
 	// pane would start caffeinate or systemd-inhibit whenever a turn runs.

@@ -158,6 +158,7 @@ type resumeWatch struct {
 	pid      int              // the process id is of; 0 while none was found
 	id       string           // what was recorded with SetResume ("" for a kind without ids)
 	recorded bool             // id was recorded
+	shows    string           // the conversation the pane shows, run by it or not (proto.Agent.Conversation)
 	at       time.Time        // when the last lookup started
 	running  bool             // a lookup runs on its goroutine
 	again    bool             // one more was asked for meanwhile
@@ -246,7 +247,12 @@ func (st *crossState) startLookup(core Core, pane string, w *resumeWatch) {
 	res, pids, procs := w.res, w.seen, placed(core, pane, w.procs)
 	w.running, w.at = true, agentClock()
 	go func() {
-		id, pid, ok := resume.Find(res, started(procs))
+		procs := started(procs)
+		id, pid, ok := resume.Find(res, procs)
+		shows := id
+		if !ok {
+			shows = resume.Viewed(res, procs)
+		}
 		core.Post(func(core Core) {
 			w.running = false
 			if st.resumes[pane] != w {
@@ -257,6 +263,7 @@ func (st *crossState) startLookup(core Core, pane string, w *resumeWatch) {
 				return
 			}
 			w.found(core, pane, pids, id, pid, ok)
+			w.showing(core, pane, shows)
 			if w.again && st.resumes[pane] == w {
 				st.startLookup(core, pane, w)
 			}
@@ -281,6 +288,23 @@ func (w *resumeWatch) found(core Core, pane string, pids []int, id string, pid i
 		// this one's.
 		w.pid, w.id, w.recorded = 0, "", false
 		core.SetResume(pane, "", "")
+	}
+}
+
+// showing puts the conversation the pane shows into the pane's agent, ""
+// while none is known. Only one of devtools ai is told: the ids of Claude
+// Code and Codex are not conversations another program could open.
+func (w *resumeWatch) showing(core Core, pane, conv string) {
+	if w.kind != resume.Kind(agent.AI) || conv == w.shows {
+		return
+	}
+	w.shows = conv
+	for _, a := range core.State().Agents {
+		if a.Pane == pane && a.Kind == proto.AgentAI {
+			a.Conversation = conv
+			core.PutAgent(pane, a)
+			return
+		}
 	}
 }
 

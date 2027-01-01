@@ -489,7 +489,7 @@ func (h *Host) redeliver(l *live, to string) {
 		}
 		in.Delivery = harness.Queue
 		ctx, cancel := context.WithTimeout(context.Background(), redeliverWait)
-		_, err = h.deliver(ctx, s, in, wasIdle, &m, 0, nil, nil)
+		_, err = h.deliver(ctx, s, in, wasIdle, &m, 0, nil, nil, nil)
 		cancel()
 		if err != nil {
 			h.logf("a queued message of %s did not reach %s: %v", h.id, to, err)
@@ -528,6 +528,7 @@ func (h *Host) recommand(l *live, m takenMsg, to string) {
 func cloneRecord(r *store.Record) store.Record {
 	c := *r
 	c.Segments = cloneSegments(r.Segments)
+	c.Clients = slices.Clone(r.Clients)
 	return c
 }
 

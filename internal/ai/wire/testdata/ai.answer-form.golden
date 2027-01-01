@@ -1,0 +1,10 @@
+{
+  "t": "ai.answer",
+  "id": 5,
+  "request": "7",
+  "decision": "accept",
+  "content": {
+    "region": "Tyrol"
+  },
+  "token": "ffeeddccbbaa99887766554433221100"
+}

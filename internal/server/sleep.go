@@ -12,6 +12,24 @@ import (
 // desktop. The screen still locks and the display still turns off. The
 // agents of other machines are their servers' own; this server holds the
 // sleep of its machine only.
+//
+// After a push told the user something (notice.go) the machine stays awake
+// for proto.PushAwakeMinutes too, so that they find it when they answer,
+// also when the conversation is one outside devtools.
+
+// keepAwake brings the hold up to date: wanted while an agent of a pane
+// works and until the time a push asked for. On the loop, or before it runs.
+func (c *core) keepAwake() {
+	left := time.Until(c.notices.awake)
+	c.s.sleep.set(c.model.Working() || left > 0)
+	if left > 0 && !c.notices.awakeArmed {
+		c.notices.awakeArmed = true
+		c.after(left, func(c *core) {
+			c.notices.awakeArmed = false
+			c.keepAwake()
+		})
+	}
+}
 
 // SleepHold is one hold on the machine's sleep (*platform.Inhibition).
 type SleepHold interface {
@@ -26,7 +44,7 @@ type SleepHold interface {
 // Who and why of the hold, as the system lists them.
 const (
 	sleepWho = "devtools"
-	sleepWhy = "a coding agent is working"
+	sleepWhy = "a coding agent is working or waits for you"
 )
 
 // sleepRetry is how long after a failure the hold is tried again: a

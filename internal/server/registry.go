@@ -70,7 +70,7 @@ func (c *core) drop(cn *conn) {
 	c.endAIHost(cn)
 	cn.viewp.Store(nil)
 	c.leave(cn)
-	cn.view = ""
+	cn.view, cn.passive = "", nil
 	c.s.mu.Lock()
 	delete(c.s.conns, cn)
 	c.s.mu.Unlock()

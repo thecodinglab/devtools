@@ -157,7 +157,8 @@ func (s *Server) dropPaste(cn *conn, m proto.Msg) proto.Msg {
 		return fail(proto.CodeBusy, "the server is upgrading")
 	}
 	var h *handle
-	if v := cn.viewp.Load(); v != nil {
+	v := cn.viewp.Load()
+	if v != nil {
 		h = v.panes[q.Pane]
 	}
 	var p Pane
@@ -172,12 +173,8 @@ func (s *Server) dropPaste(cn *conn, m proto.Msg) proto.Msg {
 		paths[i] = filepath.Join(d.dir, n)
 	}
 	now := time.Now()
-	s.post(func(c *core) {
-		if !cn.gone {
-			c.interacted(cn)
-			cn.activeAt(now)
-		}
-	})
+	h.touched.Store(true)
+	s.tookInput(cn, v)
 	h.endScroll(cn)
 	// a paste of the window that is still open on the pane takes the text
 	// in; otherwise it is a paste of its own

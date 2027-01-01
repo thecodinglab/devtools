@@ -133,7 +133,7 @@ func (h *Host) requeue(s harness.Session, t takenMsg, mark controlMark) {
 	}
 	in := t.Input
 	in.Delivery = harness.Queue
-	if _, err := h.deliver(ctx, s, in, wasIdle, &t, 0, nil, nil); err != nil {
+	if _, err := h.deliver(ctx, s, in, wasIdle, &t, 0, nil, nil, nil); err != nil {
 		h.logf("a queued message of %s taken back for a caller that gave up did not go back: %v", h.id, err)
 	}
 }

@@ -225,6 +225,23 @@ var (
 	// queued: its turn has started, it was steered into the running turn,
 	// or it was never one of the queue.
 	ErrNotQueued = errors.New("conv: the message is not queued: it went to the harness")
+	// ErrSuperseded is what TokenAnswerer.AnswerToken returns when no open
+	// request has the token: it was answered, withdrawn or replaced.
+	ErrSuperseded = errors.New("conv: the question is no longer open")
+	// ErrUncertain is what ClientSender.SendClient returns for a message
+	// the harness may have got or not: the host ended while it handed the
+	// message over, or the harness did. Nothing is sent again.
+	ErrUncertain = errors.New("conv: the message may have been sent already")
+	// ErrClientTooOld is what ClientSender.SendClient returns for an id
+	// older than those the conversation still keeps, of which it cannot
+	// tell whether its message was sent. Nothing is sent.
+	ErrClientTooOld = errors.New("conv: the conversation no longer keeps the ids of that time")
+	// ErrNoImage is what Send and ClientSender.SendClient return for a
+	// message with an image whose file is not there. Nothing is sent.
+	ErrNoImage = errors.New("conv: the file of an image is gone")
+	// ErrBadClient is what ClientSender.SendClient returns for an id that
+	// is neither a version 7 UUID nor the conversation's own id.
+	ErrBadClient = errors.New("conv: not an id of a message")
 )
 
 // EventKind names the payload of an Event.
