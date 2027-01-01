@@ -1,0 +1,11 @@
+// The team and the bundle prefix are yours: ios/Local.xcconfig, which git
+// ignores, sets them. Without it the app builds for the simulator only.
+DEVELOPMENT_TEAM =
+BUNDLE_PREFIX = dev.example
+
+#include? "../Local.xcconfig"
+
+APP_ID = $(BUNDLE_PREFIX).devtools
+APP_GROUP = group.$(APP_ID)
+KEYCHAIN_GROUP = $(APP_ID).shared
+CODE_SIGN_STYLE = Automatic

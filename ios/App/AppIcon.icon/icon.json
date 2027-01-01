@@ -1,0 +1,16 @@
+{
+  "fill" : { "solid" : "srgb:0.06667,0.07059,0.07843,1.00000" },
+  "groups" : [
+    {
+      "layers" : [ { "image-name" : "mark.svg", "name" : "mark" } ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : false, "value" : 0.5 }
+    },
+    {
+      "layers" : [ { "image-name" : "line.svg", "name" : "line" } ],
+      "shadow" : { "kind" : "none", "opacity" : 0.5 },
+      "translucency" : { "enabled" : false, "value" : 0.5 }
+    }
+  ],
+  "supported-platforms" : { "squares" : [ "iOS" ] }
+}

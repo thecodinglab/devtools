@@ -1,0 +1,3 @@
+#include "Base.xcconfig"
+// The environment of the push tokens a build gets (phonewire.PushTarget).
+APS_ENVIRONMENT = development

@@ -1,0 +1,14 @@
+# Made by xcodegen from project.yml.
+/Devtools.xcodeproj/
+/App/Info.plist
+/App/Devtools.entitlements
+/Push/Info.plist
+/Push/Push.entitlements
+/Activity/Info.plist
+/Activity/Activity.entitlements
+# Your team and bundle prefix.
+/Local.xcconfig
+.build/
+.swiftpm/
+DerivedData/
+xcuserdata/
